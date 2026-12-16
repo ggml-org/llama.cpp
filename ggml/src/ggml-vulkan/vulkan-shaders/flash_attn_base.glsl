@@ -23,6 +23,8 @@ layout (constant_id = 15) const uint32_t FaBlockBytesV = 2;
 layout (constant_id = 16) const uint32_t BiasBins = 0;
 // GQA path: query tokens per row tile; 1 = one token per tile
 layout (constant_id = 17) const uint32_t GQA_TOK = 1;
+// Native fp8 FA variants: K dimension of the fp8 coopmat MMA (16 or 32)
+layout (constant_id = 18) const uint32_t FP8_K = 16;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -114,7 +116,11 @@ layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
 
 #include "fa_types.glsl"
 
-#if defined(BFLOAT16)
+#if defined(FA_FP8_O_F32)
+// Native fp8 PV variant: the PV accumulator runs in f32
+#define O_TYPE float
+#define O_TYPEV4 vec4
+#elif defined(BFLOAT16)
 #define O_TYPE float
 #define O_TYPEV4 vec4
 #else

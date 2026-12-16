@@ -437,6 +437,31 @@ void process_shaders() {
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
 
+    // Native fp8 coopmat FA: e4m3 K/V feed the QK (and optionally the PV) MMA directly.
+    // f32 accumulators only; Q is quantized per row in the shader.
+    // f8qk: fp8 QK, V dequantized to f16 like the storage-only path.
+    // f8qkpv: fp8 PV as well, staged P is e4m3, PV accumulates in f32.
+    std::map<std::string, std::string> fa_fp8_dict = {
+        {"FLOAT_TYPE",   "float16_t"},
+        {"FLOAT_TYPEV2", "f16vec2"},
+        {"FLOAT_TYPEV4", "f16vec4"},
+        {"FLOAT16",      "1"},
+        {"FLOAT_TYPE_MAX", "float16_t(65504.0)"},
+        {"ACC_TYPE",     "float"},
+        {"ACC_TYPEV2",   "vec2"},
+        {"ACC_TYPEV4",   "vec4"},
+        {"Q_TYPE",       "float"},
+        {"D_TYPE",       "float"},
+        {"D_TYPEV4",     "vec4"},
+        {"DATA_A_IQ4_NL", "1"},
+        {"COOPMAT",      "1"},
+        {"FA_FP8_QK",    "1"},
+    };
+    string_to_spv("flash_attn_f32_f16_f8qk", "flash_attn_cm1.comp", fa_fp8_dict, true, true);
+    fa_fp8_dict["FA_FP8_PV"] = "1";
+    fa_fp8_dict["FA_FP8_O_F32"] = "1";
+    string_to_spv("flash_attn_f32_f16_f8qkpv", "flash_attn_cm1.comp", fa_fp8_dict, true, true);
+
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm2.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}),
         true, false, true, false);
