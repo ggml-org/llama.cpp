@@ -128,10 +128,24 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
+struct llama_test_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
+
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.

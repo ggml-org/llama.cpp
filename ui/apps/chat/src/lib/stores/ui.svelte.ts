@@ -18,6 +18,7 @@ import {
 } from '#lib/constants/index.ts';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { isHuggingFaceHubOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
@@ -146,10 +147,7 @@ class UiStore {
 	 * without both.
 	 */
 	get isDiscoverEnabled(): boolean {
-		return (
-			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
-			this.isModelsManagerShown
-		);
+		return isHuggingFaceHubOn() && this.isModelsManagerShown;
 	}
 
 	/** Whether the model details drawer is open. */
