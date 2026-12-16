@@ -17,6 +17,7 @@
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
 		MODEL_TRIGGER_CONTENT_CLASS,
+		MODEL_TRIGGER_PADDING_CLASS,
 		MODELS_SHEET_QUICK_COUNT,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
@@ -66,6 +67,7 @@
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
+				MODEL_TRIGGER_PADDING_CLASS,
 				triggerVariant !== 'ghost'
 					? undefined
 					: isMobile

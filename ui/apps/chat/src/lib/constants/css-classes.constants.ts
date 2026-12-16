@@ -81,9 +81,10 @@ export const KEY_GAP_REACH_CLASS =
 
 /**
  * The model selector's trigger, a ghost button under the chat form: no fill and no blur at rest,
- * so it shows exactly the colour behind it.
+ * so it shows exactly the colour behind it. Its own layer from the start, so the blur on hover
+ * does not move its text by a fraction of a pixel.
  */
-export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none';
+export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none transform-gpu';
 
 /**
  * The small controls around the chat form (the model, folder, system message and background tasks
@@ -100,12 +101,12 @@ export const CHAT_FORM_KEY_SURFACE_CLASS =
 	'bg-background shadow-(--elevation-key) dark:bg-muted-foreground/15';
 
 /**
- * The content of any model selector's trigger button, pulled in by 4px where a model id ends with
- * its chips (params, quantization, a draft): those are 16px tall in a 24px button, which already
- * leaves them 4px above and below, and the button's own 8px of padding makes that edge look wrong.
- * Where the id is a name alone nothing sticks out at the edge, so nothing is pulled in — the pull
- * follows the badges the id actually renders, on the badge group's own slot. Every trigger takes
- * it — the desktop dropdown under the chat form and beside an assistant message, the phone's
- * button, and the lone model's own button — so the rule holds wherever a model is named.
+ * Every model selector's trigger: chips at the end of a model id (params, quantization, a draft)
+ * are 16px tall in a 24px button, so their edge sits 4px from the button's, not 8px. On desktop
+ * the button's own padding does it, as a pull on the content would put the text between pixels
+ * and make it jump when hover first blurs the button.
  */
-export const MODEL_TRIGGER_CONTENT_CLASS = 'has-[[data-slot=model-id-badges]]:-mr-1';
+export const MODEL_TRIGGER_PADDING_CLASS = 'md:pl-1.5 md:has-[[data-slot=model-id-badges]]:pr-1';
+
+/** The same 4px edge on a phone's trigger, whose padding the key surface sets. */
+export const MODEL_TRIGGER_CONTENT_CLASS = 'max-md:has-[[data-slot=model-id-badges]]:-mr-1';

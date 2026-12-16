@@ -229,8 +229,8 @@
 	{/if}
 
 	<!-- the model and its gauge leave the form before the room under it opens for them, and come
-	     back once that room has closed. They stand a little apart from the keys, and from each
-	     other, as what the message goes to rather than what sends it -->
+	     back once that room has closed. The gauge, the model and the voice chevron stand the same
+	     distance apart, as their visible edges show it -->
 	{#if showModelControls}
 		<div
 			in:fade={{
@@ -239,7 +239,7 @@
 				easing: cubicInOut
 			}}
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
-			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
+			class="flex items-center gap-0.5 md:gap-2"
 		>
 			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
 			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
