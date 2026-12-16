@@ -162,6 +162,26 @@ DECL_FATTN_COMBINE(512);
 
 #undef DECL_FATTN_COMBINE
 
+// 1 if the variable is set to non-zero, 0 if set to 0, -1 if unset
+static int ggml_cuda_fattn_env_switch(const char * name) {
+    const char * value = getenv(name);
+    return value != nullptr ? (atoi(value) != 0 ? 1 : 0) : -1;
+}
+
+// pad a GQA group that 8 does not divide (e.g. GQA 6) to one 8-column tile, so K/V are read once per KV head
+// tuned on RDNA3.5 (Strix Halo): on by default there, the variable overrides
+static bool ggml_cuda_fattn_rdna_gqa_pad_enabled(const int cc) {
+    static const int env_switch = ggml_cuda_fattn_env_switch("GGML_HIP_FA_GQA_PAD");
+    return env_switch != -1 ? env_switch == 1 : GGML_CUDA_CC_IS_RDNA3_5(cc);
+}
+
+// read K/V through row lists, e.g. only the visible sliding window instead of the whole SWA cache
+// of the AMD targets only the RDNA3 device code reads K/V through kv_rows (KV_indirection in fattn-mma-f16.cuh)
+static bool ggml_cuda_fattn_rdna_kv_rows_enabled(const int cc) {
+    static const int env_switch = ggml_cuda_fattn_env_switch("GGML_HIP_FA_KV_ROWS");
+    return GGML_CUDA_CC_IS_RDNA3(cc) && (env_switch != -1 ? env_switch == 1 : GGML_CUDA_CC_IS_RDNA3_5(cc));
+}
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -458,6 +478,12 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+
+    // small batches are K/V bandwidth bound, large batches fill the tiles without padding
+    // only with row lists: without them the padded tiles made the output depend on earlier requests (cause not found)
+    if (amd_wmma_available(cc) && gqa_ratio > 4 && gqa_ratio % 8 != 0 && Q->ne[1] <= 8 && kv_rows && ggml_cuda_fattn_rdna_gqa_pad_enabled(cc)) {
+        return 8;
+    }
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
@@ -924,6 +950,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+        // the WMMA kernel reads kv_rows only on the GQA path (ncols2 >= 2); its logit softcap variants exist for head sizes 128 and 256 only
+        if (amd_wmma_available(cc) && ggml_cuda_fattn_rdna_kv_rows_enabled(cc) && mask && gqa_opt_applies &&
+                Q->ne[0] <= 256 && Q->ne[0] != 40 && Q->ne[0] != 72) {
+            float logit_softcap;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            return logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        }
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }

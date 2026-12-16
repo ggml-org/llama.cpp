@@ -202,6 +202,15 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert(J % 8 == 0, "bad J");
         static_assert((J/2) % cpy_ne == 0, "bad J");
+
+        // without a row list use the loop without indirection, it is much faster on RDNA3
+        if constexpr (KV_indirection && !use_sparse) {
+            if (indices == nullptr) {
+                flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, false, use_swizzle, half2, half2>::load(
+                    KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, nullptr);
+                return;
+            }
+        }
         GGML_UNUSED(indices);
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
