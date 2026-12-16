@@ -2970,7 +2970,16 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
         // note: set_rows writes into its destination, so it gets a copy of the input
         ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        inps[2] = ggml_set_rows(ctx0, ggml_dup(ctx0, inp->mixed_embd), embd_mixed, inp->mixed_slots);
+        ggml_tensor * embd_dst   = ggml_dup(ctx0, inp->mixed_embd);
+
+        inps[2] = ggml_set_rows(ctx0, embd_dst, embd_mixed, inp->mixed_slots);
+
+        // set the rows in the host buffer, next to the GET_ROWS, so that the device reads a single input in all 3 paths
+        // otherwise the size and the order of the scheduler graph depend on the batch contents [GGML_SCHED_DEBUG_REALLOC]
+        if (embd_mixed == embd2 && tok_embd->buffer && ggml_backend_buffer_is_host(tok_embd->buffer)) {
+            ggml_backend_sched_set_tensor_backend(sched, embd_dst, backend_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, inps[2],  backend_cpu);
+        }
 
         assert(ggml_are_same_shape (inps[0], inps[2]));
         assert(ggml_are_same_stride(inps[0], inps[2]));
