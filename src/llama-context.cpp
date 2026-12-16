@@ -37,8 +37,10 @@ static void llama_verify_hadamard_graph(
     // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
-        if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
-            forward.emplace(cached, t);
+        if (moe_cache != nullptr) {
+            for (const ggml_tensor * cached : moe_cache->get_experts_all(w)) {
+                forward.emplace(cached, t);
+            }
         }
     }
 
