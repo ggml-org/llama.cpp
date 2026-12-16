@@ -69,6 +69,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
+    // a BF16 input reads a BF16 copy of the F32 conv state
+    if (conv_states->type != qkv_mixed->type) {
+        conv_states = ggml_cast(ctx0, conv_states, qkv_mixed->type);
+    }
+
     qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
     cb(qkv_mixed, "qkv_mixed_transposed", il);
 
@@ -178,7 +183,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
-    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
+    ggml_tensor * win = ggml_get_rows(ctx0, hist, win_cols);
+    if (win->type != x->type) {
+        // a BF16 input reads a BF16 copy of the F32 window
+        win = ggml_cast(ctx0, win, x->type);
+    }
+    ggml_tensor * cols = ggml_concat(ctx0, win, x, 1);
 
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
