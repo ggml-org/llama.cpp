@@ -111,12 +111,30 @@ Here is an example trace of an API request for text completion:
 - `server_res_generator` creates a new `task_result_state` for each task:
     - `task_result_state` stays in the HTTP layer, responsible for keeping track of the current state of the response (e.g., parsing tool calls or thinking messages).
     - `server_task` is moved into `server_queue` inside `server_context`.
-- `server_context` launches the task by moving it into an available slot (see `launch_slot_with_task()`).
+- `server_context` picks up the task in `process_single_task()`:
+    - `validate_task()` runs the checks that do not need a slot (context size, batch size, invalid tokens, sampler params, etc.). On failure, the error is sent and the task is dropped. This is done only once, a deferred task is not validated again.
+    - For a streaming task, `send_begin()` signals the HTTP layer to send the headers (see "Streaming and queued tasks" below).
+    - `server_slot_sched` selects a slot. If no slot is available, the task is deferred and goes through `process_single_task()` again when a slot is released.
+- `server_context` launches the task by moving it into the selected slot (see `launch_slot_with_task()`).
 - `update_slot()` processes the task as described in the "Batching" section above.
 - Results may be sent using `send_partial_response` or `send_final_response`, which creates a new `server_task_result` and pushes it to the response queue.
 - At the same time, `server_res_generator` listens to the response queue and retrieves this response.
 - As the response is stateless, `server_res_generator` calls `response->update()` to update the response with the current state.
 - `server_res_generator` then calls `response->to_json()` and passes the response to the HTTP layer.
+
+### Streaming and queued tasks
+
+In streaming mode, the HTTP status cannot be changed once the headers are sent. So the handler waits for the first result before it sends anything: if it is an error, the client gets a normal non-200 response, same as the OAI API.
+
+The first result of a valid streaming task is the "begin" result (`is_begin = true`, its `to_json()` returns `nullptr`). It is sent by `send_begin()` right after `validate_task()`, before the task is deferred. As a result:
+
+- An invalid request is rejected with an HTTP error, even when all slots are busy.
+- A valid request gets the `200` status and the `text/event-stream` headers right away, even if it has to wait for a slot. While it waits, the client receives an SSE ping (`:`) every `sse_ping_interval` seconds, so it does not time out.
+- An error that can only happen inside the slot (e.g. decode failure, failed prompt cache restore) is sent as an error event inside the stream.
+
+The slot does not send its own "begin" result for these tasks, it only sends the initial 0% progress when `return_progress` is set. TTS, `TRANSCRIBE_RT` and `REALTIME` tasks are excluded (see `task_has_prompt_stage()`): their handlers wait for the slot to hold the session, so the slot sends the "begin" result itself.
+
+When adding a check that does not depend on the slot state, put it in `validate_task()`, not in `launch_slot_with_task()` or `update_slot()`. Otherwise a streaming client can only see the error inside the stream.
 
 ### Resumable streaming (SSE replay buffer)
 
