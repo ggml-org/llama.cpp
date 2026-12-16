@@ -1,5 +1,7 @@
 #include "ggml-metal-tuning.h"
+#include "ggml-metal-device.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <iterator>
@@ -1170,6 +1172,38 @@ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11
     }
 
     return baseline;
+}
+
+struct mma_rows_entry_t {
+    ggml_metal_device_id device_id;
+    ggml_type            type;
+    int                  rows_max;
+};
+
+// On the base M5, these types benefit from few-row MMA at 17-32 rows.
+constexpr mma_rows_entry_t mma_rows_tuned_table[] = {
+    { GGML_METAL_DEVICE_M5, GGML_TYPE_Q4_0, 32 },
+    { GGML_METAL_DEVICE_M5, GGML_TYPE_Q8_0, 32 },
+    { GGML_METAL_DEVICE_M5, GGML_TYPE_Q4_K, 32 },
+};
+
+int mma_rows_max_pick(int device_id, ggml_type type) {
+    for (const auto & e : mma_rows_tuned_table) {
+        if (e.device_id == device_id && e.type == type) {
+            return e.rows_max;
+        }
+    }
+    return 0;
+}
+
+int mma_rows_max_any(ggml_type type) {
+    int res = 0;
+    for (const auto & e : mma_rows_tuned_table) {
+        if (e.type == type) {
+            res = std::max(res, e.rows_max);
+        }
+    }
+    return res;
 }
 
 }  // namespace ggml_metal_tuning

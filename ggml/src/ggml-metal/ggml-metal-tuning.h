@@ -72,4 +72,11 @@ fa_vec_cfg_t fa_vec_baseline_cfg(int dk, int dv);
 // Keyed by Apple GPU family; an untuned family matches no row and gets the baseline.
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01);
 
+// Most src1 rows of the few-row MMA mat-mul kernels, keyed by device id (enum ggml_metal_device_id) and src0 type.
+// An untuned pair gets 0: keep the built-in default.
+int mma_rows_max_pick(int device_id, ggml_type type);
+
+// The largest mma_rows_max_pick value for a src0 type on any device, 0 if no device is tuned for it.
+int mma_rows_max_any(ggml_type type);
+
 }  // namespace ggml_metal_tuning
