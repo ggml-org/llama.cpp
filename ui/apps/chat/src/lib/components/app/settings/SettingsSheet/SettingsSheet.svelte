@@ -478,6 +478,7 @@
 			inset
 			localConfig={config}
 			onConfigChange={commit}
+			withPicker
 		/>
 	{:else}
 		{#each advancedSection?.groups ?? [] as group (group.title)}

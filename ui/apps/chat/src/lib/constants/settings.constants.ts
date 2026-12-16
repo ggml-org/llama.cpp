@@ -140,7 +140,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: 2500,
+				defaultValue: 3000,
 				help: 'On pasting long text, it will be converted to a file. You can control the file length by setting the value of this parameter. Value 0 means disable.',
 				key: SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN,
 				label: 'Paste long text to file length',
@@ -160,14 +160,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Render the markdown in the message input as you write it: every line but the one you are on shows as it will look in the conversation. When disabled, the input shows the plain markdown text.',
 				key: SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
 				label: 'Live markdown preview in the message input',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Enable "Continue" button for assistant messages, including reasoning models.',
-				isExperimental: true,
-				key: SETTINGS_KEYS.ENABLE_CONTINUE_GENERATION,
-				label: 'Enable "Continue" button',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -222,13 +214,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
-				defaultValue: false,
-				help: 'When copying a message with text attachments, combine them into a single plain text string instead of a special format that can be pasted back as attachments.',
-				key: SETTINGS_KEYS.COPY_TEXT_ATTACHMENTS_AS_PLAIN_TEXT,
-				label: 'Copy text attachments as plain text',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: true,
 				help: 'Parse PDF as image instead of text. Automatically falls back to text processing for non-vision models.',
 				key: SETTINGS_KEYS.PDF_AS_IMAGE,
@@ -245,13 +230,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				max: PDF_RENDERING.MAX_DPI,
 				min: PDF_RENDERING.MIN_DPI,
 				placeholder: String(PDF_RENDERING.DEFAULT_DPI),
-				type: SettingsFieldType.INPUT
-			},
-			{
-				defaultValue: 0,
-				help: 'Images larger than this will be resized before sending to server. Set to 0 to disable.',
-				key: SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
-				label: 'Maximum image resolution (megapixels)',
 				type: SettingsFieldType.INPUT
 			},
 			{
@@ -398,13 +376,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Display the current build version in the bottom-right corner of the interface.',
 				key: SETTINGS_KEYS.SHOW_BUILD_VERSION,
 				label: 'Show build version information',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display the full file system path inside file and folder @-mention badges instead of just the file or folder name.',
-				key: SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS,
-				label: 'Show full path in mentions',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{

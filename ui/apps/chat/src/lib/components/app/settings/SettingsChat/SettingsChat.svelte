@@ -472,6 +472,7 @@
 					fields={group.fields}
 					{localConfig}
 					onConfigChange={handleConfigChange}
+					withPicker
 				/>
 			{:else}
 				<SettingsChatFields

@@ -66,28 +66,32 @@ export interface SettingsAdvancedSection extends SettingsSection {
 
 /** Registry sections whose settings the advanced settings do not show, not even under Other. */
 const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES];
+/**
+ * Settings the advanced settings do not show, not even under Other. The voice ones are in the
+ * menu beside the chat form's microphone, auto-compact is in the context panel, and the input's
+ * are kept for the agent app.
+ */
+const HIDDEN_KEYS: readonly string[] = [
+	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
+	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
+	SETTINGS_KEYS.DISABLE_REASONING_PARSING,
+	SETTINGS_KEYS.EXCLUDE_REASONING_FROM_CONTEXT,
+	SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
+	SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN,
+	SETTINGS_KEYS.SHOW_BUILD_VERSION,
+	SETTINGS_KEYS.SHOW_RAW_OUTPUT_SWITCH,
+	SETTINGS_KEYS.VOICE_INPUT_MODE,
+	SETTINGS_KEYS.VOICE_MICROPHONE,
+	SETTINGS_KEYS.VOICE_TRANSCRIPTION_LANGUAGE
+];
 /** Where a registry setting that no group names ends up, so none is lost. */
 const OTHER_GROUP_TITLE = 'Other';
 const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN],
-				title: 'Input'
-			},
-			{
-				keys: [
-					SETTINGS_KEYS.PDF_AS_IMAGE,
-					SETTINGS_KEYS.PDF_DPI,
-					SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
-					SETTINGS_KEYS.COPY_TEXT_ATTACHMENTS_AS_PLAIN_TEXT
-				],
+				keys: [SETTINGS_KEYS.PDF_AS_IMAGE, SETTINGS_KEYS.PDF_DPI],
 				title: 'Attachments'
-			},
-			{
-				isAdvanced: true,
-				keys: [SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS],
-				title: 'File mentions'
 			}
 		],
 		icon: SquarePen,
@@ -189,16 +193,8 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.SHOW_RAW_OUTPUT_SWITCH, SETTINGS_KEYS.SHOW_BUILD_VERSION],
-				title: 'Debugging'
-			},
-			{
 				isAdvanced: true,
-				keys: [
-					SETTINGS_KEYS.PRE_ENCODE_CONVERSATION,
-					SETTINGS_KEYS.DISABLE_REASONING_PARSING,
-					SETTINGS_KEYS.EXCLUDE_REASONING_FROM_CONTEXT
-				],
+				keys: [SETTINGS_KEYS.PRE_ENCODE_CONVERSATION],
 				title: 'Requests'
 			},
 			{
@@ -228,14 +224,16 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
  */
 export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAdvancedSection[] {
 	const offersAgent = AGENT_ENABLED && serverOffersTools;
-	// what the first page already has is left out here
-	const isOnFirstPage = (field: SettingsFieldConfig) =>
-		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
+	// what the first page already has is left out here, and so are the hidden settings
+	const isLeftOut = (field: SettingsFieldConfig) =>
+		Boolean(field.isEssential) ||
+		field.key === SETTINGS_KEYS.API_KEY ||
+		HIDDEN_KEYS.includes(field.key);
 	const all = SETTINGS_CHAT_SECTIONS.filter(
 		(section) => !HIDDEN_REGISTRY_SLUGS.includes(section.slug)
 	)
 		.flatMap((section) => section.fields ?? [])
-		.filter((field) => !isOnFirstPage(field));
+		.filter((field) => !isLeftOut(field));
 	const byKey = new Map(all.map((field) => [field.key, field]));
 	const placed = new Set<string>();
 	const resolve = (title: string, keys: string[] = [], isAdvanced = false): SettingsFieldGroup => ({
@@ -257,7 +255,7 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 	).map((section): SettingsAdvancedSection => {
 		const own = section.registrySlug
 			? (SETTINGS_CHAT_SECTIONS.find((entry) => entry.slug === section.registrySlug)?.fields ?? [])
-					.filter((field) => !isOnFirstPage(field))
+					.filter((field) => !isLeftOut(field))
 					.map((field) => field.key)
 			: [];
 		const groups = [

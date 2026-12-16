@@ -5,6 +5,7 @@
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
+		ChatFormActionVoiceMenu,
 		ChatFormContextGauge,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
@@ -127,6 +128,10 @@
 
 		return showStop || canSend ? !voice.unavailableReason : true;
 	});
+	// an empty message with a microphone that can record has nothing to send: the microphone alone
+	let showSubmit = $derived(
+		canSend || isSendWaiting || !showRecord || Boolean(voice?.unavailableReason)
+	);
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
 
@@ -299,7 +304,11 @@
 	{/snippet}
 
 	{#if showRecord && !showStop}
-		{@render record(false)}
+		<div class="flex items-center">
+			<ChatFormActionVoiceMenu {disabled} />
+
+			{@render record(false)}
+		</div>
 	{/if}
 
 	{#if showStop}
@@ -315,7 +324,7 @@
 				class="size-icon-md fill-muted-foreground stroke-muted-foreground group-hover:fill-destructive group-hover:stroke-destructive hover:fill-destructive hover:stroke-destructive"
 			/>
 		</Button>
-	{:else}
+	{:else if showSubmit}
 		<ChatFormActionSubmit
 			canSend={canSend && (showModelSelector ? hasModelSelected && isSelectedModelInCache : true)}
 			{disabled}

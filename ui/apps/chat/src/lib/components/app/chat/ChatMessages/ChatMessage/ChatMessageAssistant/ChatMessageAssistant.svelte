@@ -182,7 +182,7 @@
 	{:else}
 		<ChatMessageContextMenu
 			disabled={!message.timestamp}
-			onContinue={currentConfig.enableContinueGeneration ? onContinue : undefined}
+			{onContinue}
 			{onRegenerate}
 			role={MessageRole.ASSISTANT}
 		>
@@ -236,7 +236,7 @@
 			<ChatMessageActionIcons
 				actionsPosition="left"
 				justify="start"
-				onContinue={currentConfig.enableContinueGeneration ? onContinue : undefined}
+				{onContinue}
 				onRawOutputToggle={(enabled) => (showRawOutput = enabled)}
 				{onRegenerate}
 				rawOutputEnabled={showRawOutput}

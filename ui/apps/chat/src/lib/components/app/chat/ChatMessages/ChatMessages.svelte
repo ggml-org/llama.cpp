@@ -30,11 +30,9 @@
 		},
 
 		copy: async (message: DatabaseMessage, contentOverride?: string) => {
-			const asPlainText = Boolean(currentConfig.copyTextAttachmentsAsPlainText);
 			const clipboardContent = formatMessageForClipboard(
 				contentOverride ?? message.content,
-				message.extra,
-				asPlainText
+				message.extra
 			);
 
 			await copyToClipboard(clipboardContent, 'Message copied to clipboard');

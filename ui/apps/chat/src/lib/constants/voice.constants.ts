@@ -106,6 +106,36 @@ export const VOICE_SETTINGS_LABEL = {
 	systemDefault: 'System default'
 } as const;
 
+/** The languages the menu beside the microphone offers to transcribe, as ISO 639-1 codes. */
+export const VOICE_LANGUAGE_CODES = [
+	'ar',
+	'de',
+	'en',
+	'es',
+	'fr',
+	'hi',
+	'it',
+	'ja',
+	'ko',
+	'nl',
+	'pl',
+	'pt',
+	'ru',
+	'sv',
+	'tr',
+	'uk',
+	'zh'
+] as const;
+
+/** What the menu beside the chat form's microphone says. */
+export const VOICE_MENU_TEXT = {
+	ALWAYS_DICTATE: 'Always dictate',
+	AUTO_LANGUAGE: 'Auto',
+	LANGUAGE: 'Language',
+	MICROPHONE: 'Microphone',
+	TRIGGER: 'Voice options'
+} as const;
+
 /** What a voice message attachment is called, in place of its file name. */
 export const VOICE_MESSAGE_LABEL = VOICE_WAVEFORM_DEFAULT_LABEL;
 
