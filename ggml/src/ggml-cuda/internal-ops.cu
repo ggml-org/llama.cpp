@@ -9,6 +9,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
 #endif
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
@@ -771,6 +773,8 @@ static inline void host_call_relax() {
     _mm_pause();
 #elif defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     __asm__ __volatile__("yield" ::: "memory");
+#elif defined(_M_ARM64)
+    __yield();
 #endif
 }
 
