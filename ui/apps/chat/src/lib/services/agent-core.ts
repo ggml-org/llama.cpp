@@ -47,22 +47,17 @@ function wasi(memory: () => WebAssembly.Memory) {
 }
 
 async function load() {
-	const supportsExnref = supportsExceptionReferences();
-	const response = await fetch(withBase('/agent-core.wasm'));
-
-	if (!response.ok) throw new Error(`Loading agent-core.wasm failed: ${response.status}`);
-
-	const bytes = await response.arrayBuffer();
-
-	// older emscripten builds can still run without exnref
-	if (!supportsExnref && !WebAssembly.validate(bytes)) {
+	if (!supportsExceptionReferences()) {
 		throw new Error(
 			'Browser agent requires WebAssembly exception references (exnref). Update your browser or use server mode.'
 		);
 	}
 
-	const { instance } = await WebAssembly.instantiate(bytes, {
-		env: { emscripten_notify_memory_growth() {} },
+	const response = await fetch(withBase('/agent-core.wasm'));
+
+	if (!response.ok) throw new Error(`Loading agent-core.wasm failed: ${response.status}`);
+
+	const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {
 		wasi_snapshot_preview1: wasi(() => wasm.memory)
 	});
 	const wasm = instance.exports as AgentExports;

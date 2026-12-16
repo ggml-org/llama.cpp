@@ -4,8 +4,30 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
+import { extract } from 'tar';
+import { loadEnv } from 'vite';
 
 const app = resolve(import.meta.dirname, '..');
+const output = resolve(app, 'static/agent-core.wasm');
+const mode = process.argv[2] || 'production';
+
+if (loadEnv(mode, app, 'VITE_PUBLIC_').VITE_PUBLIC_AGENTIC === 'false') {
+	rmSync(output, { force: true });
+	process.exit(0);
+}
+
+if (!('Suspending' in WebAssembly) && !process.execArgv.includes('--experimental-wasm-jspi')) {
+	execFileSync(
+		process.execPath,
+		['--experimental-wasm-jspi', '--experimental-wasm-exnref', ...process.argv.slice(1)],
+		{
+			stdio: 'inherit',
+			timeout: 600000
+		}
+	);
+	process.exit(0);
+}
+
 const root = resolve(process.env.LLAMA_UI_SOURCE_ROOT || resolve(app, '../../..'));
 const cache = resolve(app, 'node_modules/.cache/agent/trynix');
 const revision = '670604710d4e2d3f4079dd11782e31437542da50';
@@ -78,11 +100,7 @@ async function unpack(name: string, url: string, sha512: string) {
 
 	mkdirSync(tmp);
 	try {
-		execFileSync('tar', ['-xzf', '-', '--strip-components=1'], {
-			cwd: tmp,
-			input: bytes,
-			timeout: 30000
-		});
+		await extract({ cwd: tmp, input: bytes, strip: 1 });
 		renameSync(tmp, dir);
 	} finally {
 		rmSync(tmp, { force: true, recursive: true });
@@ -90,8 +108,6 @@ async function unpack(name: string, url: string, sha512: string) {
 }
 
 async function build() {
-	if (!('Suspending' in WebAssembly)) throw new Error('Use Node with --experimental-wasm-jspi');
-
 	const kernel = 'unkernel-0.3.0-261211-8c60aa6';
 	const xz = 'xz-decompress-0.2.3';
 
@@ -161,17 +177,17 @@ async function build() {
 		await vm.mount('/src', work);
 		const libs = libraries.map(({ name }) => `/nix/store/${name}/lib`);
 		const command = `
-   ln -s /share/nix /nix
-   mkdir -p /lib
-   ln -s ${libs[0]}/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
-   export LD_LIBRARY_PATH=${libs.join(':')}
-   cd /src
-   /sdk/bin/clang++ -std=c++17 -Oz -DNDEBUG -Ivendor -mexec-model=reactor \\
-     -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -lunwind \\
-     -Wl,--strip-all,--initial-memory=67108864,--threads=1 \\
-     -Wl,--export=malloc,--export=free,--export=agent_init,--export=agent_tick,--export=agent_push,--export=agent_free \\
-     tools/agent/agent-core.cpp -o agent-core.wasm
- `;
+			ln -s /share/nix /nix
+			mkdir -p /lib
+			ln -s ${libs[0]}/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
+			export LD_LIBRARY_PATH=${libs.join(':')}
+			cd /src
+			/sdk/bin/clang --driver-mode=g++ -std=c++17 -Oz -DNDEBUG -Ivendor -mexec-model=reactor \\
+				-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -lunwind \\
+				-Wl,--strip-all,--initial-memory=67108864,--threads=1 \\
+				-Wl,--export=malloc,--export=free,--export=agent_init,--export=agent_tick,--export=agent_push,--export=agent_free \\
+				tools/agent/agent-core.cpp -o agent-core.wasm
+		`;
 		const job = await vm.spawn('/bin/sh', ['-ec', command], { pty: false });
 
 		async function pipe(stream: AsyncIterable<Uint8Array>, out: NodeJS.WriteStream) {
@@ -216,5 +232,6 @@ for (const name of [
 
 if (!existsSync(artifact)) save(artifact, wasm);
 
-save(resolve(app, 'static/agent-core.wasm'), wasm);
+if (!existsSync(output) || !readFileSync(output).equals(wasm)) save(output, wasm);
+
 console.log(`Built agent-core.wasm (${wasm.length} bytes)`);

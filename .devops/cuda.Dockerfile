@@ -13,12 +13,6 @@ ARG APP_REVISION=N/A
 
 ARG NODE_VERSION=24
 
-FROM --platform=$BUILDPLATFORM docker.io/emscripten/emsdk:4.0.20 AS agent
-WORKDIR /src
-COPY tools/agent/ tools/agent/
-COPY vendor/nlohmann/json.hpp vendor/nlohmann/
-RUN sh tools/agent/build-wasm.sh
-
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
@@ -39,8 +33,9 @@ COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
 COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
-COPY --from=agent /src/agent-core.wasm static/
-RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build:app
+COPY tools/agent/agent-core.cpp tools/agent/agent-core.h /app/tools/agent/
+COPY vendor/nlohmann/json.hpp /app/vendor/nlohmann/
+RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM ${BASE_CUDA_DEV_CONTAINER} AS build
 
