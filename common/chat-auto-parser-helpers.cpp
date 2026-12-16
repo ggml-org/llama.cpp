@@ -322,6 +322,21 @@ std::string apply_template(const common_chat_template & tmpl, const template_par
     tmpl_params.extra_context["enable_thinking"] = params.enable_thinking;
 
     try {
+        // Match the argument format used when rendering real tool calls.
+        if (tmpl.caps.supports_tool_calls && !tmpl.caps.supports_object_arguments) {
+            for (auto & message : tmpl_params.messages) {
+                if (!message.contains("tool_calls")) {
+                    continue;
+                }
+                for (auto & call : message.at("tool_calls")) {
+                    auto & args = call.at("function").at("arguments");
+                    if (args.is_object()) {
+                        args = args.dump();
+                    }
+                }
+            }
+        }
+
         return common_chat_template_direct_apply(tmpl, tmpl_params).str();
     } catch (const std::exception & e) {
         LOG_DBG("Template application failed: %s\n", e.what());
