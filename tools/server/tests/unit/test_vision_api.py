@@ -281,6 +281,26 @@ def test_vision_embeddings_oai_content():
     assert data[0]["embedding"] != data[2]["embedding"]
 
 
+@pytest.mark.parametrize("n_images", [0, 1, 2])
+def test_vision_embeddings_oai_content_media_marker_in_text(n_images: int):
+    # the media marker from /props, typed in the user text, must be normal text, not a media slot
+    global server
+    server.server_embeddings = True
+    server.pooling = 'mean'
+    server.n_batch = 512
+    server.start()
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    marker = res.body["media_marker"]
+    image = {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0")}}
+    content = [{"type": "text", "text": f"props: {{\"media_marker\": \"{marker}\"}} {marker}"}] + [image] * n_images
+    res = server.make_request("POST", "/v1/embeddings", data={
+        "input": {"content": content},
+    })
+    assert res.status_code == 200, res.body
+    assert len(res.body["data"]) == 1
+
+
 @pytest.mark.parametrize("allow_private", [False, True])
 def test_vision_image_url_private_address(allow_private: bool):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
