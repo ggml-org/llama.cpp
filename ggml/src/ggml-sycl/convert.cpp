@@ -439,6 +439,34 @@ static void dequantize_row_iq3_xxs_sycl_reorder(const void * vx, dst_t * y, cons
         });
 }
 
+// a reordered iq2 expert slice of k values: one work-group of 32 a block, as the canonical launchers
+template <typename dst_t, typename F>
+static void dequantize_row_layout_reorder_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream,
+                                               F block) {
+    const int64_t nb = k / QK_K;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb * 32), sycl::range<3>(1, 1, 32)),
+                         [=](sycl::nd_item<3> item_ct1) { block(vx, y, item_ct1, nb); });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_xxs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
+                                                            int64_t nb) { dequantize_block_iq2_xxs_reorder(x, yy, it, nb); });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_xs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
+                                                            int64_t nb) { dequantize_block_iq2_xs_reorder(x, yy, it, nb); });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_s_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
+                                                            int64_t nb) { dequantize_block_iq2_s_reorder(x, yy, it, nb); });
+}
+
 template <typename dst_t>
 static void dequantize_row_iq3_s_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
@@ -514,6 +542,16 @@ static void dequantize_row_iq4_nl_sycl(const void *vx, dst_t *y, const int64_t k
                       });
             });
       }
+}
+
+template <ggml_type type, typename dst_t>
+static void dequantize_row_iq4_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    // flat range<1>, four qs bytes (8 outputs) per item
+    GGML_ASSERT(k % ggml_sycl_reordered::block_q_t<type>::traits::qk == 0);
+    stream->parallel_for(sycl::range<1>((size_t) (k / 8)),
+        [=](sycl::id<1> idx) {
+            dequantize_block_iq4_reorder_wide<type>(vx, y, k, idx);
+        });
 }
 
 template <typename dst_t>
@@ -626,7 +664,7 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
 
 #pragma unroll
     for (int64_t i00 = global_id; i00 < ne00; i00 += work_group_size * item_ct1.get_group_range(2)) {
-        y[iy + i00] = static_cast<dst_t>(x[ix + i00]);
+        y[iy + i00] = ggml_sycl_cast<dst_t>(x[ix + i00]);
     }
 }
 
@@ -640,7 +678,10 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
 
     // decrease global range when it exceeds the max int
     // TODO: Downsample logic is separated from the kernel, a rewrite is desirable
-    int64_t        downsized_workgroup = downsample_sycl_global_range(global_size[0], SYCL_DEQUANTIZE_BLOCK_SIZE);
+    // count every dimension: the range is (ne02*ne03) x ne01 x blocks, so ne01 alone can push it past INT_MAX
+    int64_t        downsized_workgroup = downsample_sycl_global_range(
+        (int64_t) (global_size[0] * global_size[1] * global_size[2]), SYCL_DEQUANTIZE_BLOCK_SIZE);
+    GGML_ASSERT(downsized_workgroup >= 1);
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
     queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {
@@ -725,10 +766,19 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_IQ1_M:
             return dequantize_row_iq1_m_sycl;
         case GGML_TYPE_IQ2_XXS:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq2_xxs_sycl_reorder;
+            }
             return dequantize_row_iq2_xxs_sycl;
         case GGML_TYPE_IQ2_XS:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq2_xs_sycl_reorder;
+            }
             return dequantize_row_iq2_xs_sycl;
         case GGML_TYPE_IQ2_S:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq2_s_sycl_reorder;
+            }
             return dequantize_row_iq2_s_sycl;
         case GGML_TYPE_IQ3_XXS:
             if (is_reordered_src0(dst)) {
@@ -743,9 +793,17 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
                 return dequantize_row_iq3_s_sycl;
             }
         case GGML_TYPE_IQ4_XS:
-            return dequantize_row_iq4_xs_sycl;
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq4_sycl_reorder<GGML_TYPE_IQ4_XS>;
+            } else {
+                return dequantize_row_iq4_xs_sycl;
+            }
         case GGML_TYPE_IQ4_NL:
-            return dequantize_row_iq4_nl_sycl;
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq4_sycl_reorder<GGML_TYPE_IQ4_NL>;
+            } else {
+                return dequantize_row_iq4_nl_sycl;
+            }
         case GGML_TYPE_MXFP4:
             if (is_reordered_src0(dst)) {
                 return dequantize_row_mxfp4_sycl_reorder;
@@ -767,6 +825,8 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
 #endif
+        case GGML_TYPE_F8_E4M3:
+            return convert_unary_sycl<ggml_fp8_e4m3_t>;
         default:
             break;
     }

@@ -1,7 +1,3 @@
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-function"
-#pragma clang diagnostic ignored "-Wunused-but-set-variable"
-
 #include <HAP_farf.h>
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
@@ -42,7 +38,6 @@ struct htp_im2col_context {
     uint32_t pe_gather_nvec;                       // vectors per gathered patch (KH == 1 blocked path)
 
     // Precomputed dimensions for worker threads
-    uint32_t N;
     uint32_t IC;
     uint32_t ID, IH, IW;
     uint32_t KD, KH, KW;
@@ -935,7 +930,7 @@ int op_im2col(struct htp_ops_context * octx) {
     uint32_t nrows    = kparams->total_rows;
     if (octx->ctx->mdev.count > 1) {
         const struct htp_tensor_mdev_range range =
-            htp_tensor_mdev_partition(kparams->total_rows, htp_tensor_mdev_data_aligned(dst) ? kparams->rows_per_chunk : 0,
+            htp_tensor_mdev_partition(kparams->total_rows, 1,
                                       octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_base = range.start;
         nrows    = range.count;
@@ -974,7 +969,6 @@ int op_im2col(struct htp_ops_context * octx) {
     ictx.pe_owb                 = kparams->owb;
     ictx.pe_wb                  = kparams->wb;
     ictx.pe_nbpr                = kparams->nbpr;
-    ictx.N                      = kparams->N;
     ictx.IC                     = kparams->IC;
     ictx.ID                     = kparams->ID;
     ictx.IH                     = kparams->IH;
@@ -1039,7 +1033,7 @@ int op_im2col_3d(struct htp_ops_context * octx) {
     uint32_t nrows    = kparams->total_rows;
     if (octx->ctx->mdev.count > 1) {
         const struct htp_tensor_mdev_range range =
-            htp_tensor_mdev_partition(kparams->total_rows, htp_tensor_mdev_data_aligned(dst) ? kparams->rows_per_chunk : 0,
+            htp_tensor_mdev_partition(kparams->total_rows, 1,
                                       octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_base = range.start;
         nrows    = range.count;
@@ -1073,7 +1067,6 @@ int op_im2col_3d(struct htp_ops_context * octx) {
     ictx.pe_owb                 = kparams->owb;
     ictx.pe_wb                  = kparams->wb;
     ictx.pe_nbpr                = kparams->nbpr;
-    ictx.N                      = kparams->N;
     ictx.IC                     = kparams->IC;
     ictx.ID                     = kparams->ID;
     ictx.IH                     = kparams->IH;

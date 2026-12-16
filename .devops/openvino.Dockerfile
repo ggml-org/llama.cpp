@@ -1,18 +1,17 @@
-ARG OPENVINO_VERSION_MAJOR=2026.4.1
-ARG OPENVINO_VERSION_FULL=2026.4.1.22982.07f9c262b05
-ARG UBUNTU_VERSION=24.04
+ARG OPENVINO_VERSION_MAJOR=2026.5.1
+ARG OPENVINO_VERSION_FULL=2026.5.1.23908.ab249a03430
+ARG UBUNTU_VERSION=26.04
 
 # Intel GPU driver versions. https://github.com/intel/compute-runtime/releases
-ARG IGC_VERSION=v2.41.5
-ARG IGC_VERSION_FULL=2_2.41.5+22716
-ARG COMPUTE_RUNTIME_VERSION=26.35.39758.10
-ARG COMPUTE_RUNTIME_VERSION_FULL=26.35.39758.10-0
-ARG IGDGMM_VERSION=22.10.0
+ARG IGC_VERSION=v2.43.9
+ARG IGC_VERSION_FULL=2_2.43.9+23453
+ARG COMPUTE_RUNTIME_VERSION=26.44.40734.8
+ARG COMPUTE_RUNTIME_VERSION_FULL=26.44.40734.8-0
+ARG IGDGMM_VERSION=22.10.2
 
 # Intel NPU driver versions. https://github.com/intel/linux-npu-driver/releases
-ARG NPU_DRIVER_VERSION=v1.38.0
-ARG NPU_DRIVER_FULL=v1.38.0.20260910-34487311128
-ARG LIBZE1_VERSION=1.32.0-1~24.04~ppa1
+ARG NPU_DRIVER_VERSION=v1.39.1
+ARG NPU_DRIVER_FULL=v1.39.1.20261119-44517102376
 
 # Optional proxy build arguments
 ARG http_proxy=
@@ -27,13 +26,23 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
+# The UI has an optional "Share to Hugging Face" button: nothing is uploaded unless a user
+# signs in and shares a conversation themselves. false leaves the button out of the UI
+ARG VITE_PUBLIC_HUGGING_FACE=true
 
-WORKDIR /app/tools/ui
+WORKDIR /app/ui/apps/chat
 
-COPY tools/ui/package.json tools/ui/package-lock.json ./
+COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
 RUN npm ci
 
-COPY tools/ui/ ./
+COPY ui/apps/chat/ ./
+# the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
+COPY ui/lib/ui/package.json /app/ui/lib/ui/package.json
+COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
+COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
+COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
+COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
+COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 ## Build Image
@@ -61,17 +70,17 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # OpenVINO toolkit and GPU/NPU drivers are cached via BuildKit cache mounts to avoid re-downloading on rebuilds.
-# Install OpenVINO for Ubuntu 24.04.
+# Install OpenVINO for Ubuntu 26.04.
 ARG OPENVINO_VERSION_MAJOR
 ARG OPENVINO_VERSION_FULL
 RUN --mount=type=cache,target=/var/cache/openvino,sharing=locked \
     mkdir -p /opt/intel && \
-    TGZ=/var/cache/openvino/openvino_toolkit_ubuntu24_${OPENVINO_VERSION_FULL}_x86_64.tgz && \
+    TGZ=/var/cache/openvino/openvino_toolkit_ubuntu26_${OPENVINO_VERSION_FULL}_x86_64.tgz && \
     if [ ! -f "$TGZ" ]; then \
-        wget -O "$TGZ" https://storage.openvinotoolkit.org/repositories/openvino/packages/${OPENVINO_VERSION_MAJOR}/linux/openvino_toolkit_ubuntu24_${OPENVINO_VERSION_FULL}_x86_64.tgz; \
+        wget -O "$TGZ" https://storage.openvinotoolkit.org/repositories/openvino/packages/${OPENVINO_VERSION_MAJOR}/linux/openvino_toolkit_ubuntu26_${OPENVINO_VERSION_FULL}_x86_64.tgz; \
     fi && \
     tar -xf "$TGZ" -C /opt/intel/ && \
-    mv /opt/intel/openvino_toolkit_ubuntu24_${OPENVINO_VERSION_FULL}_x86_64 /opt/intel/openvino_${OPENVINO_VERSION_MAJOR} && \
+    mv /opt/intel/openvino_toolkit_ubuntu26_${OPENVINO_VERSION_FULL}_x86_64 /opt/intel/openvino_${OPENVINO_VERSION_MAJOR} && \
     cd /opt/intel/openvino_${OPENVINO_VERSION_MAJOR} && \
     echo "Y" | ./install_dependencies/install_openvino_dependencies.sh && \
     cd - && \
@@ -83,7 +92,7 @@ WORKDIR /app
 
 COPY . .
 
-COPY --from=web /app/tools/ui/dist tools/ui/dist
+COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 
 # Build Stage
 RUN bash -c "source ${OpenVINO_DIR}/setupvars.sh && \
@@ -164,20 +173,15 @@ RUN --mount=type=cache,target=/var/cache/intel-gpu,sharing=locked \
 # Install NPU drivers
 ARG NPU_DRIVER_VERSION
 ARG NPU_DRIVER_FULL
-ARG LIBZE1_VERSION
 RUN --mount=type=cache,target=/var/cache/intel-npu,sharing=locked \
     set -eux; \
-    TGZ=/var/cache/intel-npu/linux-npu-driver-${NPU_DRIVER_FULL}-ubuntu2404.tar.gz; \
+    TGZ=/var/cache/intel-npu/linux-npu-driver-${NPU_DRIVER_FULL}-ubuntu2604.tar.gz; \
     if [ ! -f "$TGZ" ]; then \
-        wget -q -O "$TGZ" https://github.com/intel/linux-npu-driver/releases/download/${NPU_DRIVER_VERSION}/linux-npu-driver-${NPU_DRIVER_FULL}-ubuntu2404.tar.gz; \
+        wget -q -O "$TGZ" https://github.com/intel/linux-npu-driver/releases/download/${NPU_DRIVER_VERSION}/linux-npu-driver-${NPU_DRIVER_FULL}-ubuntu2604.tar.gz; \
     fi; \
-    DEB=/var/cache/intel-npu/libze1_${LIBZE1_VERSION}_amd64.deb; \
-    if [ ! -f "$DEB" ]; then \
-        wget -q -O "$DEB" https://snapshot.ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu/20260830T100000Z/pool/main/l/level-zero-loader/libze1_${LIBZE1_VERSION}_amd64.deb; \
-    fi; \
-    mkdir /tmp/npu/ && cd /tmp/npu/ && tar -xf "$TGZ" && cp "$DEB" .; \
+    mkdir /tmp/npu/ && cd /tmp/npu/ && tar -xf "$TGZ"; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ./*.deb; \
+    apt-get install -y --no-install-recommends ./*.deb libze1; \
     rm -rf /tmp/npu/ /var/lib/apt/lists/*
 
 COPY --from=build /app/lib/ /app/

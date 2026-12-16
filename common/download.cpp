@@ -98,6 +98,9 @@ class ProgressBar : public common_download_callback {
     std::string filename;
     size_t len = 0;
 
+    // the caller's callback, if any, still receives every event
+    common_download_callback * next;
+
     static void cleanup(const ProgressBar * line) {
         lines.erase(line);
         if (lines.empty()) {
@@ -110,9 +113,12 @@ class ProgressBar : public common_download_callback {
     }
 
 public:
-    ProgressBar() = default;
+    ProgressBar(common_download_callback * next) : next(next) {}
 
     void on_start(const common_download_progress & p) override {
+        if (next) {
+            next->on_start(p);
+        }
         filename = url_get_filename(p.url);
 
         for (size_t i = 0; i < filename.size(); ++i) {
@@ -126,12 +132,22 @@ public:
         }
     }
 
-    void on_done(const common_download_progress &, bool) override {
+    void on_done(const common_download_progress & p, bool ok) override {
+        if (next) {
+            next->on_done(p, ok);
+        }
         std::lock_guard<std::mutex> lock(mutex);
         cleanup(this);
     }
 
+    bool is_cancelled() const override {
+        return next && next->is_cancelled();
+    }
+
     void on_update(const common_download_progress & p) override {
+        if (next) {
+            next->on_update(p);
+        }
         if (!p.total || !is_output_a_tty()) {
             return;
         }
@@ -519,11 +535,9 @@ int common_download_file_single(const std::string & url,
                                 const std::string & lock_path,
                                 const std::string & alt_path) {
     if (!opts.offline) {
-        ProgressBar tty_cb;
+        ProgressBar tty_cb(opts.callback);
         common_download_opts online_opts = opts;
-        if (!online_opts.callback) {
-            online_opts.callback = &tty_cb;
-        }
+        online_opts.callback = &tty_cb;
         return common_download_file_single_online(url, path, online_opts, skip_etag, lock_path, alt_path);
     }
 
@@ -581,6 +595,10 @@ static gguf_split_info get_gguf_split_info(const std::string & path) {
     }
 
     return {std::move(prefix), std::move(tag), index, count};
+}
+
+std::string common_download_get_tag(const std::string & path) {
+    return get_gguf_split_info(path).tag;
 }
 
 // Q4_0 -> 4, F16 -> 16, NVFP4 -> 4, Q8_K_M -> 8, etc
@@ -760,7 +778,7 @@ static hf_cache::hf_file find_best_model(const hf_cache::hf_files & files,
     if (!tag.empty()) {
         tags.push_back(tag);
     } else {
-        tags = {"Q4_K_M", "Q8_0"};
+        tags = {"Q4_K_M", "Q4_K", "Q8_0"};
     }
 
     for (const auto & t : tags) {
