@@ -10365,34 +10365,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
                                (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                 get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
-    // gated to AMD, except RDNA4, which regressed in benchmarks
-    const bool kv_raw_strided = (rows_compact && kv_raw && (HSK % 8) == 0 && (HSV % 8) == 0) ||
-                                (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
-                                 ctx->device->architecture != vk_device_architecture::AMD_RDNA4 &&
-                                 neq1 >= 256 &&
-                                 kv_raw &&
-                                 (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
-                                  v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
-                                 (HSK % 8) == 0 && (HSV % 8) == 0);
-    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
-    const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
-                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
-    // rows per head in the f16 scratch
-    const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
-    const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
-    const uint64_t k_nel = (uint64_t)HSK * nek2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nek3);
-    const uint64_t v_nel = (uint64_t)HSV * nev2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nev3);
-    const uint64_t k_sz = k_nel * kv_scratch_ts;
-    const uint64_t v_sz = v_nel * kv_scratch_ts;
-    const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    // K and V share one scratch buffer, so the sum must fit in one allocation
-    const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
-    const bool copy_dense_kv = kv_raw_strided && !kv_rows;
-    vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
-    vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
-    auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
-        return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
-    };
     const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
@@ -10411,7 +10383,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->device->architecture == vk_device_architecture::AMD_RDNA4 &&
         ctx->device->coopmat_fp8_m == 16 && ctx->device->coopmat_fp8_n == 16 &&
         (ctx->device->coopmat_fp8_k == 16 || ctx->device->coopmat_fp8_k == 32) &&
-        f32acc && neq1 >= 64 && !kv_rows &&
+        f32acc && neq1 >= 64 && (!kv_rows || rows_compact) &&
         is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
         (HSK % 16) == 0 && (HSV % 16) == 0 &&
         (HSK % ctx->device->coopmat_fp8_k) == 0 &&
@@ -10466,7 +10438,37 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
         }
     }
-    const bool use_dequant_kv = !fa_fp8_qk &&
+    // gated to AMD, except RDNA4, which regressed in benchmarks
+    const bool kv_raw_strided = (rows_compact && (kv_raw || fa_fp8_qk) && (HSK % 8) == 0 && (HSV % 8) == 0) ||
+                                (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+                                 ctx->device->architecture != vk_device_architecture::AMD_RDNA4 &&
+                                 neq1 >= 256 &&
+                                 kv_raw &&
+                                 (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
+                                  v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
+                                 (HSK % 8) == 0 && (HSV % 8) == 0);
+    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+    const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
+                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+    // rows per head in the f16 scratch
+    const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
+    const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
+    const uint64_t k_nel = (uint64_t)HSK * nek2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nek3);
+    const uint64_t v_nel = (uint64_t)HSV * nev2 * kv_scratch_rows * (kv_rows && !dequant_cache ? neq3 : nev3);
+    const uint64_t k_sz = k_nel * kv_scratch_ts;
+    const uint64_t v_sz = v_nel * kv_scratch_ts;
+    const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    // K and V share one scratch buffer, so the sum must fit in one allocation
+    const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
+    const bool copy_dense_kv = kv_raw_strided && !kv_rows;
+    // the row copy shader counts 2-byte elements
+    const uint32_t pack_div = kv_raw_strided ? (uint32_t)(sizeof(ggml_fp16_t) / ggml_type_size(k->type)) : 1;
+    vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
+    vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
+    auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
+        return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    };
+    const bool use_dequant_kv = (!fa_fp8_qk || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -10474,11 +10476,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 dequant_kv_sz <= ctx->device->max_buffer_size &&
                                 dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
-                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
+                                (copy_dense_kv || (pack_fits(pack_k, k_nel / pack_div) && pack_fits(pack_v, v_nel / pack_div))) &&
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact));
+    if (kv_rows && !use_dequant_kv) {
+        fa_fp8_qk = false;
+        fa_fp8_pv = false;
+    }
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
     const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
     // RDNA4 direct flip is slower on the head-major scratch
@@ -10596,23 +10602,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
     uint32_t v_stride = (uint32_t)(nbv1 / ggml_type_size(v->type));
 
-    // For F32 and F8_E4M3, the shader treats a row as blocks of 4 elements (vec4 / u8vec4 loads)
-    if (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F8_E4M3) {
-        k_stride /= 4;
-    }
-    if (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F8_E4M3) {
-        v_stride /= 4;
-    }
-
     uint32_t nbk2_eff = (uint32_t)nbk2, nbk3_eff = (uint32_t)nbk3;
     uint32_t nbv2_eff = (uint32_t)nbv2, nbv3_eff = (uint32_t)nbv3;
     if (compact_cell_major) {
         k_stride = HSK * (uint32_t)nek2;
         v_stride = HSV * (uint32_t)nev2;
-        nbk2_eff = HSK * sizeof(ggml_fp16_t);
-        nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * sizeof(ggml_fp16_t));
-        nbv2_eff = HSV * sizeof(ggml_fp16_t);
-        nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
+        nbk2_eff = (uint32_t)(HSK * kv_scratch_ts);
+        nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * kv_scratch_ts);
+        nbv2_eff = (uint32_t)(HSV * kv_scratch_ts);
+        nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * kv_scratch_ts);
     } else if (use_dequant_kv) {
         k_stride = HSK;
         v_stride = HSV;
@@ -10620,6 +10618,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         nbk3_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * nek2 * sizeof(ggml_fp16_t));
         nbv2_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * sizeof(ggml_fp16_t));
         nbv3_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * nev2 * sizeof(ggml_fp16_t));
+    }
+    // For F32 and F8_E4M3, the shader treats a row as blocks of 4 elements (vec4 / u8vec4 loads)
+    if (k_type_eff == GGML_TYPE_F32 || k_type_eff == GGML_TYPE_F8_E4M3) {
+        k_stride /= 4;
+    }
+    if (v_type_eff == GGML_TYPE_F32 || v_type_eff == GGML_TYPE_F8_E4M3) {
+        v_stride /= 4;
     }
     if (fa_fp8_qk) {
         // The fp8 variants read K/V straight from the cache with direct coopmat
@@ -10958,10 +10963,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const uint32_t n_kv_cache = compact_kv ? (uint32_t)nek1 : 0;
             // n_cols = 1 keeps the cache's cell-major layout
             const uint32_t n_cols = compact_cell_major ? 1 : kv_scratch_rows;
-            { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, n_cols, n_kv_cache, (uint32_t)k_nel };
-              ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
-            { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, n_cols, n_kv_cache, (uint32_t)v_nel };
-              ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { v_buf, v_dst, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
+            const uint32_t k_n = (uint32_t)(k_nel / pack_div);
+            const uint32_t v_n = (uint32_t)(v_nel / pack_div);
+            { const std::vector<uint32_t> pc = { HSK / pack_div, (uint32_t)nek2, n_cols, n_kv_cache, k_n };
+              ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { k_n, 1, 1 }); }
+            { const std::vector<uint32_t> pc = { HSV / pack_div, (uint32_t)nev2, n_cols, n_kv_cache, v_n };
+              ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { v_buf, v_dst, indices_buf }, pc, { v_n, 1, 1 }); }
         }
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k_dst;
