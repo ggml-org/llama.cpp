@@ -8,6 +8,10 @@
 #include "hf-cache.h"
 #include "json.h"
 
+extern "C" {
+#include "hash/sha256/sha256.h"
+}
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -188,10 +192,32 @@ public:
     ProgressBar & operator=(const ProgressBar &) = delete;
 };
 
+static bool sha256_update_file(sha256_t & ctx, const std::string & path) {
+    std::ifstream file(path, std::ios::binary);
+    std::vector<char> buf(1024 * 1024);
+    while (file) {
+        file.read(buf.data(), buf.size());
+        sha256_update(&ctx, (const unsigned char *) buf.data(), file.gcount());
+    }
+    return file.eof();
+}
+
+static std::string sha256_final_hex(sha256_t & ctx) {
+    unsigned char digest[SHA256_DIGEST_SIZE];
+    sha256_final(&ctx, digest);
+
+    std::string hex;
+    for (unsigned char byte : digest) {
+        hex += string_format("%02x", byte);
+    }
+    return hex;
+}
+
 static bool common_pull_file(httplib::Client & cli,
                              const std::string & resolve_path,
                              const std::string & path_tmp,
                              bool supports_ranges,
+                             sha256_t * hash,
                              common_download_progress & p,
                              common_download_callback * callback) {
     std::ofstream ofs(path_tmp, std::ios::binary | std::ios::app);
@@ -241,6 +267,9 @@ static bool common_pull_file(httplib::Client & cli,
                 LOG_ERR("%s: error writing to file: %s\n", func, path_tmp.c_str());
                 return false;
             }
+            if (hash) {
+                sha256_update(hash, (const unsigned char *) data, len);
+            }
             p.downloaded += len;
             progress_step += len;
 
@@ -282,7 +311,8 @@ static int common_download_file_single_online(const std::string & url,
                                               const common_download_opts & opts,
                                               bool skip_etag,
                                               const std::string & lock_path,
-                                              const std::string & alt_path) {
+                                              const std::string & alt_path,
+                                              const std::string & sha256) {
     static const int max_attempts        = 3;
     static const int retry_delay_seconds = 2;
 
@@ -451,11 +481,27 @@ static int common_download_file_single_online(const std::string & url,
 
         p.downloaded = existing_size;
 
+        // the hash covers the whole file, so start with the part a resume keeps
+        sha256_t hash;
+        sha256_init(&hash);
+        if (!sha256.empty() && existing_size > 0 && !sha256_update_file(hash, path_temporary)) {
+            LOG_ERR("%s: unable to read file: %s\n", __func__, path_temporary.c_str());
+            break;
+        }
+
         LOG_DBG("%s: downloading from %s to %s (etag:%s)...\n",
                 __func__, common_http_show_masked_url(parts).c_str(),
                 path_temporary.c_str(), etag.c_str());
 
-        if (common_pull_file(cli, parts.path, path_temporary, supports_ranges, p, opts.callback)) {
+        if (common_pull_file(cli, parts.path, path_temporary, supports_ranges, sha256.empty() ? nullptr : &hash, p, opts.callback)) {
+            if (!sha256.empty() && sha256_final_hex(hash) != sha256) {
+                LOG_ERR("%s: sha256 mismatch, discarding the file: %s\n", __func__, path_temporary.c_str());
+                if (remove(path_temporary.c_str()) != 0) {
+                    LOG_ERR("%s: unable to delete file: %s\n", __func__, path_temporary.c_str());
+                    break;
+                }
+                continue;
+            }
             if (std::rename(path_temporary.c_str(), path.c_str()) != 0) {
                 LOG_ERR("%s: unable to rename file: %s to %s\n", __func__, path_temporary.c_str(), path.c_str());
                 break;
@@ -533,12 +579,13 @@ int common_download_file_single(const std::string & url,
                                 const common_download_opts & opts,
                                 bool skip_etag,
                                 const std::string & lock_path,
-                                const std::string & alt_path) {
+                                const std::string & alt_path,
+                                const std::string & sha256) {
     if (!opts.offline) {
         ProgressBar tty_cb(opts.callback);
         common_download_opts online_opts = opts;
         online_opts.callback = &tty_cb;
-        return common_download_file_single_online(url, path, online_opts, skip_etag, lock_path, alt_path);
+        return common_download_file_single_online(url, path, online_opts, skip_etag, lock_path, alt_path, sha256);
     }
 
     if (!std::filesystem::exists(path)) {
@@ -905,7 +952,7 @@ void common_download_run_tasks(const std::vector<common_download_task> & tasks) 
     for (const auto & task : tasks) {
         futures.push_back(std::async(std::launch::async,
             [&task]() {
-                return common_download_file_single(task.url, task.local_path, task.opts, task.is_hf, task.lock_path, task.alt_path);
+                return common_download_file_single(task.url, task.local_path, task.opts, task.is_hf, task.lock_path, task.alt_path, task.sha256);
             }
         ));
     }
