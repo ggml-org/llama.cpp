@@ -146,6 +146,8 @@ class ServerProcess:
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
+    mtmd_mixed_batch: bool = False
+    n_ctx_checkpoints: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
@@ -355,6 +357,10 @@ class ServerProcess:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
         if self.cache_disk_min_tokens is not None:
             server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
+        if self.n_ctx_checkpoints is not None:
+            server_args.extend(["--ctx-checkpoints", self.n_ctx_checkpoints])
+        if self.mtmd_mixed_batch:
+            server_args.append("--mtmd-mixed-batch")
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:

@@ -2623,6 +2623,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mtmd-mixed-batch"},
+        "decode the text and the media of a prompt in one batch, instead of one forward pass per image (causal attention only; models that need prompt checkpoints, speculative decoding and aLoRA requests keep the per-image path)",
+        [](common_params & params) {
+            params.mtmd_mixed_batch = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_MIXED_BATCH"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

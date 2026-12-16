@@ -4453,13 +4453,17 @@ private:
                             n_swa > 0);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                    const bool mixed_only = use_mixed_batch() && !slot.can_split();
+                    // models that need checkpoints keep the per-chunk path: add_prompt_mixed has no stops to take them
+                    const bool mixed_opt  = !mixed_only && !wait_shared && !do_checkpoint && use_mixed_mtmd_prompt(slot);
+                    if ((mixed_only || mixed_opt) && input_tokens.has_mtmd) {
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
                     }
 
-                    bool has_mtmd = false;
+                    // no checkpoints after media, as in the per-chunk path
+                    bool has_mtmd = mixed_opt;
 
                     // check if we should process the mtmd chunk
                     while (true) {
@@ -4653,6 +4657,22 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    // --mtmd-mixed-batch: the prompt continues at an image and the rest of it fits in the batch
+    // not for images that need non-causal attention (they must be in one ubatch), and only for plain completions
+    bool use_mixed_mtmd_prompt(const server_slot & slot) const {
+        const auto & tokens = slot.task->tokens;
+        const int32_t n_past = slot.prompt.n_tokens();
+        return params_base.mtmd_mixed_batch &&
+               slot.mctx &&
+               slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+               n_past < slot.task->n_tokens() &&
+               tokens[n_past] == LLAMA_TOKEN_NULL &&
+               !mtmd_decode_use_non_causal(slot.mctx, nullptr) &&
+               !lora_all_alora(slot.lora) && // add_prompt_mixed has no stop at the aLoRA invocation start
+               !slot.spec && // not checked with speculative decoding (decode() rejects embd batches for some drafts)
+               batch.size() + (slot.task->n_tokens() - n_past) <= llama_n_batch(ctx_tgt);
+    }
+
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
@@ -4731,7 +4751,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
