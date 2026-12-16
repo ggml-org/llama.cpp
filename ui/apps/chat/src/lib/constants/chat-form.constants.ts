@@ -93,6 +93,9 @@ export const CHAT_FORM_CONTROLS_FADE_MS = 200;
 /** The room under the form opening for the agent controls, or closing after them. */
 export const CHAT_FORM_CONTROLS_GROW_MS = 320;
 
+/** The form's height easing to a new state: recording, streaming or back to writing. */
+export const CHAT_FORM_HEIGHT_TRANSITION_MS = 200;
+
 /** A whole swap: the fade out of one place, the room changing, the fade in of the other. */
 export const CHAT_FORM_CONTROLS_SWAP_MS =
 	CHAT_FORM_CONTROLS_FADE_MS * 2 + CHAT_FORM_CONTROLS_GROW_MS;
