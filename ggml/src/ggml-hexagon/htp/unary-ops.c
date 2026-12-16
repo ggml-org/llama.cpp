@@ -2711,23 +2711,20 @@ static void silu_f16(const void * restrict src,
     }
 }
 
-// GELU uses the tanh approximation.
+// GELU uses the tanh approximation, as x * sigmoid(2y) since 0.5 * (1 + tanh(y)) == sigmoid(2y)
+// (the same sigmoid hvx_vec_tanh_f32 uses, without its 2s - 1 and 1 + t that lose precision for x < 0)
 static inline HVX_Vector hvx_vec_gelu_f32_inline(HVX_Vector x) {
-    const HVX_Vector half = hvx_vec_splat_f32(0.5f);
-    const HVX_Vector one  = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.f);
 
-    HVX_Vector inner = hvx_vec_mul_f32_f32(x, x);
-    inner = hvx_vec_mul_f32_f32(inner, hvx_vec_splat_f32(0.044715f));
-    inner = hvx_vec_add_f32_f32(inner, one);
-    inner = hvx_vec_mul_f32_f32(inner, x);
-    inner = hvx_vec_mul_f32_f32(inner, hvx_vec_splat_f32(0.7978845608028654f));
+    // 2y = 2 * sqrt(2/pi) * (x + 0.044715 * x^3)
+    HVX_Vector y2 = hvx_vec_mul_f32_f32(x, x);
+    y2 = hvx_vec_mul_f32_f32(y2, hvx_vec_splat_f32(0.07135481627159119f));
+    y2 = hvx_vec_add_f32_f32(y2, hvx_vec_splat_f32(1.5957691216057308f));
+    y2 = hvx_vec_mul_f32_f32(y2, x);
 
-    return hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(half, x),
-                               hvx_vec_add_f32_f32(one, hvx_vec_tanh_f32(inner)));
-}
-
-static __attribute__((noinline)) HVX_Vector hvx_vec_gelu_f32(HVX_Vector x) {
-    return hvx_vec_gelu_f32_inline(x);
+    return hvx_vec_mul_f32_f32(x, hvx_vec_fast_sigmoid_f32_guard(y2, one, max_exp, min_exp));
 }
 
 static inline void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
@@ -2741,11 +2738,12 @@ static inline void hvx_gelu_f32_aa(uint8_t * restrict dst, const uint8_t * restr
     const uint32_t nloe = n % VLEN_FP32;
 
     uint32_t i = 0;
+    _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        vdst[i] = hvx_vec_gelu_f32(vsrc[i]);
+        vdst[i] = hvx_vec_gelu_f32_inline(vsrc[i]);
     }
     if (nloe) {
-        hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_gelu_f32(vsrc[i]));
+        hvx_vec_store_a(&vdst[i], nloe * sizeof(float), hvx_vec_gelu_f32_inline(vsrc[i]));
     }
 }
 
