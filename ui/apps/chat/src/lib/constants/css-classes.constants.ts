@@ -91,7 +91,7 @@ export const RECORDING_MIC_CLASS =
 	'[--recording:color-mix(in_oklab,var(--fill-danger)_85%,var(--fill-warning))] border border-[color-mix(in_oklab,var(--recording)_45%,transparent)]! bg-[color-mix(in_oklab,var(--recording)_16%,transparent)]! text-(--recording)! hover:bg-[color-mix(in_oklab,var(--recording)_22%,transparent)]!';
 
 /** The dot inside the recording mic, fading in and out. */
-export const RECORDING_DOT_CLASS = 'size-2.5 fill-current stroke-none motion-safe:animate-pulse';
+export const RECORDING_DOT_CLASS = 'size-3.5 fill-current stroke-none motion-safe:animate-pulse';
 
 /**
  * The small controls around the chat form (the model, folder, system message and background tasks
