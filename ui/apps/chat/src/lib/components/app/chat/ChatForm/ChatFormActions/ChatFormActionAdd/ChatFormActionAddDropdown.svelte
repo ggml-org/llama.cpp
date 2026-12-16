@@ -4,21 +4,17 @@
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { cn } from '@ggml-org/llama-ui/utils';
 	import { Folder, MessageSquare, Paperclip, Plus } from '@lucide/svelte';
-	import {
-		ChatFormActionAddMcpServersSubmenu,
-		ChatFormActionAddToolsRow
-	} from '#lib/components/app/chat/index.ts';
+	import { ChatFormActionAddToolsRow } from '#lib/components/app/chat/index.ts';
 	import {
 		ATTACHMENT_MENU_TEXT,
 		attachmentTooltipText,
 		ICON_CLASS_DEFAULT
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
-	import { AttachmentAction, ToolSource } from '#lib/enums/index.ts';
+	import { AttachmentAction } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
-	import { toolsStore } from '#lib/stores/index.ts';
 
 	interface Props {
 		class?: string;
@@ -31,11 +27,6 @@
 	// the folder the Computer works in, offered while the Computer is on
 	const computerOn = $derived(
 		!!toolsPanel.computerGroup && toolsPanel.isGroupChecked(toolsPanel.computerGroup)
-	);
-
-	// MCP servers in the menu: the Enable MCP setting, on by default
-	const mcpServersEnabled = $derived(
-		agentMode.enabled && toolsStore.isSourceEnabled(ToolSource.MCP)
 	);
 
 	let dropdownOpen = $state(false);
@@ -84,9 +75,7 @@
 						)}
 						disabled={chatFormActions.disabled}
 					>
-						<span class="sr-only"
-							>{attachmentTooltipText(agentMode.enabled, mcpServersEnabled)}</span
-						>
+						<span class="sr-only">{attachmentTooltipText(agentMode.enabled, false)}</span>
 
 						<Plus class={ICON_CLASS_DEFAULT} />
 					</DropdownMenu.Trigger>
@@ -94,7 +83,7 @@
 			</Tooltip.Trigger>
 
 			<Tooltip.Content>
-				<p>{attachmentTooltipText(agentMode.enabled, mcpServersEnabled)}</p>
+				<p>{attachmentTooltipText(agentMode.enabled, false)}</p>
 			</Tooltip.Content>
 		</Tooltip.Root>
 
@@ -162,12 +151,9 @@
 				</DropdownMenu.Item>
 			{/if}
 
-			<!-- what the chat can call: the MCP servers, then every tool. The Computer is on with
-			     `--agent`; a chat switches its tools off in Tools -->
-			{#if mcpServersEnabled}
-				<ChatFormActionAddMcpServersSubmenu />
-			{/if}
-
+			<!-- what the chat can call: every tool, the MCP servers' too. The servers themselves are
+			     a click away in the sidebar; the Computer is on with `--agent`, and a chat switches
+			     its tools off in Tools -->
 			{#if agentMode.enabled}
 				<ChatFormActionAddToolsRow
 					onTools={() => {

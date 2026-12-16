@@ -1,17 +1,9 @@
-import { ATTACHMENT_MENU_TEXT, CLI_FLAGS, TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
+import { CLI_FLAGS, TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
 import { ToolEnvironment, ToolSource } from '#lib/enums/index.ts';
 import type { ToolProviderEmptyHint } from '#lib/extensions/index.ts';
 import { conversationsStore, toolsStore } from '#lib/stores/index.ts';
 import type { ToolEntry, ToolGroup } from '#lib/types/index.ts';
 import { SvelteSet } from 'svelte/reactivity';
-import { toast } from 'svelte-sonner';
-
-export interface ToolsPanelOffGroup {
-	enable: () => Promise<void>;
-	icon: string | null;
-	key: string;
-	label: string;
-}
 
 export interface UseToolsPanelReturn {
 	readonly expandedGroups: SvelteSet<string>;
@@ -30,8 +22,6 @@ export interface UseToolsPanelReturn {
 	readonly computerGroup: ToolGroup | undefined;
 	/** The MCP servers' groups: custom tools are listed only under Tools. */
 	readonly otherGroups: ToolGroup[];
-	/** MCP servers set up but switched off: listed with their switch off, turned on by `enable`. */
-	readonly offGroups: ToolsPanelOffGroup[];
 	isGroupChecked(group: ToolGroup): boolean;
 	getEnabledToolCount(group: ToolGroup): number;
 	getGroupCheckState(group: ToolGroup): { checked: boolean; indeterminate: boolean };
@@ -49,7 +39,7 @@ export interface UseToolsPanelReturn {
 /**
  * Shared reactive state and helpers for the tools panel UI.
  *
- * Used by both the desktop dropdown (`ChatFormActionAddMcpServersSubmenu`, `ChatFormActionAddToolsRow`)
+ * Used by both the desktop dropdown (`ChatFormActionAddToolsRow`)
  * and the mobile drawer (`ChatFormActionAddDrawer`) to avoid
  * duplicating group filtering, checked-state derivation, and favicon logic.
  *
@@ -68,16 +58,11 @@ function isComputerGroup(group: ToolGroup): boolean {
 }
 
 /**
- * Whether the MCP servers card has a row: a server or tool group, on, or set up and switched
- * off. The same list `otherGroups` and `offGroups` make.
+ * Whether the MCP servers card has a row: a server or tool group. The same list `otherGroups`
+ * makes.
  */
 export function hasToolsPanelServers(): boolean {
-	return (
-		listedGroups().some((group) => !!group.serverId) ||
-		toolsStore.providers.some(
-			(provider) => !!provider.enableGroup && (provider.offGroups?.() ?? []).length > 0
-		)
-	);
+	return listedGroups().some((group) => !!group.serverId);
 }
 
 export function useToolsPanel(): UseToolsPanelReturn {
@@ -90,23 +75,6 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	// a provider switched off has nothing to point at: what sets it up is hidden
 	const providerHints = $derived(
 		toolsStore.enabledProviders.flatMap((provider) => provider.emptyHint?.() ?? [])
-	);
-	// groups a provider has set up but switched off, each with what turns it on
-	const offGroups = $derived(
-		toolsStore.providers.flatMap((provider) =>
-			provider.enableGroup
-				? (provider.offGroups?.() ?? []).map((group) => ({
-						// a server that cannot be reached says so, as the MCP servers dialog does
-						enable: () =>
-							provider.enableGroup!(group.groupId).catch((error: unknown) => {
-								toast.error(ATTACHMENT_MENU_TEXT.ENABLE_SERVER_FAILED(group.label, error));
-							}),
-						icon: provider.groupIcon?.(group.groupId) ?? null,
-						key: `${provider.source}:${group.groupId}`,
-						label: group.label
-					}))
-				: []
-		)
 	);
 	const totalToolCount = $derived(groups.reduce((n, g) => n + g.tools.length, 0));
 	const allToolCounts = $derived.by(() => {
@@ -227,9 +195,6 @@ export function useToolsPanel(): UseToolsPanelReturn {
 		isToolParentDisabled,
 		get noToolsInfoMessage() {
 			return noToolsInfoMessage;
-		},
-		get offGroups() {
-			return offGroups;
 		},
 		get otherGroups() {
 			return providerGroups;

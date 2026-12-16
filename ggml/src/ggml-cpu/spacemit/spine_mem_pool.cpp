@@ -1,6 +1,7 @@
 #include "spine_mem_pool.h"
 
 #include "common.h"
+#include "ime.h"
 #include "ime_env.h"
 #include "spine_tcm.h"
 

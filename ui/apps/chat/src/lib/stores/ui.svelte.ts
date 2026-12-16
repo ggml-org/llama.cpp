@@ -18,6 +18,7 @@ import {
 } from '#lib/constants/index.ts';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { isHuggingFaceHubOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
@@ -95,6 +96,9 @@ class UiStore {
 	/** The share the share dialog is open for, `null` while closed. */
 	conversationShare = $state<ConversationShareOptions | null>(null);
 
+	/** A `?q=` link's prompt until its conversation shows it, so the page opens on that conversation. */
+	deepLinkPrompt = $state<string | null>(null);
+
 	/** Repo the Discover dialog selects when it opens, set by a model row. */
 	discoverModelFocus = $state<string | null>(null);
 
@@ -143,10 +147,7 @@ class UiStore {
 	 * without both.
 	 */
 	get isDiscoverEnabled(): boolean {
-		return (
-			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
-			this.isModelsManagerShown
-		);
+		return isHuggingFaceHubOn() && this.isModelsManagerShown;
 	}
 
 	/** Whether the model details drawer is open. */

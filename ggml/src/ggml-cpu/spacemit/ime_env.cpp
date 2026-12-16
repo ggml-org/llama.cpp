@@ -176,13 +176,13 @@ spine_env_info::spine_env_info() {
     }
 
     char * spine_perfer_core_arch_str = getenv("SPACEMIT_PERFER_CORE_ARCH");
-    if (spine_perfer_core_arch_str != nullptr && spine_perfer_core_arch_str != "") {
+    if (spine_perfer_core_arch_str != nullptr && spine_perfer_core_arch_str[0] != '\0') {
         perfer_core_arch_id = spine_core_arch_id{ hex_string_to_u16(spine_perfer_core_arch_str) };
     }
 
     char *           spine_perfer_core_id_str = getenv("SPACEMIT_PERFER_CORE_ID");
     std::vector<int> perfer_core_id_vec;
-    if (spine_perfer_core_id_str != nullptr && spine_perfer_core_id_str != "") {
+    if (spine_perfer_core_id_str != nullptr && spine_perfer_core_id_str[0] != '\0') {
         std::string perfer_core_id_str(spine_perfer_core_id_str);
         size_t      start = 0;
         size_t      end   = 0;

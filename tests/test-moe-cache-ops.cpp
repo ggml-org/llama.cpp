@@ -1,16 +1,21 @@
-// the internal ops of the MoE expert cache on each device that has them, against a reference on the host:
+// MoE cache internal ops and compute buffer borrowing, against a reference on the host
 // ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
 // (see ggml-cuda/internal-ops.cu)
 
+#include "common.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -871,6 +876,178 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+static void set_borrow_tensor(ggml_tensor * t, void *) {
+    std::mt19937 gen(std::hash<std::string>{}(t->name));
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    std::vector<float> data(ggml_nelements(t));
+    // keep the router's top-k the same across backends
+    const bool bias = strstr(t->name, "exp_probs_b") != nullptr;
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = bias ? 2.0f*i : dist(gen);
+    }
+    set_tensor(t, data);
+}
+
+static gguf_context_ptr borrow_model_meta() {
+    // four main MoE layers and one MTP layer
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture",                       "deepseek2");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model",                       "none");
+    gguf_set_val_u32(meta.get(), "deepseek2.vocab_size",                       128);
+    gguf_set_val_u32(meta.get(), "deepseek2.context_length",                   256);
+    gguf_set_val_u32(meta.get(), "deepseek2.embedding_length",                 128);
+    gguf_set_val_u32(meta.get(), "deepseek2.feed_forward_length",              192);
+    gguf_set_val_u32(meta.get(), "deepseek2.block_count",                      6);
+    gguf_set_val_u32(meta.get(), "deepseek2.nextn_predict_layers",             1);
+    gguf_set_val_u32(meta.get(), "deepseek2.leading_dense_block_count",        1);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.head_count",             1);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.q_lora_rank",            512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.kv_lora_rank",           512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.key_length",             576);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.value_length",           512);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.key_length_mla",         192);
+    gguf_set_val_u32(meta.get(), "deepseek2.attention.value_length_mla",       128);
+    gguf_set_val_f32(meta.get(), "deepseek2.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(meta.get(), "deepseek2.rope.dimension_count",             64);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_feed_forward_length",       192);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_count",                     64);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_used_count",                2);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_shared_count",              1);
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_gating_func",               2);
+    return meta;
+}
+
+static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t cpu[] = { nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices  = cpu;
+    mp.load_mtp = true;
+    llama_model_ptr model_cpu(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model_cpu || !model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 64;
+    llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
+
+    // the layer that stays in the regular cache has 20 slots, enough for ubatches of 9 tokens
+    cp.moe_cache_size = 6144*1024;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx_cpu || !ctx) {
+        err = "failed to create context";
+        return TEST_FAIL;
+    }
+
+    // every ubatch copies the host experts (GGML_OP_OFFLOAD_MIN_BATCH=1), so no ubatch keeps the banks
+    const uint32_t n_small = llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens;
+    if (n_small == 0) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    // an MTP context with its own cache never runs the main layers
+    {
+        llama_context_params cp_mtp = cp;
+        cp_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        llama_context_ptr mtp(llama_init_from_model(model.get(), cp_mtp));
+        if (!mtp) {
+            err = "failed to create MTP context";
+            return TEST_FAIL;
+        }
+        if (llama_test_get_moe_cache_borrow_info(mtp.get(), dev).n_layers != 0) {
+            err = "MTP context borrowed main layers";
+            return TEST_FAIL;
+        }
+    }
+
+    llama_context_params cp_draft = cp;
+    cp_draft.moe_cache_size = 0;
+    cp_draft.ctx_other      = ctx.get();
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp_draft));
+    if (!draft) {
+        err = "failed to create draft context";
+        return TEST_FAIL;
+    }
+
+    // 70 splits into 64 + 6, 33 overwrites the banks even when 32 tokens fit
+    // the shift before the 9 runs a graph without the banks after lookups within the graph, then the 9 fills the banks and looks up the cache on the host
+    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
+    const size_t i_shift = std::size(chunks) - 2;
+    const int shift = 3;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    int pos    = 0;
+    int n_fill = 0;
+    bool kept = false;
+    for (size_t c = 0; c < std::size(chunks); ++c) {
+        const uint32_t n = chunks[c];
+        if (c == i_shift) {
+            llama_memory_seq_add(llama_get_memory(ctx_cpu.get()), 0, 0, -1, shift);
+            llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, -1, shift);
+            kept = false;
+        }
+
+        // run a draft step between two small target steps that use the same experts
+        if (c == 2 && !common_replay_last_token(draft.get(), 90, 0)) {
+            err = "failed to decode draft";
+            return TEST_FAIL;
+        }
+        for (llama_context * cur : { ctx_cpu.get(), ctx.get() }) {
+            common_batch batch(cur);
+            for (uint32_t i = 0; i < n; ++i) {
+                const int idx = pos + i;
+                batch.add(idx % n_vocab, idx + (c >= i_shift ? shift : 0), 0, true);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode at position " + std::to_string(pos);
+                return TEST_FAIL;
+            }
+        }
+        for (uint32_t i = 0; i < n; i += cp.n_ubatch) {
+            const bool small = std::min(cp.n_ubatch, n - i) <= n_small;
+            n_fill += small && !kept;
+            kept = small;
+        }
+        const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+        if (info.n_layers == 0 || info.n_fill != n_fill) {
+            err = "at position " + std::to_string(pos) + ": borrowed " + std::to_string(info.n_layers) + " layers, expected " +
+                std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
+            return TEST_FAIL;
+        }
+
+        double error = 0.0;
+        double norm  = 0.0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float * out = llama_get_logits_ith(ctx.get(), i);
+            const float * r = llama_get_logits_ith(ctx_cpu.get(), i);
+            if (!out || !r) {
+                err = "missing logits at position " + std::to_string(pos + i);
+                return TEST_FAIL;
+            }
+            for (int j = 0; j < n_vocab; ++j) {
+                error += (out[j] - r[j])*(out[j] - r[j]);
+                norm  += r[j]*r[j];
+            }
+        }
+        if (!(error/norm <= 1e-4)) {
+            err = "logits at position " + std::to_string(pos) + ": NMSE " + std::to_string(error/norm);
+            return TEST_FAIL;
+        }
+        pos += n;
+    }
+    return TEST_OK;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -903,10 +1080,36 @@ static test_case host_case(int n_per_row, int n_rows, bool use_rows) {
     } };
 }
 
+// the room to borrow comes from the host experts that the device copies to its compute buffer for the large ubatches
+static bool copies_host_experts(ggml_backend_dev_t dev) {
+    ggml_tensor probe = {};
+    probe.op    = GGML_OP_MUL_MAT_ID;
+    probe.type  = GGML_TYPE_F32;
+    probe.ne[0] = 1;
+    probe.ne[1] = 2;  // the experts used per token (see borrow_model_meta)
+    probe.ne[2] = 64; // the tokens of a large ubatch (see test_borrow)
+    probe.ne[3] = 1;
+    return ggml_backend_dev_offload_op(dev, &probe);
+}
+
+static test_case borrow_case() {
+    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_borrow(dev, err);
+    } };
+}
+
 int main(void) {
     ggml_backend_load_all();
+    llama_backend_init();
+    if (!getenv("LLAMA_TEST_VERBOSE")) {
+        llama_log_set([](ggml_log_level level, const char * text, void *) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                fputs(text, stderr);
+            }
+        }, nullptr);
+    }
 
-    const std::vector<test_case> tests = {
+    const std::vector<test_case> ops = {
         fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8),
         fill_case(GGML_TYPE_F32,  { 7, 10, 1 },  1, 5,  4),
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
@@ -947,6 +1150,13 @@ int main(void) {
             continue;
         }
 
+        auto tests = ops;
+        const auto type = ggml_backend_dev_type(dev);
+        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+                ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
+            tests.push_back(borrow_case());
+        }
+
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
         int n_skip = 0;
         for (const test_case & test : tests) {
@@ -970,6 +1180,7 @@ int main(void) {
         }
     }
 
+    llama_backend_free();
     printf("%d passed, %d failed\n", n_ok, n_fail);
 
     return n_fail == 0 ? 0 : 1;
