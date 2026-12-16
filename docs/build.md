@@ -450,9 +450,9 @@ cmake -B build -DGGML_HRX=ON
 cmake --build build --config Release -j4
 ```
 
-To use a local copy of HRX v0.2.0, pass `-DGGML_HRX_SOURCE_DIR=/path/to/hrx-system` or set the `GGML_HRX_SOURCE_DIR` environment variable. To use HRX's pinned developer tools, run `python3 dev.py cmake setup` and `source .venv/bin/activate` in that directory before configuring llama.cpp. Creating the virtual environment requires Python 3.12.
+To use a local copy of HRX, pass `-DGGML_HRX_SOURCE_DIR=/path/to/hrx-system` or set the `GGML_HRX_SOURCE_DIR` environment variable. To use HRX's pinned developer tools, run `python3 dev.py cmake setup` and `source .venv/bin/activate` in that directory before configuring llama.cpp. Creating the virtual environment requires Python 3.12.
 
-The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data. `BUILD_SHARED_LIBS` and `GGML_BACKEND_DL` still control the llama.cpp and ggml libraries independently of the static HRX dependencies.
+The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data.
 
 The devices are named `HRX0`, `HRX1`, ... Use `--list-devices` to show them and `--device HRX0` to select one.
 
