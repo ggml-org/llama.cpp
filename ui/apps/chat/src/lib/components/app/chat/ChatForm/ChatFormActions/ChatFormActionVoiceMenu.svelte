@@ -15,6 +15,7 @@
 	} from '@ggml-org/llama-voice';
 	import { Check, ChevronDown } from '@lucide/svelte';
 	import {
+		CHAT_FORM_PANEL_GAP_PX,
 		ICON_CLASS_DEFAULT,
 		SETTINGS_KEYS,
 		VOICE_LANGUAGE_CODES,
@@ -23,6 +24,7 @@
 	} from '#lib/constants/index.ts';
 	import { VoiceInputMode } from '#lib/enums/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
+	import { chatFormCardAnchor } from '#lib/utils/index.ts';
 
 	interface Props {
 		class?: string;
@@ -36,6 +38,11 @@
 	const MODE_KEY = SETTINGS_KEYS.VOICE_INPUT_MODE;
 
 	let microphones = $state<Microphone[]>([]);
+
+	let open = $state(false);
+	let triggerRef = $state<HTMLElement | null>(null);
+	// clear of the chat form's card, as the model and context panels open
+	const cardAnchor = $derived(open ? chatFormCardAnchor(triggerRef) : null);
 
 	let config = $derived(settingsStore.config);
 	let micCurrent = $derived(String(config[MIC_KEY] ?? VOICE_MICROPHONE_AUTO));
@@ -108,8 +115,8 @@
 	{/if}
 {/snippet}
 
-<DropdownMenu.Root onOpenChange={(open) => open && refreshMicrophones()}>
-	<DropdownMenu.Trigger {disabled}>
+<DropdownMenu.Root bind:open onOpenChange={(isOpen) => isOpen && refreshMicrophones()}>
+	<DropdownMenu.Trigger bind:ref={triggerRef} {disabled}>
 		{#snippet child({ props })}
 			<Button
 				{...props}
@@ -122,7 +129,12 @@
 		{/snippet}
 	</DropdownMenu.Trigger>
 
-	<DropdownMenu.Content align="end" class="w-72" side="top">
+	<DropdownMenu.Content
+		align="end"
+		class="w-72"
+		customAnchor={cardAnchor}
+		sideOffset={CHAT_FORM_PANEL_GAP_PX}
+	>
 		<DropdownMenu.Group>
 			<DropdownMenu.GroupHeading>{VOICE_MENU_TEXT.MICROPHONE}</DropdownMenu.GroupHeading>
 
