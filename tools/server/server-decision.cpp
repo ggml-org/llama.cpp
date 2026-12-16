@@ -1469,7 +1469,7 @@ bool server_decision_context::d1_number_groups(const server_decision_question & 
             groups.clear();
             return false;
         }
-        llama_tokens group = toks;
+        llama_tokens group = {toks[0]};
         const auto toks_space = common_tokenize(vocab, " " + text, false, false);
         if (toks_space.size() == 1 && toks_space[0] != toks[0]) {
             group.push_back(toks_space[0]);
