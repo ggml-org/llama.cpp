@@ -344,8 +344,6 @@ static void ggml_openvino_spill_unmap(void * view) {
 
 constexpr size_t BYTES_PER_MIB = 1024 * 1024;
 constexpr int DEFAULT_LAZY_HOST_THRESHOLD_MB = 2048;
-// A lazy buffer of at least this size is the weights and takes the spill file; a smaller one is demand-zero memory.
-constexpr size_t SPILL_FILE_MIN_BYTES = 2048 * BYTES_PER_MIB;
 constexpr const char * OPENVINO_NPU_DEVICE_NAME = "NPU";
 
 static size_t ggml_openvino_lazy_host_threshold_bytes() {
@@ -379,6 +377,9 @@ struct ggml_backend_openvino_buffer_context {
     // KV buffer whose tensors are backed by on-demand L0 storage (GGML_OPENVINO_NPU_KV_ON_DEMAND); its own
     // memory is never touched, so it stays demand-zero and non-resident.
     bool kv_on_demand = false;
+
+    // Lazy buffer in demand-zero memory with the spill on: init_tensor moves it to a spill file when it holds the weights.
+    bool spill_if_weights = false;
 
     // Wrapping of the buffer
     std::shared_ptr<ov::Tensor> ov_buffer;
@@ -489,7 +490,7 @@ struct ggml_backend_openvino_buffer_context {
         // In strict warm-mmap mode the model weights are supplied via buffer_from_host_ptr, so every alloc_buffer here is graph scratch / KV. The large prefill compute buffer is never touched on the host by the on-device fused OV model, yet an L0 host tensor commits/zeroes it eagerly (fully resident). For such large buffers, reserve demand-zero pages instead (no L0, no memset) so they stay non-resident. KV and small I/O buffers keep the L0 host tensor for zero-copy import (decode throughput).
         const bool strict_mmap = device_name == OPENVINO_NPU_DEVICE_NAME && ggml_openvino_self_contained_mmap_enabled();
         const double spill = ggml_openvino_spill_fraction();
-        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode they go lazy (spill file when the spill is on, else demand-zero pages); on Windows NPU with the spill on they take the spill file. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
+        // Buffers of at least this size skip L0 host memory, in two cases: in strict mmap mode, and on Windows NPU with the spill on. They go lazy: demand-zero pages, and init_tensor moves a buffer that holds the weights to the spill file when the spill is on. The buffer usage is not known at allocation, so this is any buffer of that size: the weights, and also a large KV cache or compute buffer. 2 GiB keeps a large-context KV cache (~1 GiB at ctx 8K) on L0 while the bigger prefill compute buffer still goes lazy.
         const size_t lazy_host_threshold = ggml_openvino_lazy_host_threshold_bytes();
         bool spill_big = false;
 #ifdef _WIN32
@@ -501,8 +502,8 @@ struct ggml_backend_openvino_buffer_context {
             return true;
         }
 
-        // Lazy scratch, such as the compute buffer, does not need the spill file and its limiter slows it down
-        if (lazy_host_alloc && !lazy && size < SPILL_FILE_MIN_BYTES && allocate_anonymous_buffer()) {
+        if (lazy_host_alloc && !lazy && allocate_anonymous_buffer()) {
+            spill_if_weights = spill > 0;
             return true;
         }
 
@@ -1301,13 +1302,14 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     }
 
     // NPU weights: the compiled models hold their own copy, so the host copy needs no Level Zero memory. Plain memory
-    // can be released after the compile (GGML_OPENVINO_RELEASE_WEIGHTS). The buffer usage is set only after the
-    // allocation, so the first tensor decides by its name.
+    // can be released after the compile (GGML_OPENVINO_RELEASE_WEIGHTS). A lazy buffer takes the spill file only for the
+    // weights. The buffer usage is set only after the allocation, so the first tensor decides by its name.
     const size_t name_len = strlen(tensor->name);
     const bool is_weight_name = (name_len > 7 && strcmp(tensor->name + name_len - 7, ".weight") == 0) ||
                                 (name_len > 5 && strcmp(tensor->name + name_len - 5, ".bias") == 0);
-    if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr && ctx->l0_host &&
-        ggml_openvino_npu_release_weights_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty()) {
+    if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
+        ((ctx->l0_host && ggml_openvino_npu_release_weights_enabled()) || ctx->spill_if_weights) &&
+        tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, false, true)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
