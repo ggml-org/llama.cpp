@@ -969,6 +969,7 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_QWEN2A:
                 case PROJECTOR_TYPE_HIGGS_AUDIO:
                 case PROJECTOR_TYPE_QWEN3A:
+                case PROJECTOR_TYPE_FISH_RT_A:
                 case PROJECTOR_TYPE_GLMA:
                 case PROJECTOR_TYPE_VOXTRAL:
                 case PROJECTOR_TYPE_MERALION:
@@ -993,6 +994,15 @@ struct mtmd_model_loader {
                             // each 4s chunk is encoded on its own
                             hparams.audio_chunk_len   = 4;
                             hparams.warmup_audio_size = 400;
+                        }
+                        if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                            get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
+                            if (hparams.attn_window_size <= 0) {
+                                throw std::runtime_error(mtmd_format("%s: fish_rt_a: invalid attention window size %d\n", __func__, hparams.attn_window_size));
+                            }
+                            hparams.rope_theta = 10000.0f;
+                            // one frame short, so that the warmup graph has the padding of the last conv chunk
+                            hparams.warmup_audio_size = mtmd_graph_fish_rt_a::max_frames - 1;
                         }
                     } break;
                 case PROJECTOR_TYPE_VOXTRAL_RT:
@@ -2671,6 +2681,7 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_QWEN3A:
+            case PROJECTOR_TYPE_FISH_RT_A:
                 {
                     model.conv2d_1_w = get_tensor(mtmd_format(TN_CONV2D, 1, "weight"));
                     model.conv2d_1_b = get_tensor(mtmd_format(TN_CONV2D, 1, "bias"));
@@ -2683,6 +2694,21 @@ struct mtmd_model_loader {
                     model.mm_1_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "bias"));
                     model.mm_2_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "weight"));
                     model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
+                    if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                        // the streaming graph builds its own layers, see mtmd_graph_fish_rt_a
+                        const int d_head    = hparams.n_embd_head > 0 ? hparams.n_embd_head : (hparams.n_head > 0 ? hparams.n_embd / hparams.n_head : 0);
+                        const int n_embd_kv = d_head * hparams.n_head_kv;
+                        bool ok = n_embd_kv > 0 && !model.layers.empty() && model.post_ln_w && model.post_ln_b;
+                        for (const auto & layer : model.layers) {
+                            ok = ok && layer.q_w && layer.q_b && layer.k_w && layer.k_b && layer.v_w && layer.v_b && layer.o_w && layer.o_b &&
+                                 layer.ln_1_w && layer.ln_1_b && layer.ln_2_w && layer.ln_2_b &&
+                                 layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b &&
+                                 layer.k_w->ne[1] == n_embd_kv && layer.v_w->ne[1] == n_embd_kv;
+                        }
+                        if (!ok) {
+                            throw std::runtime_error(mtmd_format("%s: fish_rt_a: missing or invalid encoder tensors\n", __func__));
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_MIMO_AUDIO:
                 {
@@ -5036,6 +5062,11 @@ int64_t mtmd_graph_qwen3a::qwen3a_tokens_for_frames(int64_t n_frames) {
     return n_full * tokens_per_chunk + n_tail_tokens;
 }
 
+int64_t mtmd_graph_fish_rt_a::n_tokens(int64_t n_rows) {
+    const int64_t n_blocks = (n_rows + block_rows - 1) / block_rows;
+    return n_rows + 2 * std::max<int64_t>(0, n_blocks - 1);
+}
+
 int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     const auto & params = hparams;
 
@@ -5242,6 +5273,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 n_patches = (n_patches + 1) / 2;
             } break;
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
             {
                 n_patches = (int) mtmd_graph_qwen3a::qwen3a_tokens_for_frames(img->nx());
             } break;
@@ -5527,6 +5559,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_COHERE_ASR_V2:
             return mm_fc_w->ne[1];
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
         case PROJECTOR_TYPE_HIGGS_AUDIO:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_GLMA:

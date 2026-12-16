@@ -115,11 +115,6 @@ jobs:
   windows:
     runs-on: windows-2025
 
-    cache-mode: write
-    permissions:
-      actions: write
-      contents: read
-
     steps:
       - name: Clone
         id: checkout
@@ -128,9 +123,9 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: behavior-check-windows-2025
-          evict-old-files: 1d
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          variant: ccache
+          restore: false
+          save: false
 
       - name: Python Dependencies
         id: python_depends
@@ -145,6 +140,15 @@ jobs:
           choco install llvm --version=22.1.8
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
+        with:
+          key: behavior-check-windows-2025
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
+
       - name: Build
         id: cmake_build
         shell: cmd
@@ -158,6 +162,18 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
 
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: behavior-check-windows-2025
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
+
       - name: Test
         id: cmake_test
         shell: bash
@@ -165,13 +181,3 @@ jobs:
           source .venv/Scripts/activate
           cd build
           ctest -C Release -L behavior -LE 'model|backend' --verbose --timeout 900
-
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          key: behavior-check-windows-2025
-          older: 5m
-          min: 1
-          dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
