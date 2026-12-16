@@ -201,6 +201,38 @@ static void check_direct_io_fallback(testing & t, const std::filesystem::path & 
     t.assert_equal(offset + 2 * alignment, file.tell());
 }
 
+static void check_direct_io_shards(testing & t, const std::filesystem::path & path) {
+    llama_files files;
+    files.emplace_back(new llama_file(path.string().c_str(), "rb"));
+    std::unique_ptr<FILE, decltype(&std::fclose)> borrowed(std::fopen(path.string().c_str(), "rb"), std::fclose);
+    if (!t.assert_true("open second shard", borrowed != nullptr)) {
+        return;
+    }
+    files.emplace_back(new llama_file(borrowed.get()));
+    files.front()->seek(37, SEEK_SET);
+    t.assert_true("keep mmap when one shard cannot switch", !llama_file::try_direct_io(files));
+    for (const auto & file : files) {
+        t.assert_true("shard remains buffered", !file->has_direct_io());
+        t.assert_equal(size_t(1), file->read_alignment());
+    }
+    uint8_t bytes[19];
+    files.front()->read_raw(bytes, sizeof(bytes));
+    t.assert_true("original cursor and bytes survive fallback", matches(bytes, 37, sizeof(bytes)));
+
+    files.back().reset(new llama_file(path.string().c_str(), "rb"));
+    for (const auto & file : files) {
+        file->seek(37, SEEK_SET);
+    }
+    if (llama_file::try_direct_io(files)) {
+        for (const auto & file : files) {
+            t.assert_true("shard opened for direct I/O", file->has_direct_io());
+            t.assert_equal(size_t(37), file->tell());
+            file->read_raw_unsafe(bytes, sizeof(bytes));
+            t.assert_true("read correct shard bytes after unaligned read", matches(bytes, 37, sizeof(bytes)));
+        }
+    }
+}
+
 static void check_mmap(testing & t, const std::filesystem::path & path) {
     if (!llama_mmap::SUPPORTED) {
         return;
@@ -227,6 +259,7 @@ int main() {
     t.test("llama_file.buffered", [&] (testing & t) { check_file(t, test_file.path, false); });
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
+    t.test("llama_file.direct_shards", [&] (testing & t) { check_direct_io_shards(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
     return t.summary();
 }
