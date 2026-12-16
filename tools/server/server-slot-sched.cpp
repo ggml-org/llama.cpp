@@ -283,8 +283,7 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-// a file keeps the checkpoints of the last task, so the last message can be edited or generated again
-// and the last checkpoint of the system prompt, so other prompts with the same system prompt can use it
+// tool calls can put the last user message several tasks back
 static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
     std::vector<std::shared_ptr<const common_prompt_checkpoint>> res;
     if (prompt.checkpoints.empty()) {
@@ -297,18 +296,19 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
         return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
     }
 
-    std::shared_ptr<const common_prompt_checkpoint> ckpt_system;
+    const common_prompt_checkpoint * ckpt_system = nullptr;
+    const common_prompt_checkpoint * ckpt_user   = nullptr;
     for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task != id_task && ckpt->n_tokens <= prompt.n_system) {
-            ckpt_system = ckpt;
+        if (ckpt->n_tokens <= prompt.n_system) {
+            ckpt_system = ckpt.get();
         }
-    }
-    if (ckpt_system) {
-        res.push_back(ckpt_system);
+        if (ckpt->n_tokens <= prompt.last_user_pos) {
+            ckpt_user = ckpt.get();
+        }
     }
 
     for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task == id_task) {
+        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
             res.push_back(ckpt);
         }
     }
@@ -726,12 +726,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-            /*.n_system    =*/ prompt.n_system,
-        },
+        /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),

@@ -34,11 +34,13 @@ struct server_prompt {
     // tokens before the first user message (the system prompt), -1 if not known
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
+    int32_t last_user_pos = -1;
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
+        last_user_pos = -1;
     }
 
     int n_tokens() const {
@@ -51,6 +53,7 @@ struct server_prompt {
             checkpoints,
             lora,
             n_system,
+            last_user_pos,
         };
     }
 

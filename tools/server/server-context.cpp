@@ -2052,6 +2052,7 @@ private:
         slot.prompt.lora = slot.lora;
 
         slot.prompt.n_system = -1;
+        slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;

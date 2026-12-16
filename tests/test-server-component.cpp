@@ -398,13 +398,14 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
-        // the checkpoints of the last task and the last one of the system prompt are kept
+        // the last user message predates the tool calls
         fs::remove_all(dir);
         fs::create_directories(dir);
 
         auto st = make_cache_state(n_tok, 1, 1000);
         st.prompt.checkpoints.clear();
         st.prompt.n_system = 25;
+        st.prompt.last_user_pos = 75;
         const std::vector<std::pair<int64_t, int>> ckpts = { {10, 1}, {20, 1}, {60, 2}, {70, 2}, {90, 3}, {100, 4}, {130, 4} };
         for (const auto & [n, id_task] : ckpts) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -426,7 +427,13 @@ static void test_server_prompt_cache_disk(testing & t) {
         for (const auto & ckpt : loaded.prompt.checkpoints) {
             n_tokens.push_back(ckpt->n_tokens);
         }
-        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 100, 130 }));
+        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 70, 100, 130 }));
+
+        st.prompt.tokens.push_back(9);
+        st.prompt.last_user_pos = st.prompt.n_system;
+        t.assert_true("first turn, save", disk.save(st));
+        t.assert_true("first turn, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("first turn, no duplicate", (size_t) 3, loaded.prompt.checkpoints.size());
 
         disk.min_tokens = n_tok + 1;
         t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
