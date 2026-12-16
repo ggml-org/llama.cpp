@@ -391,6 +391,8 @@
 	});
 
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
+	// a chat title that has the query comes first, then the models it names, then the chats
+	// that only mention it in their messages
 	const sections = $derived<SearchSection[]>(
 		[
 			{
@@ -402,20 +404,20 @@
 			...(archivedEntries.length > 0
 				? [{ entries: archivedEntries, id: 'archived', title: 'Archived' }]
 				: []),
+			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
+			{
+				entries: hubEntries,
+				id: 'hub',
+				loading: hubSearch.isSearching && !!needle,
+				title: 'On Hugging Face'
+			},
 			{
 				entries: contentEntries,
 				id: 'messages',
 				loading: contentSearch.isSearching && !!needle,
 				title: 'In messages'
 			},
-			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
-			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION },
-			{
-				entries: hubEntries,
-				id: 'hub',
-				loading: hubSearch.isSearching && !!needle,
-				title: 'On Hugging Face'
-			}
+			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION }
 			// the Chats section stays for its archive toggle even with no chat of its own to show
 		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
@@ -710,7 +712,9 @@
 <!-- like every dialog, a phone shows it full screen -->
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU} md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
+		class="top-[12%] flex {selectedModel
+			? 'h-[min(36rem,76dvh)]!'
+			: 'max-h-[min(36rem,76dvh)]!'} w-full {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU} md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
 		onEscapeKeydown={(event) => {
 			// Esc steps back from a picked repo, then from a single category, before it closes
 			if (!selectedModel && !expandedSection) return;
