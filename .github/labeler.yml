@@ -152,9 +152,3 @@ HRX:
             - ggml/include/ggml-hrx.h
             - ggml/src/ggml-hrx/**
             - docs/backend/HRX.md
-FreeRKNPU:
-    - changed-files:
-        - any-glob-to-any-file:
-            - ggml/include/ggml-freerknpu.h
-            - ggml/src/ggml-freerknpu/**
-            - docs/backend/FreeRKNPU.md

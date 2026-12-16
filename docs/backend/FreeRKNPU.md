@@ -1,7 +1,7 @@
 # llama.cpp for FreeRKNPU
 
 > [!NOTE]
-> FreeRKNPU converts F32 activations to F16 before submission. Small magnitudes may round to zero, and F32 output does not guarantee F32 accumulation. Operations requesting explicit activation or accumulator precision remain on the CPU.
+> FreeRKNPU converts F32 activations to F16. Small values can round to zero, so results may differ from CPU inference. F32 output does not guarantee F32 accumulation.
 
 ## Background
 
@@ -14,7 +14,7 @@ FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs thro
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`) |
 
-Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for the v0.2.0 runtime](https://github.com/allbilly/freerknpu/actions/runs/49738268582) passed the llama.cpp integration tests on both drivers with [adapter revision 38c0618d8](https://github.com/allbilly/llama.cpp/commit/38c0618d879630ad105f0eb792e9e114df7a89d7).
+Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for FreeRKNPU revision a803275](https://github.com/allbilly/freerknpu/actions/runs/49779174358) passed the llama.cpp integration tests on both drivers with [adapter revision aaf2175cf](https://github.com/allbilly/llama.cpp/commit/aaf2175cf9dc4e7d7c4b9524d1d237378e980ece).
 
 If the runtime cannot open a supported NPU device, GGML registers no FreeRKNPU device.
 
@@ -51,7 +51,7 @@ With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_A
 
 ## 1. Install FreeRKNPU Runtime
 
-The backend requires `freerknpu` 0.2.0 (`EXACT`). On Debian or Ubuntu, install the DRM headers first:
+The backend requires the `freerknpu` CMake package version `0.2.1` exactly. On Debian or Ubuntu, install the DRM headers first:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y libdrm-dev
@@ -60,7 +60,7 @@ sudo apt-get update && sudo apt-get install -y libdrm-dev
 Build and install [freerknpu](https://github.com/allbilly/freerknpu):
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/allbilly/freerknpu
+git clone --branch v0.2.1 --depth 1 https://github.com/allbilly/freerknpu
 cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
@@ -109,6 +109,7 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 
 ## Limitations
 
+- Operations that request a specific activation or accumulator precision stay on the CPU.
 - Only F16 weights are offloaded (`Q8_0` and other quantized models fall back to the CPU).
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
 - If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy and compares it before reuse to detect host writes. Other buffer types and usages use `freerknpu_matmul` without caching.
