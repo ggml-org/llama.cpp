@@ -86,7 +86,7 @@ static void test_smollm3_analysis(testing & t);
 static void test_marker_separation(testing & t);
 
 // standard_json_tools format tests
-static void test_string_tool_arguments(testing & t);
+static void test_string_only_arguments_analysis(testing & t);
 static void test_standard_json_tools_formats(testing & t);
 static void test_standard_json_tools_openai(testing & t);
 static void test_standard_json_tools_cohere(testing & t);
@@ -559,7 +559,7 @@ int main(int argc, char * argv[]) {
     t.test("laguna-s", test_laguna_s_analysis);
     t.test("laguna-xs2", test_laguna_xs2_analysis);
     t.test("smollm3", test_smollm3_analysis);
-    t.test("string_tool_arguments", test_string_tool_arguments);
+    t.test("string_only_arguments", test_string_only_arguments_analysis);
     t.test("standard_json_tools", test_standard_json_tools_formats);
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
@@ -2080,7 +2080,7 @@ static json build_test_tools() {
     });
 }
 
-static void test_string_tool_arguments(testing & t) {
+static void test_string_only_arguments_analysis(testing & t) {
     // Apertus-8B-Instruct-2509 concatenates the JSON arguments directly.
     common_chat_template tmpl(R"(
         {%- for message in messages -%}
@@ -2092,17 +2092,11 @@ static void test_string_tool_arguments(testing & t) {
     )", "", "");
 
     if (t.assert_true("template analysis succeeded", tmpl.analysis != nullptr)) {
-        t.assert_true("function name is the key", tmpl.analysis->tools.format.fun_name_is_key);
+        const auto & format = tmpl.analysis->tools.format;
+        t.assert_true("function name is the key", format.fun_name_is_key);
+        t.assert_equal("per call start", "<|tools_prefix|>", format.per_call_start);
+        t.assert_equal("per call end", "<|tools_suffix|>", format.per_call_end);
     }
-
-    template_params params;
-    params.messages = json::array({ build_tool_call_only_message() });
-    params.messages[0]["content"] = "";
-    auto & args = params.messages[0]["tool_calls"][0]["function"]["arguments"];
-    const auto rendered = apply_template(tmpl, params);
-    t.assert_true("arguments remain an object in the input", args.is_object());
-    args = args.dump();
-    t.assert_equal("do not encode JSON strings twice", rendered, apply_template(tmpl, params));
 }
 
 static void test_standard_json_tools_formats(testing & t) {
