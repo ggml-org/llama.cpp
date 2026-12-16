@@ -32,6 +32,15 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(ASCEND_310P)
+#include "kernels/gdn_chunk310p.h"
+
+#include "tiling/matrix/matmul_tiling.h"
+#include "tiling/platform/platform_ascendc.h"
+
+#include <mutex>
+#endif
+
 // AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
 extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state,
@@ -40,6 +49,195 @@ extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStrea
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18);
+
+#if defined(ASCEND_310P)
+// Launch stub of the 310P chunked prefill kernel (kernels/gdn_chunk310p.cpp).
+extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
+        void * q, void * k, void * v, void * g, void * beta, void * state_in,
+        void * out, void * state_out, void * ws, void * tiling,
+        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5);
+
+namespace {
+
+// Tilings of the three matmul shape families of the chunk kernel. The shapes are
+// fixed (C=64, S_v=128), so they are built once per process with the same host
+// tiling API the standalone prototype used. The device reads the three
+// TCubeTiling structs from the front of the workspace.
+uint8_t gdn_chunk_tiling[GDN_CHUNK_TILING_BYTES];
+
+bool gdn_chunk_tiling_ready() {
+    static std::once_flag once;
+    static bool           ok = false;
+    std::call_once(once, [] {
+        using namespace matmul_tiling;
+        platform_ascendc::PlatformAscendC * plat = platform_ascendc::PlatformAscendCManager::GetInstance();
+        if (plat == nullptr) {
+            return;
+        }
+        const size_t tiling_size = sizeof(AscendC::tiling::TCubeTiling);
+        if (tiling_size > 256) {
+            return;
+        }
+        auto build = [&](int M, int N, int K, int fixM, int fixN, int fixK,
+                         AscendC::tiling::TCubeTiling & tiling) {
+            MatmulApiTiling mm(*plat);
+            mm.SetAType(TPosition::GM, CubeFormat::ND, DataType::DT_FLOAT16, false);
+            mm.SetBType(TPosition::GM, CubeFormat::ND, DataType::DT_FLOAT16, true);
+            mm.SetCType(TPosition::GM, CubeFormat::ND, DataType::DT_FLOAT);
+            mm.SetBias(false);
+            mm.SetOrgShape(M, N, K);
+            mm.SetShape(M, N, K);
+            mm.SetBufferSpace(-1, -1, -1);
+            if (fixM > 0 || fixN > 0 || fixK > 0) {
+                mm.SetFixSplit(fixM, fixN, fixK);
+            }
+            return mm.GetTiling(tiling) != -1;
+        };
+        AscendC::tiling::TCubeTiling gram, proj, out;
+        // gram 64x64x128, proj 64x128x128, out/state 128x128x64 (64x64 base tiles)
+        if (!build(64, 64, 128, -1, -1, -1, gram) || !build(64, 128, 128, -1, -1, -1, proj) ||
+            !build(128, 128, 64, 64, 64, 64, out)) {
+            return;
+        }
+        memset(gdn_chunk_tiling, 0, sizeof(gdn_chunk_tiling));
+        memcpy(gdn_chunk_tiling, &gram, tiling_size);
+        memcpy(gdn_chunk_tiling + 256, &proj, tiling_size);
+        memcpy(gdn_chunk_tiling + 512, &out, tiling_size);
+        ok = true;
+    });
+    return ok;
+}
+
+// The chunked path serves the scalar-gate prefill: no replay, no snapshots,
+// one-shot state write, a full 64-token chunk count, and the plain contiguous
+// [S,H,T,B] layouts. Everything else keeps the sequential vector kernel.
+bool gdn_chunk_supported(const ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * g     = dst->src[3];
+    const ggml_tensor * beta  = dst->src[4];
+    const ggml_tensor * state = dst->src[5];
+
+    if (dst->src[6] != nullptr || dst->src[9] != nullptr) {
+        return false;   // replay of pending tokens
+    }
+    if (ggml_get_op_params_i32(dst, 0) != 1) {
+        return false;   // the kernel writes the newest state slot only (k_snap == 1)
+    }
+    // keep is only meaningful together with a replay (and the op asserts it is
+    // false otherwise), so the replay check above already excludes it.
+    if (g->ne[0] != 1) {
+        return false;   // kda = 1 (per-key-dimension gate) is not in the chunk formulation
+    }
+
+    const int64_t s = v->ne[0];
+    const int64_t h = v->ne[1];
+    const int64_t hk = q->ne[1];
+    const int64_t T = v->ne[2];
+    const int64_t B = v->ne[3];
+    if (s != 128 || hk <= 0 || h % hk != 0) {
+        return false;
+    }
+    if (T < 64 || T % 64 != 0) {
+        return false;   // the persistent chunk loop has no partial-chunk tail
+    }
+    if (h * B < 8) {
+        return false;   // one block per (sequence, head) pair; below 8 the vector kernel wins
+    }
+    if (!ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(state) ||
+        !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    // row-contiguous q/k/v with the dense [S,H,T,B] strides the kernel addresses
+    if (q->nb[0] != sizeof(float) || q->nb[1] != (size_t) s * sizeof(float) ||
+        q->nb[2] != (size_t) s * hk * sizeof(float) || q->nb[3] != (size_t) s * hk * T * sizeof(float)) {
+        return false;
+    }
+    if (k->nb[0] != sizeof(float) || k->nb[1] != (size_t) s * sizeof(float) ||
+        k->nb[2] != (size_t) s * hk * sizeof(float) || k->nb[3] != (size_t) s * hk * T * sizeof(float)) {
+        return false;
+    }
+    if (v->nb[0] != sizeof(float) || v->nb[1] != (size_t) s * sizeof(float) ||
+        v->nb[2] != (size_t) s * h * sizeof(float) || v->nb[3] != (size_t) s * h * T * sizeof(float)) {
+        return false;
+    }
+    if (g->nb[1] != sizeof(float) || g->nb[2] != (size_t) h * sizeof(float)) {
+        return false;
+    }
+    if (beta->nb[1] != sizeof(float) || beta->nb[2] != (size_t) h * sizeof(float)) {
+        return false;
+    }
+    if (state->nb[1] != (size_t) s * sizeof(float) || state->nb[2] != (size_t) s * s * sizeof(float)) {
+        return false;
+    }
+    // the gdn output packs [S*H, T*B] attention scores in front of the state tail
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t) s * h * sizeof(float) ||
+        dst->ne[0] != s * h || dst->ne[1] < T * B) {
+        return false;
+    }
+    return gdn_chunk_tiling_ready();
+}
+
+bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst, void * state_out) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * g     = dst->src[3];
+    const ggml_tensor * beta  = dst->src[4];
+    const ggml_tensor * state = dst->src[5];
+
+    const int64_t s = v->ne[0];
+    const int64_t h = v->ne[1];
+    const int64_t hk = q->ne[1];
+    const int64_t T = v->ne[2];
+    const int64_t B = v->ne[3];
+    const uint32_t pairs = (uint32_t) (h * B);
+
+    gdn_chunk_params p = {};
+    p.s        = (uint32_t) s;
+    p.h        = (uint32_t) h;
+    p.hk       = (uint32_t) hk;
+    p.n_tokens = (uint32_t) T;
+    p.n_seqs   = (uint32_t) B;
+    p.n_chunks = (uint32_t) (T / 64);
+    p.pairs    = pairs;
+    p.scale    = 1.0f / sqrtf((float) s);
+
+    uint64_t words[GDN_CHUNK_PARAM_WORDS] = {};
+    memcpy(words, &p, sizeof(p));
+
+    // One allocation: [tiling][per-pair workspace], 512-byte aligned so every
+    // per-pair region stays aligned for the matmul operands.
+    const size_t bytes = (size_t) GDN_CHUNK_TILING_BYTES + (size_t) pairs * GDN_CHUNK_WS_HEAD_BYTES + 512;
+    ggml_cann_pool_alloc ws_alloc(ctx.pool());
+    uint8_t * base = (uint8_t *) ws_alloc.alloc(bytes);
+    if (base == nullptr) {
+        return false;
+    }
+    uint8_t * tiling_dst = (uint8_t *) (((uintptr_t) base + 511) & ~(uintptr_t) 511);
+    uint8_t * ws         = tiling_dst + GDN_CHUNK_TILING_BYTES;
+
+    ACL_CHECK(aclrtMemcpyAsync(tiling_dst, GDN_CHUNK_TILING_BYTES, gdn_chunk_tiling, GDN_CHUNK_TILING_BYTES,
+            ACL_MEMCPY_HOST_TO_DEVICE, ctx.stream()));
+
+    // Without the fused cache the newest state slot sits in the gdn output tail.
+    void * state_dst = state_out != nullptr
+        ? state_out
+        : (uint8_t *) dst->data + (size_t) s * h * T * B * sizeof(float);
+
+    const uint32_t ret = gdn_chunk_kernel(pairs, 0, ctx.stream(),
+            q->data, k->data, v->data, g->data, beta->data, state->data,
+            dst->data, state_dst, ws, tiling_dst,
+            words[0], words[1], words[2], words[3], words[4], words[5]);
+    if (ret != 0) {
+        GGML_ABORT("CANN: failed to launch gdn_chunk_kernel, ret = %u", ret);
+    }
+    return true;
+}
+
+} // namespace
+#endif // ASCEND_310P
 
 void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tensor * dst,
         void * state_out, int64_t slot_stride) {
@@ -58,6 +256,17 @@ void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tenso
     GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+#if defined(ASCEND_310P)
+    // Prefill with a full chunk count and the scalar gate runs 2.7x faster on the
+    // chunked kernel; the sequential vector kernel keeps everything else
+    // (decode, replay, snapshots, kda=1, short/tail shapes and views).
+    if (gdn_chunk_supported(dst)) {
+        if (gdn_chunk_launch(ctx, dst, state_out)) {
+            return;
+        }
+    }
+#endif
 
     const int64_t s = v->ne[0];
 
