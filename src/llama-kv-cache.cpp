@@ -2499,38 +2499,62 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
+    std::vector<std::pair<uint32_t, slot_info>> restored;
+    if (seq_id != -1) {
+        restored.reserve(n_stream);
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
-        uint32_t cell_count;
-        io.read(&cell_count, sizeof(cell_count));
-
-        if (cell_count == 0) {
-            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
-                throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
-            }
-            continue;
-        }
-
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
-
         slot_info sinfo;
-
-        bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        bool res       = true;
+        bool meta_ok   = false;
+        bool has_cells = false;
 
         try {
-            res = res && state_read_data(io, strm, cell_count, sinfo);
+            uint32_t cell_count = 0;
+            io.read(&cell_count, sizeof(cell_count));
+
+            if (cell_count == 0) {
+                // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
+                if (sinfos_in && !(*sinfos_in)[s].empty()) {
+                    res = false;
+                }
+            } else {
+                has_cells = true;
+                meta_ok = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+                res = res && meta_ok;
+                res = res && state_read_data(io, strm, cell_count, sinfo);
+                if (res) {
+                    io.flush();
+                }
+            }
         } catch (...) {
             res = false;
         }
 
         if (!res) {
-            state_clear(seq_id, strm, sinfo);
+            io.discard();
+            if (seq_id == -1) {
+                clear(true);
+            } else {
+                if (meta_ok && !sinfo.empty()) {
+                    state_clear(seq_id, strm, sinfo);
+                }
+                for (const auto & prev : restored) {
+                    state_clear(seq_id, prev.first, prev.second);
+                }
+            }
             throw std::runtime_error("failed to restore kv cache");
         }
 
-        if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+        if (has_cells) {
+            if (sinfos_out) {
+                (*sinfos_out)[s] = sinfo;
+            }
+            if (seq_id != -1) {
+                restored.emplace_back(strm, std::move(sinfo));
+            }
         }
     }
 }
@@ -3017,7 +3041,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+void llama_kv_cache::state_clear(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+        return;
+    }
+
     if (seq_id == -1) {
         clear(true);
         return;

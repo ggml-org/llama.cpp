@@ -14,6 +14,9 @@ public:
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // flush any buffered streaming tensor writes (host/device adapters commit on destruction)
+    virtual void flush() {}
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
@@ -27,6 +30,9 @@ public:
 
     virtual void read(void * dst, size_t size) = 0;
     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
+
+    // apply any buffered streaming tensor reads (host/device adapters commit on destruction)
+    virtual void flush() {}
 
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
