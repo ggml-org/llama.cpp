@@ -299,7 +299,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
     const int64_t s_slot_bytes = cache ? cache->slot_stride * (int64_t) sizeof(float) : n_seq * (int64_t) src0_nb3;
 
     // NOTE: if you change conditions here, be sure to update the corresponding supports_op condition!
-    if (src3_nb1 == sizeof(float)) {
+    if (replay || src3_nb1 == sizeof(float)) {
         // Mamba-2
         if (d_state == 64) { // Zamba2
             constexpr int threads   = 64;

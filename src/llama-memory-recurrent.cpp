@@ -1270,12 +1270,13 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     }
     if (layout != 0) {
         for (uint32_t i = head; i < head + cell_count; ++i) {
-            auto & pending = cells[i].rs_pend;
+            uint32_t pending;
             io.read(&pending, sizeof(pending));
             if (pending > mamba_capacity) {
                 LLAMA_LOG_ERROR("%s: invalid number of pending Mamba rows\n", __func__);
                 return false;
             }
+            cells[i].rs_pend = pending;
         }
     }
     const auto read_rows = [&](ggml_tensor * t, uint32_t n_conv) {
