@@ -137,7 +137,11 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             return p.zero_or_more(header + thinking) + header + p.token(TEXT) + response_format + end;
         }
 
-        auto blocks = p.zero_or_more(header + (thinking | text));
+        // the model can skip the header, or write untagged text before the first block: keep that text as content
+        auto lead   = p.until_one_of(use_tools ? std::vector<std::string>{ HEADER, THINK, TEXT, TOOL_JSON } :
+                                                 std::vector<std::string>{ HEADER, THINK, TEXT });
+        auto stray  = use_tools ? p.optional(p.negate(lead + p.token(TOOL_JSON)) + p.content(lead)) : p.content(lead);
+        auto blocks = stray + p.zero_or_more(p.optional(header) + (thinking | text));
 
         if (!use_tools) {
             return blocks;
@@ -170,7 +174,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         auto body  = tool_body(p.string_content('"'));
         auto next  = p.rule("tool-call", header + p.tool(name + tool_json + body));
         auto more  = inputs.parallel_tool_calls ? p.zero_or_more(next) : p.eps();
-        auto calls = header + name + p.trigger_rule("tool-calls", tool_json, body + more);
+        auto calls = p.optional(header) + name + p.trigger_rule("tool-calls", tool_json, body + more);
 
         return blocks + p.optional(calls);
     });

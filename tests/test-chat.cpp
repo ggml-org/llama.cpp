@@ -6090,6 +6090,27 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(simple_assist_msg("Hello, wor", "I'm thinking"))
             .run();
 
+        if (version == 2) {
+            // The model skips the first header
+            tst.test("<|content_thinking|>I'm thinking" + E + H + "<|content_text|>Hello, world!\nWhat's up?" + E)
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .expect(simple_assist_msg("Hello, world!\nWhat's up?", "I'm thinking"))
+                .run();
+
+            // The model writes untagged text before the first block
+            tst.test("E) none\n\n<|content_thinking|>I'm thinking" + E + H +
+                     "<|content_text|>Hello, world!\nWhat's up?" + E)
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .expect(simple_assist_msg("E) none\n\nHello, world!\nWhat's up?", "I'm thinking"))
+                .run();
+
+            // The model skips the header before a tool call
+            tst.test(CALL)
+                .tools({ special_function_tool })
+                .expect(simple_assist_msg("", "", "special_function", R"({"arg1":1})", ""))
+                .run();
+        }
+
         // Single tool call
         tst.test(P + CALL)
             .tools({ special_function_tool })
