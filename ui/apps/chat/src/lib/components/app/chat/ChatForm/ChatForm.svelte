@@ -670,7 +670,7 @@
 
 			event.preventDefault();
 
-			void submit();
+			void send();
 		}
 	}
 
@@ -856,6 +856,11 @@
 		await submit();
 	}
 
+	/** Enter and the send button: a running recording stops and goes with the message. */
+	function send() {
+		return voice.isActive ? handleStopAndSend() : submit();
+	}
+
 	// recording, streaming, the caption, attachments and the switch between one row and two change
 	// the card's height: it eases from the old height to the new one instead of jumping. Typing is
 	// left out, so the text grows under the caret at once
@@ -885,7 +890,7 @@
 
 			void tick().then(() => {
 				// the column's parts size to their content, unlike the column, which the card stretches
-				for (const part of cardColumnEl?.children ?? []) cardHeight.watch(part as HTMLElement);
+				cardHeight.watch([...(cardColumnEl?.children ?? [])] as HTMLElement[]);
 
 				cardHeight.play();
 			});
@@ -977,7 +982,7 @@
 	onfocusin={handleFocusIn}
 	onsubmit={(event) => {
 		event.preventDefault();
-		void (voice.isActive ? handleStopAndSend() : submit());
+		void send();
 	}}
 >
 	<!-- the pickers' own triggers fill this box, so all of them share the anchor -->

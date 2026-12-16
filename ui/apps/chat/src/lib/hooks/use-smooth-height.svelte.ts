@@ -35,6 +35,7 @@ export function useSmoothHeight(
 	let from = 0;
 	let to = 0;
 	let before = 0;
+	let watched: HTMLElement[] = [];
 
 	/** Where the element is now: an easing that has not drawn its first frame yet is at its start. */
 	function shownHeight(element: HTMLElement): number {
@@ -158,8 +159,12 @@ export function useSmoothHeight(
 
 			easeFrom(element, start);
 		},
-		watch(element: HTMLElement) {
-			observer?.observe(element);
+		/** Follows these elements in place of the ones given before. */
+		watch(elements: HTMLElement[]) {
+			for (const element of watched) if (!elements.includes(element)) observer?.unobserve(element);
+			for (const element of elements) if (!watched.includes(element)) observer?.observe(element);
+
+			watched = elements;
 		}
 	};
 }

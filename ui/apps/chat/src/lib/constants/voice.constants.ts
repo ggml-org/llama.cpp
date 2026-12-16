@@ -63,12 +63,6 @@ export const VOICE_CLIP_ID_LENGTH = 8;
 export const VOICE_ELAPSED_TICK_MS = 200;
 
 /**
- * A mouse starts recording on press, so the click that ends that press comes within this
- * long and is not another tap.
- */
-export const VOICE_PRESS_CLICK_MS = 1000;
-
-/**
  * How long the pointer or the focus rests on the microphone button before the microphone
  * opens ahead of a press, so a pointer only passing over it opens nothing (and the browser
  * shows no recording indicator for it).

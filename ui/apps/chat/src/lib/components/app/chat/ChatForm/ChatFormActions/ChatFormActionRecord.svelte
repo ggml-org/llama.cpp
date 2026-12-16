@@ -9,7 +9,6 @@
 		RECORDING_MIC_CLASS,
 		RECORDING_STOP_CLASS,
 		VOICE_MODE_MESSAGE,
-		VOICE_PRESS_CLICK_MS,
 		VOICE_SUGGESTION_TEXT
 	} from '#lib/constants/index.ts';
 	import { MouseButton, PointerType } from '#lib/enums/index.ts';
@@ -81,9 +80,13 @@
 		if (event.pointerType !== PointerType.TOUCH && !isRecording) onPrepare?.();
 	}
 
-	function handlePointerLeave(event: PointerEvent) {
-		// a press that leaves the button ends with no click on it
+	// a press that leaves the button or is cancelled ends with no click on it
+	function handlePressEnd() {
 		pressedAt = -Infinity;
+	}
+
+	function handlePointerLeave(event: PointerEvent) {
+		handlePressEnd();
 
 		if (event.pointerType !== PointerType.TOUCH) onPrepareEnd?.();
 	}
@@ -168,6 +171,7 @@
 		onblur={() => onPrepareEnd?.()}
 		onclick={handleClick}
 		onfocus={() => !isRecording && onPrepare?.()}
+		onpointercancel={handlePressEnd}
 		onpointerdown={handlePointerDown}
 		onpointerenter={handlePointerEnter}
 		onpointerleave={handlePointerLeave}
