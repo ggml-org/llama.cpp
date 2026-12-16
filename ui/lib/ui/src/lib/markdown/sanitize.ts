@@ -1,7 +1,6 @@
 // Sanitization rules for raw HTML in model cards (MarkdownContent's
 // allowHtml mode). Kept as its own module so the adversarial test in
 // tests/client can import the exact shipped configuration.
-import { EMPHASIS_MARKER } from "#lib/markdown/constants/index.js";
 import DOMPurify from "dompurify";
 
 const STYLE_ATTRIBUTE = "style";
@@ -147,10 +146,10 @@ export const SAFE_HTML_CONFIG = {
 /**
  * For a block the mdsvex parser wrote, sanitized before the passes add the app's own controls:
  * the same allow list plus what the parser itself writes for GFM (task boxes, strikethrough,
- * footnotes) and the marker rehypeGfmEmphasis reads.
+ * footnotes).
  */
 export const PARSED_BLOCK_HTML_CONFIG = {
   ...SAFE_HTML_CONFIG,
-  ADD_ATTR: [EMPHASIS_MARKER.ATTRIBUTE, "checked", "disabled", "translate"],
+  ADD_ATTR: ["checked", "disabled", "translate"],
   ADD_TAGS: ["input", "del", "section"],
 };

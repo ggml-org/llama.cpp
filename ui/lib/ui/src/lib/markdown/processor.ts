@@ -6,7 +6,6 @@ import { rehypeEnhanceLinks } from "#lib/markdown/rehype/enhance-links.js";
 import { rehypeEnhanceMermaidBlocks } from "#lib/markdown/rehype/enhance-mermaid-blocks.js";
 import { rehypeEnhanceSvgBlocks } from "#lib/markdown/rehype/enhance-svg-blocks.js";
 import { rehypeEnhanceTables } from "#lib/markdown/rehype/enhance-tables.js";
-import { rehypeGfmEmphasis } from "#lib/markdown/rehype/gfm-emphasis.js";
 import { rehypeLazyHighlight } from "#lib/markdown/rehype/lazy-highlight.js";
 import { rehypeLazyKatex } from "#lib/markdown/rehype/lazy-katex.js";
 import { rehypeMermaidPre } from "#lib/markdown/rehype/mermaid-pre.js";
@@ -14,6 +13,7 @@ import { rehypeRtlSupport } from "#lib/markdown/rehype/rehype-rtl-support.js";
 import { rehypeSoftBreaks } from "#lib/markdown/rehype/soft-breaks.js";
 import { rehypeSvgPre } from "#lib/markdown/rehype/svg-pre.js";
 import { rehypeTaskInputs } from "#lib/markdown/rehype/task-inputs.js";
+import { rehypeUnresolvedReferences } from "#lib/markdown/rehype/unresolved-references.js";
 import { rehypeRestoreTableHtml } from "#lib/markdown/rehype/table-html-restorer.js";
 import { fromHtmlIsomorphic } from "hast-util-from-html-isomorphic";
 import rehypeStringify from "rehype-stringify";
@@ -39,7 +39,7 @@ export function createBlockProcessor(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let proc: any = unified()
     .use(rehypeTaskInputs)
-    .use(rehypeGfmEmphasis)
+    .use(rehypeUnresolvedReferences)
     .use(rehypeSoftBreaks)
     .use(rehypeAutolinkLiterals);
 

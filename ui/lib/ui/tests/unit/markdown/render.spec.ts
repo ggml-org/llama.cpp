@@ -1,5 +1,4 @@
 import { MdsvexBlocks } from "#lib/markdown/blocks.js";
-import { gfmToPfm, gfmToPfmStreamed } from "#lib/markdown/gfm-to-pfm.js";
 import { preprocessLaTeX } from "#lib/markdown/latex-protection.js";
 import { createBlockProcessor } from "#lib/markdown/processor.js";
 import { describe, expect, it } from "vite-plus/test";
@@ -11,7 +10,7 @@ const GFM_SAMPLES: [string, string[]][] = [
     [
       '<strong dir="auto">bold</strong>, <em dir="auto">italic</em>',
       '<strong dir="auto">b</strong>, <em dir="auto">i</em>',
-      '<em dir="auto"><strong dir="auto">both</strong></em>',
+      '<strong dir="auto"><em dir="auto">both</em></strong>',
       '<strong dir="auto">a <em dir="auto">b</em> c</strong>',
     ],
   ],
@@ -60,6 +59,14 @@ const GFM_SAMPLES: [string, string[]][] = [
       '<code dir="auto">{a}</code>',
       "&#x3C;b></code>",
     ],
+  ],
+  [
+    "~~~md\n```js\nlet a\n```\n~~~\n\nafter **重要：**文字",
+    ["language-md", "```js", '<strong dir="auto">重要：</strong>文字'],
+  ],
+  [
+    "a\n\n$$ x = y\n+ z $$\n\ncosts $5 and then $10 more",
+    ["katex-display", "costs $5 and then $10 more"],
   ],
   [
     "> quote **b**\n\n1. step\n\n   ```sh\n   ls\n   ```\n2. next\n\n---\n\n## Heading",
@@ -205,57 +212,5 @@ describe("links and inputs", () => {
     expect(html).toContain('type="checkbox"');
     expect(html).toContain("disabled");
     expect(html).not.toContain("password");
-  });
-});
-
-describe("gfmToPfm", () => {
-  it("leaves code as written", () => {
-    const markdown =
-      "`{a} ^ ~ :x[y] <b> $1$`\n\n```\n{a} ^ ~ :x[y] <b> $1$\n```";
-
-    expect(gfmToPfm(markdown)).toBe(markdown);
-  });
-
-  it("reads a formula that starts or ends on the line of its delimiter", () => {
-    expect(gfmToPfm("a\n\n$$ x = y\n+ z\n$$\n\nb")).toBe(
-      "a\n\n```math\nx = y\n+ z\n```\n\nb",
-    );
-    expect(gfmToPfm("$$\nx = y\n+ z $$\n\nb")).toBe(
-      "```math\nx = y\n+ z\n```\n\nb",
-    );
-    expect(gfmToPfm("$$x = y$$")).toBe("$`x = y`$");
-    expect(gfmToPfmStreamed("a\n\n$$ x = y\n+ z")).toEqual({
-      mathPending: true,
-      source: "a\n",
-    });
-  });
-
-  it("gives a tilde fence more backticks than a fence inside it", () => {
-    expect(gfmToPfm("~~~md\n```js\nlet a\n```\n~~~\n\nafter")).toBe(
-      "````````md\n```js\nlet a\n```\n````````\n\nafter",
-    );
-  });
-
-  it("writes dollar math as PFM math", () => {
-    expect(gfmToPfm("a $x^2$ b")).toBe("a $`x^2`$ b");
-    expect(gfmToPfm("$$\nx\n$$")).toBe("```math\nx\n```");
-    expect(gfmToPfm("a $x$ b", { disableMath: true })).toBe("a $x$ b");
-    expect(gfmToPfmStreamed("a\n\n$$\nx")).toEqual({
-      mathPending: true,
-      source: "a\n",
-    });
-  });
-
-  it("writes a setext heading as an ATX heading", () => {
-    expect(gfmToPfm("Title\n===\ntext")).toBe("# Title\n\ntext");
-    expect(gfmToPfm("Sub\n---")).toBe("## Sub\n");
-    expect(gfmToPfm("- item\n---")).toBe("- item\n---");
-  });
-
-  it("keeps a reference link only when its definition exists", () => {
-    expect(gfmToPfm("[1][2]")).toBe("[1]\\[2]");
-    expect(gfmToPfm("[a][b]\n\n[b]: https://x.y")).toBe(
-      "[a][b]\n\n[b]: https://x.y",
-    );
   });
 });

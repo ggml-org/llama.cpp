@@ -13,9 +13,3 @@ export const MARKDOWN_SELECTOR = {
 export const MARKDOWN_CLASS = {
   IMAGE_LOAD_ERROR: "image-load-error",
 } as const;
-
-/** The attribute the parser sets on the emphasis it made, and its hast property. Raw <strong> and <em> have none. */
-export const EMPHASIS_MARKER = {
-  ATTRIBUTE: "data-md",
-  PROPERTY: "dataMd",
-} as const;

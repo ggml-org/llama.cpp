@@ -1,8 +1,10 @@
 // From Markdown text to the HTML the page shows, for a document that is finished.
 
-import { MdsvexBlocks } from "#lib/markdown/blocks.js";
+import {
+  type MarkdownSyntaxOptions,
+  MdsvexBlocks,
+} from "#lib/markdown/blocks.js";
 import { splitGluedClosingCodeFences } from "#lib/markdown/code-fences.js";
-import type { GfmToPfmOptions } from "#lib/markdown/gfm-to-pfm.js";
 import { preprocessLaTeX } from "#lib/markdown/latex-protection.js";
 import type { HtmlBlockProcessor } from "#lib/markdown/processor.js";
 import { PARSED_BLOCK_HTML_CONFIG } from "#lib/markdown/sanitize.js";
@@ -26,7 +28,7 @@ export function renderParsedBlock(
 export async function renderMarkdown(
   markdown: string,
   processor: HtmlBlockProcessor,
-  options: GfmToPfmOptions = {},
+  options: MarkdownSyntaxOptions = {},
 ): Promise<string> {
   const blocks = new MdsvexBlocks(options);
 

@@ -50,21 +50,19 @@ The component draws a streaming code block apart, shows a placeholder for a form
 | Step                   | In                            |
 | ---------------------- | ----------------------------- |
 | LaTeX delimiters       | `latex-protection.ts`         |
-| GitHub-style to PFM    | `gfm-to-pfm.ts`               |
 | Parsing, per block     | `blocks.ts` (mdsvex)          |
 | Sanitizing             | `sanitize.ts` (DOMPurify)     |
 | Math, code, tables ... | `rehype/`, `processor.ts`     |
 | Diagrams, in the page  | `dom/` (Pele, DOMPurify)      |
 | Drawing it             | `../components/app/markdown/` |
 
-Model output is GitHub-style Markdown and mdsvex reads its own dialect, so `gfmToPfm` rewrites what the two read differently. Still different: indented code blocks and `[label]` shortcut reference links.
+Model output is GitHub-style Markdown, and the parser reads it as such: `MdsvexBlocks` sets mdsvex's `flavor: 'gfm'`, with `raw_html` off unless `allowHtml` and `math_syntax` off when `disableMath`. Nothing here rewrites Markdown text for the parser. The flavor is in a build of [the mdsvex fork](https://github.com/allozaur/MDsveX/pull/1) for now, which `package.json` installs in place of the npm release. Still different from GFM: setext headings, indented code blocks and `[label]` shortcut references.
 
 ## Rules
 
-- The order is: `preprocessLaTeX` and `splitGluedClosingCodeFences`, `gfmToPfm` (model output is GFM, the parser reads PFM), `MdsvexBlocks` (only new text goes to mdsvex's `HtmlStream`, which returns HTML per block), DOMPurify (`renderParsedBlock`), then the rehype passes of `createBlockProcessor`.
-- The parser has no GFM mode and no sanitizer. A syntax it would read differently from GFM is fixed in `gfmToPfm` when the parser would lose text (`{`, `^`, `~`, `:name[`, `<`, `$math$`, `~~~` fences, setext headings, `[1][2]`), and in a rehype pass when the tree only needs a change (`gfm-emphasis`, `soft-breaks`, `autolink-literals`). Add a case to `tests/unit/markdown/render.spec.ts` with each fix.
-- `gfmToPfm` output must only grow at its end when its input does: `MdsvexBlocks` feeds the parser the new text, and starts over when the output changed earlier.
-- A `$$` block with no closing line yet is kept from the parser (`gfmToPfmStreamed`), because KaTeX draws half a formula as an error. `MdsvexBlocks.mathPending` tells the component to show a placeholder.
+- The order is: `preprocessLaTeX` and `splitGluedClosingCodeFences`, `MdsvexBlocks` (only new text goes to mdsvex's `HtmlStream`, which returns HTML per block), DOMPurify (`renderParsedBlock`), then the rehype passes of `createBlockProcessor`.
+- The parser has no sanitizer. What it reads differently from GFM is fixed in the parser's `gfm` flavor, not in text before it. A rehype pass is for what the tree only needs a change for (`soft-breaks`, `autolink-literals`, and `unresolved-references`, which writes a reference link with no definition back as text). Add a case to `tests/unit/markdown/render.spec.ts` with each fix.
+- A `$$` block at the end with no closing line yet is left out of `MdsvexBlocks.update()`, because KaTeX draws half a formula as an error. `MdsvexBlocks.mathPending` tells the component to show a placeholder.
 - No app code: no stores, no settings, no dialogs. A pass that needs app data stays in the app and comes in through `passes`; what the `Markdown` component needs from the app comes in as props.
 - Imports inside the library go through `#lib` (`#lib/markdown/blocks.js`), not relative paths. `package.json` maps `#lib` to `src/lib`, which is not published, so `scripts/rewrite-lib-imports.mjs` makes them relative in `dist` after `svelte-package`.
 - A fixed set of values is an enum in `src/lib/enums` (`MarkdownCopyKind`, `MarkdownStreamingBlockKind`), not a union of strings.

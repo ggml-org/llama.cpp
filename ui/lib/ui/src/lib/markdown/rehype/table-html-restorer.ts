@@ -3,7 +3,7 @@
  *
  * ## Problem
  * The Markdown pipeline shows inline HTML as literal text
- * (gfmToPfm escapes it) so that XML/HTML snippets in LLM responses display
+ * (the parser reads it as text) so that XML/HTML snippets in LLM responses display
  * as-is instead of being rendered. This causes <br> and <ul> markup in
  * table cells to show as plain text.
  *

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
 // Each kind sits between two paragraphs, as most blocks do
+// No setext heading: a chat message reads none, and the live preview shows one raw
 const SAMPLES: Record<string, { markdown: string }> = {
 	ATXHeading1: { markdown: '# x' },
 	ATXHeading2: { markdown: '## x' },
@@ -26,8 +27,6 @@ const SAMPLES: Record<string, { markdown: string }> = {
 	HorizontalRule: { markdown: '***' },
 	OrderedList: { markdown: '1. x' },
 	Paragraph: { markdown: 'x' },
-	SetextHeading1: { markdown: 'x\n===' },
-	SetextHeading2: { markdown: 'x\n---' },
 	Table: { markdown: '| a |\n| - |\n| b |' }
 };
 

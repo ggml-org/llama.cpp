@@ -1,4 +1,8 @@
-export { type HtmlBlock, MdsvexBlocks } from "#lib/markdown/blocks.js";
+export {
+  type HtmlBlock,
+  type MarkdownSyntaxOptions,
+  MdsvexBlocks,
+} from "#lib/markdown/blocks.js";
 export {
   detectIncompleteCodeBlock,
   type IncompleteCodeBlock,
@@ -20,12 +24,6 @@ export {
   mountSvgShadow,
   readSvgDimension,
 } from "#lib/markdown/dom/svg-shadow.js";
-export {
-  gfmToPfm,
-  type GfmToPfmOptions,
-  gfmToPfmStreamed,
-  type StreamedPfm,
-} from "#lib/markdown/gfm-to-pfm.js";
 export {
   maskInlineLaTeX,
   preprocessLaTeX,
