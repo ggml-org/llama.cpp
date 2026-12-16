@@ -1,0 +1,6 @@
+{
+	"name": "@ggml-org/llama-simple",
+	"private": true,
+	"type": "module",
+	"exports": "./App.svelte"
+}

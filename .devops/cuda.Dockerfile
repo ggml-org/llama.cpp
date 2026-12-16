@@ -22,8 +22,10 @@ ARG VITE_PUBLIC_HUGGING_FACE=true
 
 WORKDIR /app/ui/apps/chat
 
-COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
-RUN npm ci
+COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ui/apps/chat/.npmrc ./
+COPY ui/apps/main/package.json ui/apps/main/package-lock.json /app/ui/apps/main/
+COPY ui/apps/simple/package.json /app/ui/apps/simple/
+RUN npm --prefix ../main ci
 
 COPY ui/apps/chat/ ./
 # the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
@@ -33,6 +35,9 @@ COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
 COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
+COPY ui/apps/main/ /app/ui/apps/main/
+COPY ui/apps/simple/ /app/ui/apps/simple/
+WORKDIR /app/ui/apps/main
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM ${BASE_CUDA_DEV_CONTAINER} AS build

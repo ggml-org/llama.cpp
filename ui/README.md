@@ -11,7 +11,9 @@ ui/
 │   ├── demo/         @ggml-org/llama-demo: scripted demo videos for PRs and docs
 │   └── huggingface/  @ggml-org/llama-huggingface: a Hugging Face account, and sharing to it
 └── apps/
-    └── chat/       Llama Chat, the chat app that llama-server serves
+    ├── main/       The entry point for llama-server
+    ├── chat/       Llama Chat at /agent
+    └── simple/     Hello World at /
 ```
 
 - [`lib/ui`](lib/ui/README.md) draws the parts and handles interaction, with no business logic. It is built with
@@ -35,7 +37,14 @@ ui/
   harness. CMake builds it into llama-server (see `scripts/ui-assets.cmake`), and it is published to npm as
   `@ggml-org/llama-chat` (with `llama-chat` as its short name), so `npx llama-chat` runs it against any llama-server.
 
-Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building,
+Run `npm ci` and `npm run build` in `ui/apps/main` for llama-server. Main links both local apps and installs
+Chat's build tools. It stages Chat's routes under `chat/.svelte-kit/main`, replaces the root layout and error
+page, and adds Simple. One SvelteKit build writes `chat/dist/index.html` and the shared assets.
+
+The server serves the same HTML at `/` and `/agent`. Main checks `window.location.pathname` before starting
+Chat's stores and hash router. A standalone build in `apps/chat` still opens Chat at `/`.
+
+For the libraries, run `npm ci` in the one you work on. Building,
 checking and testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness`, `lib/mcp` or `lib/demo`.
 
 The split between library and app is not finished. Llama Chat takes its tokens, fonts, surfaces and base components

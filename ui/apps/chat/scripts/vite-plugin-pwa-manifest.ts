@@ -20,7 +20,9 @@ export function pwaManifestPlugin(): Plugin {
 		// named from the env Vite loaded (.env files too): this module runs in Node, where
 		// import.meta.env is not set and APP_NAME would fall back to its default
 		configResolved(config) {
-			manifestSource = JSON.stringify(pwaManifest(config.env));
+			const manifest = pwaManifest(config.env);
+			if (config.mode === 'main') manifest.start_url = './agent';
+			manifestSource = JSON.stringify(manifest);
 		},
 		configureServer(server) {
 			server.middlewares.use(PWA_FILE_PATHS.MANIFEST, (_req, res) => {

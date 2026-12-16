@@ -326,10 +326,11 @@ bool server_http_context::init_listener(const common_params & params) {
     //
 
     // Frontend paths - all embedded UI assets
-    static const std::unordered_set<std::string> frontend_paths = []() {
-        std::unordered_set<std::string> paths { "/" };
+    static const std::unordered_set<std::string> frontend_paths = [&params]() {
+        const auto & prefix = params.api_prefix;
+        std::unordered_set<std::string> paths { prefix + "/", prefix + "/agent", prefix + "/agent/" };
         for (const llama_ui_asset & a : llama_ui_get_assets()) {
-            paths.insert("/" + a.name);
+            paths.insert(prefix + "/" + a.name);
         }
         return paths;
     }();
@@ -576,6 +577,10 @@ bool server_http_context::init_listener(const common_params & params) {
             // main index file -- revalidated, so a new build is picked up on the next load
             srv->Get(params.api_prefix + "/",           serve_asset_cached("index.html", true, cache_revalidate));
             srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
+            srv->Get(params.api_prefix + "/agent",      serve_asset_cached("index.html", true, cache_revalidate));
+            srv->Get(params.api_prefix + "/agent/", [](const httplib::Request &, httplib::Response & res) {
+                res.set_redirect("../agent");
+            });
 
             // All remaining assets registered directly from the embedded asset table.
             // PWA revalidation files (service workers, manifest, version.json) use no-cache;

@@ -1,6 +1,7 @@
 # Inputs used to decide whether the npm build output is up-to-date.
 
 set(UI_SOURCE_GLOBS
+    ../main/routes/*
     src/*
     static/*
     # Llama UI and the harness, which the app compiles from source
@@ -15,6 +16,14 @@ set(UI_SOURCE_GLOBS
 )
 
 set(UI_SOURCE_FILES
+    ../main/package.json
+    ../main/package-lock.json
+    ../main/simple.ts
+    ../main/routes.mjs
+    ../main/hooks.ts
+    ../main/hooks.client.ts
+    ../simple/package.json
+    ../simple/App.svelte
     package.json
     package-lock.json
     src/.gitignore

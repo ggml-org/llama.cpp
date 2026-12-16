@@ -1,0 +1,13 @@
+{
+	"name": "@ggml-org/llama-main",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@ggml-org/llama-chat": "file:../chat",
+		"@ggml-org/llama-simple": "file:../simple"
+	},
+	"scripts": {
+		"postinstall": "npm --prefix ../chat ci",
+		"build": "node routes.mjs && npm --prefix ../chat run build -- --mode main"
+	}
+}

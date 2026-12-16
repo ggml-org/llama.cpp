@@ -86,6 +86,13 @@ export default defineConfig(({ mode }) => {
 			llamaUiPlugin(),
 			tailwindcss(),
 			sveltekit({
+				files:
+					mode === 'main'
+						? {
+								hooks: { client: '../main/hooks.client', universal: '../main/hooks' },
+								routes: '.svelte-kit/main/routes'
+							}
+						: {},
 				adapter: adapter({
 					assets: outDir,
 					fallback: 'index.html',
@@ -116,6 +123,7 @@ export default defineConfig(({ mode }) => {
 
 		resolve: {
 			alias: [
+				{ find: '$main', replacement: resolve(__dirname, '../main') },
 				// Llama Voice has no build step in the repo: the app compiles it from source. Exact
 				// matches, so the package's root does not swallow its ./svelte entry
 				{
@@ -157,6 +165,8 @@ export default defineConfig(({ mode }) => {
 			fs: {
 				allow: [
 					searchForWorkspaceRoot(process.cwd()),
+					resolve(__dirname, '../main'),
+					resolve(__dirname, '../simple'),
 					resolve(__dirname, 'tests'),
 					LLAMA_VOICE_SOURCE,
 					LLAMA_HUGGINGFACE_ROOT,

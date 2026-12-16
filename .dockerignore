@@ -11,6 +11,7 @@
 build*/
 
 ui/apps/chat/node_modules/
+ui/apps/main/node_modules/
 
 models/*
 

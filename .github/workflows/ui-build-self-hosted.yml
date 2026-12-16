@@ -28,11 +28,11 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
-        working-directory: ui/apps/chat
+        working-directory: ui/apps/main
 
-      - name: Build application
+      - name: Build Simple and Chat
         run: npm run build
-        working-directory: ui/apps/chat
+        working-directory: ui/apps/main
 
       - name: Upload built UI
         uses: actions/upload-artifact@v6

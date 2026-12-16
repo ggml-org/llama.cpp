@@ -8,6 +8,7 @@ const CACHE = `llama-ui-${version}`;
 // which a host may change between two loads of the same build
 const PRECACHE = [
 	'./',
+	...(import.meta.env.MODE === 'main' ? ['./agent'] : []),
 	'manifest.webmanifest',
 	'_app/version.json',
 	...immutable.map(({ path }) => path),

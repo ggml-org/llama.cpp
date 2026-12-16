@@ -28,6 +28,7 @@ set(SRC_DIST_DIR "${UI_SOURCE_DIR}/dist")
 # lib/harness, lib/huggingface and lib/mcp (see ui/apps/chat/vite.config.ts).
 set(STAGE_DIR    "${UI_BINARY_DIR}/ui-src")
 set(WORK_DIR     "${STAGE_DIR}/apps/chat")
+set(MAIN_DIR     "${STAGE_DIR}/apps/main")
 set(UI_LIB_DIR   "${UI_SOURCE_DIR}/../../lib/ui")
 set(UI_VOICE_DIR "${UI_SOURCE_DIR}/../../lib/voice")
 set(HARNESS_DIR  "${UI_SOURCE_DIR}/../../lib/harness")
@@ -374,19 +375,21 @@ function(stage_sources)
         endforeach()
     endif()
 
-    if(EXISTS "${WORK_DIR}")
-        file(GLOB staged RELATIVE "${WORK_DIR}" "${WORK_DIR}/*")
+    foreach(app chat main simple)
+        set(dest "${STAGE_DIR}/apps/${app}")
+        file(GLOB staged RELATIVE "${dest}" "${dest}/*")
         list(REMOVE_ITEM staged "node_modules")
         foreach(entry ${staged})
-            file(REMOVE_RECURSE "${WORK_DIR}/${entry}")
+            file(REMOVE_RECURSE "${dest}/${entry}")
         endforeach()
-    endif()
-
-    file(COPY "${UI_SOURCE_DIR}/"
-        DESTINATION "${WORK_DIR}"
-        NO_SOURCE_PERMISSIONS
-        PATTERN "node_modules" EXCLUDE
-    )
+        file(COPY "${UI_SOURCE_DIR}/../${app}/"
+            DESTINATION "${dest}"
+            NO_SOURCE_PERMISSIONS
+            PATTERN "node_modules" EXCLUDE
+            PATTERN "dist" EXCLUDE
+            PATTERN ".svelte-kit" EXCLUDE
+        )
+    endforeach()
 
     # what the app reads of the packages: Llama UI's sources and dependency list,
     # and the harness's sources
@@ -453,12 +456,13 @@ function(npm_build out_var)
     # so a package-lock.json newer than this marker means node_modules is stale
     set(NPM_MARKER "${WORK_DIR}/node_modules/.package-lock.json")
     set(need_install FALSE)
-    if(NOT EXISTS "${NPM_MARKER}")
+    if(NOT EXISTS "${NPM_MARKER}" OR NOT EXISTS "${MAIN_DIR}/node_modules/.package-lock.json")
         set(need_install TRUE)
     else()
         file(TIMESTAMP "${WORK_DIR}/package-lock.json" lock_ts)
+        file(TIMESTAMP "${MAIN_DIR}/package-lock.json" main_lock_ts)
         file(TIMESTAMP "${NPM_MARKER}" marker_ts)
-        if(lock_ts STRGREATER marker_ts)
+        if(lock_ts STRGREATER marker_ts OR main_lock_ts STRGREATER marker_ts)
             set(need_install TRUE)
         endif()
     endif()
@@ -467,7 +471,7 @@ function(npm_build out_var)
         message(STATUS "UI: running npm ci")
         execute_process(
             COMMAND ${NPM_EXECUTABLE} ci
-            WORKING_DIRECTORY "${WORK_DIR}"
+            WORKING_DIRECTORY "${MAIN_DIR}"
             RESULT_VARIABLE rc
             ERROR_VARIABLE  err
         )
@@ -486,7 +490,7 @@ function(npm_build out_var)
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env "LLAMA_UI_OUT_DIR=${DIST_DIR}" "LLAMA_UI_VERSION=${HF_VERSION}" "LLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}" "${options}"
                 ${NPM_EXECUTABLE} run build
-        WORKING_DIRECTORY "${WORK_DIR}"
+        WORKING_DIRECTORY "${MAIN_DIR}"
         RESULT_VARIABLE rc
         ERROR_VARIABLE  err
     )
