@@ -1862,6 +1862,36 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+// fault in the mapped host ranges before the first eval, unless they do not fit: then they would evict each other
+static void populate_host_mapped_ranges(const llama_model_loader & ml,
+        const std::vector<std::pair<uint32_t, llama_model_loader::mapping_range>> & ranges) {
+    size_t size = 0;
+    for (const auto & [idx, range] : ranges) {
+        size += range.last - range.first;
+    }
+    if (size == 0) {
+        return;
+    }
+
+    const size_t mem_available = llama_mem_available();
+    size_t       populated     = 0;
+    // keep a 10% margin: a load at 98% of available memory evicted the populated pages before use
+    if (size <= 0.9 * mem_available) {
+        for (const auto & [idx, range] : ranges) {
+            if (ml.mappings.at(idx)->populate(range.first, range.last)) {
+                populated += range.last - range.first;
+            }
+        }
+    }
+    if (populated == 0) {
+        LLAMA_LOG_DEBUG("%s: not populating %.2f MiB of mapped host weights, %.2f MiB available\n",
+                __func__, size / 1024.0 / 1024.0, mem_available / 1024.0 / 1024.0);
+        return;
+    }
+    LLAMA_LOG_INFO("%s: populated %.2f of %.2f MiB of mapped host weights, %.2f MiB available\n",
+            __func__, populated / 1024.0 / 1024.0, size / 1024.0 / 1024.0, mem_available / 1024.0 / 1024.0);
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2041,6 +2071,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
 
+    // the mapped ranges that back host buffers: read at every eval, unlike the ranges copied to a device or read lazily
+    std::vector<std::pair<uint32_t, llama_model_loader::mapping_range>> host_mapped_ranges;
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2088,6 +2121,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+                    // mlock will fault the pages in
+                    if (ml.use_mmap && !use_mlock && !ctx_key.lazy && ggml_backend_buffer_is_host(buf)) {
+                        host_mapped_ranges.emplace_back(idx, range);
+                    }
                 }
             }
         } else {
@@ -2179,6 +2216,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+    // after the uploads to the devices: their pages are then older and are evicted first
+    populate_host_mapped_ranges(ml, host_mapped_ranges);
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {

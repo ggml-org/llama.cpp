@@ -16,9 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <mutex>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -29,7 +27,6 @@
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <fcntl.h>
-#include <mach/mach.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -399,82 +396,6 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
 // the scheduler only reads host weights, so the experts of other CPU buffers can only be read from the cache
 static bool llama_moe_cache_needs_cache(const ggml_tensor * t) {
     return t != nullptr && llama_moe_cache_is_cpu_weight(t) && !ggml_backend_buffer_is_host(t->buffer);
-}
-
-// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
-static size_t llama_moe_cache_mem_available() {
-#if defined(__linux__)
-    size_t avail = 0;
-    {
-        std::ifstream f("/proc/meminfo");
-        std::string key;
-        size_t kib;
-        std::string unit;
-        while (f >> key >> kib) {
-            std::getline(f, unit);
-            if (key == "MemAvailable:") {
-                avail = kib*1024;
-                break;
-            }
-        }
-    }
-    std::string cg;
-    {
-        std::ifstream f("/proc/self/cgroup");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("0::", 0) == 0) {
-                cg = line.substr(3);
-            }
-        }
-    }
-    auto read_file = [](const std::string & path) {
-        std::ifstream f(path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return ss.str();
-    };
-    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
-    while (!cg.empty()) {
-        const std::string dir = "/sys/fs/cgroup" + cg;
-        const std::string max = read_file(dir + "/memory.max");
-        if (!max.empty() && max.rfind("max", 0) != 0) {
-            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
-            const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
-            size_t file = 0;
-            std::istringstream stat(read_file(dir + "/memory.stat"));
-            std::string key;
-            size_t val;
-            while (stat >> key >> val) {
-                if (key == "file") {
-                    file = val;
-                    break;
-                }
-            }
-            const size_t used     = current > file ? current - file : 0;
-            const size_t cg_avail = limit > used ? limit - used : 0;
-            avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
-        }
-        const size_t pos = cg.find_last_of('/');
-        cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
-    }
-    return avail;
-#elif defined(__APPLE__)
-    // free pages, plus the file pages and purgeable pages that can be reclaimed
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    const size_t pages = (size_t) vm.free_count + vm.speculative_count + vm.external_page_count + vm.purgeable_count;
-    return pages*(size_t) sysconf(_SC_PAGESIZE);
-#elif defined(_WIN32)
-    MEMORYSTATUSEX st;
-    st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
-#else
-    return 0;
-#endif
 }
 
 // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
@@ -1459,7 +1380,7 @@ struct llama_moe_cache::impl {
                     experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                 }
             }
-            const size_t mem_before = llama_moe_cache_mem_available();
+            const size_t mem_before = llama_mem_available();
             size_t newly_pinned = 0;
             for (const auto & [reg, experts] : reg_experts) {
                 newly_pinned += pins.pin(model, reg, experts, mappings);
@@ -1485,7 +1406,7 @@ struct llama_moe_cache::impl {
             }
             if (mapped > 0) {
                 const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
-                const size_t mem_after     = llama_moe_cache_mem_available();
+                const size_t mem_after     = llama_mem_available();
                 size_t mem_avail = mem_after;
                 if (mem_after > 0) {
                     // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use

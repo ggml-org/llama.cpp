@@ -19,6 +19,12 @@
 #include <malloc.h>
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
 static constexpr size_t test_io_size   = 1024*1024;
 
@@ -218,6 +224,47 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+static size_t resident_pages(const void * addr, size_t size) {
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    std::vector<unsigned char> pages((size + page_size - 1) / page_size);
+    if (mincore(const_cast<void *>(addr), size, pages.data()) != 0) {
+        return 0;
+    }
+    return std::count_if(pages.begin(), pages.end(), [](unsigned char page) { return page & 1; });
+}
+#endif
+
+static void check_mmap_populate(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        return;
+    }
+
+    llama_file file(path.string().c_str(), "rb");
+    {
+        llama_mmap numa_mapping(&file, 0, true);
+        t.assert_true("no populate with NUMA", !numa_mapping.populate(0, test_file_size));
+    }
+
+    llama_mmap mapping(&file, 0, false);
+    t.assert_true("no populate of an empty range", !mapping.populate(4097, 4097));
+    t.assert_true("no populate of an inverted range", !mapping.populate(4097, 4096));
+    t.assert_true("no populate past the end", !mapping.populate(test_file_size, (size_t) -1));
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+    // written pages are dirty until written back, and POSIX_FADV_DONTNEED keeps dirty pages
+    fdatasync(file.file_id());
+    posix_fadvise(file.file_id(), 0, 0, POSIX_FADV_DONTNEED);
+    if (!mapping.populate(0, (size_t) -1)) {
+        t.skip("MADV_POPULATE_READ is unavailable (kernel older than 5.14)");
+        return;
+    }
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    t.assert_equal("all pages resident", (test_file_size + page_size - 1) / page_size, resident_pages(mapping.addr(), test_file_size));
+#else
+    t.assert_true("no populate", !mapping.populate(0, test_file_size));
+#endif
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +275,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mmap.populate", [&] (testing & t) { check_mmap_populate(t, test_file.path); });
     return t.summary();
 }
