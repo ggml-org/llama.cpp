@@ -641,6 +641,7 @@ struct moe_cache_reader {
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
+    size_t align_max = 1; // the largest read alignment of the files
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
@@ -655,9 +656,31 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
+    // a host buffer that the device of backend uploads from, its base aligned for direct I/O, nullptr if the device has none
+    ggml_backend_buffer_ptr alloc_host(ggml_backend_t backend, size_t size, uint8_t ** base) const {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        size_t pad = 0;
+#if defined(__APPLE__)
+        // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+        if (buft == nullptr) {
+            buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            pad  = align_max;
+        }
+#endif
+        ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, size + pad) : nullptr);
+        uint8_t * p = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+        if (p != nullptr && pad > 0) {
+            p = (uint8_t *) GGML_PAD((uintptr_t) p, align_max);
+        }
+        if (p == nullptr || (uintptr_t) p % align_max != 0) {
+            return nullptr;
+        }
+        *base = p;
+        return buf;
+    }
+
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
-        size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
             std::unique_ptr<llama_file> f;
             try {
@@ -700,21 +723,9 @@ struct moe_cache_reader {
         }
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-            size_t pad = 0;
-#if defined(__APPLE__)
-            // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
-            if (buft == nullptr) {
-                buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-                pad  = align_max;
-            }
-#endif
-            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
-            uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
-            if (base != nullptr && pad > 0) {
-                base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
-            }
-            if (base == nullptr || (uintptr_t) base % align_max != 0) {
+            uint8_t * base = nullptr;
+            ggml_backend_buffer_ptr buf = alloc_host(backend, n_slots*slot_size, &base);
+            if (!buf) {
                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
                 continue;
             }
