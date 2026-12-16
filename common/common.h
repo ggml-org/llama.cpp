@@ -669,6 +669,7 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t cache_pin_ram_mib   = 0;     // pinned host memory pool for saved states, 0 = disabled, in addition to cache_ram_mib
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1361,8 +1362,34 @@ struct common_no_init_allocator : std::allocator<T> {
 #endif
 };
 
+void * common_state_pool_alloc(size_t size);
+bool   common_state_pool_free(void * ptr);
+void   common_state_pool_init(size_t limit_mib);
+
+template <typename T>
+struct common_state_allocator : common_no_init_allocator<T> {
+    template <typename U> struct rebind { using other = common_state_allocator<U>; };
+
+    common_state_allocator() = default;
+    template <typename U> common_state_allocator(const common_state_allocator<U> &) {}
+
+    T * allocate(size_t n) {
+        if (void * p = common_state_pool_alloc(n * sizeof(T))) {
+            return static_cast<T *>(p);
+        }
+        return common_no_init_allocator<T>::allocate(n);
+    }
+
+    void deallocate(T * p, size_t n) {
+        if (common_state_pool_free(p)) {
+            return;
+        }
+        common_no_init_allocator<T>::deallocate(p, n);
+    }
+};
+
 // sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+using common_state_data = std::vector<uint8_t, common_state_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

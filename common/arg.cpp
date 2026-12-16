@@ -1298,6 +1298,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
         params.lr.init();
+        common_state_pool_init((size_t) params.cache_pin_ram_mib);
     } catch (const std::invalid_argument & ex) {
         fprintf(stderr, "%s\n", ex.what());
         ctx_arg.params = params_org;
@@ -1712,6 +1713,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--cache-pin-ram"}, "N",
+        string_format("set the size in MiB of a pool of pinned host memory that is reused for saved prompt cache states, which makes saving and restoring them faster on GPU backends with host buffers, used in addition to --cache-ram (default: %d, 0 - disable)", params.cache_pin_ram_mib),
+        [](common_params & params, int value) {
+            params.cache_pin_ram_mib = std::max(value, 0);
+        }
+    ).set_env("LLAMA_ARG_CACHE_PIN_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
