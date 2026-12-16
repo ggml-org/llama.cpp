@@ -26,19 +26,21 @@ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const gg
     // before dequantizing them (see gather_compressed_rows). Other K-quant tables default to the channel-wise
     // int8 of ggml_openvino_get_requant_type() and follow this setting only when it is set explicitly
     // (Gemma 4 E2B: a tied Q4_K table is 384 MiB as int8, 198 MiB as q4_0_128).
-    if (tensor->type != GGML_TYPE_Q6_K &&
+    const bool is_q3_k = tensor->type == GGML_TYPE_Q3_K;
+    if (tensor->type != GGML_TYPE_Q6_K && !is_q3_k &&
         !((tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K) &&
           ggml_openvino_getenv_str("GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT") != nullptr)) {
         return std::nullopt;
     }
-    const std::string quant = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", "q8_0_c");
+    const std::string quant =
+        ggml_openvino_getenv_str("GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", is_q3_k ? "q4_0_128" : "q8_0_c");
     ExtraQuantType type;
     if (quant == "f16") {
         type = ExtraQuantType::F16;
     } else if (quant == "q8_0_c") {
         type = ExtraQuantType::Q8_0_C;
     } else if (quant == "q4_0_128") {
-        type = ExtraQuantType::Q4_0_128;
+        type = tensor->ne[0] % 128 == 0 ? ExtraQuantType::Q4_0_128 : ExtraQuantType::Q4_0_C;
     } else if (quant == "q4_0_c") {
         type = ExtraQuantType::Q4_0_C;
     } else {
