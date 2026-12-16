@@ -197,6 +197,8 @@ struct mtmd_graph_deepseekocr : mtmd_graph {
     mtmd_graph_deepseekocr(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_sam(ggml_tensor * inp); // build the SAM model
+    ggml_tensor * rel_pos_indices_local  = nullptr;
+    ggml_tensor * rel_pos_indices_global = nullptr;
     bool support_batch() const override { return true; }
 };
 
