@@ -21,7 +21,7 @@ it('reports missing exception support before instantiation and allows a retry', 
 
 	vi.stubGlobal('fetch', fetch);
 	await expect(agentCore.createAgentCore()).rejects.toThrow('exnref');
-	expect(validate).toHaveBeenCalledBefore(fetch);
+	expect(fetch).not.toHaveBeenCalled();
 	expect(instantiate).not.toHaveBeenCalled();
 
 	validate.mockRestore();

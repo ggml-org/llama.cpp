@@ -17,7 +17,7 @@ if [ ! -d "ui/apps/chat/node_modules" ]; then
     cd ui/apps/chat && npm ci && cd ../../../
 fi
 
-node ui/apps/chat/scripts/build-agent.mjs development || exit 1
+node ui/apps/chat/scripts/build-agent.ts development || exit 1
 
 # Check and install git hooks if missing
 check_and_install_hooks() {

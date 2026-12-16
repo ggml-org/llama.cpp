@@ -196,6 +196,7 @@ export default defineConfig(({ mode }) => {
 					extends: './vite.config.ts',
 					test: {
 						environment: 'node',
+						execArgv: 'Suspending' in WebAssembly ? [] : ['--experimental-wasm-exnref'],
 						include: ['tests/unit/**/*.{test,spec}.{js,ts}'],
 						name: 'unit'
 					}
