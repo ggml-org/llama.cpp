@@ -881,7 +881,7 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
 
 Use when: the RAM peak is too high while a model loads and compiles.
 
-While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The settings below lower that peak. They do not change the output.
+While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The NPU plugin also keeps its own copy, and on the NPU both copies stay in RAM while the model runs. The settings below lower the RAM in use. They do not change the output.
 
 Pick the setting for your case:
 
@@ -890,6 +890,7 @@ Pick the setting for your case:
 | GPU or CPU, large model, Linux: the lowest peak, also when RAM is free | `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` |
 | GPU or CPU: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
 | GPU | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
+| NPU, without the compiled model cache | `GGML_OPENVINO_RELEASE_WEIGHTS=1` |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
 | CPU or GPU, the same model started again and again | cache-only mode: [CPU and GPU](#cpu-and-gpu) |
@@ -908,16 +909,27 @@ mkdir -p $GGML_OPENVINO_COMPILE_MEM_SPILL_DIR
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<large-model>.gguf -c 1024 -lv 4
 ```
 
+Release the NPU weights:
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+# Release the host copy of the weights after each NPU compile.
+# A prompt that reaches a new prefill KV window first writes the weights
+# again from the model file, so that prompt takes longer.
+export GGML_OPENVINO_RELEASE_WEIGHTS=1
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024 -lv 4
+```
+
 All at once:
 
 ```bash
 # GGML_OPENVINO_MEMORY_OPTIMIZE=1 sets GGML_OPENVINO_REDUCE_COMPILE_MEM=1,
-# GGML_OPENVINO_COMPILE_MEM_SPILL=0.1 and, on GPU,
-# GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default) and
-# GGML_OPENVINO_GPU_HOST_GET_ROWS=1 (token embedding lookup on the CPU;
+# GGML_OPENVINO_COMPILE_MEM_SPILL=0.1 (CPU and GPU),
+# GGML_OPENVINO_RELEASE_WEIGHTS=1 (GPU and NPU; already the default on GPU) and,
+# on GPU, GGML_OPENVINO_GPU_HOST_GET_ROWS=1 (token embedding lookup on the CPU;
 # the output can differ slightly).
 # Each one set on its own wins.
-export GGML_OPENVINO_DEVICE=GPU   # or CPU
+export GGML_OPENVINO_DEVICE=GPU   # or CPU, NPU
 export GGML_OPENVINO_MEMORY_OPTIMIZE=1
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<large-model>.gguf -c 1024
 ```
@@ -926,7 +938,7 @@ Verify, with `-lv 4`:
 
 - Spill: the log shows `buffer spilled to <directory> (<N> MB, file-backed)`. With a fraction, it also shows `at most <N> of <M> MB of the spilled weights stay in RAM`.
 - Too little disk space or a tmpfs directory gives a warning, and the backend uses RAM.
-- GPU: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
+- Release (GPU by default, NPU with `GGML_OPENVINO_RELEASE_WEIGHTS=1`): the log shows `released <N> MB of host weight buffers`. A later write from the model file shows `wrote <N> MB of host weights again from the model file in <T> s`.
 
 Notes:
 

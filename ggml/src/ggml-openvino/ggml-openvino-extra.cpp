@@ -734,6 +734,15 @@ bool ggml_openvino_gpu_host_get_rows_enabled() {
                                     ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
 }
 
+bool ggml_openvino_npu_release_weights_enabled() {
+    // The compiled NPU models hold their own copy of the weights. With the NPU model cache the buffer holds the raw
+    // GGUF bytes instead, and the imported models never read it. Off by default: each new prefill KV window writes the
+    // weights again from the model file before its compile.
+    return ggml_openvino_is_npu() && !ggml_openvino_npu_weightless_cache_enabled() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
+}
+
 // Check if running on NPU
 bool ggml_openvino_is_npu() {
     return ggml_openvino_get_device_config().is_npu;

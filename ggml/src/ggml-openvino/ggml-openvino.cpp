@@ -371,6 +371,9 @@ struct ggml_backend_openvino_buffer_context {
     // Set for a model buffer that directly wraps the loader's GGUF mmap.
     bool external_memory = false;
 
+    // The buffer is NPU Level Zero host memory, which madvise() cannot release.
+    bool l0_host = false;
+
     // KV buffer whose tensors are backed by on-demand L0 storage (GGML_OPENVINO_NPU_KV_ON_DEMAND); its own
     // memory is never touched, so it stays demand-zero and non-resident.
     bool kv_on_demand = false;
@@ -426,6 +429,7 @@ struct ggml_backend_openvino_buffer_context {
             data = host_tensor.data();
             memset(data, 0, size);
             ov_buffer = std::make_shared<ov::Tensor>(std::move(host_tensor));
+            l0_host = true;
             return true;
         } catch (const std::exception & e) {
             GGML_LOG_WARN("%s: L0 host tensor allocation of %zu bytes failed (%s); using anonymous memory\n", __func__,
@@ -1021,7 +1025,7 @@ bool ggml_openvino_restore_weight_buffers() {
 }
 
 // The host weights are read at run time: write them again if released, and keep them from now on.
-static void ggml_openvino_keep_weight_buffers() {
+void ggml_openvino_keep_weight_buffers() {
     auto & reg = ov_weight_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     if (reg.keep) {
@@ -1222,6 +1226,19 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
         tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, true, false)) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+
+    // NPU weights: the compiled models hold their own copy, so the host copy needs no Level Zero memory. Plain memory
+    // can be released after the compile (GGML_OPENVINO_RELEASE_WEIGHTS). The buffer usage is set only after the
+    // allocation, so the first tensor decides by its name.
+    const size_t name_len = strlen(tensor->name);
+    const bool is_weight_name = (name_len > 7 && strcmp(tensor->name + name_len - 7, ".weight") == 0) ||
+                                (name_len > 5 && strcmp(tensor->name + name_len - 5, ".bias") == 0);
+    if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr && ctx->l0_host &&
+        ggml_openvino_npu_release_weights_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty()) {
+        if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, false, true)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
     }

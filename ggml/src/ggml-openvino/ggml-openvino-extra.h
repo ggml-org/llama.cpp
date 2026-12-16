@@ -130,6 +130,7 @@ std::string ggml_openvino_config_overrides_in_use();
 bool ggml_openvino_reduce_compile_mem_enabled();
 bool ggml_openvino_release_weights_enabled();
 bool ggml_openvino_gpu_host_get_rows_enabled();
+bool ggml_openvino_npu_release_weights_enabled();
 
 // Check if running on NPU
 bool ggml_openvino_is_npu();
@@ -287,12 +288,14 @@ int ggml_openvino_gdn_decompose_chunk();
 // Largest single memory object the device can allocate, SIZE_MAX when there is no known limit
 size_t ggml_openvino_max_alloc_size(const std::string & device);
 
-// Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU only).
+// Host weight-buffer release (GGML_OPENVINO_RELEASE_WEIGHTS, GPU and NPU).
 // release: madvise(MADV_DONTNEED) the buffers whose weights all came from the model file, dropping their RSS.
 // restore: write the released buffers again from the model file; false (logged) if the file cannot be read.
+// keep: restore, and release nothing from then on (the weights are read at run time).
 void ggml_openvino_unregister_weight_buffer(const void * data);
 void ggml_openvino_release_weight_buffers();
 bool ggml_openvino_restore_weight_buffers();
+void ggml_openvino_keep_weight_buffers();
 
 // With a GGML_OPENVINO_COMPILE_MEM_SPILL fraction, the limiters trim the spilled weights while the model loads, and while a scope is alive and for 10 s after; otherwise they sleep.
 // Hold one around compile_model (it reads the weights back) and around rewriting released weights.

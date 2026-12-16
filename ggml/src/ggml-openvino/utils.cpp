@@ -2694,6 +2694,18 @@ static void static_load_variants(const static_graph_args & a,
     }
 }
 
+static bool reads_openvino_weights(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+            if (src != nullptr && src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_is_openvino(src->buffer)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
 
@@ -2715,6 +2727,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const auto & config = ggml_openvino_get_compile_config();
 
     if (is_naive(cgraph)) {
+        // naive_compute compiles from the host weights on every call, so they must stay in host memory
+        if (ggml_openvino_npu_release_weights_enabled() && reads_openvino_weights(cgraph)) {
+            ggml_openvino_keep_weight_buffers();
+        }
         return naive_compute(cgraph, core, device, config, *r_ctx->compiled_cache);
     }
 
@@ -3243,6 +3259,13 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         }
         GGML_LOG_INFO("  - Graph inference time: %.3f ms \n", (infer_end_time - compile_end_time) / 1000.0);
         GGML_LOG_INFO("  - OV raw infer time: %.3f ms \n", ov_raw_infer_total / 1000.0);
+    }
+
+    // The compiled models hold their own copy of the weights, so drop the host copy. A new compile writes it again
+    // from the model file first (static_load_variants). Releasing in the call that compiled keeps the cost in the load.
+    if (ggml_openvino_npu_release_weights_enabled()) {
+        std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
+        ggml_openvino_release_weight_buffers();
     }
 
     return GGML_STATUS_SUCCESS;
