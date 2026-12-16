@@ -6245,6 +6245,21 @@ static void ggml_metal_op_top_k_bitonic(ggml_metal_op_t ctx, int idx) {
     }
 }
 
+// long rows with a small k: split each row in chunks, take the top_k of each chunk, then the top_k of the candidates
+// one threadgroup per row would leave most of the GPU idle
+static int ggml_metal_op_top_k_n_chunks(const ggml_tensor * op) {
+    const int64_t ncols = op->src[0]->ne[0];
+    const int64_t nrows = ggml_nrows(op->src[0]);
+    const int64_t top_k = op->ne[0];
+
+    if (ncols < 32768 || top_k > 64 || nrows > 16) {
+        return 1;
+    }
+
+    // at least 2048 columns per chunk, so each chunk has more than top_k columns
+    return (int) std::min<int64_t>(64, ncols/2048);
+}
+
 // radix-select: one workgroup per row. Maps each float to an order-preserving unsigned
 // key, finds the k-th largest via 4 radix-8 histogram passes, then compacts the top-k
 // indices. Fast for large k and/or many rows.
@@ -6264,21 +6279,65 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     // one workgroup per row; radix-select the k-th largest value
     const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
+    const int n_chunks = ggml_metal_op_top_k_n_chunks(op);
+
     ggml_metal_kargs_top_k args = {
-        /*.ne00  =*/ ne00,
-        /*.ne01  =*/ ne01,
-        /*.ne02  =*/ ne02,
-        /*.ne03  =*/ ne03,
-        /*.nb01  =*/ nb01,
-        /*.nb02  =*/ nb02,
-        /*.nb03  =*/ nb03,
-        /*.top_k =*/ (int32_t) op->ne[0],
+        /*.ne00     =*/ ne00,
+        /*.ne01     =*/ ne01,
+        /*.ne02     =*/ ne02,
+        /*.ne03     =*/ ne03,
+        /*.nb01     =*/ nb01,
+        /*.nb02     =*/ nb02,
+        /*.nb03     =*/ nb03,
+        /*.top_k    =*/ (int32_t) op->ne[0],
+        /*.n_chunks =*/ n_chunks,
+        /*.chunk    =*/ (ne00 + n_chunks - 1)/n_chunks,
     };
 
     // shared memory: 256-entry histogram + bucket/above scalars
     const size_t smem_histo  = GGML_PAD(256*sizeof(uint32_t), 16);
     const size_t smem_bucket = GGML_PAD(    sizeof(uint32_t), 16);
     const size_t smem_above  = GGML_PAD(    sizeof(uint32_t), 16);
+
+    if (n_chunks > 1) {
+        const int nrows = ne01*ne02*ne03;
+
+        ggml_metal_buffer_id bid_tmp = ggml_metal_get_buffer_id(op);
+        bid_tmp.offs += ggml_nbytes(op);
+
+        auto pipeline_part = ggml_metal_library_get_pipeline_top_k_split(lib, op, false);
+        auto pipeline_cand = ggml_metal_library_get_pipeline_top_k_split(lib, op, true);
+
+        const int nth_part = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_part));
+        const int nth_cand = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_cand));
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_part);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,                              2);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_histo,  0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_bucket, 1);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_above,  2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_chunks, nrows, 1, nth_part, 1, 1);
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_cand);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,                              2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_histo,  0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_bucket, 1);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_above,  2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth_cand, 1, 1);
+
+        return;
+    }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -6441,6 +6500,12 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
     if (ggml_metal_op_top_k_use_radix(op)) {
         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
         total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
+
+        // the candidates of the split path follow the result
+        const int n_chunks = ggml_metal_op_top_k_n_chunks(op);
+        if (n_chunks > 1) {
+            total = std::max<size_t>(total, tensor_bytes + sizeof(int32_t)*(size_t) (op->ne[0]*n_chunks*nrows));
+        }
     } else {
         total = 2*sizeof(int32_t)*ggml_nelements(op->src[0]);
     }
