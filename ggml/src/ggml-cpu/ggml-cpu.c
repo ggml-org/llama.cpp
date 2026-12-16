@@ -3303,6 +3303,21 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+#if defined(__k1om__)
+static int     phi_optime = -1;                 // -1: not checked yet
+static int64_t phi_op_us[GGML_OP_COUNT + 1][2];  // [op][0] work, [op][1] wait; GGML_OP_COUNT = MUL_MAT with F16 weights
+static int64_t phi_op_n[GGML_OP_COUNT + 1];
+
+__attribute__((destructor)) static void phi_op_report(void) {
+    for (int i = 0; i <= GGML_OP_COUNT; i++) {
+        if (phi_op_n[i] == 0) continue;
+        fprintf(stderr, "phi-op %-16s %8lld x  work %10.1f ms  wait %10.1f ms\n",
+                i == GGML_OP_COUNT ? "MUL_MAT_F16" : ggml_op_name((enum ggml_op) i), (long long) phi_op_n[i],
+                phi_op_us[i][0] / 1000.0, phi_op_us[i][1] / 1000.0);
+    }
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3345,6 +3360,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+#if defined(__k1om__)
+        if (state->ith == 0 && phi_optime < 0) {
+            phi_optime = getenv("GGML_PHI_OPTIME") != NULL;
+        }
+        const int64_t phi_t0 = (state->ith == 0 && phi_optime) ? ggml_time_us() : 0;
+#endif
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
@@ -3352,6 +3373,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
+#if defined(__k1om__)
+        const int64_t phi_t1 = (state->ith == 0 && phi_optime) ? ggml_time_us() : 0;
+#endif
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
@@ -3361,6 +3385,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+
+#if defined(__k1om__)
+        if (state->ith == 0 && phi_optime) {
+            const int phi_i = (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F16) ? GGML_OP_COUNT : (int) node->op;
+            phi_op_us[phi_i][0] += phi_t1 - phi_t0;
+            phi_op_us[phi_i][1] += ggml_time_us() - phi_t1;
+            phi_op_n[phi_i]++;
+        }
+#endif
     }
 
 #ifdef GGML_USE_OPENMP

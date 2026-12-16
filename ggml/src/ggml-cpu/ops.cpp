@@ -3427,6 +3427,26 @@ static void ggml_compute_forward_swiglu_f32(
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
 
+    // Fewer rows than threads (one token when generating, a short prompt): give each row
+    // nth/nr threads, each a piece of whole cache lines (16 floats), so all threads work.
+    if (nr < nth) {
+        const int nper = nth/nr;                              // threads per row
+        const int i1   = ith/nper;                            // this thread's row
+        const int dc   = ((nc + nper - 1)/nper + 15) & ~15;   // values per thread
+        const int ic0  = MIN(dc*(ith%nper), nc);
+        const int ic1  = MIN(ic0 + dc, nc);
+        if (i1 < nr && ic1 > ic0) {
+            float * src0_p = (float *) (src0_d + i1*src0_o);
+            float * src1_p = (float *) (src1_d + i1*src1_o);
+            if (!src1) {
+                src0_p += swapped ? nc : 0;
+                src1_p += swapped ? 0 : nc;
+            }
+            ggml_vec_swiglu_f32(ic1 - ic0, (float *) ((char *) dst->data + i1*(dst->nb[1])) + ic0, src0_p + ic0, src1_p + ic0);
+        }
+        return;
+    }
+
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -6010,9 +6030,15 @@ static void ggml_compute_forward_soft_max_f32(
     // sinks
     const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
 
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+    // Split all rows (every head and token) over the threads, not only the token rows:
+    // with one token (generation) the per-token split left thread 0 with every head.
+    const int64_t nr = ne01*ne02*ne03;
+    for (int64_t ir = ith; ir < nr; ir += nth) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir/ne01)%ne02;
+        const int64_t i01 = ir%ne01;
+        {
+            {
                 const int64_t i11 = i01;
                 const int64_t i12 = i02%ne12;
                 const int64_t i13 = i03%ne13;

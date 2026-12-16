@@ -720,6 +720,47 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
         _mm512_storeu_ps(y + i, val);
         sum += (ggml_float)_mm512_reduce_add_ps(val);
     }
+#elif defined(__k1om__)
+    // KNC: 16 values at a time. 2^((x - max) * log2(e)) with vexp223ps, which takes 8.24 fixed point input.
+    if (n >= 16) {
+        static const float l2e = 1.4426950408889634f, lo = -127.0f;
+        float acc[16] __attribute__((aligned(64)));
+        const int64_t nb = n / 16;
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[MAX],\t%%zmm1\n\t"
+            "vbroadcastss\t%[L2E],\t%%zmm2\n\t"
+            "vbroadcastss\t%[LO],\t%%zmm6\n\t"
+            "vpxord\t%%zmm0,\t%%zmm0,\t%%zmm0\n\t"              // the sum
+            "mov\t%[X],\t%%r8\n\t"
+            "mov\t%[Y],\t%%r9\n\t"
+            "mov\t%[NB],\t%%r10\n\t"
+            "1:\n\t"
+            "vloadunpacklps\t(%%r8),\t%%zmm3\n\t"               // 16 values of x, at any alignment
+            "vloadunpackhps\t64(%%r8),\t%%zmm3\n\t"
+            "vsubps\t%%zmm1,\t%%zmm3,\t%%zmm3\n\t"              // x - max
+            "vmulps\t%%zmm2,\t%%zmm3,\t%%zmm3\n\t"              // * log2(e)
+            "vgmaxps\t%%zmm6,\t%%zmm3,\t%%zmm3\n\t"             // not below -127 (also turns -inf into -127)
+            "vcvtfxpntps2dq\t$0x50,\t%%zmm3,\t%%zmm4\n\t"       // to fixed point, 8.24
+            "vexp223ps\t%%zmm4,\t%%zmm5\n\t"                    // 2^t
+            "vpackstorelps\t%%zmm5,\t(%%r9)\n\t"                // store, at any alignment
+            "vpackstorehps\t%%zmm5,\t64(%%r9)\n\t"
+            "vaddps\t%%zmm5,\t%%zmm0,\t%%zmm0\n\t"
+            "add\t$64,\t%%r8\n\t"
+            "add\t$64,\t%%r9\n\t"
+            "dec\t%%r10\n\t"
+            "jnz\t1b\n\t"
+            "vmovaps\t%%zmm0,\t%[ACC]\n\t"
+            : [ACC] "=m" (acc)
+            : [X]   "r" (x),
+              [Y]   "r" (y),
+              [NB]  "r" (nb),
+              [MAX] "m" (max),
+              [L2E] "m" (l2e),
+              [LO]  "m" (lo)
+            : "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "r8", "r9", "r10", "cc", "memory");
+        for (int l = 0; l < 16; ++l) sum += (ggml_float) acc[l];
+        i = (int) (nb * 16);
+    }
 #elif defined(__AVX2__) && defined(__FMA__)
     for (; i + 7 < n; i += 8) {
         __m256 val = ggml_v_expf(_mm256_sub_ps(_mm256_loadu_ps(x + i),
