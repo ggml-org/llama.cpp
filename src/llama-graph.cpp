@@ -612,7 +612,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
             reps[n_seqs + s] = update;
             if (input_rows) {
                 const int64_t width = input_rows->ne[0];
-                auto * dst = (int32_t *) input_rows->data + s*width;
+                auto * dst = (int64_t *) input_rows->data + s*width;
                 std::iota(dst, dst + width, update ? 0 : reps[s]);
             }
         }
@@ -4336,7 +4336,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         const bool append = cparams.ssm_replay_window && ubatch.n_seq_tokens <= cparams.n_rs_seq + 1;
         if (append) {
             const int64_t n_cols = ubatch.n_seq_tokens + (cparams.n_rs_seq ? n_conv_r : 0);
-            inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_cols, n_seqs);
+            inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I64, n_cols, n_seqs);
             ggml_set_input(inp->input_rows);
             ggml_set_name(inp->input_rows, "ssm_input_rows");
         }
