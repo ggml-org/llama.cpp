@@ -68,21 +68,6 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
-      - name: Acquire HRX sources
-        env:
-          HRX_VERSION: 0.2.0
-          HRX_SHA256: 6b1111ddc1eb992a5458a4f68f64ab39c1d21d894f1afc0f7bfdcad4522e9e94
-        run: |
-          # These self-hosted runners are ephemeral, so we cannot rely on RUNNER_TOOL_CACHE across jobs.
-          archive="$RUNNER_TEMP/hrx.tar.gz"
-          curl --fail --location "https://github.com/ROCm/hrx-system/archive/refs/tags/v$HRX_VERSION.tar.gz" --output "$archive"
-          echo "$HRX_SHA256  $archive" | sha256sum --check
-          tar xzf "$archive" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/hrx-system-$HRX_VERSION"
-          python3 dev.py cmake setup
-          echo "GGML_HRX_SOURCE_DIR=$PWD" >> "$GITHUB_ENV"
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:

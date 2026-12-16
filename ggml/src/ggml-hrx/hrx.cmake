@@ -1,7 +1,23 @@
 # Configure the HRX runtime and Loom compiler for static linking into the backend.
-set(GGML_HRX_SOURCE_DIR "$ENV{GGML_HRX_SOURCE_DIR}" CACHE PATH "HRX v0.2.0 source directory")
-if(NOT EXISTS "${GGML_HRX_SOURCE_DIR}/libhrx/build_tools/cmake/hrx_project.cmake")
-    message(FATAL_ERROR "ggml-hrx requires HRX v0.2.0 sources. Set GGML_HRX_SOURCE_DIR; see docs/build.md.")
+if(CMAKE_VERSION VERSION_LESS 3.26)
+    message(FATAL_ERROR "GGML_HRX requires CMake 3.26 or newer")
+endif()
+
+set(GGML_HRX_VERSION "0.2.0")
+set(GGML_HRX_SOURCE_DIR "$ENV{GGML_HRX_SOURCE_DIR}" CACHE PATH "Local HRX source directory (download if empty)")
+if(NOT GGML_HRX_SOURCE_DIR)
+    include(FetchContent)
+    set(GGML_HRX_SHA256 "6b1111ddc1eb992a5458a4f68f64ab39c1d21d894f1afc0f7bfdcad4522e9e94")
+
+    # Fetch only the sources. Add HRX below with its own build options.
+    FetchContent_Declare(hrx
+        URL "https://github.com/ROCm/hrx-system/archive/refs/tags/v${GGML_HRX_VERSION}.tar.gz"
+        URL_HASH "SHA256=${GGML_HRX_SHA256}"
+        SOURCE_SUBDIR unused)
+    FetchContent_MakeAvailable(hrx)
+    set(GGML_HRX_SOURCE_DIR "${hrx_SOURCE_DIR}")
+elseif(NOT EXISTS "${GGML_HRX_SOURCE_DIR}/libhrx/build_tools/cmake/hrx_project.cmake")
+    message(FATAL_ERROR "GGML_HRX_SOURCE_DIR must point to the HRX v${GGML_HRX_VERSION} sources. See docs/build.md.")
 endif()
 
 function(ggml_hrx_add_source)
@@ -23,9 +39,7 @@ function(ggml_hrx_add_source)
     set(LOOM_SERVE_AUDIO_CODECS "")
     # ggml's fatal warning flags must not apply to the third-party sources.
     get_directory_property(ggml_compile_options COMPILE_OPTIONS)
-    if(MSVC)
-        add_compile_options(/WX-)
-    else()
+    if(LINUX)
         add_compile_options(-Wno-error)
     endif()
     add_subdirectory("${GGML_HRX_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/hrx" EXCLUDE_FROM_ALL)

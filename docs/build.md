@@ -443,21 +443,16 @@ This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gf
 
 The backend statically links the HRX runtime and Loom compiler, including when building a shared `libggml-hrx.so`. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
 
-Use the HRX v0.2.0 sources (commit `0cd370f2baaa0cfef47cc23007f1a109906f8a52`). This integration uses HRX's internal static CMake targets, so newer HRX versions may require backend changes. Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. HRX downloads pinned build dependencies during configuration.
-
-From the llama.cpp directory, acquire the sources and set up the HRX build tools:
+Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake downloads [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum. HRX downloads its own pinned build dependencies during configuration.
 
 ```bash
-curl --fail --location https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz --output /tmp/hrx-v0.2.0.tar.gz
-echo "6b1111ddc1eb992a5458a4f68f64ab39c1d21d894f1afc0f7bfdcad4522e9e94  /tmp/hrx-v0.2.0.tar.gz" | sha256sum --check
-tar xzf /tmp/hrx-v0.2.0.tar.gz -C /tmp
-(cd /tmp/hrx-system-0.2.0 && python3 dev.py cmake setup)
-source /tmp/hrx-system-0.2.0/.venv/bin/activate
-cmake -B build -DGGML_HRX=ON -DGGML_HRX_SOURCE_DIR=/tmp/hrx-system-0.2.0
+cmake -B build -DGGML_HRX=ON
 cmake --build build --config Release -j4
 ```
 
-`GGML_HRX_SOURCE_DIR` can also be set as an environment variable, including when running `GG_BUILD_HRX=1 bash ./ci/run.sh ...`. It replaces SDK discovery through `CMAKE_PREFIX_PATH` or `HRX_SDK_PATH`. The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data. `BUILD_SHARED_LIBS` and `GGML_BACKEND_DL` still control the llama.cpp and ggml libraries independently of the static HRX dependencies.
+To use a local copy of HRX v0.2.0, pass `-DGGML_HRX_SOURCE_DIR=/path/to/hrx-system` or set the `GGML_HRX_SOURCE_DIR` environment variable. To use HRX's pinned developer tools, run `python3 dev.py cmake setup` and `source .venv/bin/activate` in that directory before configuring llama.cpp. Creating the virtual environment requires Python 3.12.
+
+The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data. `BUILD_SHARED_LIBS` and `GGML_BACKEND_DL` still control the llama.cpp and ggml libraries independently of the static HRX dependencies.
 
 The devices are named `HRX0`, `HRX1`, ... Use `--list-devices` to show them and `--device HRX0` to select one.
 
