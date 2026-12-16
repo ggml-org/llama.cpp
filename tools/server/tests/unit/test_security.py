@@ -4,6 +4,8 @@ from utils import *
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinyllama2()
 
 TEST_API_KEY = "sk-this-is-the-secret-key"
@@ -288,6 +290,7 @@ def test_tools_drive_by_exec_is_blocked():
     ("0.0.0.0", TEST_API_KEY, False, True),
     ("0.0.0.0", None, True, True),
 ])
+@pytest.mark.fresh_server
 def test_tools_refuse_unauthenticated_network_bind(server_host: str, api_key: str | None, allow_unauth: bool, should_start: bool):
     global server
     server = ServerPreset.router()
@@ -302,6 +305,7 @@ def test_tools_refuse_unauthenticated_network_bind(server_host: str, api_key: st
             server.start()
 
 
+@pytest.mark.fresh_server
 def test_cors_proxy_only_forwards_explicit_proxy_headers():
     class CaptureHeadersHandler(BaseHTTPRequestHandler):
         def do_GET(self):

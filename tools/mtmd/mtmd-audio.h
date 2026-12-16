@@ -216,8 +216,14 @@ struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     void initialize() override;
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 
-  private:
+  protected:
     mtmd_audio_cache cache;
+};
+
+// fish_rt_a: same mel config as qwen3a, but center=False and a fixed floor, the whole clip in one entry
+struct mtmd_audio_preprocessor_fish_rt : mtmd_audio_preprocessor_qwen3a {
+    using mtmd_audio_preprocessor_qwen3a::mtmd_audio_preprocessor_qwen3a;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
 struct mtmd_audio_preprocessor_dots3note : mtmd_audio_preprocessor {
