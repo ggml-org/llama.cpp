@@ -195,8 +195,10 @@ def run_config(args, cfg: dict, cfg_name: str, image: str, audio: dict) -> dict:
         # mixed shapes, some with images or audio, all sent at the same time
         bodies = []
         for i in range(cfg["n_parallel"] * 4):
-            body = {"state": SENT * (1 + (i * 7) % 20),
-                    "questions": [{"a": q_noul()}, {"a": q_choice(2 + i)}, {f"q{j}": q_noul() for j in range(1 + i)}][i % 3]}
+            body: dict[str, Any] = {
+                "state": SENT * (1 + (i * 7) % 20),
+                "questions": [{"a": q_noul()}, {"a": q_choice(2 + i)}, {f"q{j}": q_noul() for j in range(1 + i)}][i % 3],
+            }
             if not args.no_image and i % 4 == 3:
                 body["images"] = [image]
             if not args.no_audio and i % 4 == 1:
