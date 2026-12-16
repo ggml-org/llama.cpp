@@ -118,6 +118,16 @@ struct img_tool {
         bool round_half_even = false; // Python round() instead of std::round
     };
 
+    // the short edge of a very thin image is raised to align_size, so the area can be above max_pixels: cut the long edge
+    static mtmd_image_size limit_long_edge(mtmd_image_size size, int align_size, int max_pixels) {
+        if ((int64_t) size.width * size.height > max_pixels) {
+            int & long_edge  = size.width > size.height ? size.width  : size.height;
+            int & short_edge = size.width > size.height ? size.height : size.width;
+            long_edge = std::max(align_size, max_pixels / short_edge / align_size * align_size);
+        }
+        return size;
+    }
+
     // calculate the size of the **resized** image, while preserving the aspect ratio and
     // aligning to the nearest multiple of align_size ("smart_resize" in transformers code)
     static mtmd_image_size calc_size_preserved_ratio(const mtmd_image_size & inp_size, const calc_size_opt & opts) {
@@ -157,6 +167,9 @@ struct img_tool {
             w_bar = ceil_by_factor(width * beta);
         }
 
+        if (opts.max_pixels > 0) {
+            return limit_long_edge({w_bar, h_bar}, opts.align_size, opts.max_pixels);
+        }
         return {w_bar, h_bar};
     }
 
@@ -676,7 +689,7 @@ mtmd_image_size mtmd_image_preprocessor_llava_uhd::get_best_resize(const mtmd_im
     mtmd_image_size res;
     res.width  = ensure_divide(width,  patch_size);
     res.height = ensure_divide(height, patch_size);
-    return res;
+    return img_tool::limit_long_edge(res, patch_size, mtmd_hparams::uhd_max_pixels(scale_resolution, patch_size));
 }
 
 mtmd_image_size mtmd_image_preprocessor_llava_uhd::resize_maintain_aspect_ratio(const mtmd_image_size & orig, const mtmd_image_size & target_max) const {
@@ -1122,7 +1135,7 @@ mtmd_image_size mtmd_image_preprocessor_lfm2::smart_resize(
         w_bar = static_cast<int>(std::ceil(width  * beta / align_size)) * align_size;
     }
 
-    return {w_bar, h_bar};
+    return img_tool::limit_long_edge({w_bar, h_bar}, align_size, hparams.image_max_pixels);
 }
 
 mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const mtmd_image_size & original_size) const {
