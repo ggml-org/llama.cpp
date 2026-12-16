@@ -7,7 +7,7 @@
 #include <cinttypes>
 #include <cstring>
 
-// BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type, while the gated delta net (up to its output projection), the QSA selection and PLE run in F32
+// BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type, while the gates and the state of the gated delta net, the QSA selection and PLE run in F32
 // sets the type of the matmul results for a part of the graph
 struct qwen4exp_compute_type {
     ggml_context * ctx;
@@ -801,6 +801,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
 
+    // a BF16 gate goes first: CUDA multiplies BF16 by F32, not F32 by BF16
+    if (gated->type == GGML_TYPE_BF16 && normalized->type == GGML_TYPE_F32) {
+        return ggml_mul(ctx0, gated, normalized);
+    }
     return ggml_mul(ctx0, normalized, gated);
 }
 
@@ -1468,13 +1472,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
-    // the gated delta net runs in F32, only its output projection writes the activation type
-    const ggml_type act_type = ggml_get_compute_type(ctx0);
-    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
-
     auto qkvz = build_qkvz(cur, n_seq_tokens, n_seqs, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
+
+    // beta and alpha stay F32: the delta net reads F32 gates
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
@@ -1780,7 +1784,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int                  il) {
     // without memory, the history is zero
     if (inp == nullptr) {
-        ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, state_cols, channels, x->ne[2]), 0.0f);
+        ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, x->type, state_cols, channels, x->ne[2]), 0.0f);
         return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
     }
 
@@ -1802,6 +1806,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
+
+    // a BF16 input reads a BF16 copy of the F32 conv state
+    if (state->type != x->type) {
+        state = ggml_cast(ctx0, state, x->type);
+    }
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
