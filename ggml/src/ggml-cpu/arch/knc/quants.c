@@ -165,6 +165,10 @@ void GGML_PHI_FP32_TO_FP16_ROW(const float * x, ggml_fp16_t * y, int n)
 #endif
 #define Q5K_PF2_L1 GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1)
 #define Q5K_PF2_L2 GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2)
+#ifndef GGML_PHI_Q5K_PF1_L2
+#define GGML_PHI_Q5K_PF1_L2 2112   /* vprefetch1 of the 1x1 kernel: 12 blocks ahead, measured best for tg. */
+#endif
+#define Q5K_PF1_L2 GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF1_L2)   /* vprefetch1 distance of the 1x1 kernel (token generation). */
 
 // The assembly below addresses the block members by offset. Make sure they are where we think they are.
 _Static_assert(offsetof(block_q5_K, d)  ==  0, "block_q5_K.d moved");
@@ -189,9 +193,9 @@ void GGML_Q5K_Q8K_BLOCK_FMA (const block_q5_K * x, const block_q8_K * y, const u
 			"vprefetch0\t" Q5K_PF2_L1 "(%[X])\n\t"
 			"vprefetch0\t" Q5K_PF2_L1 "+64(%[X])\n\t"
 			"vprefetch0\t" Q5K_PF2_L1 "+128(%[X])\n\t"
-			"vprefetch1\t" Q5K_PF2_L2 "(%[X])\n\t"
-			"vprefetch1\t" Q5K_PF2_L2 "+64(%[X])\n\t"
-			"vprefetch1\t" Q5K_PF2_L2 "+128(%[X])\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "(%[X])\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+64(%[X])\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+128(%[X])\n\t"
 			"lea\t48(%[X]),\t%%r8\n\t"                          // r8: our packed 4 bit values (x->qs).
 			"mov\t%[SCALE],\t%%r9\n\t"                          // r9: our scales.
 			"lea\t4(%[Y]),\t%%r11\n\t"                          // r11: our 8 bit values (y->qs), for vloadunpackld.
