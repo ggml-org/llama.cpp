@@ -9,12 +9,12 @@
 #ifdef USE_CUB
 #include <cub/cub.cuh>
 using namespace cub;
-#elif defined(GGML_USE_HIP) && defined(__has_include)
+#elif defined(GGML_USE_HIP)
 #if __has_include(<hipcub/block/block_scan.hpp>) && __has_include(<rocprim/block/block_scan.hpp>)
 #include <hipcub/block/block_scan.hpp>
 #define USE_HIPCUB
-#endif
-#endif
+#endif // __has_include(<hipcub/block/block_scan.hpp>) && __has_include(<rocprim/block/block_scan.hpp>)
+#endif // USE_CUB
 
 #include "ssm-scan.cuh"
 
@@ -24,7 +24,7 @@ using namespace cub;
 #define SSM_SSD_MIN_TOKENS 96
 #else
 #define SSM_SSD_MIN_TOKENS 129
-#endif
+#endif // GGML_USE_HIP
 
 // prepare_dt kernel dimensions: one block per (head, seq), each block handles DT_MAX_ITEMS items.
 #define SSM_SSD_DT_BLOCK     256
@@ -439,7 +439,7 @@ __global__ void ssm_ssd_prepare_dt_kernel(
     using BlockScan = hipcub::BlockScan<float, BLOCK_SIZE>;
 #else
     using BlockScan = cub::BlockScan<float, BLOCK_SIZE>;
-#endif
+#endif // USE_HIPCUB
     __shared__ typename BlockScan::TempStorage scan_temp;
     __shared__ float step_total;
 
@@ -477,7 +477,7 @@ __global__ void ssm_ssd_prepare_dt_kernel(
         running += sdata[BLOCK_SIZE - 1];
         __syncthreads();
     }
-#endif
+#endif // defined(USE_CUB) || defined(USE_HIPCUB)
 }
 
 // Prepare SSD matmul inputs for one chunk: X_dt, B_weighted, C_scaled.
@@ -897,7 +897,7 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
             cache ? cache->data : (float *) ((char *) dst_d + s_off), nc, nr, nh, ng, n_t, n_s);
         return;
     }
-#endif
+#endif // !defined(GGML_USE_HIP) || defined(USE_HIPCUB)
     ssm_scan_f32_cuda(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
                       src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
                       src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
