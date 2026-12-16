@@ -1135,6 +1135,63 @@ static void test_decision_media_fields(testing & t) {
     t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
 }
 
+// server_decision_context::parse_questions / split_sets of lfm3-d1
+//
+
+static void test_decision_d1_number_range(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_LFM3_D1;
+
+    const auto parse = [&](const json & range, const json & step) {
+        json question = {{"type", "number"}, {"instructions", "How many?"}, {"range", range}};
+        if (!step.is_null()) {
+            question["step"] = step;
+        }
+        return ctx.parse_questions({{"state", "x"}, {"questions", json{{"q", question}}}}, false).at(0).n_values;
+    };
+    t.assert_equal("one value per step", (size_t) 21, parse(json::array({0, 20}), 1));
+    t.assert_equal("no step", (size_t) 128, parse(json::array({0, 20}), nullptr));
+    // more steps than a size_t can hold
+    t.assert_equal("1e20 steps", (size_t) 128, parse(json::array({0, 1e20}), 1));
+    t.assert_equal("1e300 steps", (size_t) 128, parse(json::array({0, 1e300}), 1));
+
+    const auto rejects = [&](const char * name, const json & range, const json & step) {
+        bool thrown = false;
+        try {
+            parse(range, step);
+        } catch (const std::invalid_argument &) {
+            thrown = true;
+        }
+        t.assert_true(name, thrown);
+    };
+    rejects("the width of the range overflows", json::array({-1.7e308, 1.7e308}), nullptr);
+    rejects("no step fits in the range", json::array({0, 1e-300}), 1e300);
+}
+
+static void test_decision_d1_split_sets(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_LFM3_D1;
+
+    const std::vector<server_decision_question> questions(5);
+    const std::vector<size_t> n_tokens = { 100, 50, 50, 50, 200, 50 }; // the state, then each question
+    const auto split = [&](size_t n_ubatch, size_t set_size = 0) {
+        server_decision_params params;
+        params.set_size = set_size;
+        return ctx.split_sets(questions, params, n_tokens, n_ubatch);
+    };
+    using ends = std::vector<size_t>;
+    t.assert_true("all in one set",               split(500)    == ends({ 5 }));
+    t.assert_true("largest size that fits",       split(499)    == ends({ 4, 5 }));
+    t.assert_true("every set must fit",           split(350)    == ends({ 3, 5 }));
+    t.assert_true("a question too large alone",   split(250)    == ends({ 1, 2, 3, 4, 5 }));
+    t.assert_true("set_size of the request kept", split(250, 5) == ends({ 5 }));
+
+    std::vector<server_task> tasks(2);
+    tasks[0].decision.attn_scope = { 0, 0, 0, 1, 1, 2 };
+    tasks[1].decision.attn_scope = { 0, 0, 0, 1, 1, 1 };
+    t.assert_true("tokens of the sets", server_decision_set_tokens(tasks) == std::vector<size_t>({ 3, 2, 1, 3 }));
+}
+
 // server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
 //
 
@@ -1627,6 +1684,8 @@ int main(int argc, char ** argv) {
     t.test("decision_class_scores",           test_decision_class_scores);
     t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
     t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("decision_d1_number_range",        test_decision_d1_number_range);
+    t.test("decision_d1_split_sets",          test_decision_d1_split_sets);
     t.test("decision_depth",                  test_decision_depth);
     t.test("decision_media_order",            test_decision_media_order);
     t.test("glob_match",                      test_glob_match);
