@@ -30,7 +30,7 @@
 		     and the fade have something to happen against. With the menu the height holds still
 		     between sections; General alone is as tall as its settings -->
 	<Dialog.Content
-		class="md:max-h-[min(calc(100vh-4rem),60rem)]! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
+		class="md:max-h-[min(calc(100vh-4rem),44rem)]! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
 			? `md:h-[calc(100vh-4rem)]! ${SETTINGS_DIALOG_MAX_WIDTH.WITH_MENU}`
 			: SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}"
 		onOpenAutoFocus={(event) => {
