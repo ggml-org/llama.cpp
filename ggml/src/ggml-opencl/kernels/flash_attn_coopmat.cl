@@ -138,12 +138,14 @@ inline half16 deq_half(global const char * p, int hf) {
 #ifdef FA_KV_QUANT
 // V tile: 16 KV rows x DVW dims, two buffers so one barrier per 16 rows is enough
 #define VT_LD DVW
-// dequantize V rows j0 + 16*c .. + 15 into vt[c & 1]: DVW units of 16 values, unit u = row * DVW/16 + col16
+// dequantize V rows j0 + 16*c .. + 15 into vt[c & 1]: DVW units of 16 values, unit u = row * DVW/16 + col16;
+// tile columns 64n .. 64n + 63 hold V columns VCOL(n) .. (DVO 96: the second accumulator starts at 32)
 #define V_TILE(c) { \
             for (int u = lane; u < DVW; u += 64) { \
                 const int vr_ = u / (DVW / 16), c16 = u % (DVW / 16); \
-                global const char * src = vbq + (ulong)(j0 + (c) * 16 + vr_) * nbv1 + (c16 >> 1) * KV_BLK; \
-                vstore16(deq_half(src, c16 & 1), 0, vt[(c) & 1] + vr_ * VT_LD + c16 * 16); \
+                const int vc_ = (VCOL(c16 / 4) + (c16 % 4) * 16) / 16; \
+                global const char * src = vbq + (ulong)(j0 + (c) * 16 + vr_) * nbv1 + (vc_ >> 1) * KV_BLK; \
+                vstore16(deq_half(src, vc_ & 1), 0, vt[(c) & 1] + vr_ * VT_LD + c16 * 16); \
             } \
             barrier(CLK_LOCAL_MEM_FENCE); }
 #define PV_LOAD_B(n, a, c) \

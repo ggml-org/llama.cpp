@@ -417,8 +417,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
-    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V; 80, 96, 112 f16 on the 128
-    // tile; f16 DK/DV 96/64, 192/128, 320/256, 576/512); GGML_OPENCL_FA_COOPMAT=0 skips it.
+    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V; 80, 96, 112 on the 128
+    // tile (80, 112 f16 only); DK/DV 96/64, 192/128, 320/256, 576/512); GGML_OPENCL_FA_COOPMAT=0 skips it.
     // The softmax is exp-bound, -cl-fast-relaxed-math is 1.6x at the same error.
     if (const char * e = getenv("GGML_OPENCL_FA_COOPMAT"); !(e && e[0] == '0')) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -439,8 +439,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (ti == 0 && hd == 512) {
                 continue; // f16 DK 512 goes to the generic kernels
             }
-            if (ti != 0 && hi > 3 && hi < 7) {
-                continue; // 80, 96, 112: f16 K/V only
+            if (ti != 0 && (hi == 4 || hi == 6)) {
+                continue; // 80, 112: f16 K/V only (not a whole number of q8_0 / q4_0 blocks)
             }
             // 80, 96, 112 run on the 128 tile
             const int dk = hd % 64 == 0 ? hd : 128;

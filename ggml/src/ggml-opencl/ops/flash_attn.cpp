@@ -3698,7 +3698,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
 }
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512
-// (80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 with f16 K/V), f32 Q, f16 / q8_0 / q4_0 K and V
+// (96, DK/DV 96/64, 192/128, 320/256, 576/512; 80 and 112 with f16 K/V only), f32 Q, f16 / q8_0 / q4_0 K and V
 // (same type), f16 mask or none, logit softcap, ALiBi, KV length a multiple of 64.
 // Program index of a K/V head size pair; the order matches the builder in mul_mat_adreno.cpp.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t dk, int64_t dv) {
@@ -3721,7 +3721,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
-    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (ti != 0 && hi > 3 && hi < 7) ||
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (ti != 0 && (hi == 4 || hi == 6)) ||
         (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
         return false;
     }
