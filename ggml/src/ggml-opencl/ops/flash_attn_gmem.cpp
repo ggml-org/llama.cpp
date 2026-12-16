@@ -31,7 +31,7 @@ static constexpr int64_t FA_GMEM_MAX_KV = 1 << 20;
 static size_t ggml_cl_fa_gmem_slot_words(int dk, int dv) {
     const size_t kb = CEIL_DIV(dk, 32);
     const size_t vb = dv/8;
-    return kb*(64*35 + FA_GMEM_ROWS*9) + vb*(8*72 + FA_GMEM_ROWS*8) + FA_GMEM_ROWS*(64 + 16 + 3 + 128) + FA_GMEM_NSG*64 + 64;
+    return kb*(64*35 + FA_GMEM_ROWS*9) + vb*(8*72 + FA_GMEM_ROWS*8) + FA_GMEM_ROWS*(64 + 16 + 3) + FA_GMEM_NSG*64 + 64;
 }
 
 // What does not change between the calls of a layer: device, types, head sizes and parameters.
