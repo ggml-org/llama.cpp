@@ -77,8 +77,7 @@ LLAMA_API bool llama_quant_tensor_allows_quantization(
 
 // The type that target_bpw_type() uses for this tensor
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
-DEPRECATED(LLAMA_API ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type),
-    "It will be removed as part of the quantization refactor (issue #34801)");
+LLAMA_API ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type);
 
 // Compute quantization type assignments for a list of tensors.
 // All tensors should be quantizable (use llama_quant_tensor_allows_quantization to filter).
@@ -179,8 +178,7 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
 // weights of the loaded model with this name, writing to them changes the model
 // can be more than one, e.g. tied embeddings loaded in 2 buffers
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
-DEPRECATED(LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name),
-    "It will be removed as part of the quantization refactor (issue #34801)");
+LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
 
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
