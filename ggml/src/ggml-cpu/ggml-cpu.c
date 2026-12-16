@@ -331,7 +331,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_K,
         .vec_dot                  = ggml_vec_dot_q5_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#if defined(__k1om__)
+        .nrows                    = 2,      // KNC: 2x2 tiles in arch/knc
+#else
         .nrows                    = 1,
+#endif
     },
     [GGML_TYPE_Q6_K] = {
         .from_float               = quantize_row_q6_K,
