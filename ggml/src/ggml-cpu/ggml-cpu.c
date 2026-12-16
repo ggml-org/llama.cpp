@@ -1628,6 +1628,20 @@ UseGgmlGemm2:;
         if (dst->type != GGML_TYPE_F32) {
             num_rows_per_vec_dot = 1;
         }
+#if defined(__k1om__)
+        // KNC: with a 2D src1 a pair of columns never crosses a dim1 boundary, so an odd number of columns
+        // (an odd prompt length) only needs its last column done with 1 row, not the whole chunk.
+        if (vec_dot_num_rows > 1 && num_rows_per_vec_dot == 1 && dst->type == GGML_TYPE_F32 &&
+            ne12 == 1 && ne13 == 1 && nr0 % 2 == 0 && (ir0_end - ir0_start) % 2 == 0 && ir1_start < ir1_end) {
+            const int64_t ir1_even = ir1_end - ((ir1_end - ir1_start) & 1);
+            if (ir1_even > ir1_start) {
+                ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, 2, ir0_start, ir0_end, ir1_start, ir1_even);
+            }
+            if (ir1_even < ir1_end) {
+                ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, 1, ir0_start, ir0_end, ir1_even, ir1_end);
+            }
+        } else
+#endif
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
