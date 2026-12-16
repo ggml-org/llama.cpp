@@ -477,20 +477,22 @@ kernel void kernel_flash_attn_gmem(
         FENCE();
     }
 
+    // the values from before the tile loop are computed again from zero, see STEP_VARS
     if (n_split > 1) {
         const int t = n_kv;
         STEP_VARS(9);
+        const uint last = n_split - 1 + zero;
         work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
         if (get_local_id(0) == 0) {
-            global atomic_uint * count = done + job/n_split;
+            global atomic_uint * count = done + (job + zero)/n_split;
             const uint seen = atomic_fetch_add_explicit(count, 1, memory_order_acq_rel, memory_scope_device);
-            if (seen == n_split - 1) {
+            if (seen == last) {
                 atomic_store_explicit(count, 0, memory_order_relaxed, memory_scope_device);
             }
             s[VIS] = seen;
         }
         work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
-        if (s[VIS] != n_split - 1) {
+        if (s[VIS] != last) {
             return;
         }
     }
@@ -499,7 +501,7 @@ kernel void kernel_flash_attn_gmem(
     {
         const int t = n_kv;
         STEP_VARS(9);
-        global const float * first = (global const float *)(scratch + (size_t) (job - split + zero)*SLOT);
+        global const float * first = (global const float *)(scratch + (size_t) (job - (job0 + job + zero) % n_split)*SLOT);
         #pragma unroll 1
         for (int c = sg; c < PARTS*VB && row0 + c/VB*PR < nrow; c += NSG) {
             const int cb   = c % VB;
