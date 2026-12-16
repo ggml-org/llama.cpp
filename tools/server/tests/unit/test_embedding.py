@@ -237,7 +237,7 @@ def test_embedding_error_prompt_too_long():
     res = server.make_request("POST", "/v1/embeddings", data={
         "input": "This is a test " * 512,
     })
-    assert res.status_code != 200
+    assert res.status_code == 400
     assert "too large" in res.body["error"]["message"]
 
 

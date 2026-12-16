@@ -579,13 +579,13 @@ struct mtmd_model_loader {
                         if (min_pixels > 0 && max_pixels > 0) {
                             hparams.image_min_pixels = min_pixels;
                             hparams.image_max_pixels = max_pixels;
-                            hparams.warmup_image_size = static_cast<int>(std::sqrt(max_pixels));
                         } else {
                             hparams.set_limit_image_tokens(2, 4096);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_KIMIK31) {
                             hparams.set_default_max_tokens(46*46);
                         }
+                        hparams.set_warmup_kimik25();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK4V:
                     {

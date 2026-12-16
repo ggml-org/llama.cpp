@@ -149,7 +149,7 @@
 				{:else}
 					<li>
 						<button
-							class="w-full rounded-lg px-2 py-1.5 md:py-1.75 text-left text-caption text-muted-foreground transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
+							class="w-full rounded-lg px-2 py-1.5 md:px-(--sidebar-row-padding) md:py-1.75 text-left text-caption text-muted-foreground transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
 							onclick={() => void startChat()}
 							type="button"
 						>

@@ -15,7 +15,7 @@
 	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { MODELS_SELECTOR_NAME_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
+	import { KeyboardKey, ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 	import { badgedDraftSidecars, quantOf } from '#lib/utils/index.ts';
@@ -71,7 +71,7 @@
 	);
 	// the parameters, the quant and the drafts by default; the tags and aliases on request
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 
 	function handleKeydown(event: KeyboardEvent): void {

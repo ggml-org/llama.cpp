@@ -1766,12 +1766,19 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             return;
         }
 
-        ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
-        GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
-
-        // Allocate the new extra and create aliases from the original.
         ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
-        ggml_tensor_extra_cl_q8_0 * extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q8_0();
+        const bool is_soa = ggml_cl_is_q8_0_soa(tensor);
+
+        // A partial write is merged into the whole tensor, which is then
+        // converted again.
+        std::vector<uint8_t> merged;
+        if (offset != 0 || size != ggml_nbytes(tensor)) {
+            merged.resize(ggml_nbytes(tensor));
+            ggml_backend_opencl_buffer_get_tensor(buffer, tensor, merged.data(), 0, merged.size());
+            memcpy(merged.data() + offset, data, size);
+            data   = merged.data();
+            offset = 0;
+        }
 
         size_t size_d = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*sizeof(ggml_fp16_t);
         size_t size_q = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*(ggml_blck_size(tensor->type)*sizeof(char));
@@ -1781,26 +1788,38 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
         GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
 
-        // The original tensor memory is divided into scales and quants, i.e.,
-        // we first store scales, then quants.
-        cl_buffer_region region;
+        ggml_tensor_extra_cl_q8_0 * extra;
+        if (is_soa) {
+            // already converted: reuse its scale and quant subbuffers
+            extra = (ggml_tensor_extra_cl_q8_0 *) tensor->extra;
+        } else {
+            ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
+            GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
 
-        // Create subbuffer for scales.
-        region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
-        region.size = size_d;
-        extra->d = clCreateSubBuffer(
-            extra_orig->data_device, CL_MEM_READ_WRITE,
-            CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        CL_CHECK(err);
-        auto previous_origin = region.origin;
+            // Allocate the new extra and create aliases from the original.
+            extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q8_0();
 
-        // Create subbuffer for quants.
-        region.origin = align_to(previous_origin + size_d, backend_ctx->alignment);
-        region.size = size_q;
-        extra->q = clCreateSubBuffer(
-            extra_orig->data_device, CL_MEM_READ_WRITE,
-            CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        CL_CHECK(err);
+            // The original tensor memory is divided into scales and quants, i.e.,
+            // we first store scales, then quants.
+            cl_buffer_region region;
+
+            // Create subbuffer for scales.
+            region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+            region.size = size_d;
+            extra->d = clCreateSubBuffer(
+                extra_orig->data_device, CL_MEM_READ_WRITE,
+                CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+            CL_CHECK(err);
+            auto previous_origin = region.origin;
+
+            // Create subbuffer for quants.
+            region.origin = align_to(previous_origin + size_d, backend_ctx->alignment);
+            region.size = size_q;
+            extra->q = clCreateSubBuffer(
+                extra_orig->data_device, CL_MEM_READ_WRITE,
+                CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+            CL_CHECK(err);
+        }
 
         cl_kernel kernel = backend_ctx->repack.kernel_convert_block_q8_0;
 
@@ -1831,8 +1850,10 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                 int ne02 = (int)tensor->ne[2];
                 size_t nb32 = (size_t)ne00 / 32;
                 size_t scale_elems = (size_t)ne02 * ne01 * nb32 * 2;   // 2 per-16-seg scales / 32-block
-                extra->scale = clCreateBuffer(context, CL_MEM_READ_WRITE, scale_elems * sizeof(cl_half), NULL, &err);
-                CL_CHECK(err);
+                if (extra->scale == nullptr) {
+                    extra->scale = clCreateBuffer(context, CL_MEM_READ_WRITE, scale_elems * sizeof(cl_half), NULL, &err);
+                    CL_CHECK(err);
+                }
                 cl_kernel ek = backend_ctx->repack.kernel_moe_expand_scale_q8_0;
                 CL_CHECK(clSetKernelArg(ek, 0, sizeof(cl_mem), &extra->d));
                 CL_CHECK(clSetKernelArg(ek, 1, sizeof(cl_mem), &extra->scale));
