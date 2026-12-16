@@ -1976,7 +1976,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 continue;
             }
 
-            const std::vector<ggml_tensor *> copies = llama_model_get_tensors(model, name.c_str());
+            const std::vector<ggml_tensor *> copies = llama_quant_get_tensors(model, name.c_str());
             if (copies.empty()) {
                 LOG_INF("%s: skipping %s, the model does not load it\n", __func__, name.c_str());
                 continue;
@@ -1988,7 +1988,7 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
                 continue;
             }
 
-            const ggml_type type = llama_quant_can_quantize_to(mt, GGML_TYPE_Q2_K);
+            const ggml_type type = llama_quant_get_fallback_type(mt, GGML_TYPE_Q2_K);
             if (type == GGML_TYPE_F16) {
                 LOG_INF("%s: skipping %s, its rows fit no quantized type\n", __func__, name.c_str());
                 continue;
