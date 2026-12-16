@@ -380,7 +380,7 @@ The defaults fit most models. The variables below trade one property for another
 |---|---|---|---|---|
 | `GGML_OPENVINO_PREFILL_CHUNK_SIZE` | NPU | Integer | `256`; `512` for a model with `GATED_DELTA_NET` (Qwen3.5, Qwen3.6) | Tokens in one NPU prefill step. Zero or less means the default. |
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | KV-only prefill for Gemma 3n, Gemma 4 E2B and Gemma 4 E4B. `0` turns it off. |
-| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c` | Layout of a `Q6_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
+| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c`, `q4_0_128` for `Q3_K` | Layout of a `Q6_K` or `Q3_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
 | `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | `group-128`, `int8` for `Q8_0` weights | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. See the notes. |
 | `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `host` on NPU, `device` on CPU and GPU | Where RoPE computes cos and sin: `host`, `device` or `device_f32`. |
@@ -397,6 +397,7 @@ Notes:
 - `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`:
   - When set, it also applies to a `Q4_K` or `Q5_K` token embedding.
   - The 4-bit layouts use less memory and can lower accuracy.
+  - `q4_0_128` gives `q4_0_c` when the row width is not a multiple of 128.
   - With `GGML_OPENVINO_NPU_HOST_GATHER` on, the backend does not convert a large table. Then only a tied output layer changes.
 - `GGML_OPENVINO_NPU_HOST_GATHER`: the backend does not convert a table that it reads on the host, which lowers memory use. Details: [NPU host gather](../../ggml/src/ggml-openvino/dev_doc/README.md#npu-host-gather).
 - `GGML_OPENVINO_NPU_REQUANT_POLICY` values:

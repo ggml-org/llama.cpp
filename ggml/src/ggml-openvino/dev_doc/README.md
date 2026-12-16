@@ -190,7 +190,7 @@ NPU:
   - A `Q8_0` tensor becomes `Q8_0_C`, unless `GGML_OPENVINO_NPU_REQUANT_POLICY` is set to a 4-bit layout (`ggml_openvino_npu_keeps_q8_0()`).
   - All other quantized tensors are requantized to `Q4_0_128`, or to `Q4_0_C` when the row width is not a multiple of 128. `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` selects `Q4_0_C` for all of them, and `int8` selects `Q8_0_C`.
 - With `GGML_OPENVINO_NPU_HOST_GATHER` (on by default), the host reads the rows of an embedding table of 64 MiB or more from the GGUF file. A table used only for these lookups is not converted. See [NPU host gather](#npu-host-gather).
-- For a `Q6_K` token embedding in the NPU graph (a tied output weight, a table under 64 MiB, or with host gather off), `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` selects another layout. When it is set, it also applies to a `Q4_K` or `Q5_K` token embedding.
+- For a `Q6_K` token embedding in the NPU graph (a tied output weight, a table under 64 MiB, or with host gather off), `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` selects another layout. When it is set, it also applies to a `Q4_K` or `Q5_K` token embedding. A `Q3_K` token embedding uses `q4_0_128` by default. `q4_0_128` gives `q4_0_c` when the row width is not a multiple of 128.
 - The validated LLMs use `Q4_K_M` files, and the embedding and reranking models `Q8_0` files.
 
 Layout names:

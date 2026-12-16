@@ -48,7 +48,8 @@ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const gg
     }
     static std::once_flag logged;
     std::call_once(logged, [&] {
-        GGML_LOG_INFO("ggml-openvino: NPU token_embd.weight requant type: %s\n", quant.c_str());
+        GGML_LOG_INFO("ggml-openvino: NPU token_embd.weight requant type: %s\n",
+                      type == ExtraQuantType::Q4_0_C ? "q4_0_c" : quant.c_str());
     });
     return type;
 }
