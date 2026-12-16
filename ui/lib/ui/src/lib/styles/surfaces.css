@@ -265,7 +265,7 @@
 }
 
 /* Lit colored control (record, error send): a near-flat fill barely lighter at the top, an even hairline a step
-   lighter, the glyph pressed in a little; no glow. Set the color with orb-danger, orb-warning, orb-success or orb-info: the rim
+   lighter, the glyph pressed in a little; no glow. Set the color with orb-danger, orb-warning or orb-success: the rim
    and the glyph are mixed from it, the rim towards white and the glyph towards black. */
 @utility matte-orb {
 	--orb-rim: color-mix(in oklab, var(--orb), white 30%);
@@ -322,10 +322,6 @@
 
 @utility orb-success {
 	--orb: var(--fill-success);
-}
-
-@utility orb-info {
-	--orb: var(--fill-info);
 }
 
 /* Letters pressed into a matte surface. */

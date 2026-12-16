@@ -157,7 +157,7 @@
 {#snippet micButton()}
 	<Button
 		class="group size-8 max-md:size-9 rounded-full p-0 {isRecording
-			? 'matte-orb orb-info text-white! hover:bg-transparent'
+			? 'border border-[color-mix(in_oklab,var(--fill-info)_40%,transparent)]! bg-[color-mix(in_oklab,var(--fill-info)_16%,transparent)]! text-fg-info! hover:bg-[color-mix(in_oklab,var(--fill-info)_22%,transparent)]!'
 			: showWarning
 				? 'bg-surface-warning text-fg-warning hover:bg-surface-warning'
 				: ''}"
