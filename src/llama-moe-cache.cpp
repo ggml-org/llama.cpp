@@ -581,6 +581,7 @@ struct moe_cache_reader {
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
+    size_t align_max = 1; // the largest read alignment of the files
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
@@ -595,9 +596,31 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
+    // a host buffer that the device of backend uploads from, its base aligned for direct I/O, nullptr if the device has none
+    ggml_backend_buffer_ptr alloc_host(ggml_backend_t backend, size_t size, uint8_t ** base) const {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        size_t pad = 0;
+#if defined(__APPLE__)
+        // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+        if (buft == nullptr) {
+            buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            pad  = align_max;
+        }
+#endif
+        ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, size + pad) : nullptr);
+        uint8_t * p = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+        if (p != nullptr && pad > 0) {
+            p = (uint8_t *) GGML_PAD((uintptr_t) p, align_max);
+        }
+        if (p == nullptr || (uintptr_t) p % align_max != 0) {
+            return nullptr;
+        }
+        *base = p;
+        return buf;
+    }
+
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
-        size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
 #if defined(__APPLE__)
             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
@@ -631,21 +654,9 @@ struct moe_cache_reader {
         }
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-            size_t pad = 0;
-#if defined(__APPLE__)
-            // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
-            if (buft == nullptr) {
-                buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-                pad  = align_max;
-            }
-#endif
-            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size + pad) : nullptr);
-            uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
-            if (base != nullptr && pad > 0) {
-                base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
-            }
-            if (base == nullptr || (uintptr_t) base % align_max != 0) {
+            uint8_t * base = nullptr;
+            ggml_backend_buffer_ptr buf = alloc_host(backend, n_slots*slot_size, &base);
+            if (!buf) {
                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
                 continue;
             }
@@ -2394,6 +2405,19 @@ struct llama_moe_cache::impl {
         return b.scales[kind];
     }
 
+    // the slot map that large batches copy the cached experts of layer il from, nullptr if they copy none of them
+    const int32_t * copy_slots(int32_t il) const {
+        const int32_t ig = layers[il].ig;
+        // the large ubatches overwrite the borrowed banks
+        // a graph that looks up this group on the device: the host does not know the cache
+        if (is_borrowed(ig) || groups[ig].dev.dev_newer) {
+            return nullptr;
+        }
+        // large batches only read the cache, so the experts used in generation stay in it
+        const int32_t pil = layers[il].phys_il >= 0 ? layers[il].phys_il : il;
+        return groups[ig].lru.slot_map[pil];
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
         if (it_dev == devices.end()) {
@@ -2405,18 +2429,7 @@ struct llama_moe_cache::impl {
         }
         const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
-        // the large ubatches overwrite the borrowed banks
-        if (is_borrowed(layers[b.il].ig)) {
-            return 0;
-        }
-        // a graph that looks up this group on the device: the host does not know the cache
-        if (g.dev.dev_newer) {
-            return 0;
-        }
-
-        // large batches only read the cache, so the experts used in generation stay in it
-        const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
-        const int32_t * slots = g.lru.slot_map[pil];
+        const int32_t * slots = copy_slots(b.il);
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
         }
