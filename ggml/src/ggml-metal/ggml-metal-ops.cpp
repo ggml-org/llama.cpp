@@ -2854,7 +2854,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op, props_dev->device_id)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
