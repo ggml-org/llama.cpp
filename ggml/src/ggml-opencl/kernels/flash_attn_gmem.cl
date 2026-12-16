@@ -6,7 +6,7 @@
 //   scan:    find the keys that any row can see, skip the tile if there are none
 //   pack:    K and V to int8, shared by all rows of the workgroup
 //   KQ:      a subgroup owns RQ rows, a lane owns 4 keys; the Q words come from other lanes by shuffle
-//   softmax: for each block of 32 keys, uint8 P and the block maximum and sum
+//   softmax: in the same step, for each block of 32 keys, uint8 P and the block maximum and sum
 //   state:   new row maximum and sum, and the weight of each block
 //   PV:      a subgroup owns 256 rows x 8 columns, a lane owns 4 rows; the V words come from other lanes by shuffle
 //
@@ -45,15 +45,11 @@
 #define QS   (Q8 + ROWS*KB*8)           // [UNITS][KB][RQ rows]
 #define ACC  (QS + ROWS*KB)             // [PARTS][VB][8 columns][64 lanes] float4, sum of P*V
 #define ST   (ACC + ROWS*VB*8)          // [3][PARTS][64 lanes] float4, row maximum, row sum, rescale factor of ACC
-#define SC   (ST + ROWS*3)              // [ROWS][256 keys] half, scores
-#define SEEN (SC + ROWS*KEYS/2)         // [NSG][64 lanes]
+#define SEEN (ST + ROWS*3)              // [NSG][64 lanes]
 #define VIS  (SEEN + NSG*SG)            // [BLKS]
 #define EQ   (VIS + 64)                 // [2][KB][8 lanes] float4, channel factors of Q, then of K
-#define MK   SC                         // [KB][8][64 lanes] float4, partial channel maxima of K, in a part that is free at that time
+#define MK   K8                         // [KB][8][64 lanes] float4, partial channel maxima of K, in a part that is free at that time
 #define MQ   P8                         // the same for Q
-#if DK > 512
-#error the partial maxima do not fit
-#endif
 #if SLOT != EQ + KB*64
 #error the host and the kernel disagree on the slot size
 #endif
@@ -314,7 +310,7 @@ kernel void kernel_flash_attn_gmem(
         }
         FENCE();
 
-        // KQ
+        // KQ, then the softmax of each block of 32 keys: 8 lanes make a block
         {
             STEP_VARS(3);
             #pragma unroll 1
@@ -346,52 +342,33 @@ kernel void kernel_flash_attn_gmem(
                     }
                 }
                 STEP_VARS(8);
-                global half4 * to = (global half4 *)(sh + SC*2) + (u + zero)*RQ*SG + id;
+                const int key = t + 4*id;
+                const int blk = id/8;
                 #pragma unroll
                 for (int r = 0; r < RQ; ++r) {
-                    to[r*SG] = convert_half4(acc[r]);
-                }
-            }
-        }
-        FENCE();
-
-        // softmax of each block of 32 keys: a lane takes 16 keys, 2 lanes make a block, 16 lanes make a row
-        {
-            STEP_VARS(4);
-            const int key = t + id%16*16;
-            #pragma unroll 1
-            for (int g = sg*4; g < ROWS && row0 + g < nrow; g += NSG*4) {
-                const int r = g + id/16;
-                float8 x0 = NEG, x1 = NEG;
-                if (key < n_kv) {
-                    global const uint4 * from = (global const uint4 *)(s + SC) + r*32 + id%16*2;
-                    x0 = convert_float8(as_half8(from[0]));
-                    x1 = convert_float8(as_half8(from[1]));
-                    if (has_mask) {
-                        const int row = min(row0 + r, nrow - 1);
-                        global const uint * m = (global const uint *)(mask + (row/GQA)*mask_nb1) + key/2;
-                        x0 += convert_float8(as_half8(vload4(0, m)));
-                        x1 += convert_float8(as_half8(vload4(1, m)));
+                    const int row = (u + zero)*RQ + r;
+                    float4 x = NEG;
+                    if (key < n_kv) {
+                        x = acc[r];
+                        if (has_mask) {
+                            x += vload_half4(0, (global const half *)(mask + (min(row0 + row, nrow - 1)/GQA)*mask_nb1) + key);
+                        }
                     }
-                }
-                const float8 m8 = max(x0, x1);
-                const float4 m4 = max(m8.lo, m8.hi);
-                const float2 m2 = max(m4.lo, m4.hi);
-                float m = max(max(m2.x, m2.y), NEG);
-                m = max(m, sub_group_shuffle_xor(m, 1));
-                const float8 p0 = m > NEG ? native_exp(x0 - m) : 0.0f;
-                const float8 p1 = m > NEG ? native_exp(x1 - m) : 0.0f;
-                const float8 z8 = p0 + p1;
-                const float4 z4 = z8.lo + z8.hi;
-                float z = z4.x + z4.y + z4.z + z4.w;
-                z += sub_group_shuffle_xor(z, 1);
-                const int part = r / PR;
-                const int blk  = id%16/2;
-                const int at   = ((part*BLKS + blk)*RL*2 + r%RL*2 + id%2)*SG + r%PR/RL;
-                vstore4((uint4)(pack4u(p0.lo), pack4u(p0.hi), pack4u(p1.lo), pack4u(p1.hi)), at, s + P8);
-                if (id % 2 == 0) {
-                    sf[BM + (part*2*BLKS + blk)*PR + r%PR]        = m;
-                    sf[BM + (part*2*BLKS + BLKS + blk)*PR + r%PR] = z;
+                    float m = max(max(max(x.x, x.y), max(x.z, x.w)), NEG);
+                    m = max(m, sub_group_shuffle_xor(m, 1));
+                    m = max(m, sub_group_shuffle_xor(m, 2));
+                    m = max(m, sub_group_shuffle_xor(m, 4));
+                    const float4 p = m > NEG ? native_exp(x - m) : 0.0f;
+                    float z = p.x + p.y + p.z + p.w;
+                    z += sub_group_shuffle_xor(z, 1);
+                    z += sub_group_shuffle_xor(z, 2);
+                    z += sub_group_shuffle_xor(z, 4);
+                    const int part = row / PR;
+                    s[P8 + (((part*BLKS + blk)*RL*2 + row%RL*2 + id%8/4)*SG + row%PR/RL)*4 + id%4] = pack4u(p);
+                    if (id % 8 == 0) {
+                        sf[BM + (part*2*BLKS + blk)*PR + row%PR]        = m;
+                        sf[BM + (part*2*BLKS + BLKS + blk)*PR + row%PR] = z;
+                    }
                 }
             }
         }
