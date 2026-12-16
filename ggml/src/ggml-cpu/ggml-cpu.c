@@ -1600,7 +1600,13 @@ UseGgmlGemm2:;
     }
 
     // The number of elements in each chunk
+#if defined(__k1om__)
+    // KNC: with a single column (generation) the 1-row kernels are used anyway; padding the chunks to 2 rows
+    // would leave threads idle (3584 rows / 240 threads: 16 rows each, so only 224 threads get work).
+    const int64_t dr0 = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, nr1 > 1 ? vec_dot_num_rows : 1);
+#else
     const int64_t dr0 = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, vec_dot_num_rows);
+#endif
     const int64_t dr1 = GGML_PAD((nr1 + nchunk1 - 1) / nchunk1, vec_dot_num_rows);
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
