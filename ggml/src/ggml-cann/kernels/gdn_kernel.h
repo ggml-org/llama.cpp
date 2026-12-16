@@ -25,8 +25,7 @@
 
 #include <stdint.h>
 
-// Parameters of the GDN kernel; all strides are in elements of 4 bytes.
-// The block travels as GDN_KERNEL_PARAM_WORDS uint64_t scalars: the AscendC launch stub places aggregate arguments on the stack with a compiler specific ABI, while scalar arguments use the standard ABI and can also be called from gcc-built host code.
+// Parameters of the GDN kernel. All strides are in elements of 4 bytes. The block travels as GDN_KERNEL_PARAM_WORDS uint64_t scalars, because the AscendC launch stub passes aggregates on the stack with a compiler specific ABI while scalar arguments use the standard ABI.
 struct gdn_kernel_params {
     uint32_t s;
     uint32_t h;

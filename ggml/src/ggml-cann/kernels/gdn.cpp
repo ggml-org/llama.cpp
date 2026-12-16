@@ -73,8 +73,7 @@ void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * ds
     p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
     p.scale    = 1.0f / sqrtf((float) s);
 
-    // The recurrence is independent per state row, so a pair's rows can be split over more blocks when there are fewer pairs than vector cores.
-    // row_split divides s / 8, which keeps every block's row count a multiple of 8 elements (one 32-byte block).
+    // The recurrence is independent per state row, so the rows of a pair can be split over more blocks when there are fewer pairs than vector cores. row_split divides s / 8, so each block keeps a multiple of 8 rows.
     const uint32_t pairs = p.h * p.n_seqs;
     p.row_split = 1;
     const int32_t cores = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_VECTOR_CORE_NUM, 1);

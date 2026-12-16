@@ -28,14 +28,7 @@
 struct ggml_tensor;
 struct ggml_backend_cann_context;
 
-/**
- * @brief Computes the gated delta net (GDN) operator with an AscendC kernel.
- *
- * Replay of pending tokens and state snapshots follow ggml_gated_delta_net_ext.
- *
- * @param ctx Backend context providing the stream.
- * @param dst Output tensor; src deps are q, k, v, g, beta, state and the optional replay tensors (pend_k, pend_v, pend_gb, n_rep).
- */
+// GDN operator, implemented by kernels/gdn_kernel.cpp. Replay and snapshots follow ggml_gated_delta_net_ext.
 void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 
 #endif // GGML_CANN_GDN_H

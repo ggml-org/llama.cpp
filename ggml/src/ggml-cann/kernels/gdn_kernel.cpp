@@ -36,8 +36,12 @@ using namespace AscendC;
 
 namespace {
 
-// Tile rows per vector pass: 64 rows x s columns keeps the vector engine busy and fits the UB.
+// Tile rows per vector pass. 128 rows halve the instruction count on 910B; dav-m200 keeps 64 and drops to 32 for wide rows.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
 constexpr uint32_t MAX_CHUNK_ROWS = 64;
+#else
+constexpr uint32_t MAX_CHUNK_ROWS = 128;
+#endif
 
 constexpr uint32_t BCAST_TMP_BYTES = 4096;
 constexpr uint32_t QUEUE_DEPTH     = 2;
@@ -81,10 +85,16 @@ public:
         pipe.InitBuffer(state_buf, rows_per * s * sizeof(float));
         pipe.InitBuffer(prod_buf, chunk_rows * s * sizeof(float));
         pipe.InitBuffer(expg_buf, s * sizeof(float));
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
         pipe.InitBuffer(g8_buf, 8 * sizeof(float));
         pipe.InitBuffer(expg8_buf, 8 * sizeof(float));
+#endif
         pipe.InitBuffer(sums_buf, chunk_rows * sizeof(float));
         pipe.InitBuffer(part_buf, chunk_rows * sizeof(float));
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+        // one 32B block per delta value for the strided outer product below
+        pipe.InitBuffer(delta8_buf, chunk_rows * 8 * sizeof(float));
+#endif
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
         // The v200 column broadcast materializes an [s, chunk_rows] tile in the shared buffer; undersizing it silently corrupts the buffers that follow in the UB.
         pipe.InitBuffer(bcast_tmp_buf, chunk_rows * s * sizeof(float) + 64);
@@ -157,8 +167,7 @@ private:
         }
     }
 
-    // Multiplies a [rows, cols] tile by a [cols] row with one repeat instruction: the row operand keeps rep stride 0, so every repeat reads the same row.
-    // Replaces a Broadcast followed by a Mul and needs no scratch tile.
+    // Multiplies a [rows, cols] tile by a [cols] row with one repeat instruction: the row operand keeps rep stride 0, so every repeat reads the same row. Replaces a Broadcast followed by a Mul and needs no scratch tile.
     __aicore__ inline void RowMul(const LocalTensor<float> & dst, const LocalTensor<float> & src0,
             const LocalTensor<float> & row, uint32_t rows, uint32_t cols) {
         if (cols <= 64) {
@@ -266,23 +275,30 @@ private:
 
         const float beta_val = beta_src.GetValue(b_off);
 
-        // gate: vector exp for KDA, scalar exp for the scalar gate
+        // Both gate forms materialize exp(g) as an s-wide row on the vector unit and use it as a broadcast operand. 310P measures faster with the original 8-lane exp and scalar Muls.
         LocalTensor<float> expg = expg_buf.Get<float>();
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
         float g_scale = 0.0f;
+#endif
         if (kda) {
             g_loc = que_g.DeQue<float>();
             Exp(expg, g_loc, s);
             que_g.FreeTensor(g_loc);
         } else {
             const float g_val = gate_src.GetValue(g_off);
-            LocalTensor<float> g8  = g8_buf.Get<float>();
-            LocalTensor<float> e8  = expg8_buf.Get<float>();
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+            LocalTensor<float> g8 = g8_buf.Get<float>();
+            LocalTensor<float> e8 = expg8_buf.Get<float>();
             Duplicate(g8, g_val, 8);
             Exp(e8, g8, 8);
             event_t evt = (event_t) GetTPipePtr()->FetchEventID(HardEvent::V_S);
             SetFlag<HardEvent::V_S>(evt);
             WaitFlag<HardEvent::V_S>(evt);
             g_scale = e8.GetValue(0);
+#else
+            Duplicate(expg, g_val, s);
+            Exp(expg, expg, s);
+#endif
         }
 
         k_loc = que_k.DeQue<float>();
@@ -294,38 +310,64 @@ private:
         LocalTensor<float> prod  = prod_buf.Get<float>();
         LocalTensor<float> sums  = sums_buf.Get<float>();
         LocalTensor<float> part  = part_buf.Get<float>();
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
         LocalTensor<uint8_t> bcast_tmp = bcast_tmp_buf.Get<uint8_t>();
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+#else
+        LocalTensor<float>   delta8    = delta8_buf.Get<float>();
         LocalTensor<uint8_t> reduce_tmp = reduce_tmp_buf.Get<uint8_t>();
 #endif
 
         for (uint32_t jl = 0; jl < rows_per; jl += chunk_rows) {
             const uint32_t cr = (rows_per - jl) < chunk_rows ? (rows_per - jl) : chunk_rows;
             uint32_t dst_shape[2] = { cr, s };
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
             uint32_t col_shape[2] = { cr, 1 };
+#endif
 
             LocalTensor<float> m = state_buf.Get<float>()[jl * s];
 
             // state decay
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
             if (kda) {
                 RowMul(m, m, expg, cr, s);
             } else {
                 Muls(m, m, g_scale, cr * s);
             }
+#else
+            RowMul(m, m, expg, cr, s);
+#endif
 
             // delta = (v - M k) * beta
             RowMul(prod, m, k_loc, cr, s);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
             RowSum(sums, prod, part, cr, s);
 #else
-            ReduceSum<float, Pattern::Reduce::AR>(sums, prod, reduce_tmp, dst_shape, false);
+            if (pend) {
+                // Pending-token replay has no q/output pass to overlap the in-place reduction and measures faster with the temporary copy. New tokens use the source-reusing reduction.
+                ReduceSum<float, Pattern::Reduce::AR>(sums, prod, reduce_tmp, dst_shape, false);
+            } else {
+                ReduceSum<float, Pattern::Reduce::AR, true>(sums, prod, reduce_tmp, dst_shape, false);
+            }
 #endif
             Sub(sums, v_loc[jl], sums, cr);
             Muls(sums, sums, beta_val, cr);
 
-            // M += delta k^T; prod is reused for the broadcast of delta
+            // M += delta k^T
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+            // dav-m200 has no usable Brcb, so materialize the column broadcast
             Broadcast<float, 2, 1>(prod, sums, dst_shape, col_shape, bcast_tmp);
             RowMul(prod, prod, k_loc, cr, s);
+#else
+            // One 32B block per delta; a strided Mul computes the outer product with src0=k reused on every repeat and src1=delta8 reused on every block.
+            Brcb(delta8, sums, (uint8_t) (cr / 8), BrcbRepeatParams(1, 8));
+            const BinaryRepeatParams rp(1, 1, 0, s / 8, 0, 1);
+            if (s <= 64) {
+                Mul(prod, k_loc, delta8, s, cr, rp);
+            } else {
+                Mul(prod, k_loc, delta8, 64, cr, rp);
+                Mul(prod[64], k_loc[64], delta8, s - 64, cr, rp);
+            }
+#endif
             Add(m, m, prod, cr * s);
 
             if (write_out) {
@@ -334,7 +376,7 @@ private:
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
                 RowSum(out, prod, part, cr, s);
 #else
-                ReduceSum<float, Pattern::Reduce::AR>(out, prod, reduce_tmp, dst_shape, false);
+                ReduceSum<float, Pattern::Reduce::AR, true>(out, prod, reduce_tmp, dst_shape, false);
 #endif
                 Muls(out, out, params.scale, cr);
                 que_out.EnQue(out);
@@ -360,10 +402,15 @@ private:
     TBuf<TPosition::VECCALC> state_buf;
     TBuf<TPosition::VECCALC> prod_buf;
     TBuf<TPosition::VECCALC> expg_buf;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
     TBuf<TPosition::VECCALC> g8_buf;
     TBuf<TPosition::VECCALC> expg8_buf;
+#endif
     TBuf<TPosition::VECCALC> sums_buf;
     TBuf<TPosition::VECCALC> part_buf;
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+    TBuf<TPosition::VECCALC> delta8_buf;
+#endif
     TBuf<TPosition::VECCALC> bcast_tmp_buf;
     TBuf<TPosition::VECCALC> reduce_tmp_buf;
 
