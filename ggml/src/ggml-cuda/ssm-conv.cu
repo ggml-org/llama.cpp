@@ -99,7 +99,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
         col += split_d_inner;
         row += col / load_cols;
         col  = col % load_cols;
-        if (idx >= total_elems - tid - split_d_inner) {
+        if (idx >= total_elems - tid - (int)split_d_inner) {
             break;
         }
     }

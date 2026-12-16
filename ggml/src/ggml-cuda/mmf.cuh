@@ -200,7 +200,7 @@ static __global__ void mul_mat_f(
 #pragma unroll
         for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+            for (size_t i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
                 const int i = i0 + i1*warp_size + threadIdx.x;
 
                 sum[i1] += buf_iw[j*kiw + i];
@@ -208,7 +208,7 @@ static __global__ void mul_mat_f(
         }
 
 #pragma unroll
-        for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+        for (size_t i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
             dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
         }
     }
@@ -474,7 +474,7 @@ static __global__ void mul_mat_f_ids(
 #pragma unroll
         for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+            for (size_t i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
                 const int i = i0 + i1*warp_size + threadIdx.x;
 
                 sum[i1] += buf_iw[j * kiw + i];
@@ -488,7 +488,7 @@ static __global__ void mul_mat_f_ids(
             if (token < ncols_dst_total) {
                 const int slot = (int) qrm.y;
 #pragma unroll
-                for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+                for (size_t i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
                     dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
                 }
             }
