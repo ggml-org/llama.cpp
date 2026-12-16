@@ -131,6 +131,10 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
