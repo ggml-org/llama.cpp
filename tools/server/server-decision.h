@@ -33,6 +33,9 @@ struct server_decision_question {
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
 
+    // max questions and options in one prompt, see llama_n_spans_max(), set after init()
+    uint32_t n_spans_max = 0;
+
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 
@@ -56,7 +59,7 @@ struct server_decision_context {
 
     // true if all the questions of a request go in one prompt, see fill_task_joint()
     bool is_joint() const {
-        return type == COMMON_DECISION_TYPE_CLEF;
+        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
     }
 
     bool is_lfm3_d1() const {
@@ -76,6 +79,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+            case COMMON_DECISION_TYPE_CLEF_OMNI:
                 return true;
             default:
                 return false;
@@ -96,7 +100,7 @@ struct server_decision_context {
     json prepare_state(const json & state) const;
 
     // returns the state without its images, they are appended to files in order
-    // images come from "files" (alias "images") and from the image_url and input_audio parts of a state made of chat messages
+    // images come from "files" (aliases "images" and "audio") and from the image_url and input_audio parts of a state made of chat messages
     // an image can be an audio clip if the model supports it
     json parse_state(const json & body, std::vector<raw_buffer> & files) const;
 
@@ -147,6 +151,7 @@ private:
     std::map<std::string, float> temperatures; // "<type>" or "<type>.<n_options bucket>"
     std::map<size_t, std::vector<float>> score_bias; // added to the scores of a score question, by number of levels
     size_t n_options_max   = 0;
+    size_t max_input_tokens = 0; // Nemotron decision read limit
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
     bool   noul_criteria_order = false; // noul options are in the order of the criteria keys, if given
     bool   choice_sorted   = false; // choice options are in the order of their keys
@@ -187,6 +192,7 @@ private:
     void init_quoted_spellings(uint32_t attrs, size_t min_size);
     // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)
     std::string d1_break(const std::string & text) const;
+    void fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const;
     void fill_task_laya(llama_tokens & tokens, const server_decision_question & question, server_task & task) const;
     void fill_task_d1omni(
             const json & state,
@@ -206,6 +212,10 @@ private:
 // each group is one parent and its children, it takes at most n_slots slots
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
+
+// order the media as the joint head reads them: images, then audio, then video
+// throw std::invalid_argument on a video if allow_video is false
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt, bool allow_video = true);
 
 // write "<|name|>" with U+00A6 in place of "|", so text from the request is not parsed as special tokens
 std::string server_decision_escape_special_tokens(const std::string & text);

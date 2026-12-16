@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <exception>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -136,7 +137,7 @@ int main() {
         }
     }
 
-    for (int type = 0; type <= LLAMA_VOCAB_PRE_TYPE_RAON; ++type) {
+    for (int type = 0; type <= LLAMA_VOCAB_PRE_TYPE_BILGE; ++type) {
         llama_vocab_bpe_pre pre;
         try {
             pre = llama_vocab_get_bpe_pre((llama_vocab_pre_type) type);
@@ -170,6 +171,97 @@ int main() {
         const std::string long_run(200000, 'x');
         check("long run", long_run, pre.regexes, false, { long_run });
     }
+
+    // flint pre-tokenizer, long runs must not overflow a small thread stack
+    const auto flint_regexes = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_FLINT).regexes;
+    const struct {
+        std::string text;
+        std::vector<std::string> expected;
+    } flint_tests[] = {
+        { "abc" + std::string(1000000, '\n') + "def", { "abc", std::string(1000000, '\n'), "def" } },
+        { "a  b",              { "a", " ", " b" } },
+        { "ABCdef's tail",     { "ABCdef's", " tail" } },
+        { "1234567",           { "123", "456", "7" } },
+        { "你好world",          { "你好", "world" } },
+        { "it'ſ",              { "it'ſ" } },
+        { "123don't",          { "123", "don't" } },
+        { "123don'",           { "123", "don", "'" } },
+        { "hi .\n",            { "hi", " .\n" } },
+        { "a\x01 b",           { "a", "\x01", " b" } },
+        { "a  ",               { "a", "  " } },
+        { "a1b22c333",         { "a", "1", "b", "22", "c", "333" } },
+        { "getUserByID",       { "get", "User", "By", "ID" } },
+        { "AbC",               { "Ab", "C" } },
+        { "aBc",               { "a", "Bc" } },
+        { "ABC",               { "ABC" } },
+        { "\u0301" "B",        { "\u0301", "B" } },
+        { "getUserByID HTTPServer ÀbcDÉf", { "get", "User", "By", "ID", " HTTPServer", " Àbc", "DÉf" } },
+    };
+    // run on a worker thread: musl gives pthreads a small stack
+    bool flint_success = true;
+    std::thread flint_thread([&] {
+        for (const auto & test : flint_tests) {
+            const auto actual = unicode_regex_split(test.text, flint_regexes, false);
+            if (actual != test.expected) {
+                fprintf(stderr, "unexpected flint split:");
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                flint_success = false;
+            }
+        }
+    });
+    flint_thread.join();
+    success &= flint_success;
+
+    const auto check_splits = [&success] (
+            const char * name,
+            const std::vector<llama_vocab_regex> & regexes,
+            const std::vector<std::pair<std::string, std::vector<std::string>>> & tests) {
+        for (const auto & test : tests) {
+            const auto actual = unicode_regex_split(test.first, regexes, false);
+            if (actual != test.second) {
+                fprintf(stderr, "unexpected %s split:", name);
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                success = false;
+            }
+        }
+    };
+
+    // \p{N}: each digit is its own chunk
+    const std::vector<llama_vocab_regex> digit_exprs = { llama_vocab_regex(N, unicode_split_digit) };
+    check_splits("digit", digit_exprs, {
+        { "a1b22",   { "a", "1", "b", "2", "2" } },
+        { "a١٢٣b",   { "a", "١", "٢", "٣", "b" } },
+    });
+
+    // \p{N}+: whole digit runs
+    const std::vector<llama_vocab_regex> digit_run_exprs = { llama_vocab_regex(plus(N), unicode_split_digit_run) };
+    check_splits("digit_run", digit_run_exprs, {
+        { "a1b22",   { "a", "1", "b", "22" } },
+        { "a١٢٣b",   { "a", "١٢٣", "b" } },
+    });
+
+    // youtu first pattern: one run per character class
+    const auto youtu_exprs = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_YOUTU).regexes;
+    check_splits("youtu", youtu_exprs, {
+        { "가나！",   { "가나", "！" } },    // adjacent runs of two classes
+        { "a가나",    { "a", "가나" } },     // gap before a run
+        { "가！나",   { "가", "！", "나" } },  // Hangul next to fullwidth punctuation
+        { "、　、",   { "、", "　", "、" } },  // U+3000 is whitespace, not punctuation
+    });
+
+    // minicpm5 end to end
+    const auto minicpm5_exprs = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_MINICPM5).regexes;
+    check_splits("minicpm5", minicpm5_exprs, {
+        { "1234567",  { "123", "456", "7" } },
+        { "a1b22",    { "a", "1", "b", "22" } },
+        { "don't123", { "don", "'t", "123" } },
+    });
 
     return success ? 0 : 1;
 }

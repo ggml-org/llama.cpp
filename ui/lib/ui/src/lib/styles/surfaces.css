@@ -151,7 +151,7 @@
 	align-items: center;
 	align-self: stretch;
 	gap: 0.5rem;
-	border-top: 1px solid color-mix(in oklab, var(--line-default) 60%, transparent);
+	border-top: 1px solid var(--line-divider);
 
 	/* the first row of a group has no divider, whether the row is an inset-list-row or built
 	   by hand around one (a row split into two targets) */

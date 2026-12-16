@@ -183,7 +183,8 @@ static inline HVX_Vector * iq2xxs_tile_scratch(const uint8_t * tile) {
 // IQ2_XXS: start the 2 halfword grid-code gathers of a tile into its scratch, returns the sign/scale words
 static inline HVX_Vector iq2xxs_gather_issue(const uint8_t * restrict tile) {
     HVX_Vector * restrict v_scr = iq2xxs_tile_scratch(tile);
-    const uint8_t * grid = iq2xxs_vtcm_lut + HTP_IQ2XXS_NIBBLE_BYTES;
+    const uint8_t *  grid   = iq2xxs_vtcm_lut + HTP_IQ2XXS_GRID_OFF;
+    const HVX_Vector v_lane = hvx_vmem(iq2xxs_vtcm_lut + HTP_IQ2XXS_NIBBLE_BYTES);
 
     // lo: 4 grid indices per row, hi: 4 sign indices + scale per row
     HVX_VectorPair p     = Q6_W_vdeal_VVR(hvx_vmem(tile + VLEN), hvx_vmem(tile), -IQ2XXS_WORD_BYTES);
@@ -194,8 +195,10 @@ static inline HVX_Vector iq2xxs_gather_issue(const uint8_t * restrict tile) {
                                     Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_idx, IQ2XXS_CODE_SHIFT + IQ2XXS_IDX_BITS), Q6_V_vsplat_R(IQ2XXS_IDX_HI_MASK)));
     HVX_Vector v_off1 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_idx, 2 * IQ2XXS_IDX_BITS - IQ2XXS_CODE_SHIFT), Q6_V_vsplat_R(IQ2XXS_IDX_LO_MASK)),
                                     Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_idx, IQ2XXS_IDX_BITS - IQ2XXS_CODE_SHIFT), Q6_V_vsplat_R(IQ2XXS_IDX_HI_MASK)));
-    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ2XXS_GRID_BYTES - 1, v_off0);
-    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ2XXS_GRID_BYTES - 1, v_off1);
+    v_off0 = Q6_Vh_vadd_VhVh(v_off0, v_lane);
+    v_off1 = Q6_Vh_vadd_VhVh(v_off1, v_lane);
+    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ2XXS_GRID_REGION - 1, v_off0);
+    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ2XXS_GRID_REGION - 1, v_off1);
 
     return Q6_V_hi_W(p);
 }
@@ -387,21 +390,83 @@ static inline void htp_mm_load_norm(
     }
 }
 
-void hvx_rms_norm_mul_rows_f32(
-        uint8_t * restrict curr_buf,
-        size_t row_bytes,
-        uint32_t valid_rows,
-        uint32_t k_valid,
-        const float * restrict vtcm_norm,
-        float norm_eps);
+#define HTP_ACT_PIPE_MAX_STREAMS 2u
 
-void hvx_rms_norm_mul_rows_f16(
-        uint8_t * restrict curr_buf,
-        size_t row_bytes,
-        uint32_t valid_rows,
-        uint32_t k_valid,
-        const float * restrict vtcm_norm,
-        float norm_eps);
+typedef struct {
+    dma_addr_t src_addr;
+    size_t     src_row_bytes;
+    size_t     vtcm_row_bytes;
+    size_t     width_bytes;
+} htp_act_stream_t;
+
+typedef void (*htp_act_pre_stage_fn_t)(
+        const void * pre_ctx,
+        uint8_t *    stream_bufs[],
+        const size_t stream_strides[],
+        uint32_t     valid_rows,
+        uint32_t     k_valid);
+
+typedef void (*htp_act_pack_stage_fn_t)(
+        const void * pack_ctx,
+        uint8_t *    act_buf,
+        size_t       act_row_bytes,
+        uint32_t     r,
+        uint32_t     valid_rows);
+
+typedef struct {
+    htp_act_stream_t        streams[HTP_ACT_PIPE_MAX_STREAMS];
+    uint32_t                n_streams;
+    uint32_t                n_rows;
+    uint32_t                n_rows_padded;
+    uint32_t                step_rows;
+    uint32_t                k_valid;
+    uint32_t                n_tasks;
+    uint32_t                rows_per_task;
+    uint8_t *               vtcm_scratch;
+    size_t                  scratch_per_hvx;
+    htp_act_pre_stage_fn_t  pre_fn;
+    const void *            pre_ctx;
+    htp_act_pack_stage_fn_t pack_fn;
+    const void *            pack_ctx;
+    uint16_t                trace_evt;
+} htp_act_pipe_t;
+
+void htp_act_pipe_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data);
+
+typedef struct {
+    dma_addr_t                aux_dma_addr;
+    size_t                    aux_row_bytes;
+    uint32_t                  aux_elem_size;
+    const struct htp_tensor * norm_w;
+    const struct htp_tensor * norm_gate;
+    float *                   vtcm_norm;
+    size_t                    vtcm_norm_bytes;
+    uint32_t                  norm_group_size;
+    float                     norm_eps;
+    uint8_t                   norm_glu_op;
+    bool                      deinterleave_norm;
+    bool                      aux_is_f16;
+    htp_act_pre_stage_fn_t    pre_fn;
+} htp_mm_act_preop_t;
+
+void htp_mm_act_preop_init(
+        htp_mm_act_preop_t *                pre,
+        const struct htp_ops_context *      octx,
+        const struct htp_mm_kernel_params * kparams,
+        uint32_t                            act_elem_size,
+        uint32_t                            k_block,
+        uint32_t                            k_valid,
+        uint32_t                            m_start);
+
+void htp_mm_act_preop_load(
+        htp_mm_act_preop_t * pre,
+        dma_queue *          dma_q,
+        float *              vtcm_norm,
+        void *               vtcm_tmp);
+
+static inline dma_addr_t htp_mm_act_preop_aux_addr(const htp_mm_act_preop_t * pre, size_t m_row) {
+    return (pre && pre->aux_dma_addr != 0) ? (pre->aux_dma_addr + m_row * pre->aux_row_bytes) : 0;
+}
 
 typedef void (*hmx_glu_store_quad_fn_t)(
         void * restrict dst_ptr,
@@ -420,9 +485,10 @@ typedef void (*hmx_glu_store_tail_fn_t)(
 typedef void (*hmx_glu_store_strip_fn_t)(
         void * restrict dst_ptr,
         size_t dst_stride,
-        const __fp16 * restrict u_buf,
-        size_t u_stride,
-        size_t n_pairs);
+        const HVX_Vector * restrict g_f16,
+        const HVX_Vector * restrict u_f16,
+        HVX_Vector * restrict scratch,
+        uint32_t n_rows);
 
 typedef void (*hmx_output_glu_col_chunk_fn_t)(
         const void * st_void,
@@ -430,10 +496,12 @@ typedef void (*hmx_output_glu_col_chunk_fn_t)(
         uint32_t start_row,
         uint32_t n_rows,
         uint32_t c_first,
-        uint32_t c_len_and_dst_cols);
+        uint32_t c_len_and_dst_cols,
+        HVX_Vector * restrict spad);
 
 typedef struct {
     void *                        dst;
+    HVX_Vector *                  ddr_spad;
     const uint8_t *               vtcm_gate;
     const uint8_t *               vtcm_up;
     const float *                 vtcm_act_scales;
@@ -485,6 +553,7 @@ typedef struct {
     size_t      scale_bytes;
     bool        scale_per_channel;
     dma_addr_t  act_dma_addr;
+    uint32_t    m_start;
     dma_addr_t  weight;
     int         m;
     int         k;
@@ -494,6 +563,7 @@ typedef struct {
     int         weight_stride;
     int         weight_type;
     int         k_valid;
+    int         weight_k_valid;  // flat weight rows hold only this many valid K (0 or >= k: no zero-padding)
     int         dst_stride;
     uint32_t    bias_stride;
     int         dst_cols;

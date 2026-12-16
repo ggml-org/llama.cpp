@@ -6,6 +6,7 @@
  * PropsService for the /props fetch.
  */
 
+import { HTTP_STATUS } from '#lib/constants/index.ts';
 import { ServerRole } from '#lib/enums/index.ts';
 import { PropsService } from '#lib/services/props.service.ts';
 import { ApiError } from '#lib/utils/index.ts';
@@ -13,6 +14,8 @@ import { ApiError } from '#lib/utils/index.ts';
 const LOADING_RETRY_INTERVAL_MS = 1000;
 
 class ServerStore {
+	/** Whether llama-server turns away a request without an API key (`--api-key`); null until checked. */
+	asksForApiKey = $state<boolean | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(false);
 	props = $state<ApiLlamaCppServerProps | null>(null);
@@ -69,7 +72,7 @@ class ServerStore {
 
 		// Don't clear an existing "still loading" error before a retry -
 		// doing so would unmount/remount the error banner every second.
-		if (this.status !== 503) {
+		if (this.status !== HTTP_STATUS.SERVICE_UNAVAILABLE) {
 			this.error = null;
 		}
 
@@ -86,7 +89,7 @@ class ServerStore {
 				this.status = error instanceof ApiError ? error.status : null;
 				console.error('Error fetching server properties:', error);
 
-				if (this.status === 503) {
+				if (this.status === HTTP_STATUS.SERVICE_UNAVAILABLE) {
 					this.scheduleRetry();
 				}
 			} finally {

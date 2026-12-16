@@ -3,13 +3,15 @@
 	import { SettingsSheet } from '#lib/components/app/settings/index.ts';
 	import {
 		SETTINGS_CHAT_SECTIONS,
+		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT
 	} from '#lib/constants/index.ts';
 	import { screen } from 'storybook/test';
 
-	// a phone's settings: a full-height sheet. Its first page has the theme tiles and a row per
-	// section; a row pushes that section's page, and every change applies as it is made
+	// a phone's settings: a full-height sheet. Its first page has the search, the essentials and a
+	// row for the data and for Advanced, whose page has a row per topic; a row pushes its page, and
+	// every change applies as it is made
 	const { Story } = defineMeta({
 		component: SettingsSheet,
 		globals: { viewport: { isRotated: false, value: 'mobile2' } },
@@ -22,10 +24,20 @@
 	const titleOf = (slug: string) =>
 		SETTINGS_CHAT_SECTIONS.find((section) => section.slug === slug)?.title ?? slug;
 
-	/** Opens a section's page from the first page, as a tap on its row does. */
-	function openSection(slug: string) {
-		return async ({ userEvent }: { userEvent: { click: (element: Element) => Promise<void> } }) => {
-			await userEvent.click(await screen.findByRole('button', { name: titleOf(slug) }));
+	type PlayContext = {
+		userEvent: {
+			click: (element: Element) => Promise<void>;
+			type: (element: Element, text: string) => Promise<void>;
+		};
+	};
+
+	/** Taps the rows named, one page after another, as a finger does. */
+	function openPages(...rows: string[]) {
+		return async ({ userEvent }: PlayContext) => {
+			for (const name of rows) {
+				await userEvent.click(await screen.findByRole('button', { name }));
+			}
+
 			await screen.findByRole('button', { name: 'Back' });
 		};
 	}
@@ -33,21 +45,37 @@
 
 <Story args={{ open: true }} name="First page" />
 
-<Story args={{ open: true }} name="General" play={openSection(SETTINGS_SECTION_SLUGS.GENERAL)} />
+<Story args={{ open: true }} name="Advanced" play={openPages(SETTINGS_SHEET_TEXT.ADVANCED)} />
 
-<Story args={{ open: true }} name="Voice" play={openSection(SETTINGS_SECTION_SLUGS.VOICE)} />
+<Story
+	args={{ open: true }}
+	name="Voice"
+	play={openPages(SETTINGS_SHEET_TEXT.ADVANCED, titleOf(SETTINGS_SECTION_SLUGS.VOICE))}
+/>
 
 <Story
 	args={{ open: true }}
 	name="Import and export"
-	play={openSection(SETTINGS_SECTION_SLUGS.IMPORT_EXPORT)}
+	play={openPages(titleOf(SETTINGS_SECTION_SLUGS.IMPORT_EXPORT))}
+/>
+
+<Story
+	args={{ open: true }}
+	name="Search"
+	play={async ({ userEvent }) => {
+		await userEvent.type(
+			await screen.findByPlaceholderText(SETTINGS_SEARCH_TEXT.PLACEHOLDER),
+			'temperature'
+		);
+		await screen.findByText('Temperature');
+	}}
 />
 
 <Story
 	args={{ open: true }}
 	name="Back to the first page"
 	play={async (context) => {
-		await openSection(SETTINGS_SECTION_SLUGS.GENERAL)(context);
+		await openPages(SETTINGS_SHEET_TEXT.ADVANCED)(context);
 		await context.userEvent.click(screen.getByRole('button', { name: 'Back' }));
 		await screen.findByText(SETTINGS_SHEET_TEXT.APPEARANCE);
 	}}

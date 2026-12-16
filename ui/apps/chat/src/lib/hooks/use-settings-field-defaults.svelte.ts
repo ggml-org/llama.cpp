@@ -1,6 +1,11 @@
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	ENABLE_MCP_SERVER_RUNS_NOTE,
+	SETTING_CONFIG_INFO,
+	SETTINGS_KEYS
+} from '#lib/constants/index.ts';
+import { ServerToolType } from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
-import { modelsStore, serverStore } from '#lib/stores/index.ts';
+import { modelsStore, serverStore, toolsStore } from '#lib/stores/index.ts';
 import { normalizeFloatingPoint } from '#lib/utils/precision.ts';
 
 /**
@@ -23,10 +28,21 @@ export function useSettingsFieldDefaults(getConfig: () => SettingsConfigType) {
 
 		return (serverStore.defaultParams ?? {}) as Record<string, unknown>;
 	});
-	// discover needs the hub metadata reads, and opens from the Models page, so both are read-only while it is on
-	const discoverOn = $derived(Boolean(getConfig()[SETTINGS_KEYS.ENABLE_DISCOVER_MODELS]));
+
+	/** On whatever is stored: Enable MCP while llama-server runs MCP servers of its own. */
+	function isForcedOn(field: Pick<SettingsFieldConfig, 'key'>): boolean {
+		return (
+			field.key === SETTINGS_KEYS.ENABLE_MCP && toolsStore.hasServerToolsOfType(ServerToolType.MCP)
+		);
+	}
 
 	return {
+		/** The line under a field's label: why it is on, when it is held on. */
+		helpOf(field: Pick<SettingsFieldConfig, 'key' | 'help'>): string | undefined {
+			if (isForcedOn(field)) return ENABLE_MCP_SERVER_RUNS_NOTE;
+
+			return field.help || SETTING_CONFIG_INFO[field.key] || undefined;
+		},
 		/** A value set apart from the server's default for the loaded model. */
 		isCustom(field: Pick<SettingsFieldConfig, 'key' | 'type'>): boolean {
 			const serverDefault = serverDefaults[field.key];
@@ -43,11 +59,10 @@ export function useSettingsFieldDefaults(getConfig: () => SettingsConfigType) {
 				normalizeFloatingPoint(serverDefault)
 			);
 		},
-		isLocked(key: string): boolean {
-			return (
-				discoverOn &&
-				(key === SETTINGS_KEYS.USE_HUGGING_FACE_HUB || key === SETTINGS_KEYS.SHOW_MODELS_MANAGER)
-			);
+		isForcedOn,
+		/** Read-only while the setting that overrides it is on, e.g. tags under raw model names. */
+		isLocked(field: Pick<SettingsFieldConfig, 'key' | 'lockedBy'>): boolean {
+			return isForcedOn(field) || Boolean(field.lockedBy && getConfig()[field.lockedBy]);
 		},
 		get serverDefaults() {
 			return serverDefaults;

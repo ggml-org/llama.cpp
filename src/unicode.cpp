@@ -342,7 +342,7 @@ std::vector<size_t> unicode_split_gpt2(const std::vector<uint32_t> & cpts, const
 }
 
 // LLAMA3 system regex: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-std::vector<size_t> unicode_split_llama3(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+static std::vector<size_t> unicode_split_llama3_impl(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets, bool contractions) {
     std::vector<size_t> bpe_offsets; // store the offset of each word
     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
 
@@ -385,7 +385,7 @@ std::vector<size_t> unicode_split_llama3(const std::vector<uint32_t> & cpts, con
             const auto flags = _get_flags(pos);
 
             // regex: (?i:'s|'t|'re|'ve|'m|'ll|'d) // case insensitive
-            if (cpt == '\'' && pos+1 < offset_end) {
+            if (contractions && cpt == '\'' && pos+1 < offset_end) {
                 uint32_t cpt_next = unicode_fold_contraction(_get_cpt(pos+1));
                 if (cpt_next == 's' || cpt_next == 't' || cpt_next == 'm' || cpt_next == 'd') {
                     pos += _add_token(pos+2);
@@ -479,6 +479,15 @@ std::vector<size_t> unicode_split_llama3(const std::vector<uint32_t> & cpts, con
     }
 
     return bpe_offsets;
+}
+
+std::vector<size_t> unicode_split_llama3(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    return unicode_split_llama3_impl(cpts, offsets, true);
+}
+
+// llama3 without the English contractions
+std::vector<size_t> unicode_split_llama3_nc(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    return unicode_split_llama3_impl(cpts, offsets, false);
 }
 
 std::vector<size_t> unicode_split_k2_horizon(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
@@ -1167,6 +1176,434 @@ std::vector<size_t> unicode_split_afmoe(const std::vector<uint32_t> & cpts, cons
         if (_prev_end < offset_end) {
             _add_token(offset_end);
         }
+    }
+
+    return bpe_offsets;
+}
+
+// \p{N}{1,3}: digit runs in groups of 3 from the left, other text stays one chunk
+// shared by the flint, jais2, deepseek3, hunyuan-dense, joyai, hy-v4, spark2_5, gpt4o, minimax_m2, granite_emb_multi, tiny_aya, minicpm5 and zonos3 pre-tokenizers
+std::vector<size_t> unicode_split_digits(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            if (!unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                pos++;
+                continue;
+            }
+            _add_token(pos);
+            size_t end = pos;
+            while (end < offset_end && unicode_cpt_flags_from_cpt(cpts[end]).is_number) {
+                end++;
+            }
+            while (pos < end) {
+                pos = std::min(pos + 3, end);
+                _add_token(pos);
+            }
+        }
+        _add_token(offset_end);
+    }
+
+    return bpe_offsets;
+}
+
+// \p{N}: each digit is its own chunk
+// shared by spark2_5, deepseek-coder, mellum2, viking, chameleon, soprano, youtu, tekken, bailingmoe, ufakzeka, exaone-moe
+std::vector<size_t> unicode_split_digit(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            if (unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                _add_token(pos);
+                _add_token(pos + 1);
+            }
+            pos++;
+        }
+        _add_token(offset_end);
+    }
+
+    return bpe_offsets;
+}
+
+// \p{N}+: whole digit runs
+// shared by deepseek-llm, superbpe, minicpm5 and the default BPE pre-tokenizer
+std::vector<size_t> unicode_split_digit_run(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            if (!unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                pos++;
+                continue;
+            }
+            _add_token(pos);
+            while (pos < offset_end && unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                pos++;
+            }
+            _add_token(pos);
+        }
+        _add_token(offset_end);
+    }
+
+    return bpe_offsets;
+}
+
+// CJK runs: Hiragana, Katakana and CJK unified ideographs ranges
+// shared by the flint, deepseek3, hunyuan-dense, joyai, hy-v4 and spark2_5 pre-tokenizers
+std::vector<size_t> unicode_split_cjk(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto is_cjk = [] (uint32_t cpt) {
+        return (cpt >= 0x4E00 && cpt <= 0x9FA5) ||
+               (cpt >= 0x3040 && cpt <= 0x309F) ||
+               (cpt >= 0x30A0 && cpt <= 0x30FF);
+    };
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            if (!is_cjk(cpts[pos])) {
+                pos++;
+                continue;
+            }
+            _add_token(pos);
+            while (pos < offset_end && is_cjk(cpts[pos])) {
+                pos++;
+            }
+            _add_token(pos);
+        }
+        _add_token(offset_end);
+    }
+
+    return bpe_offsets;
+}
+
+// youtu first pattern: runs of Hangul, fullwidth punctuation, Bopomofo or CJK, one alternative per run
+std::vector<size_t> unicode_split_youtu(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto class_of = [] (uint32_t cpt) -> int {
+        // the fallback remaps non-ASCII whitespace before matching, so it never hits these classes
+        if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
+            return 0;
+        }
+        if ((cpt >= 0xAC00 && cpt <= 0xD7A3) || (cpt >= 0x3131 && cpt <= 0x318E)) {
+            return 1;
+        }
+        if (cpt == 0xFF01 || cpt == 0x2026 || cpt == 0x201C || cpt == 0x201D ||
+            cpt == 0x2018 || cpt == 0x2019 || cpt == 0x2014 || cpt == 0xFF1A ||
+            cpt == 0xFF1B || cpt == 0xFF0C ||
+            (cpt >= 0x3001 && cpt <= 0x303F) || (cpt >= 0xFE30 && cpt <= 0xFE4F)) {
+            return 2;
+        }
+        if (cpt >= 0x3105 && cpt <= 0x312F) {
+            return 3;
+        }
+        if ((cpt >= 0x4E00 && cpt <= 0x9FA5) || (cpt >= 0x3040 && cpt <= 0x309F) ||
+            (cpt >= 0x30A0 && cpt <= 0x30FF)) {
+            return 4;
+        }
+        return 0;
+    };
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            const int cls = class_of(cpts[pos]);
+            if (cls == 0) {
+                pos++;
+                continue;
+            }
+            _add_token(pos);
+            while (pos < offset_end && class_of(cpts[pos]) == cls) {
+                pos++;
+            }
+            _add_token(pos);
+        }
+        _add_token(offset_end);
+    }
+
+    return bpe_offsets;
+}
+
+// flint pre-tokenizer, part 3: case-split words, punctuation runs, whitespace runs
+std::vector<size_t> unicode_split_flint_words(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        auto _get_cpt = [&] (const size_t pos) -> uint32_t {
+            return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : OUT_OF_RANGE;
+        };
+        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
+            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
+        };
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]: letters except lowercase, plus marks
+        auto _is_upper_class = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_accent_mark || (f.is_letter && !f.is_lowercase);
+        };
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
+        auto _is_lower_class = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
+        };
+        auto _is_ps = [&] (const size_t pos) {
+            const auto f = _get_flags(pos);
+            return f.is_punctuation || f.is_symbol;
+        };
+
+        size_t prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) {
+            assert(prev_end <= end && end <= offset_end);
+            if (end > prev_end) {
+                bpe_offsets.push_back(end - prev_end);
+            }
+            prev_end = end;
+        };
+
+        // optional contraction suffix (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        auto _contraction = [&] (size_t end) -> size_t {
+            if (_get_cpt(end) == '\'' && end + 1 < offset_end) {
+                const uint32_t c1 = unicode_fold_contraction(_get_cpt(end + 1));
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    end += 2;
+                } else if (end + 2 < offset_end) {
+                    const uint32_t c2 = unicode_fold_contraction(_get_cpt(end + 2));
+                    const bool re = c1 == 'r' && c2 == 'e';
+                    const bool ve = c1 == 'v' && c2 == 'e';
+                    const bool ll = c1 == 'l' && c2 == 'l';
+                    if (re || ve || ll) {
+                        end += 3;
+                    }
+                }
+            }
+            return end;
+        };
+
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        auto _word_alt1 = [&] (const size_t pos) -> size_t {
+            size_t upper_end = pos;
+            while (_is_upper_class(upper_end)) {
+                upper_end++;
+            }
+            size_t end = pos;
+            if (_is_lower_class(upper_end)) {
+                end = upper_end;
+                while (_is_lower_class(end)) {
+                    end++;
+                }
+            } else {
+                // gives back chars until [lower]+ can match, i.e. down to the last lower-class char
+                for (size_t i = upper_end; i > pos; i--) {
+                    if (_is_lower_class(i - 1)) {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            return end == pos ? pos : _contraction(end);
+        };
+
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+        auto _word_alt2 = [&] (const size_t pos) -> size_t {
+            size_t end = pos;
+            while (_is_upper_class(end)) {
+                end++;
+            }
+            if (end == pos) {
+                return pos;
+            }
+            while (_is_lower_class(end)) {
+                end++;
+            }
+            return _contraction(end);
+        };
+
+        // [^\r\n\p{L}\p{N}]
+        auto _lead = [&] (const size_t pos) -> bool {
+            const uint32_t cpt = _get_cpt(pos);
+            const auto flags = _get_flags(pos);
+            return !(cpt == '\r' || cpt == '\n' || flags.is_letter || flags.is_number);
+        };
+
+        for (size_t pos = offset_ini; pos < offset_end; /* pos++ */) {
+            const uint32_t cpt = _get_cpt(pos);
+
+            // words: the optional leading [^\r\n\p{L}\p{N}] is tried first within each alternative
+            size_t word_end = pos;
+            if (_lead(pos)) {
+                const size_t e = _word_alt1(pos + 1);
+                if (e > pos + 1) {
+                    word_end = e;
+                }
+            }
+            if (word_end == pos) {
+                word_end = _word_alt1(pos);
+            }
+            if (word_end == pos && _lead(pos)) {
+                const size_t e = _word_alt2(pos + 1);
+                if (e > pos + 1) {
+                    word_end = e;
+                }
+            }
+            if (word_end == pos) {
+                word_end = _word_alt2(pos);
+            }
+            if (word_end > pos) {
+                _add_token(pos);
+                _add_token(word_end);
+                pos = word_end;
+                continue;
+            }
+
+            //  ?[\p{P}\p{S}]+[\r\n]*
+            size_t ps_ini = pos;
+            if (cpt == ' ' && _is_ps(pos + 1)) {
+                ps_ini = pos + 1;
+            } else if (!_is_ps(pos)) {
+                ps_ini = offset_end;
+            }
+            if (ps_ini < offset_end) {
+                size_t end = ps_ini;
+                while (_is_ps(end)) {
+                    end++;
+                }
+                while (_get_cpt(end) == '\r' || _get_cpt(end) == '\n') {
+                    end++;
+                }
+                _add_token(pos);
+                _add_token(end);
+                pos = end;
+                continue;
+            }
+
+            // whitespace runs: \s*[\r\n]+ then \s+(?!\S) then \s+
+            size_t num_whitespaces = 0;
+            size_t last_end_r_or_n = 0;
+            while (_get_flags(pos + num_whitespaces).is_whitespace) {
+                const uint32_t c = _get_cpt(pos + num_whitespaces);
+                if (c == '\r' || c == '\n') {
+                    last_end_r_or_n = pos + num_whitespaces + 1;
+                }
+                num_whitespaces++;
+            }
+            if (last_end_r_or_n > 0) {
+                _add_token(pos);
+                _add_token(last_end_r_or_n);
+                pos = last_end_r_or_n;
+                continue;
+            }
+            if (num_whitespaces > 1 && _get_cpt(pos + num_whitespaces) != OUT_OF_RANGE) {
+                _add_token(pos);
+                _add_token(pos + num_whitespaces - 1);
+                pos += num_whitespaces - 1;
+                continue;
+            }
+            if (num_whitespaces > 0) {
+                _add_token(pos);
+                _add_token(pos + num_whitespaces);
+                pos += num_whitespaces;
+                continue;
+            }
+
+            // no alternative matches: leave the char as a gap chunk
+            pos++;
+        }
+        _add_token(offset_end);
     }
 
     return bpe_offsets;
