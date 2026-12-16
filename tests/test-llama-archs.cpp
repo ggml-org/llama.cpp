@@ -265,6 +265,7 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_INKLING2_LOOP:
             return true;
         default:
             return false;
