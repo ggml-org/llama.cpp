@@ -502,11 +502,11 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 }
 
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__AVX2__) || defined(__AVX__)
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
     block_q8_K * GGML_RESTRICT yb = y;
-#if defined(__AVX2__) || defined(__AVX__)
     for (int64_t i = 0; i < nb; i++) {
         // Find the maximum absolute value and its signed value, matching
         // quantize_row_q8_K_ref exactly (first element wins on ties).
@@ -518,7 +518,7 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
         // so stripping the sign bit and comparing as signed int32 reproduces the
         // |x| ordering exactly. A strict '>' keeps the first winner on ties, and
         // the same mask carries the SIGNED value along, so the result is
-        // bit-identical to the scalar loop above while keeping the reduction in
+        // bit-identical to quantize_row_q8_K_ref while keeping the reduction in
         // vector registers.
         float max  = 0;
         float amax = 0;
@@ -548,7 +548,7 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 
             int32_t best_i = 0x7fffffff;
             for (int l = 0; l < 8; ++l) {
-                const float al = fabsf(vv[l]);
+                const float al = av[l];
                 if (al > amax || (al == amax && iv[l] < best_i)) {
                     amax   = al;
                     max    = vv[l];
@@ -556,9 +556,12 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
                 }
             }
         }
-#elif defined(__SSE4_1__)
+#else
         // AVX1: same bit-pattern trick in 128-bit lanes (SSE4.1 cmpgt/blendv),
         // which keeps the sweep exact while still cutting it by ~7x.
+        // AVX implies SSE4.1, so no separate SSE4.1 guard is needed here; using
+        // __AVX__ instead also covers MSVC /arch:AVX, which does not define
+        // __SSE4_1__.
         {
             const __m128 signmask = _mm_set1_ps(-0.0f);
             __m128i best_abs = _mm_setzero_si128();
@@ -583,7 +586,7 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 
             int32_t best_i = 0x7fffffff;
             for (int l = 0; l < 4; ++l) {
-                const float al = fabsf(vv[l]);
+                const float al = av[l];
                 if (al > amax || (al == amax && iv[l] < best_i)) {
                     amax   = al;
                     max    = vv[l];
@@ -591,28 +594,20 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
                 }
             }
         }
-#else
-        // No SIMD: scalar sweep, bit-exact by construction.
-        for (int j = 0; j < QK_K; ++j) {
-            const float ax = fabsf(x[j]);
-            if (ax > amax) {
-                amax = ax;
-                max  = x[j];
-            }
-        }
 #endif
+
+        const float * xx = x;
         x += QK_K;
 
         if (!amax) {
-            yb[i].d = 0;
-            memset(yb[i].qs, 0, QK_K);
+            // bsums must be cleared too, otherwise the block keeps stale sums.
+            memset(&yb[i], 0, sizeof(block_q8_K));
             continue;
         }
 
         const float iscale = -127.f/max;
         const __m256 mul = _mm256_set1_ps(iscale);
 
-        const float * xx = x - QK_K;
         int8_t * q8 = yb[i].qs;
         for (int ib = 0; ib < QK_K/32; ++ib) {
             __m256 v0 = _mm256_mul_ps(mul, _mm256_loadu_ps(xx)); xx += 8;
