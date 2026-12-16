@@ -148,7 +148,9 @@ class LFM3D1Model(LFM3Model):
     model_arch = gguf.MODEL_ARCH.LFM3
 
     # how the checkpoint serves, hard-coded in the server: assert the checkpoint records the same
-    _served = {"d1_codes": 2, "d1_attention": "set", "d1_numbers": True}
+    _served = {"d1_codes": 2, "d1_attention": "set", "d1_numbers": True, "d1_set_size": 16}
+    # same, with the value of a checkpoint that does not record it
+    _served_default = {"d1_box_edges": "median", "d1_prompt": 1}
 
     def set_vocab(self):
         # the vocab without the speech task templates of LFM3-Audio/Omni, d1 only decides
@@ -161,6 +163,9 @@ class LFM3D1Model(LFM3Model):
 
         for key, value in self._served.items():
             if self.hparams.get(key) != value:
+                raise ValueError(f"unsupported d1 checkpoint: {key} = {self.hparams.get(key)!r}, expected {value!r}")
+        for key, value in self._served_default.items():
+            if self.hparams.get(key, value) != value:
                 raise ValueError(f"unsupported d1 checkpoint: {key} = {self.hparams.get(key)!r}, expected {value!r}")
 
         # a lone question reads the whole prompt both ways on the full attention layers
