@@ -57,6 +57,7 @@ def create_server_preset(preset):
     server.server_metrics = True
     server.cache_disk = cache_dir
     server.cache_disk_min_tokens = 0
+    server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
 
@@ -108,6 +109,22 @@ def test_cache_disk_partial_match():
 
     server.stop()
     assert len(cache_files()) == 2
+
+
+def test_cache_disk_similar_slot():
+    prompt_c = PROMPT_A[:120] + PROMPT_B[:80]
+    for prompt in [PROMPT_A, prompt_c]:
+        server.start()
+        process_prompt(prompt)
+        server.stop()
+    assert len(cache_files()) == 2
+
+    server.start()
+    process_prompt(prompt_c)
+    # the slot shares 60% of its prompt with PROMPT_A, the disk holds all of it
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert get_metric("loads_total") == 2
 
 
 def test_cache_disk_min_tokens():
@@ -198,6 +215,7 @@ def test_cache_disk_shared_dir():
     other.n_ctx = 512
     other.cache_disk = cache_dir
     other.cache_disk_min_tokens = 0
+    other.share_console = True
 
     server.start()
     other.start()

@@ -518,6 +518,12 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save 80/81 match", disk.save(make_cache_state(81, 2, 1000)));
         t.assert_true("shorter prefix with better fraction", disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
         t.assert_equal("only eligible file loaded", (size_t) 81, loaded.prompt.tokens.size());
+
+        t.assert_true("has_better, eligible file", disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
+        disk.min_tokens = 30;
+        t.assert_true("has_better, gain is too small", !disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
+        t.assert_true("load, gain is too small", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("gain is too small, no disk reads", (uint64_t) 1, disk.get_stats().n_loads);
     }
 
     {

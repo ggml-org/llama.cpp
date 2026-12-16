@@ -468,7 +468,7 @@ static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_k
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     auto   it_best       = entries.end();
-    size_t n_prefix_best = n_prefix_min;
+    size_t n_prefix_best = n_prefix_min + min_tokens;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         const size_t n_cur = it->tokens.size();
@@ -485,6 +485,10 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     }
 
     return it_best;
+}
+
+bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
+    return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
@@ -796,10 +800,14 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
     int lcp = 0;
     float f_keep = -1.0f;
-    return find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend();
+    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+        return true;
+    }
+
+    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
@@ -1051,7 +1059,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
 
     return { ret->id, update_cache };
 }

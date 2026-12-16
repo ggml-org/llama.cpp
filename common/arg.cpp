@@ -1734,7 +1734,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-min-tokens"}, "N",
-        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, shorter prompts are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("cache-disk-min-tokens must be non-negative");

@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import signal
 import subprocess
 import os
 import http.client
@@ -453,7 +454,7 @@ class ServerProcess:
             self.process = None
             return
         if self.process:
-            terminate_process(self.process)
+            terminate_process(self.process, ctrl_break=self.share_console)
             self.process = None
         if hasattr(self, '_log') and self._log != sys.stdout:
             self._log.close()
@@ -672,9 +673,13 @@ class SharedServer:
 shared_server: SharedServer | None = None
 
 
-def terminate_process(process: subprocess.Popen) -> None:
+def terminate_process(process: subprocess.Popen, ctrl_break: bool = False) -> None:
     print(f"Stopping server with pid={process.pid}")
-    process.terminate()
+    # terminate() kills the process on Windows, the console event lets the server shut down cleanly
+    if sys.platform == "win32" and ctrl_break:
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:

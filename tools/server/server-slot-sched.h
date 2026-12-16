@@ -115,7 +115,7 @@ struct server_prompt_cache_disk {
 
     server_prompt_cache_disk_stats get_stats() const;
 
-    // shorter prompts are not saved
+    // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
     int32_t min_tokens = 0;
 
     // the lora config at startup, the disk only holds the states made with it
@@ -125,10 +125,13 @@ struct server_prompt_cache_disk {
     bool save(const server_prompt_cache_state & state);
 
     // loads the saved prompt that shares the longest prefix with the tokens
-    // n_prefix_min: the saved prompt must share more tokens than this
+    // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+
+    // same match as load(), but only among the files that are already known: the directory is not accessed
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
@@ -191,7 +194,8 @@ struct server_prompt_cache {
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
 
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+    // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
@@ -217,6 +221,8 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    int32_t n_ctx = 0;
 };
 
 struct server_slot_plan {
