@@ -196,6 +196,9 @@ export const VOICE_MODEL_ROLE_DESCRIPTION = {
 		'Hears audio: as the chat model it gets your voice messages, and it can also transcribe dictation.'
 } as const;
 
+/** The quiet after speech that ends a voice message's turn and sends it. */
+export const VOICE_AUTO_SEND_PAUSE_MS = 1500;
+
 /** What the recording bar shows for each state of the chat form's recording. */
 export const VOICE_RECORDING_BAR_STATUS: Record<ChatFormVoiceState, VoiceRecordingBarStatus> = {
 	[ChatFormVoiceState.IDLE]: VoiceRecordingBarStatus.RECORDING,

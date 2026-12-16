@@ -1,6 +1,11 @@
 <script lang="ts">
 	import ContextGaugeDrawer from './ChatFormContextGauge/ContextGaugeDrawer.svelte';
-	import { microphoneUnavailableReason, warmUpVoiceCapture } from '@ggml-org/llama-voice';
+	import {
+		microphoneUnavailableReason,
+		PauseDetector,
+		VOICE_LEVELS_INTERVAL_MS,
+		warmUpVoiceCapture
+	} from '@ggml-org/llama-voice';
 	import { VoiceRecorder } from '@ggml-org/llama-voice/svelte';
 	import { Maximize, Minimize } from '@lucide/svelte';
 	import {
@@ -36,15 +41,18 @@
 		SETTINGS_KEYS,
 		SYSTEM_MESSAGE_PLACEHOLDER,
 		UI_DATA_ATTRS,
+		VOICE_AUTO_SEND_PAUSE_MS,
 		VOICE_EDITOR_SELECTOR
 	} from '#lib/constants/index.ts';
 	import {
+		ChatFormVoiceState,
 		FileExtensionText,
 		FileMentionEntryType,
 		KeyboardKey,
 		MessageRole,
 		MimeTypeText,
-		SpecialFileType
+		SpecialFileType,
+		VoiceMode
 	} from '#lib/enums/index.ts';
 	import { type ComposerHandle, extensions } from '#lib/extensions/index.ts';
 	import { useChatFormExpansion } from '#lib/hooks/use-chat-form-expansion.svelte.ts';
@@ -828,6 +836,35 @@
 		await tick();
 		await submit();
 	}
+
+	// a voice message goes out by itself once the speaker pauses, as in a conversation; dictation
+	// stays in the input to be read over
+	let endOfTurn: PauseDetector | null = null;
+
+	$effect(() => {
+		const level = voice.levels.at(-1) ?? 0;
+
+		if (
+			voice.state !== ChatFormVoiceState.RECORDING ||
+			voice.mode !== VoiceMode.VOICE_MESSAGE ||
+			isLoading
+		) {
+			endOfTurn = null;
+
+			return;
+		}
+
+		endOfTurn ??= new PauseDetector({
+			intervalMs: VOICE_LEVELS_INTERVAL_MS,
+			maxSegmentMs: Infinity,
+			pauseMs: VOICE_AUTO_SEND_PAUSE_MS
+		});
+
+		if (!endOfTurn.push(level)) return;
+
+		endOfTurn = null;
+		untrack(() => void handleStopAndSend());
+	});
 
 	// Escape drops a recording, or else stops the reply, wherever the focus is. On the body, so it
 	// runs before the overlays' document listeners: a tooltip closing on Escape does not take the key
