@@ -634,6 +634,7 @@ struct ggml_backend_opencl_context {
     // prealloc buffers for src0 and src1
     ggml_cl_buffer prealloc_src0;
     ggml_cl_buffer prealloc_src1;
+    ggml_cl_buffer prealloc_src1_cont; // permuted f32 src1 of a quantized matmul
     ggml_cl_buffer prealloc_top_k;
     ggml_cl_buffer prealloc_cumsum;
     ggml_cl_buffer prealloc_transpose;
