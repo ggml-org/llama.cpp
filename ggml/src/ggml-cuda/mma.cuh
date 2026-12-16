@@ -1472,14 +1472,14 @@ namespace ggml_cuda_mma {
         int32x8_t * acc = (int32x8_t *) D.x;
 #if defined(AMD_WMMA_128B_AVAILABLE)
         using int32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
-        int32x2_t * a_vec = (int32x2_t *) A.x;
-        int32x2_t * b_vec = (int32x2_t *) B.x;
+        const int32x2_t * a_vec = (const int32x2_t *) A.x;
+        const int32x2_t * b_vec = (const int32x2_t *) B.x;
         acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec[0], true, b_vec[0], acc[0], true);
         acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec[1], true, b_vec[1], acc[0], true);
 #elif defined(AMD_WMMA_256B_AVAILABLE)
         using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-        int32x4_t * a_vec = (int32x4_t *) A.x;
-        int32x4_t * b_vec = (int32x4_t *) B.x;
+        const int32x4_t * a_vec = (const int32x4_t *) A.x;
+        const int32x4_t * b_vec = (const int32x4_t *) B.x;
         acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec[0], true, b_vec[0], acc[0], true);
         acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec[1], true, b_vec[1], acc[0], true);
 #endif // AMD_WMMA_128B_AVAILABLE
