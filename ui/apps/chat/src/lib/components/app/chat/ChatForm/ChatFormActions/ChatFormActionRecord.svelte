@@ -2,11 +2,12 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as HoverCard from '@ggml-org/llama-ui/ui/hover-card';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { Circle, Mic, MicOff } from '@lucide/svelte';
+	import { Circle, Mic, MicOff, Square } from '@lucide/svelte';
 	import {
 		ICON_CLASS_DEFAULT,
 		RECORDING_DOT_CLASS,
 		RECORDING_MIC_CLASS,
+		RECORDING_STOP_CLASS,
 		VOICE_MODE_MESSAGE,
 		VOICE_PRESS_CLICK_MS,
 		VOICE_SUGGESTION_TEXT
@@ -189,8 +190,9 @@
 		>
 
 		{#if isRecording}
-			<!-- a recording dot, not a stop square: stop is for a streaming reply -->
 			<Circle class={RECORDING_DOT_CLASS} />
+
+			<Square class={RECORDING_STOP_CLASS} />
 		{:else if showWarning}
 			<MicOff class={ICON_CLASS_DEFAULT} />
 		{:else if secondary}
