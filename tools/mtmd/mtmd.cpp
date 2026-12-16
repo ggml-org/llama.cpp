@@ -5731,6 +5731,15 @@ int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
     return ctx->backends->n_reallocs_unexpected;
 }
 
+bool mtmd_uses_mmap(const mtmd_context * ctx) {
+    for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+        if (m && (!m->mapping || ggml_backend_buffer_get_base(m->buf.get()) != m->mapping.get())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     size_t res = 0;
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
