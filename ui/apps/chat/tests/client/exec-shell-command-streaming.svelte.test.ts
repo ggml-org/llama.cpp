@@ -13,6 +13,7 @@ import { conversationsStore, settingsStore } from '#lib/stores/index.ts';
 import type { AgenticSection, DatabaseMessage } from '#lib/types/index.ts';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 const CONV_ID = 'conv-1';
@@ -56,6 +57,17 @@ function triggerText(container: Element): string {
 	return container.querySelector('[data-slot="collapsible-trigger"]')?.textContent ?? '';
 }
 
+// A finished call is closed on its own now, so reading its body starts with pointing
+// at the trigger.
+async function expandCall(container: Element): Promise<void> {
+	const trigger = container.querySelector('[data-slot="collapsible-trigger"]');
+
+	if (!(trigger instanceof HTMLButtonElement)) throw new Error('trigger not found');
+
+	await userEvent.click(trigger);
+	await tick();
+}
+
 function promptText(container: Element): string {
 	return container.querySelector('.exec-prompt-line')?.textContent ?? '';
 }
@@ -67,8 +79,7 @@ function hasCursor(container: Element): boolean {
 describe('exec_shell_command streaming title', () => {
 	beforeEach(() => {
 		settingsStore.updateMultipleConfig({
-			[SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT]: false,
-			[SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS]: true
+			[SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS]: true
 		});
 		conversationsStore.activeConversation = {
 			currNode: null,
@@ -230,8 +241,7 @@ describe('exec_shell_command streaming title', () => {
 describe('exec_shell_command interrupted call', () => {
 	beforeEach(() => {
 		settingsStore.updateMultipleConfig({
-			[SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT]: true,
-			[SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS]: true
+			[SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS]: true
 		});
 	});
 
@@ -246,6 +256,9 @@ describe('exec_shell_command interrupted call', () => {
 		await tick();
 
 		expect(triggerText(container)).toContain('interrupted');
+
+		await expandCall(container);
+
 		expect(container.textContent).toContain('Command interrupted');
 		expect(container.textContent).not.toContain('Executing command...');
 	});
@@ -263,6 +276,9 @@ describe('exec_shell_command interrupted call', () => {
 		await tick();
 
 		expect(triggerText(container)).toContain('interrupted');
+
+		await expandCall(container);
+
 		expect(container.textContent).toContain('Command interrupted');
 	});
 

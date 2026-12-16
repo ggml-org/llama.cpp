@@ -3,6 +3,8 @@ from utils import *
 import base64
 import requests
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 def get_img_url(id: str) -> str:
@@ -102,6 +104,31 @@ def test_vision_chat_completion(prompt, image_url, success, re_content):
         assert res.status_code != 200
 
 
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_vision_chat_completion_input_special(chat_input_special):
+    global server
+    server.jinja = True
+    server.chat_input_special = chat_input_special
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:\n"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                }},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+    choice = res.body["choices"][0]
+    assert match_regex("(cat)+", choice["message"]["content"])
+    # the prompt has no special tokens in user input, both paths must give the same tokens
+    assert res.body["usage"]["prompt_tokens"] == 272
+
+
 def test_vision_chat_completion_token_count():
     global server
     server.start()
@@ -119,6 +146,51 @@ def test_vision_chat_completion_token_count():
     })
     assert res.status_code == 200
     assert res.body["input_tokens"] > 10
+
+
+@pytest.mark.parametrize("n_images", [0, 1, 2])
+def test_vision_chat_completion_media_marker_in_text(n_images: int):
+    # the media marker from /props, typed in the user text, must be normal text, not a media slot
+    global server
+    server.n_slots = 1
+    server.start()
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    marker = res.body["media_marker"]
+    image = {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0")}}
+    content = [{"type": "text", "text": f"props: {{\"media_marker\": \"{marker}\"}} {marker}"}] + [image] * n_images
+    for path in ["/chat/completions", "/chat/completions/input_tokens"]:
+        res = server.make_request("POST", path, data={
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": content}],
+        })
+        assert res.status_code == 200, res.body
+
+
+@pytest.mark.parametrize("content_expr", [
+    "m.content.replace('/think', '')",
+    "m.content.replace('hello', 'hi')",
+    "[m.content, 'x'] | join('\\n\\n')",
+    "m.content.split('zzz') | join('zzz')",
+])
+def test_vision_chat_completion_template_string_ops(content_expr: str, tmp_path):
+    # string ops in the template may drop the media mark, the media must still be found
+    global server
+    template = tmp_path / "template.jinja"
+    template.write_text(
+        "{%- for m in messages -%}<start_of_turn>{{ m.role }}\n{{ " + content_expr + " }}<end_of_turn>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<start_of_turn>model\n{%- endif -%}"
+    )
+    server.jinja = True
+    server.chat_template_file = str(template)
+    server.start()
+    image = {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0")}}
+    for path in ["/chat/completions", "/chat/completions/input_tokens"]:
+        res = server.make_request("POST", path, data={
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}, image]}],
+        })
+        assert res.status_code == 200, res.body
 
 
 @pytest.mark.parametrize(

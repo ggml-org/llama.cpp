@@ -266,6 +266,43 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// unmarked text is structure and is skipped; text with any input part counts like any other string
+static void add_input_text_mark(const string & text, uint32_t & mark, bool & has_string) {
+    if (std::any_of(text.parts.begin(), text.parts.end(), [](const string_part & p) { return p.is_input(); })) {
+        has_string = true;
+        mark &= text.common_mark();
+    }
+}
+
+// many-to-one: keep in mark only the bits common to every string inside val; numbers and other scalars carry no text
+// with input_only, unmarked strings are structure and are skipped, as for object keys
+static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, bool input_only = false, int depth = 0) {
+    if (is_val<value_string>(val)) {
+        if (input_only) {
+            add_input_text_mark(val->as_string(), mark, has_string);
+        } else {
+            has_string = true;
+            mark &= val->as_string().common_mark();
+        }
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            common_string_mark(item, mark, has_string, input_only, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if (is_val<value_string>(pair.first)) {
+                add_input_text_mark(pair.first->as_string(), mark, has_string);
+            }
+            common_string_mark(pair.second, mark, has_string, input_only, depth + 1);
+        }
+    }
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,7 +327,18 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto res = mk_val<value_string>(json_str);
+    uint32_t mark = ~0u;
+    bool has_string = false;
+    common_string_mark(args.get_pos(0), mark, has_string);
+    // a separator of any type is written into the result, so input text nested in it counts too
+    for (size_t i = 0; i < separators.size() && i < 2; ++i) {
+        common_string_mark(separators[i], mark, has_string, /* input_only */ true);
+    }
+    if (has_string && mark != 0) {
+        res->mark_input(mark);
+    }
+    return res;
 }
 
 static value & get_attribute(const value & val, const value & attr, value & default_val) {
@@ -696,11 +744,15 @@ const func_builtins & value_int_t::get_builtins() const {
 }
 
 
+string value_float_t::as_string() const {
+    return float_repr(val_flt);
+}
+
 const func_builtins & value_float_t::get_builtins() const {
     // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_float>();
-        return mk_val<value_string>(float_repr(args.get_pos(0)->as_float()));
+        return mk_val<value_string>(args.get_pos(0)->as_string());
     };
     static const func_builtins builtins = {
         {"default", default_value},
@@ -827,18 +879,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(0, pos)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -854,18 +908,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(pos + delim.length())));
                 str.erase(pos);
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             result->reverse();
             return result;
         }},
@@ -947,12 +1003,56 @@ const func_builtins & value_string_t::get_builtins() const {
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
-            } catch (...) {
-                return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+            // remove leading and trailing whitespace so the parsers must use the whole string
+            std::string str = val_input->as_string().strip(true, true).str();
+            // in base 0, python uses the 0x, 0o and 0b prefixes, and reads a leading 0 as decimal, not octal
+            // a matching prefix is also allowed when the base is 16, 8 or 2
+            std::string int_str = str;
+            int parse_base = base == 0 ? 10 : base;
+            size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
+            if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
+                const char c = str[prefix_pos + 1];
+                int prefix_base = 0;
+                if (c == 'x' || c == 'X') {
+                    prefix_base = 16;
+                } else if (c == 'o' || c == 'O') {
+                    prefix_base = 8;
+                } else if (c == 'b' || c == 'B') {
+                    prefix_base = 2;
+                }
+                if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
+                    parse_base = prefix_base;
+                    // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                    // only if a digit or letter follows, else "0o-17" would turn into "-17"
+                    if (prefix_base != 16 && std::isalnum(static_cast<unsigned char>(str[prefix_pos + 2]))) {
+                        int_str.erase(prefix_pos, 2);
+                    }
+                }
             }
+            try {
+                size_t pos = 0;
+                const int64_t res = std::stoll(int_str, &pos, parse_base);
+                if (pos == int_str.size()) {
+                    return mk_val<value_int>(res);
+                }
+            } catch (...) {
+                // try the float parse below
+            }
+            // like jinja2, fall back to int(float(str)), so "1e3"|int is 1000
+            // std::stod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                try {
+                    size_t pos = 0;
+                    const double res = std::stod(str, &pos);
+                    // the range check is false for nan, and keeps the cast to int64_t safe
+                    if (pos == str.size() && res >= -9223372036854775808.0 && res < 9223372036854775808.0) {
+                        return mk_val<value_int>(float_to_int(res));
+                    }
+                } catch (...) {
+                    // fall through to the default
+                }
+            }
+            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -1044,14 +1144,16 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string input = val_input->as_string().str();
             std::istringstream iss = std::istringstream(input);
             std::string line;
+            bool is_first_line = true;
             while (std::getline(iss, line)) {
-                if (!indented.empty()) {
+                if (!is_first_line) {
                     indented.push_back('\n');
                 }
-                if ((indented.empty() ? first : (!line.empty() || blank))) {
+                if (is_first_line ? first : (!line.empty() || blank)) {
                     indented += indent;
                 }
                 indented += line;
+                is_first_line = false;
             }
             if (!input.empty() && input.back() == '\n') {
                 indented.push_back('\n');
@@ -1196,8 +1298,9 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1206,12 +1309,12 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                res->val_str.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    res->val_str.append(delim);
                 }
             }
-            return mk_val<value_string>(result);
+            return res;
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
@@ -1663,9 +1766,12 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                 throw std::runtime_error("Unsupported comparison operator for bool type");
             }
         }
-        // compare by type
-        if (a->type() != b->type()) {
-            return false;
+        // any other pair: equality follows the == and != operators, ordering is not defined
+        if (op == value_compare_op::eq) {
+            return *a == *b;
+        }
+        if (op == value_compare_op::ne) {
+            return !(*a == *b);
         }
         return false;
     };

@@ -236,6 +236,8 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const int8x16_t  v_s = vec_splats( (const int8_t)0x08);
 
     for (; ib < nb; ++ib) {
+        __builtin_prefetch((const char *)(x + ib) + 4096, 0, 0);
+
         const uint8x16_t v_x = vec_xl(0, x[ib].qs);
         const int8x16_t v_xl = (const int8x16_t)(v_x & v_m);
         const int8x16_t v_xh = (const int8x16_t)(v_x >> 4);
@@ -445,6 +447,8 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     #pragma GCC unroll 4
     for (; ib + 1 < nb; ib += 2) {
+        __builtin_prefetch((const char *)(x + ib) + 2048, 0, 0);
+
         const block_q5_0 * GGML_RESTRICT x0 = &x[ib + 0];
         const block_q5_0 * GGML_RESTRICT x1 = &x[ib + 1];
         const block_q8_0 * GGML_RESTRICT y0 = &y[ib + 0];
@@ -733,6 +737,8 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 #pragma GCC unroll 8
     for (; ib < nb; ++ib) {
+        __builtin_prefetch((const char *)(x + ib) + 4096, 0, 0);
+
         const int8x16_t v_xl = vec_xl(0      , x[ib].qs);
         const int8x16_t v_xh = vec_xl(QK8_0/2, x[ib].qs);
         const int8x16_t v_yl = vec_xl(0      , y[ib].qs);
@@ -795,6 +801,8 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sum = 0;
 
     for (int i = 0; i < nb; ++i) {
+        __builtin_prefetch((const char *)(x + i) + 4096, 0, 0);
+
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
 
         const uint8_t * restrict x0l = x[i].qs;
@@ -914,6 +922,8 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sumf = 0;
 
     for (int i = 0; i < nb; ++i) {
+        __builtin_prefetch((const char *)(x + i) + 4096, 0, 0);
+
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
 
@@ -1026,6 +1036,8 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sumf = 0;
 
     for (int i = 0; i < nb; ++i) {
+        __builtin_prefetch((const char *)(x + i) + 2048, 0, 0);
+
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
 
@@ -1134,6 +1146,8 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     int8x16_t  v_y[4];
 
     for (int i = 0; i < nb; ++i) {
+        __builtin_prefetch((const char *)(x + i) + 3072, 0, 0);
+
         const float d_all = GGML_CPU_FP16_TO_FP32(x[i].d);
 
         const uint8_t * GGML_RESTRICT x0l = x[i].ql;
@@ -1390,6 +1404,8 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     const int8x16_t v_k = vec_xl(0, kvalues_iq4nl);
     const uint8x16_t v_m = vec_splat_u8(0x0F);
 
+    float32x4_t acc = vec_splats(0.0f);
+
     for (; ib < nb; ++ib) {
         const block_iq4_nl * GGML_RESTRICT x0 = &x[ib];
         const block_q8_0   * GGML_RESTRICT y0 = &y[ib];
@@ -1404,9 +1420,12 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
         const int8x16_t v_yl = vec_xl(0      , y0->qs);
         const int8x16_t v_yh = vec_xl(QK8_0/2, y0->qs);
         const int32x4_t v_xy = ggml_vec_dot_s32(ggml_vec_dot_s32(vec_splats(0), v_xl, v_yl), v_xh, v_yh);
+        const float32x4_t v_d = vec_splats(GGML_CPU_FP16_TO_FP32(x0->d) * GGML_CPU_FP16_TO_FP32(y0->d));
 
-        sumf += GGML_CPU_FP16_TO_FP32(x0->d) * GGML_CPU_FP16_TO_FP32(y0->d) * vec_hsum_i32x4(v_xy);
+        acc = vec_madd(vec_float(v_xy), v_d, acc);
     }
+
+    sumf = vec_hsum_f32x4(acc);
 
     *s = sumf;
 #else

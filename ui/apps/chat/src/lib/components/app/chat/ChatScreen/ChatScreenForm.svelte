@@ -1,21 +1,31 @@
 <script lang="ts">
 	import { ChatForm } from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
+	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { chatStore, conversationsStore, deviceStore, settingsStore } from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore, serverStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 
 	interface Props {
 		class?: string;
 		disabled?: boolean;
+		/** An attachment is on its way (a mentioned file being read): sending waits for it. */
+		isAttaching?: boolean;
 		isLoading?: boolean;
 		onFileRemove?: (fileId: string) => void;
+		onFileMention?: (path: string) => void;
 		onFileUpload?: (files: File[]) => void;
-		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
+		/** The message being written, on each change. Not the system message edited in its place. */
+		onMessageChange?: (message: string) => void;
+		onSend?: (
+			message: string,
+			files?: ChatUploadedFile[],
+			attachments?: DatabaseMessageExtra[]
+		) => Promise<boolean>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
 	}
@@ -23,9 +33,12 @@
 	let {
 		class: className,
 		disabled = false,
+		isAttaching = false,
 		isLoading = false,
+		onFileMention,
 		onFileRemove,
 		onFileUpload,
+		onMessageChange,
 		onSend,
 		onStop,
 		uploadedFiles = $bindable([])
@@ -43,34 +56,63 @@
 
 		if (!formEl) return;
 
+		// Every write restyles the whole conversation, so it happens only when the rounded height
+		// changes, on the chat screen around the last assistant message that reads it, and in the
+		// next frame: written from this observer, the stick-to-bottom's observer reading the page
+		// height right after would force that restyle and a layout on the spot
+		const heightTarget = formEl.closest<HTMLElement>('.chat-screen') ?? document.documentElement;
+
+		let heightFrame: number | null = null;
+		let lastFormHeight = -1;
+
 		const updateHeight = () => {
+			heightFrame = null;
+
 			const height = Math.round(formEl.getBoundingClientRect().height);
 
-			document.documentElement.style.setProperty('--chat-form-height', `${height}px`);
+			if (height === lastFormHeight) return;
+
+			lastFormHeight = height;
+			heightTarget.style.setProperty('--chat-form-height', `${height}px`);
 		};
 
 		updateHeight();
 
-		const resizeObserver = new ResizeObserver(updateHeight);
+		const resizeObserver = new ResizeObserver(() => {
+			heightFrame ??= requestAnimationFrame(updateHeight);
+		});
 
 		resizeObserver.observe(formEl);
 
 		return () => {
 			resizeObserver.disconnect();
-			document.documentElement.style.removeProperty('--chat-form-height');
+
+			if (heightFrame !== null) cancelAnimationFrame(heightFrame);
+
+			heightTarget.style.removeProperty('--chat-form-height');
 		};
 	});
-	let hasLoadingAttachments = $derived(uploadedFiles.some((f) => f.isLoading));
+	$effect(() => {
+		const text = message;
+
+		if (!isSystemMode) untrack(() => onMessageChange?.(text));
+	});
+
+	let hasLoadingAttachments = $derived(isAttaching || uploadedFiles.some((f) => f.isLoading));
 	let message = $state('');
+	// attachments already processed for sending, e.g. those of a queued message handed back
+	let attachments = $state<DatabaseMessageExtra[]>([]);
 	let previousIsLoading = $derived(isLoading);
 
 	let isSystemMode = $state(false);
 	let stashedDraft = $state<{ files: ChatUploadedFile[]; message: string } | null>(null);
 
 	const { clearDraft } = useDraftMessages({
+		getAttachments: () => attachments,
 		getChatId: () => chatId,
 		getFiles: () => (isSystemMode ? (stashedDraft?.files ?? []) : uploadedFiles),
 		getMessage: () => (isSystemMode ? (stashedDraft?.message ?? '') : message),
+		setAttachments: (a) => (attachments = a),
 		setFiles: (f) => (uploadedFiles = f),
 		setMessage: (m) => (message = m)
 	});
@@ -82,7 +124,13 @@
 	async function handleSubmit() {
 		if (isSystemMode) return handleSystemSubmit();
 
-		if ((!message.trim() && uploadedFiles.length === 0) || disabled || hasLoadingAttachments)
+		if (
+			(!message.trim() && uploadedFiles.length === 0 && attachments.length === 0) ||
+			disabled ||
+			hasLoadingAttachments ||
+			// typing is fine while the server connects, sending waits for it
+			serverStore.isConnecting
+		)
 			return;
 
 		if (!chatFormRef?.checkModelSelected()) return;
@@ -93,17 +141,20 @@
 
 		const messageToSend = message.trim();
 		const filesToSend = [...uploadedFiles];
+		const attachmentsToSend = [...attachments];
 
 		message = '';
 		uploadedFiles = [];
+		attachments = [];
 		clearDraft();
 
 		// called in the same task: the page still sees the form as it was sent (expanded or not)
-		const success = await onSend?.(messageToSend, filesToSend);
+		const success = await onSend?.(messageToSend, filesToSend, attachmentsToSend);
 
 		if (!success) {
 			message = messageToSend;
 			uploadedFiles = filesToSend;
+			attachments = attachmentsToSend;
 			await tick();
 			chatFormRef?.expandForMessage();
 		}
@@ -213,18 +264,21 @@
 		bind:this={chatFormRef}
 		bind:uploadedFiles
 		bind:value={message}
+		attachments={isSystemMode ? [] : attachments}
 		class="mx-auto max-w-3xl {className}"
 		{disabled}
 		expandable
 		{isLoading}
+		onAttachmentRemove={(index) => (attachments = attachments.filter((_, i) => i !== index))}
+		onFileMention={isSystemMode ? undefined : onFileMention}
 		onFilesAdd={handleFilesAdd}
 		{onStop}
 		onSubmit={handleSubmit}
+		onSystemModeExit={() => exitSystemMode(true)}
 		onSystemPromptClick={handleSystemPromptClick}
 		onUploadedFileRemove={handleUploadedFileRemove}
 		placeholder={isSystemMode ? 'System message...' : undefined}
 		showBackgroundTasks
-		singleRow={settingsStore.config[SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM] !== false}
 		systemMode={isSystemMode}
 	/>
 </div>

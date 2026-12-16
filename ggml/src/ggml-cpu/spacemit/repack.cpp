@@ -1174,8 +1174,6 @@ static int repack_q6_k_to_q8_0_32_bl(ggml_tensor *              t,
         return -1;
     }
 
-    const ptrdiff_t row_stride = (ptrdiff_t) nblocks * sizeof(block_q6_K);
-
     for (int b = 0; b < nrow; b += nrows_interleaved) {
         for (int64_t x = 0; x < nblocks; x++) {
             for (int bi = 0; bi < 8; bi++) {

@@ -20,6 +20,7 @@ GGML_OP_CONVERTER(translate_fill);
 GGML_OP_CONVERTER(translate_get_rows);
 GGML_OP_CONVERTER(translate_im2col);
 GGML_OP_CONVERTER(translate_im2col_3d);
+GGML_OP_CONVERTER(translate_mul);
 GGML_OP_CONVERTER(translate_mulmat);
 GGML_OP_CONVERTER(translate_mul_mat_id);
 GGML_OP_CONVERTER(translate_moe_tiled);
@@ -56,6 +57,14 @@ GGML_OP_CONVERTER(translate_gated_delta_net);
 // The device runs GatedDeltaNet with a gate per key dimension; otherwise the translator falls back to its reference loop
 bool gdn_per_key_gate_supported();
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks);
+
+// GDN as a PagedGatedDeltaNet that reads and writes row head + s of the cache bank table in place
+struct PagedGdnRows {
+    Output<Node> table;
+    Output<Node> head;
+};
+
+OutputVector translate_paged_gated_delta_net(const NodeContext & context, const PagedGdnRows & rows);
 GGML_OP_CONVERTER(translate_repeat);
 GGML_OP_CONVERTER(translate_cumsum);
 GGML_OP_CONVERTER(translate_set);

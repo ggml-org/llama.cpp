@@ -3,6 +3,7 @@ import requests
 import signal
 import socket
 import sys
+import time
 from utils import *
 
 server = ServerPreset.tinyllama2()
@@ -190,3 +191,24 @@ def test_server_sigterm_during_request():
     # the client keeps the connection open, so the HTTP thread must not wait for a result forever
     assert server.process.wait(timeout=10) == 0
     stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal")
+def test_server_second_sigterm():
+    global server
+    server.start()
+    # a client that sends only part of a request holds the shutdown until the read timeout
+    sock = socket.create_connection((server.server_host, server.server_port))
+    sock.sendall(b"POST /completion HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+    # connections are accepted in order, so the one above is accepted once this one is served
+    assert server.make_request("GET", "/health").status_code == 200
+    server.process.send_signal(signal.SIGTERM)
+    # signals of the same type are merged if one is still pending, so wait for the listener to stop first
+    with pytest.raises(requests.exceptions.RequestException):
+        for _ in range(300):
+            requests.get(server.make_url("/health"), timeout=1)
+            time.sleep(0.1)
+    server.process.send_signal(signal.SIGTERM)
+    # exit code 1 means the second signal forced the exit
+    assert server.process.wait(timeout=10) == 1
+    sock.close()

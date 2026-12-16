@@ -9,6 +9,7 @@
 #include "htp/binary-ops.h"
 #include "htp/concat-ops.h"
 #include "htp/conv2d-ops.h"
+#include "htp/conv2d-dw-ops.h"
 #include "htp/cpy-ops.h"
 #include "htp/cumsum-ops.h"
 #include "htp/diag-ops.h"

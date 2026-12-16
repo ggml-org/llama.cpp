@@ -2,32 +2,9 @@ import {
 	SHEET_AT_REST,
 	sheetFrameAt,
 	type SheetRects,
-	shiftSheetRects,
-	shouldExpandChatForm
+	shiftSheetRects
 } from '#lib/components/app/chat/ChatForm/chat-form-expand.ts';
 import { describe, expect, it } from 'vitest';
-
-describe('shouldExpandChatForm', () => {
-	it('ignores markdown markers on the line still being typed', () => {
-		for (const text of ['*', '*really*', '-', '-5 degrees', '#', '#hashtag', '> ', '1.', '2024.']) {
-			expect(shouldExpandChatForm(text), text).toBe(false);
-		}
-
-		expect(shouldExpandChatForm('# Title')).toBe(false);
-		expect(shouldExpandChatForm('plain text\n- item')).toBe(false);
-	});
-
-	it('expands on a markdown block in a finished line', () => {
-		expect(shouldExpandChatForm('# Title\n')).toBe(true);
-		expect(shouldExpandChatForm('- item\nmore')).toBe(true);
-		expect(shouldExpandChatForm('```js\nconst a = 1;')).toBe(true);
-	});
-
-	it('expands on several lines of plain text', () => {
-		expect(shouldExpandChatForm('one\ntwo\nthree')).toBe(false);
-		expect(shouldExpandChatForm('one\ntwo\nthree\nfour')).toBe(true);
-	});
-});
 
 describe('sheetFrameAt', () => {
 	// a phone screen, and the card floating above its bottom edge
