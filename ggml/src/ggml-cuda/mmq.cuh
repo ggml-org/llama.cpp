@@ -883,11 +883,13 @@ static __global__ void mul_mat_q_stream_k_fixup(
         const int stride_sample_dst, const uint3 ntj, const uint3 ntizw) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 
+#if !defined(GGML_USE_HIP)
     // Skip unused template specializations for faster compilation:
     if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
         NO_DEVICE_CODE;
         return;
     }
+#endif // !defined(GGML_USE_HIP)
 
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
