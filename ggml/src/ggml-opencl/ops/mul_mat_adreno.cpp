@@ -439,8 +439,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (ti == 0 && hd == 512) {
                 continue; // f16 DK 512 goes to the generic kernels
             }
-            if (ti != 0 && hi > 3) {
-                continue;
+            if (ti != 0 && hi > 3 && hi < 7) {
+                continue; // 80, 96, 112: f16 K/V only
             }
             // 80, 96, 112 run on the 128 tile
             const int dk = hd % 64 == 0 ? hd : 128;

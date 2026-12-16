@@ -3,9 +3,9 @@
 
 // Fused flash attention (Adreno 850) with cl_qcom_kernel_cooperative_matrix, DK = DV = 64, 128, 256 or 512
 // (-DDK=..; 128 when not given). O is DVW/64 accumulators of 64x64 per wave.
-// -DDR=80 / 96 / 112 (with DK = 128, f16 K/V): the head size is DR, on the DK = 128 tile. Q.K stops at DR;
+// -DDR=80 / 96 / 112 (with DK = 128; quantized K/V only for 96/64): the head size is DR, on the DK = 128 tile. Q.K stops at DR;
 // the last 64-wide O accumulator starts at column DR - 64, overlapping the first, so V reads stay in the row.
-// -DDVO=..: V head size below the K head size (f16 K/V): 96/64, 192/128, 320/256, 576/512 (MLA).
+// -DDVO=..: V head size below the K head size: 96/64, 192/128, 320/256, 576/512 (MLA).
 // One wave = 64 rows; lane r owns one (query token, head) row, so the online softmax is per lane.
 //
 //   F == 1 (prefill): dim 1 = head h, rows = 64 consecutive query tokens of that head.
@@ -228,8 +228,8 @@ kernel void kernel_fa_coopmat(
     const int  ic     = min(i, n_q - 1);
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
-#if DK >= 320 || (defined(FA_KV_QUANT) && DK == 256)
-    // the Q tile does not fit (40 KB and up from DK 320; at 256 it leaves no room for the V tile): read Q from global memory for every KV block
+#if DK >= 320 || (defined(FA_KV_QUANT) && DK >= 192)
+    // the Q tile does not fit (40 KB and up from DK 320; at 192 and 256 it leaves no room for the V tile): read Q from global memory for every KV block
 #define Q_A16(kk) convert_half16(vload16(0, qr + (kk) * 16) * scale)
 #else
     // Q (pre-scaled, f16) in local memory, row = lane: keeping it as 8 A operands in registers spills
@@ -264,7 +264,7 @@ kernel void kernel_fa_coopmat(
         mat_c_t s = qcom_coop_mat_init(0.0);
 #ifdef FA_KV_QUANT
         global const char * kr = kbq + (ulong)(j0 + lane) * nbk1;
-        for (int kb = 0; kb < DK / 32; kb++) {
+        for (int kb = 0; kb < DR / 32; kb++) {
             a_row_t qk, kv;
             half16 k0, k1;
             deq_blk(kr + kb * KV_BLK, &k0, &k1);

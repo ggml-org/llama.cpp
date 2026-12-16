@@ -3721,7 +3721,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
-    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (hi > 3 && ti != 0) ||
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (ti != 0 && hi > 3 && hi < 7) ||
         (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
         return false;
     }
