@@ -72,9 +72,9 @@ typedef union { half4096 v; struct { half16 h0, h1, h2, h3; } s; } c_row_t;
 
 // Built with -cl-fast-relaxed-math (the softmax is exp-bound), which lets the compiler assume no
 // infinities. The mask's -inf is therefore rewritten to the most negative finite half with integer
-// ops, and the running max starts at a finite value: a masked score then contributes exp(-65504 - m) == 0
-// as soon as the row (or another KV split) has one unmasked score.
-#define NEG_BIG (-1e30f)
+// ops, and the running max starts at -32768: a masked score then contributes exp(-65504 - m) == 0 even
+// in a KV split with no unmasked score, whose large masked V would otherwise overflow the half P.V.
+#define NEG_BIG (-32768.0f)
 // local Q, row = lane. A padded pitch keeps the 64 lanes' 16-half reads on different banks; at DK = 256
 // the pad would take it past 32 KB, so those rows are unpadded and their 16-half chunks rotated by lane.
 #if DK == 256
