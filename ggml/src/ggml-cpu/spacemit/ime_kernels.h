@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml-cpu-impl.h"
+
 #include <cassert>
 #include <cstddef>
 #include <functional>
@@ -196,19 +198,13 @@ size_t moe_m2_gemm_kernel_i8i5(size_t           blk_len,
                                size_t           k_blks,
                                size_t           ldc);
 
-// flash attention tiles on vfwmadot (fp16 x fp16 -> fp32)
-void flash_attn_qk_tile_f16(float *          kq,
-                            int64_t          ld_kq,
-                            const _Float16 * qp,
-                            int64_t          q_c_stride,
-                            const _Float16 * kp,
-                            int64_t          dk);
-
-void flash_attn_pv_tile_f16(float *          vkq,
-                            const float *    ms,
-                            const float *    p,
-                            int64_t          ld_p,
-                            const _Float16 * vp,
-                            int64_t          dv);
+// tiled flash attention with QK^T and PV on vfwmadot (fp16 x fp16 -> fp32)
+// requires F16 K/V, DK % 8 == 0, DV % 8 == 0 and 8-byte aligned K rows
+void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(const ggml_compute_params * params,
+                                                    ggml_tensor *               dst,
+                                                    int                         ir0,
+                                                    int                         ir1,
+                                                    void *                      tcm_buffer,
+                                                    size_t                      tcm_buffer_size);
 }  // namespace ime2
 }  // namespace spacemit_kernels

@@ -44,6 +44,43 @@ void memcpy1d(void * dst, const void * src, int64_t size);
 
 void memcpy2d(void * dst, int64_t dst_stride, const void * src, int64_t src_stride, int64_t tile_rows, int64_t size);
 
+// dst[c][r] = src[r][c] for 16-bit elements, strides in bytes
+void transpose2d_s16(void * dst, int64_t dst_stride, const void * src, int64_t src_stride, int64_t rows, int64_t cols);
+
+// flash attention helpers shared with the IME2 kernels
+void  rvv_softcap_tanh_inplace_f32(float * dst, int64_t dst_stride, int64_t tile_rows, int64_t n, float softcap);
+float rvv_softmax_exp_inplace_f32(float * dst, int64_t n, float max_value);
+void  rvv_zero_f32(float * dst, int64_t n);
+void  rvv_scale_f32(float * dst, float scale, int64_t n);
+void  rvv_add_inplace_f32(float *       dst,
+                          int64_t       dst_stride,
+                          const float * src,
+                          int64_t       src_stride,
+                          int64_t       tile_rows,
+                          int64_t       n);
+float rvv_max_f32(const float * src, int64_t n);
+void  rvv_pack_f32_as_scaled_f16(void *       dst,
+                                 int64_t      dst_row_stride,
+                                 const void * src,
+                                 int64_t      src_row_stride,
+                                 int64_t      tile_rows,
+                                 int64_t      n,
+                                 float        scale);
+void  rvv_pack_scaled_f16_as_f32(void *       dst,
+                                 int64_t      dst_row_stride,
+                                 const void * src,
+                                 int64_t      src_row_stride,
+                                 int64_t      tile_rows,
+                                 int64_t      n,
+                                 float        scale);
+void  rvv_pack_scaled_f32_as_f32(void *       dst,
+                                 int64_t      dst_row_stride,
+                                 const void * src,
+                                 int64_t      src_row_stride,
+                                 int64_t      tile_rows,
+                                 int64_t      n,
+                                 float *      scale);
+
 void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_params * params,
                                                         ggml_tensor *               dst,
                                                         int                         ir0,
@@ -56,8 +93,7 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(const ggml_compute_params * 
                                                     int                         ir0,
                                                     int                         ir1,
                                                     void *                      tcm_buffer,
-                                                    size_t                      tcm_buffer_size,
-                                                    bool                        use_ime);
+                                                    size_t                      tcm_buffer_size);
 
 void forward_rms_norm_f32(ggml_compute_params * params, ggml_tensor * op);
 

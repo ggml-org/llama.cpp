@@ -1210,6 +1210,14 @@ class tensor_traits_common : public tensor_traits_base {
         static constexpr int64_t Q_TILE_SZ = ggml_fa_tile_config::Q;
         const bool               use_tiled = !params->use_ref && (neq1 >= Q_TILE_SZ);
 
+#if defined(RISCV64_SPACEMIT_IME2)
+        // the IME2 tiled kernel works on fp16 tiles of 8 elements and reads K with 64-bit loads
+        const bool use_tiled_ime2 = use_tiled && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+                                    DK % 8 == 0 && DV % 8 == 0 && ((uintptr_t) k->data | nbk1 | nbk2 | nbk3) % 8 == 0;
+#else
+        const bool use_tiled_ime2 = false;
+#endif
+
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;
         // int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
@@ -1238,11 +1246,16 @@ class tensor_traits_common : public tensor_traits_base {
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
-            if (use_tiled) {
+            if (use_tiled_ime2) {
+#if defined(RISCV64_SPACEMIT_IME2)
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
+                    params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
+                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+#endif
+            } else if (use_tiled) {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
                     params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
-                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size,
-                    ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2);
+                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
             } else {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
                     params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
