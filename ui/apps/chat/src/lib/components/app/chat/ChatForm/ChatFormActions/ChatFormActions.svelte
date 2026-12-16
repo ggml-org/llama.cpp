@@ -28,6 +28,7 @@
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
+	import type { Snippet } from 'svelte';
 	import { cubicInOut } from 'svelte/easing';
 	import { fade, slide } from 'svelte/transition';
 
@@ -45,11 +46,15 @@
 		isVoiceRefining?: boolean;
 		/** Why the microphone can't record, shown on its button. */
 		micWarning?: string | null;
+		/** While a recording runs: its waveform, in the room left of the actions. */
+		recording?: Snippet;
 		/** Voice input: whether the microphone shows, what it does, and why it can't. */
 		voice?: {
 			action: string;
 			hint: string | null;
 			show: boolean;
+			/** A recording runs: the microphone shows it, and a press stops it. */
+			recording?: boolean;
 			unavailableReason: string | null;
 			/** The pointer or the focus came to the microphone button, a press may follow */
 			prepare?: () => void;
@@ -96,6 +101,7 @@
 		onToolsClick,
 		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
+		recording,
 		showAddButton = true,
 		showModelControls = true,
 		showModelSelector = true,
@@ -125,6 +131,8 @@
 	let showStop = $derived(isLoading && !canSend);
 	let showRecord = $derived.by(() => {
 		if (!voice?.show) return false;
+
+		if (voice.recording) return true;
 
 		return showStop || canSend ? !voice.unavailableReason : true;
 	});
@@ -224,6 +232,12 @@
 		</div>
 	{/if}
 
+	{#if recording}
+		<div class="min-w-0 flex-1">
+			{@render recording()}
+		</div>
+	{/if}
+
 	<!-- the model and its gauge leave the form before the room under it opens for them, and come
 	     back once that room has closed. The gauge, the model and the voice chevron stand the same
 	     distance apart, as their visible edges show it -->
@@ -289,6 +303,7 @@
 			action={voice?.action}
 			{disabled}
 			hint={voice?.hint}
+			isRecording={voice?.recording}
 			{micWarning}
 			{onMicClick}
 			onPrepare={voice?.prepare}

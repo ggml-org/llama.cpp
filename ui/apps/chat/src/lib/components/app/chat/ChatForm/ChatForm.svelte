@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ContextGaugeDrawer from './ChatFormContextGauge/ContextGaugeDrawer.svelte';
+	import { VoiceSpokenText } from '@ggml-org/llama-ui/voice';
 	import {
 		microphoneUnavailableReason,
 		PauseDetector,
@@ -26,11 +27,13 @@
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_ATTACHMENT_ENTER_CLASS,
 		CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS,
 		CHAT_FORM_CONTROLS_EASE,
 		CHAT_FORM_CONTROLS_FADE_MS,
 		CHAT_FORM_CONTROLS_GROW_MS,
 		CHAT_FORM_CONTROLS_SWAP_MS,
+		CHAT_FORM_HEIGHT_TRANSITION_MS,
 		CHAT_FORM_PLAIN_GAP_PX,
 		CHAT_FORM_ROW_HEIGHT_PX,
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
@@ -61,6 +64,7 @@
 		useChatFormVoice,
 		type VoiceRecorderLike
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
+	import { useSmoothHeight } from '#lib/hooks/use-smooth-height.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		backgroundTasksStore,
@@ -390,6 +394,15 @@
 
 	// while a reply streams, sending what is recorded waits for its first words in the form
 	let hasVoiceText = $derived(!!value.trim() || !!voice.liveCaption);
+	// a recording can be sent as it is: the send button stops it and sends
+	let canSendRecording = $derived(voice.isActive && (!isLoading || hasVoiceText));
+	// what a voice message says beside typed text runs under the text; an empty message shows it
+	// in place of its placeholder
+	let voiceCaption = $derived(
+		voice.isActive && voice.mode === VoiceMode.VOICE_MESSAGE && !voicePlaceholder
+			? voice.liveCaption
+			: ''
+	);
 
 	const EXPANDED_SHEET_FILL = 'max-md:bg-(--chat-form-sheet-fill)';
 
@@ -780,6 +793,12 @@
 
 	function handleMicClick() {
 		// a phone shows no tooltip on a tap, so the reason comes as a toast
+		if (voice.isActive) {
+			void voice.stop();
+
+			return;
+		}
+
 		if (micUnavailableReason) {
 			toast.error(micUnavailableReason);
 
@@ -837,6 +856,42 @@
 		await submit();
 	}
 
+	// recording, streaming, the caption, attachments and the switch between one row and two change
+	// the card's height: it eases from the old height to the new one instead of jumping. Typing is
+	// left out, so the text grows under the caret at once
+	let cardColumnEl: HTMLDivElement | undefined = $state();
+	const cardHeight = useSmoothHeight(() => cardEl, {
+		durationMs: CHAT_FORM_HEIGHT_TRANSITION_MS,
+		easing: CHAT_FORM_CONTROLS_EASE,
+		isEnabled: () => !isExpanded
+	});
+	let cardHeightKey = $derived(
+		[
+			voice.isActive,
+			voice.state,
+			isLoading,
+			isSingleRow,
+			!!voiceCaption,
+			(attachments?.length ?? 0) + uploadedFiles.length
+		].join()
+	);
+
+	// plays once every change of this update is drawn, the switch between one row and two included
+	$effect.pre(() => {
+		void cardHeightKey;
+
+		untrack(() => {
+			cardHeight.capture();
+
+			void tick().then(() => {
+				// the column's parts size to their content, unlike the column, which the card stretches
+				for (const part of cardColumnEl?.children ?? []) cardHeight.watch(part as HTMLElement);
+
+				cardHeight.play();
+			});
+		});
+	});
+
 	// a voice message goes out by itself once the speaker pauses, as in a conversation; dictation
 	// stays in the input to be read over
 	let endOfTurn: PauseDetector | null = null;
@@ -890,6 +945,17 @@
 
 <svelte:body onkeydown={handleBodyKeydown} />
 
+{#snippet recordingRow()}
+	<ChatFormActionsRecording
+		elapsedMs={voice.elapsedMs}
+		levels={voice.levels}
+		mode={voice.mode}
+		onCancel={voice.cancel}
+		quiet={voice.quiet}
+		state={voice.state}
+	/>
+{/snippet}
+
 {#snippet systemMessageLeading()}
 	{#if systemMessageAttachment}
 		<ChatFormSystemMessageAttachment content={systemMessageAttachment} {disabled} />
@@ -911,7 +977,7 @@
 	onfocusin={handleFocusIn}
 	onsubmit={(event) => {
 		event.preventDefault();
-		void submit();
+		void (voice.isActive ? handleStopAndSend() : submit());
 	}}
 >
 	<!-- the pickers' own triggers fill this box, so all of them share the anchor -->
@@ -1012,11 +1078,12 @@
 			{/if}
 
 			<div
+				bind:this={cardColumnEl}
 				class={[
 					'relative flex flex-1 shadow-(--elevation-control) transition-shadow focus-within:shadow-(--elevation-surface)',
 					// the add button, the text and the rest of the actions, or the text above them
 					isSingleRow
-						? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5'
+						? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5 in-data-height-easing:mt-auto in-data-height-easing:flex-none'
 						: 'min-h-12 flex-col rounded-4xl py-2 pb-2.25 md:rounded-3xl md:py-3!',
 					// the phone sheet is wider than the collapsed card by the page's side inset: its
 					// content is inset by as much, so nothing reflows while it moves
@@ -1053,7 +1120,7 @@
 					bind:uploadedFiles
 					activeModelId={activeModelId ?? undefined}
 					{attachments}
-					class="pt-2 pb-3"
+					class="pt-2 pb-3 {CHAT_FORM_ATTACHMENT_ENTER_CLASS}"
 					imageHeight={CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS}
 					leading={systemMessageAttachment ? systemMessageLeading : undefined}
 					limitToSingleRow
@@ -1063,61 +1130,55 @@
 
 				<!-- its own box, so the phone sheet can hold it by the bottom edge while it moves -->
 				<div bind:this={actionsEl} class={isSingleRow ? 'contents' : 'relative mt-auto'}>
-					{#if voice.isActive}
-						<ChatFormActionsRecording
-							class="px-3"
-							elapsedMs={voice.elapsedMs}
-							levels={voice.levels}
-							liveCaption={voicePlaceholder ? '' : voice.liveCaption}
-							mode={voice.mode}
-							onCancel={voice.cancel}
-							onSend={isLoading && !hasVoiceText ? undefined : () => void handleStopAndSend()}
-							onStop={() => void voice.stop()}
-							quiet={voice.quiet}
-							state={voice.state}
-						/>
+					{#if voiceCaption}
+						<p
+							aria-live="polite"
+							class="line-clamp-2 px-5 pb-2 text-body-sm break-words text-muted-foreground"
+							data-slot="voice-caption"
+						>
+							<VoiceSpokenText live text={voiceCaption} />
+						</p>
 					{/if}
 
-					<!-- kept while recording, so its selector and menus keep their state -->
-					<div class={voice.isActive ? 'hidden' : 'contents'}>
-						<ChatFormActions
-							bind:this={chatFormActionsRef}
-							canSend={canSubmit}
-							class={isSingleRow ? undefined : 'px-3'}
-							{disabled}
-							inline={isSingleRow}
-							isLoading={isLoading && !systemMode}
-							isReasoning={chatStore.isReasoning}
-							{isSendWaiting}
-							isVoiceRefining={voice.isRefining}
-							micWarning={micUnavailableReason ?? micError}
-							onAddMenuOpen={() => (isToolsPanelOpen = false)}
-							onFileUpload={handleFileUpload}
-							onFilesSelect={handleFileSelect}
-							onMicClick={handleMicClick}
-							{onStop}
-							onSystemModeExit={systemMode ? onSystemModeExit : undefined}
-							onSystemPromptClick={() =>
-								onSystemPromptClick?.({ files: uploadedFiles, message: value })}
-							onToolsClick={() => (isToolsPanelOpen = true)}
-							onWorkingDirectoryChange={handleWorkingDirectoryChange}
-							onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
-								? pickers.handleWorkingDirectoryOpen
-								: undefined}
-							{showAddButton}
-							showModelControls={modelControlsInForm}
-							showModelSelector={isModelSelectorShown}
-							voice={{
-								action: voice.label,
-								hint: voice.hint,
-								prepare: voice.prepare,
-								show: voice.showButton,
-								unavailableReason: voice.unavailableReason,
-								unprepare: voice.unprepare
-							}}
-							workingDirectory={cwd}
-						/>
-					</div>
+					<ChatFormActions
+						bind:this={chatFormActionsRef}
+						canSend={canSubmit || canSendRecording}
+						class={isSingleRow ? undefined : 'px-3'}
+						{disabled}
+						inline={isSingleRow}
+						isLoading={isLoading && !systemMode}
+						isReasoning={chatStore.isReasoning}
+						{isSendWaiting}
+						isVoiceRefining={voice.isRefining}
+						micWarning={micUnavailableReason ?? micError}
+						onAddMenuOpen={() => (isToolsPanelOpen = false)}
+						onFileUpload={handleFileUpload}
+						onFilesSelect={handleFileSelect}
+						onMicClick={handleMicClick}
+						{onStop}
+						onSystemModeExit={systemMode ? onSystemModeExit : undefined}
+						onSystemPromptClick={() =>
+							onSystemPromptClick?.({ files: uploadedFiles, message: value })}
+						onToolsClick={() => (isToolsPanelOpen = true)}
+						onWorkingDirectoryChange={handleWorkingDirectoryChange}
+						onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
+							? pickers.handleWorkingDirectoryOpen
+							: undefined}
+						recording={voice.isActive ? recordingRow : undefined}
+						{showAddButton}
+						showModelControls={modelControlsInForm}
+						showModelSelector={isModelSelectorShown}
+						voice={{
+							action: voice.label,
+							hint: voice.hint,
+							prepare: voice.prepare,
+							recording: voice.isActive,
+							show: voice.showButton,
+							unavailableReason: voice.unavailableReason,
+							unprepare: voice.unprepare
+						}}
+						workingDirectory={cwd}
+					/>
 				</div>
 			</div>
 		</div>

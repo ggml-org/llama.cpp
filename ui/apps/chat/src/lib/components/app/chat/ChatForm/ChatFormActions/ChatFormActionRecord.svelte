@@ -82,13 +82,16 @@
 	}
 
 	function handlePointerLeave(event: PointerEvent) {
+		// a press that leaves the button ends with no click on it
+		pressedAt = -Infinity;
+
 		if (event.pointerType !== PointerType.TOUCH) onPrepareEnd?.();
 	}
 
 	function handleClick() {
-		// the click that ends the press that already started it; the recording bar may have
-		// taken the button's place meanwhile, so this one can also never come
-		if (performance.now() - pressedAt < VOICE_PRESS_CLICK_MS) {
+		// the click that ends the press that already started it, however long the press: the
+		// button stays while it records, so this click would stop it at once
+		if (pressedAt !== -Infinity) {
 			pressedAt = -Infinity;
 
 			return;

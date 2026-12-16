@@ -86,6 +86,13 @@ export const KEY_GAP_REACH_CLASS =
  */
 export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none transform-gpu';
 
+/**
+ * A new attachment in the chat form fades in once the form has grown for it: the delay is the form's height
+ * transition, CHAT_FORM_HEIGHT_TRANSITION_MS.
+ */
+export const CHAT_FORM_ATTACHMENT_ENTER_CLASS =
+	'motion-safe:[&_[data-attachment]>*]:animate-in motion-safe:[&_[data-attachment]>*]:fade-in-0 motion-safe:[&_[data-attachment]>*]:[animation-duration:200ms] motion-safe:[&_[data-attachment]>*]:[animation-delay:200ms] motion-safe:[&_[data-attachment]>*]:fill-mode-backwards';
+
 /** The mic while it records: a see-through red, a little warmer than danger, with a brighter rim. */
 export const RECORDING_MIC_CLASS =
 	'[--recording:color-mix(in_oklab,var(--fill-danger)_85%,var(--fill-warning))] border border-[color-mix(in_oklab,var(--recording)_45%,transparent)]! bg-[color-mix(in_oklab,var(--recording)_16%,transparent)]! text-(--recording)! hover:bg-[color-mix(in_oklab,var(--recording)_22%,transparent)]!';

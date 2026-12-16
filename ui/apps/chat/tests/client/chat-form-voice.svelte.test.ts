@@ -246,13 +246,18 @@ describe('while a reply streams', () => {
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 
-		// nothing said yet: nothing to send
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		// nothing said yet: nothing to send, the reply's stop button stays
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Stop' }))
+			.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('And one more thing');
 		await expect.poll(() => state.value).toBe('And one more thing');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 	});
 
@@ -263,10 +268,12 @@ describe('while a reply streams', () => {
 
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('What about tomorrow');
-		await expect.element(screen.getByRole('button', { name: 'Stop and send' })).toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { exact: true, name: 'Send' })).toBeEnabled();
 	});
 
 	it('keeps the microphone beside the send button once a voice message is attached', async () => {
@@ -481,7 +488,8 @@ describe('dictation', () => {
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		recorder.say('Hello there');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		// the form's own send button stops the recording and sends
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 		expect(state.value).toBe('Hello there');
 	});
