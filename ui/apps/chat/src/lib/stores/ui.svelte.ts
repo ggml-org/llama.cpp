@@ -12,6 +12,7 @@ import {
 	SIDEBAR_EXPANDED_LOCALSTORAGE_KEY,
 	SIDEBAR_MAX_WIDTH,
 	SIDEBAR_MIN_WIDTH,
+	SIDEBAR_ROW_FADE_MS,
 	SIDEBAR_SECTION_ORDER_LOCALSTORAGE_KEY,
 	SIDEBAR_WIDTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
@@ -131,6 +132,10 @@ class UiStore {
 	sidebarWidth = $state<number | null>(this.loadSidebarWidth());
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
+
+	/** The section whose "Show more" was just pressed, while the rows it reveals fade in. */
+	private revealedSidebarSection = $state<string | null>(null);
+	private revealTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/**
 	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
@@ -359,6 +364,11 @@ class UiStore {
 		}
 	}
 
+	/** How a sidebar chat row comes and goes: a fade in, for the section whose "Show more" was just pressed; otherwise at once. */
+	sidebarRowTransition(sectionId: string): { duration: number } {
+		return { duration: this.revealedSidebarSection === sectionId ? SIDEBAR_ROW_FADE_MS : 0 };
+	}
+
 	/** Fold or unfold a sidebar conversation section and remember it. */
 	toggleSidebarSection(id: string): void {
 		if (this.collapsedSidebarSections.has(id)) {
@@ -381,15 +391,26 @@ class UiStore {
 	toggleSidebarSectionExpanded(id: string): void {
 		if (this.expandedSidebarSections.has(id)) {
 			this.expandedSidebarSections.delete(id);
-		} else {
-			this.expandedSidebarSections.add(id);
+			this.revealedSidebarSection = null;
+
+			return;
 		}
+
+		this.expandedSidebarSections.add(id);
+		this.revealedSidebarSection = id;
+		clearTimeout(this.revealTimer);
+		this.revealTimer = setTimeout(() => (this.revealedSidebarSection = null), SIDEBAR_ROW_FADE_MS);
 	}
 
 	private loadSidebarExpanded(): boolean {
 		if (!browser || deviceStore.isMobile) return false;
 
-		return localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY) === 'true';
+		const saved = localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY);
+
+		// an installed desktop app opens with its sidebar shown until the user closes it
+		if (saved === null) return deviceStore.isDesktopWebApp;
+
+		return saved === 'true';
 	}
 
 	private loadSidebarWidth(): number | null {

@@ -11,7 +11,7 @@ import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
 import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
-import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
+import { SidebarAction, TitlebarLayout, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
 export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
@@ -44,8 +44,8 @@ export const OPEN_OVERLAY_SELECTOR = [
  */
 export const SIDEBAR_DRAG_HIGHLIGHT_CLASS = 'bg-foreground/6 ring-1 ring-foreground/15 ring-inset';
 
-/** How long a sidebar chat row takes to slide out of a section, or into one. */
-export const SIDEBAR_ROW_SLIDE_MS = 200;
+/** How long the chats a section's "Show more" reveals take to fade in. */
+export const SIDEBAR_ROW_FADE_MS = 200;
 
 /** Chats a sidebar section shows before its "Show more" row. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
@@ -126,13 +126,28 @@ export const FAMILY_ROW_WINDOW = 6;
 export const RECENT_MODEL_LIMIT = 20;
 
 export const ICON_STRIP_TRANSITION_DURATION = 150;
-export const ICON_STRIP_TRANSITION_DELAY_MULTIPLIER = 50;
 
 /** Collapsed desktop sidebar strip width, matching its `md:w-12`. */
 export const SIDEBAR_COLLAPSED_WIDTH = '3rem';
+/** The settings dialog's width with its menu and without, which other wide dialogs match. */
+export const SETTINGS_DIALOG_MAX_WIDTH = {
+	WITH_MENU: 'md:max-w-236!',
+	WITHOUT_MENU: 'md:max-w-176!'
+} as const;
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '18rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
+/** The desktop sidebar's inset from the top: up under the window buttons in a native window,
+ *  below Chrome's title bar strip, and closer under a browser's own title bar. */
+export const SIDEBAR_TOP_INSET: Record<TitlebarLayout, string> = {
+	[TitlebarLayout.BROWSER]: '0.25rem',
+	[TitlebarLayout.CHROME_OVERLAY]: 'calc(var(--titlebar-area-height) + 0.5rem)',
+	[TitlebarLayout.NATIVE_OVERLAY]: '0.5rem',
+	[TitlebarLayout.NONE]: '0.5rem'
+};
+/** How far past the title bar's sidebar toggle, in px, the pointer still shows it while the
+ *  sidebar is closed: across from it and down below the title bar, around the window buttons. */
+export const TITLEBAR_CORNER_REACH = { x: 24, y: 32 } as const;
 /** Dragging the sidebar edge narrower than this snaps it to the pointer; letting go hides it. */
 export const SIDEBAR_COLLAPSE_WIDTH = '9rem';
 /** How far past its min or max width a drag can stretch the sidebar before it resists fully. */

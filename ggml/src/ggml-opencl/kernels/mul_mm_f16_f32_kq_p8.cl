@@ -105,7 +105,7 @@ __kernel void mul_mm_f16_f32_kq_p8(
         __global float * matrix_B,
         __global uchar * qp,      // u8 P, [D_B][N][p_pitch]
         __global float * bmax,    // per 32-row block max,          [D_B][N][p_pitch/32]
-        __global float * bsum,    // per block sum of exp(s - bmax), [D_B][N][p_pitch/32]
+        __global float * bsum,    // per block sum of exp(s - bmax), [D_B][N][p_pitch/32], negated for mixed blocks
         __global char * mask,    // f16 [>=M][N] view (chunk rows), row stride mask_nb1 bytes
         ulong offset_mask,
         ulong mask_nb1,
@@ -223,8 +223,10 @@ __kernel void mul_mm_f16_f32_kq_p8(
                 float16 s0 = vload16(0, src);
                 float16 s1 = vload16(1, src);
                 const __global half * mp = mrow + (size_t)n*mstride + kvb;
-                const float16 m0v = convert_float16(vload16(0, mp));
-                const float16 m1v = convert_float16(vload16(1, mp));
+                const half16  mh0 = vload16(0, mp);
+                const half16  mh1 = vload16(1, mp);
+                const float16 m0v = convert_float16(mh0);
+                const float16 m1v = convert_float16(mh1);
                 s0 = s0*scale + slope*m0v;
                 s1 = s1*scale + slope*m1v;
                 const float16 mx16 = fmax(s0, s1);
@@ -246,6 +248,10 @@ __kernel void mul_mm_f16_f32_kq_p8(
                     const float4  a4  = a8.lo + a8.hi;
                     const float2  a2  = a4.lo + a4.hi;
                     sum = a2.x + a2.y;
+                    // A negative sum marks a block with both visible and -INF masked entries.
+                    if (any(as_ushort16(mh0) == (ushort)0xfc00) || any(as_ushort16(mh1) == (ushort)0xfc00)) {
+                        sum = -sum;
+                    }
                     q0 = convert_uchar16_sat_rte(e0*255.0f);
                     q1 = convert_uchar16_sat_rte(e1*255.0f);
                 }
