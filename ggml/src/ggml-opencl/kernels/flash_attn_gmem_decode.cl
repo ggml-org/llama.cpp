@@ -120,9 +120,25 @@ kernel void kernel_flash_attn_gmem_decode(
     const int my  = (id%KL)*KPL + id/KL;
     const int kat = first*k_cell + head*k_head + kc*2;
     rows_t top = LOWEST;
+    ulong hidden = 0;   // blocks of 64 keys that no row sees, the first 64 blocks only
     for (int b = 0; b < keys; b += 64) {
-        rows_t x = KQ(k, kat, k_cell, last, b, q);
         const int key = b + my;
+        if (has_mask) {
+            bool seen = false;
+            if (key <= last) {
+#define F(r, c) seen |= ((global const ushort *)(m_void + m_off + TOK(r)*m_row))[first + key] != 0xFC00;
+                EACH_R(F)
+#undef F
+            }
+            if (!sub_group_any(seen)) {
+                hidden |= b < 64*64 ? 1ul << b/64 : 0;
+                if (key <= last) {
+                    P[key] = HIDDEN;
+                }
+                continue;
+            }
+        }
+        rows_t x = KQ(k, kat, k_cell, last, b, q);
         if (key <= last) {
             if (has_mask) {
                 // the score of a hidden cell can be anything
@@ -148,6 +164,9 @@ kernel void kernel_flash_attn_gmem_decode(
     EACH_R(F)
 #undef F
     for (int b = 0; b < keys; b += 4*VPL) {
+        if (b < 64*64 && hidden >> b/64 & 1) {
+            continue;
+        }
 #define F(i) const int k##i = b + i*VPL + id/VL; const half8 x##i = LD(v, vat + min(k##i, last)*v_cell);
         EACH_4(F)
 #undef F
