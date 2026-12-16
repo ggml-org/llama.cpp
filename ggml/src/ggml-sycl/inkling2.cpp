@@ -388,7 +388,7 @@ static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_t
             });
         });
     };
-    if ((int64_t) T * Q <= 8) {
+    if ((int64_t) T * Q <= 8 && ggml_sycl_info().max_work_group_sizes[ctx.device] >= 1024) {
         launch(std::integral_constant<int, 1024>{});
     } else {
         launch(std::integral_constant<int, 256>{});
