@@ -21,17 +21,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufFA_
 
 float16_t dequantFuncFA_F8_E4M3(const in decodeBufFA_F8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
-    const u8vec4 q = bl.block;
-    const uint idx = coordInBlock[1];
-    const uint byte = idx == 0u ? uint(q.x) : idx == 1u ? uint(q.y) : idx == 2u ? uint(q.z) : uint(q.w);
-    return float16_t(e4m3_to_fp32(byte));
+    return float16_t(e4m3_to_fp32(bl.block[coordInBlock[1]]));
 }
 
 f16vec4 dequantFuncFA_F8_E4M3_v(const in decodeBufFA_F8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
-    const u8vec4 q = bl.block;
-    return f16vec4(vec4(e4m3_to_fp32(uint(q.x)), e4m3_to_fp32(uint(q.y)),
-                       e4m3_to_fp32(uint(q.z)), e4m3_to_fp32(uint(q.w))));
+    return f16vec4(e4m3_to_fp32(bl.block));
 }
 
 float16_t dequantFuncF32(const in decodeBufF32 bl, const in uint blockCoords[2], const in uint coordInBlock[2])

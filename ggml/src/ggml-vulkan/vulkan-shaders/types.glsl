@@ -1072,17 +1072,6 @@ float bf16_to_fp32(uint32_t u)
     return uintBitsToFloat(u << 16);
 }
 
-// OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
-float e4m3_to_fp32(uint x) {
-    const uint e = (x >> 3) & 0xFu;
-    const uint m = x & 0x7u;
-    const uint normal = ((e + 120u) << 23) | (m << 20);
-    const uint subnormal = floatBitsToUint(float(m) * (1.0 / 512.0));
-    const uint magnitude = e == 0u ? subnormal : normal;
-    const uint bits = (x & 0x7Fu) == 0x7Fu ? 0x7FC00000u : magnitude;
-    return uintBitsToFloat(bits | ((x & 0x80u) << 24));
-}
-
 // Saturating f32 -> OCP e4m3 conversion, ties-to-even, matches ggml_fp32_to_f8_e4m3 in ggml-impl.h.
 uint8_t fp32_to_e4m3_bits(float x) {
     const uint b = floatBitsToUint(x);
@@ -1143,7 +1132,6 @@ vec4 bf16_to_fp32(uvec4 u)
 #define FLOAT_TO_D(x) D_TYPE(x)
 #endif
 
-#if defined(DATA_A_F8_E4M3)
 // OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
 #ifdef USE_NATIVE_FP8
 float e4m3_to_fp32(uint8_t x) {
@@ -1176,7 +1164,10 @@ vec4 e4m3_to_fp32(u8vec4 input_bits) {
     return uintBitsToFloat(bits | ((x & 0x80u) << 24));
 }
 #endif
-#endif
+
+vec4 e4m3_to_fp32(uint32_t x) {
+    return e4m3_to_fp32(unpack8(x));
+}
 
 float e8m0_to_fp32(uint8_t x) {
     uint32_t bits;

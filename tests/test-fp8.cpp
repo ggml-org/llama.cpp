@@ -290,7 +290,7 @@ static void check_fp8_requantize(
     }
 }
 
-static void check_fp8_attention(llama_model * model, bool offload_kqv = true, double max_error = 1e-5) {
+static void check_fp8_attention(llama_model * model, bool offload_kqv = true, double max_error_nonfa = 1e-5) {
     // TODO: enable CPU KV cache tests with tensor split after the meta backend handles the attention transfers.
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !offload_kqv) {
         LOG("FP8 attention: tensor split with CPU KV cache is not supported, skipping\n");
@@ -464,11 +464,14 @@ static void check_fp8_attention(llama_model * model, bool offload_kqv = true, do
                     }
                 }
             }
+            // FA dequantizes K/V exactly, so it keeps the strict limit. The non-FA path runs
+            // kq/kqv as fp8 matmuls that may quantize activations to fp8.
+            const double err_limit = flash == LLAMA_FLASH_ATTN_TYPE_DISABLED ? max_error_nonfa : 1e-5;
             const double error = nmse(expected, tensors[3]);
-            if (!std::isfinite(error) || error >= max_error) {
+            if (!std::isfinite(error) || error >= err_limit) {
                 LOG_ERR("FP8 attention: flash=%s scaled=%d offload=%d nmse=%.2e\n", llama_flash_attn_type_name(flash), scaled, offload_kqv, error);
             }
-            GGML_ASSERT(std::isfinite(error) && error < max_error);
+            GGML_ASSERT(std::isfinite(error) && error < err_limit);
         }
     }
     model->layers[0].k_cache_s = old_k_scale;
@@ -590,10 +593,10 @@ static test_status test_fp8_kv(const std::string & path, const char * target_bac
         params.devices = devices;
         LOG("FP8 KV: device=%s\n", ggml_backend_dev_name(dev));
         llama_model_ptr model = load_model(path, params);
-        // the fp8 matmul may convert src1 to FP8 at any n, same tolerance as test-backend-ops
-        const double max_error = dev_has_feature(dev, "NATIVE_FP8") ? 5e-3 : 1e-5;
-        check_fp8_attention(model.get(), true, max_error);
-        check_fp8_attention(model.get(), false, max_error);
+        // non-FA attention runs kq/kqv as fp8 matmuls that may quantize activations to fp8, same tolerance as test-backend-ops
+        const double max_error_nonfa = dev_has_feature(dev, "NATIVE_FP8") ? 5e-3 : 1e-5;
+        check_fp8_attention(model.get(), true, max_error_nonfa);
+        check_fp8_attention(model.get(), false);
     }
     if (!target_backend && supports_tensor_split && !devices_meta.empty()) {
         devices_meta.push_back(nullptr);

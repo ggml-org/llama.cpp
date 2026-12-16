@@ -6,35 +6,8 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {uint8_t data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
-#ifdef DEQUANT_TRANSPOSE
-layout (binding = 2) readonly buffer R {int data_rows[];};
-#endif
 
 void main() {
-#ifdef DEQUANT_TRANSPOSE
-    // read [HS, NH, KV, NS], write [HS, KV, NH, NS], one element per invocation
-    const uint e0 = gl_GlobalInvocationID.x;
-    if (e0 >= p.nel) {
-        return;
-    }
-    const uint HS = p.M, NH = p.K, KVn = p.stride_a;
-    const uint b_idx = (e0 % HS)
-                     + ((e0 / (HS * NH)) % KVn) * HS
-                     + ((e0 / HS) % NH) * (HS * KVn)
-                     + (e0 / (HS * NH * KVn)) * (HS * KVn * NH);
-    uint a_idx = e0;
-    // A nonzero stride_b is the size of the shared cache for row-list gathers.
-    if (p.stride_b != 0) {
-        const uint elems_per_row = HS * NH;
-        const uint row = uint(data_rows[e0 / elems_per_row]);
-        if (row >= p.stride_b) {
-            data_b[b_idx] = D_TYPE(0.0);
-            return;
-        }
-        a_idx = row * elems_per_row + e0 % elems_per_row;
-    }
-    data_b[b_idx] = D_TYPE(e4m3_to_fp32(data_a[a_idx]));
-#else
     const uint i = gl_GlobalInvocationID.x;
 
     if (i >= p.nel) {
@@ -42,5 +15,4 @@ void main() {
     }
 
     data_b[i] = D_TYPE(e4m3_to_fp32(data_a[i]));
-#endif
 }
