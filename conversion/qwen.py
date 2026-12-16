@@ -894,18 +894,19 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
-    feature_tap_mode: str | None = None  # --dflash-feature-tap, overrides dflash_config.feature_tap_mode
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
         self._target_is_qwen4 = False
+        self._target_is_qwen4_moe = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
             from . import get_model_class
             self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
             self._target_is_inkling2 = target_arch.startswith("Inkling2")
+            self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -1008,8 +1009,11 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         # which target hidden state the draft was trained on: the layer input (default) or the attention input.
-        # Not every checkpoint records it (RadixArk's Qwen4-35B-A3B draft taps attn_mix but does not say so)
-        tap_mode = self.feature_tap_mode or dflash_config.get("feature_tap_mode")
+        # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
+        # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self._target_is_qwen4_moe:
+            tap_mode = "attn_mix"
         if tap_mode is not None:
             taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
             if tap_mode not in taps:
