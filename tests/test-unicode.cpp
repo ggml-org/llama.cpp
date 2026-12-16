@@ -1,11 +1,143 @@
 #include "../src/unicode.h"
+#include "../src/llama-vocab.h"
 
 #include <cstdio>
+#include <cstring>
+#include <exception>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
-int main() {
+// "\\", "\uXXXX" and "\UXXXXXXXX" escapes, as written by scripts/gen-pre-tokenizer-tests.py
+static std::string unescape(const std::string & s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            const char c = s[i + 1];
+            if (c == '\\') {
+                out += '\\';
+                i += 1;
+                continue;
+            }
+            const size_t n = c == 'u' ? 4 : c == 'U' ? 8 : 0;
+            if (n > 0 && i + 1 + n < s.size()) {
+                out += unicode_cpt_to_utf8((uint32_t) std::stoul(s.substr(i + 2, n), nullptr, 16));
+                i += 1 + n;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+static std::vector<std::string> read_lines(const std::filesystem::path & path) {
+    std::ifstream f(path, std::ios::binary);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(f, line); ) {
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+// "0 2-5 9" -> {0, 2, 3, 4, 5, 9}
+static std::vector<size_t> parse_ranges(const std::string & s) {
+    std::vector<size_t> out;
+    std::istringstream iss(s);
+    for (std::string tok; iss >> tok; ) {
+        const size_t dash = tok.find('-');
+        const size_t lo = std::stoul(tok.substr(0, dash));
+        const size_t hi = dash == std::string::npos ? lo : std::stoul(tok.substr(dash + 1));
+        for (size_t i = lo; i <= hi; ++i) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+// compare the pre-tokenizer splits with the HF reference in tests/pre-tokenizer
+// the texts listed in known-mismatches.txt are not checked
+// with list_only, print "<pre-type>:<text index>" for each mismatch and do not fail
+static bool test_pre_tokenizers(const std::filesystem::path & dir, bool list_only) {
+    std::vector<std::string> texts;
+    for (const auto & line : read_lines(dir / "texts.txt")) {
+        texts.push_back(unescape(line));
+    }
+
+    std::map<int, std::set<size_t>> known;
+    if (!list_only) {
+        for (const auto & line : read_lines(dir / "known-mismatches.txt")) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            const auto ids = parse_ranges(line.substr(line.find(':') + 1));
+            known[std::stoi(line)].insert(ids.begin(), ids.end());
+        }
+    }
+
+    std::vector<std::filesystem::path> files;
+    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+        const auto name = entry.path().filename().string();
+        if (name != "texts.txt" && name != "known-mismatches.txt" && entry.path().extension() == ".txt") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    bool ok = true;
+    for (const auto & path : files) {
+        const auto lines = read_lines(path);
+        // line 0: "# <repo>", line 1: "# pre-types: <ids>", then one line per text
+        std::istringstream ids(lines.at(1).substr(lines.at(1).find(':') + 1));
+        for (int pre_id; ids >> pre_id; ) {
+            const auto pre = llama_vocab_get_bpe_pre((llama_vocab_pre_type) pre_id);
+            const auto & skip = known[pre_id];
+
+            size_t n_failed = 0;
+            for (size_t i = 0; i < texts.size() && i + 2 < lines.size(); ++i) {
+                if (skip.count(i)) {
+                    continue;
+                }
+                std::string actual;
+                try {
+                    for (const auto & piece : unicode_regex_split(texts[i], pre.regex_exprs, false)) {
+                        actual += (actual.empty() ? "" : " ") + std::to_string(unicode_cpts_from_utf8(piece).size());
+                    }
+                } catch (const std::exception & e) {
+                    actual = std::string("exception: ") + e.what();
+                }
+                if (actual == lines[i + 2]) {
+                    continue;
+                }
+                n_failed++;
+                if (list_only) {
+                    printf("%d:%zu\n", pre_id, i);
+                } else if (n_failed <= 5) {
+                    fprintf(stderr, "pre-type %d, text %zu '%s': expected [%s], got [%s]\n", pre_id, i, texts[i].c_str(), lines[i + 2].c_str(), actual.c_str());
+                }
+            }
+            if (!list_only && n_failed > 0) {
+                fprintf(stderr, "pre-type %d (%s): %zu texts do not match the reference\n", pre_id, path.filename().string().c_str(), n_failed);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+int main(int argc, char ** argv) {
+    if (argc > 2 && strcmp(argv[2], "--list-mismatches") == 0) {
+        test_pre_tokenizers(argv[1], true);
+        return 0;
+    }
+
     bool success = true;
     const std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> normalization = {
         {{}, {}},
@@ -120,6 +252,118 @@ int main() {
         }
         fprintf(stderr, "\n");
         success = false;
+    }
+
+    // flint pre-tokenizer: the std::regex fallback recurses per whitespace char and overflows the stack
+    const std::vector<std::string> flint_exprs = {
+        "\\p{N}{1,3}",
+        "[一-龥぀-ゟ゠-ヿ]+",
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
+    // the 1M-newline case only overflows on musl-sized stacks; on glibc it passes with the std::regex fallback too
+    const struct {
+        std::string text;
+        std::vector<std::string> expected;
+    } flint_tests[] = {
+        { "abc" + std::string(1000000, '\n') + "def", { "abc", std::string(1000000, '\n'), "def" } },
+        { "a  b",              { "a", " ", " b" } },
+        { "ABCdef's tail",     { "ABCdef's", " tail" } },
+        { "1234567",           { "123", "456", "7" } },
+        { "你好world",          { "你好", "world" } },
+        { "it'ſ",              { "it", "'ſ" } },
+        { "123don't",          { "123", "don't" } },
+        { "123don'",           { "123", "don", "'" } },
+        { "hi .\n",            { "hi", " .\n" } },
+        { "a\x01 b",           { "a", "\x01", " b" } },
+        { "a  ",               { "a", "  " } },
+        { "a1b22c333",         { "a", "1", "b", "22", "c", "333" } },
+        { "getUserByID",       { "get", "User", "By", "ID" } },
+        { "AbC",               { "Ab", "C" } },
+        { "aBc",               { "a", "Bc" } },
+        { "ABC",               { "ABC" } },
+        { "\u0301" "B",        { "\u0301", "B" } },
+        { "getUserByID HTTPServer ÀbcDÉf", { "get", "User", "By", "ID", " HTTPServer", " Àbc", "DÉf" } },
+    };
+    // run on a worker thread: musl gives pthreads a small stack, where the std::regex fallback overflows
+    bool flint_success = true;
+    std::thread flint_thread([&] {
+        for (const auto & test : flint_tests) {
+            const auto actual = unicode_regex_split(test.text, flint_exprs, false);
+            if (actual != test.expected) {
+                fprintf(stderr, "unexpected flint split:");
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                flint_success = false;
+            }
+        }
+    });
+    flint_thread.join();
+    success &= flint_success;
+
+    const auto check_splits = [&success] (
+            const char * name,
+            const std::vector<std::string> & exprs,
+            const std::vector<std::pair<std::string, std::vector<std::string>>> & tests) {
+        for (const auto & test : tests) {
+            const auto actual = unicode_regex_split(test.first, exprs, false);
+            if (actual != test.second) {
+                fprintf(stderr, "unexpected %s split:", name);
+                for (const auto & piece : actual) {
+                    fprintf(stderr, " [%s]", piece.c_str());
+                }
+                fprintf(stderr, "\n");
+                success = false;
+            }
+        }
+    };
+
+    // \p{N}: each digit is its own chunk
+    const std::vector<std::string> digit_exprs = {
+        "\\p{N}",
+    };
+    check_splits("digit", digit_exprs, {
+        { "a1b22",   { "a", "1", "b", "2", "2" } },
+        { "a١٢٣b",   { "a", "١", "٢", "٣", "b" } },
+    });
+
+    // \p{N}+: whole digit runs
+    const std::vector<std::string> digit_run_exprs = {
+        "\\p{N}+",
+    };
+    check_splits("digit_run", digit_run_exprs, {
+        { "a1b22",   { "a", "1", "b", "22" } },
+        { "a١٢٣b",   { "a", "١٢٣", "b" } },
+    });
+
+    // youtu first pattern: one run per character class
+    const std::vector<std::string> youtu_exprs = {
+        "[가-힣ㄱ-ㆎ]+|[！…“”‘’—：；，、-〿︰-﹏]+|[ㄅ-ㄯ]+|[一-龥぀-ゟ゠-ヿ]+",
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "\\p{N}",
+    };
+    check_splits("youtu", youtu_exprs, {
+        { "가나！",   { "가나", "！" } },    // adjacent runs of two classes
+        { "a가나",    { "a", "가나" } },     // gap before a run
+        { "가！나",   { "가", "！", "나" } },  // Hangul next to fullwidth punctuation
+        { "、　、",   { "、", "　", "、" } },  // U+3000 is whitespace, not punctuation
+    });
+
+    // minicpm5: a modified list end to end, both digit alternatives are standalone entries
+    const std::vector<std::string> minicpm5_exprs = {
+        "\\p{N}{1,3}",
+        "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "\\p{N}+",
+    };
+    check_splits("minicpm5", minicpm5_exprs, {
+        { "1234567",  { "123", "456", "7" } },
+        { "a1b22",    { "a", "1", "b", "22" } },
+        { "don't123", { "don", "'t", "123" } },
+    });
+
+    if (argc > 1) {
+        success &= test_pre_tokenizers(argv[1], false);
     }
 
     return success ? 0 : 1;

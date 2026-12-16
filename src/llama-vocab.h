@@ -78,6 +78,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 66,
     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
+    LLAMA_VOCAB_PRE_TYPE_BILGE             = 69,
 };
 
 // HF Metaspace pre-tokenizer prepend_scheme
@@ -86,6 +87,14 @@ enum llama_metaspace_prepend_scheme {
     LLAMA_METASPACE_PREPEND_SCHEME_FIRST  = 1,
     LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS = 2,
 };
+
+// pre-tokenizer of a BPE vocab
+struct llama_vocab_bpe_pre {
+    std::vector<std::string> regex_exprs; // applied in order, see unicode_regex_split()
+    bool byte_encode = true;              // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
+};
+
+llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type);
 
 struct LLM_KV;
 struct llama_model_loader;

@@ -6,19 +6,21 @@
  * controls and the chat tab bar reacts to).
  */
 import {
-	AGENTIC_ENABLED,
 	ROUTES,
 	SETTINGS_KEYS,
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
 	SIDEBAR_EXPANDED_LOCALSTORAGE_KEY,
 	SIDEBAR_MAX_WIDTH,
 	SIDEBAR_MIN_WIDTH,
+	SIDEBAR_ROW_FADE_MS,
 	SIDEBAR_SECTION_ORDER_LOCALSTORAGE_KEY,
 	SIDEBAR_WIDTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { SidebarAction } from '#lib/enums/index.ts';
+import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { isHuggingFaceHubOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
 import { goto } from '#lib/utils/navigation.ts';
@@ -94,6 +96,9 @@ class UiStore {
 	/** The share the share dialog is open for, `null` while closed. */
 	conversationShare = $state<ConversationShareOptions | null>(null);
 
+	/** A `?q=` link's prompt until its conversation shows it, so the page opens on that conversation. */
+	deepLinkPrompt = $state<string | null>(null);
+
 	/** Repo the Discover dialog selects when it opens, set by a model row. */
 	discoverModelFocus = $state<string | null>(null);
 
@@ -124,6 +129,7 @@ class UiStore {
 	modelsReturnRoute: ResolvedPathname = resolve(ROUTES.START);
 	/** Bumped to close every open models selector; a counter, so no selector has to reset it. */
 	modelsSelectorCloseSignal = $state(0);
+	settingsSectionRequest = $state<string | null>(null);
 	/** Section ids in the order the user dragged them into, kept across reloads. */
 	sidebarSectionOrder = $state<string[]>(loadSidebarSectionOrder());
 	/** Expanded desktop sidebar width in px; null keeps the stylesheet default. */
@@ -131,16 +137,17 @@ class UiStore {
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
+	/** The section whose "Show more" was just pressed, while the rows it reveals fade in. */
+	private revealedSidebarSection = $state<string | null>(null);
+	private revealTimer: ReturnType<typeof setTimeout> | undefined;
+
 	/**
 	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
 	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
 	 * without both.
 	 */
 	get isDiscoverEnabled(): boolean {
-		return (
-			Boolean(settingsStore.getConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB)) &&
-			this.isModelsManagerShown
-		);
+		return isHuggingFaceHubOn() && this.isModelsManagerShown;
 	}
 
 	/** Whether the model details drawer is open. */
@@ -208,9 +215,8 @@ class UiStore {
 	isSidebarActionShown(action: SidebarAction | undefined): boolean {
 		if (action === SidebarAction.MANAGE_MODELS) return this.isModelsManagerShown;
 
-		// the MCP servers wait behind Enable MCP, on a server that runs agents
-		if (action === SidebarAction.MCP_SERVERS)
-			return AGENTIC_ENABLED && Boolean(settingsStore.config[SETTINGS_KEYS.ENABLE_MCP]);
+		// the MCP servers wait behind Enable MCP, on any llama-server
+		if (action === SidebarAction.MCP_SERVERS) return toolsStore.isSourceEnabled(ToolSource.MCP);
 
 		return true;
 	}
@@ -276,6 +282,11 @@ class UiStore {
 		if (!this.isModelsManagerShown || this.isModelsPageOpen) return;
 
 		void goto(resolve(ROUTES.MODELS));
+	}
+
+	/** Asks for the settings dialog open on a section; the sidebar, which owns the dialog, takes it. */
+	openSettingsSection(slug: string): void {
+		this.settingsSectionRequest = slug;
 	}
 
 	/**
@@ -354,6 +365,11 @@ class UiStore {
 		}
 	}
 
+	/** How a sidebar chat row comes and goes: a fade in, for the section whose "Show more" was just pressed; otherwise at once. */
+	sidebarRowTransition(sectionId: string): { duration: number } {
+		return { duration: this.revealedSidebarSection === sectionId ? SIDEBAR_ROW_FADE_MS : 0 };
+	}
+
 	/** Fold or unfold a sidebar conversation section and remember it. */
 	toggleSidebarSection(id: string): void {
 		if (this.collapsedSidebarSections.has(id)) {
@@ -376,15 +392,26 @@ class UiStore {
 	toggleSidebarSectionExpanded(id: string): void {
 		if (this.expandedSidebarSections.has(id)) {
 			this.expandedSidebarSections.delete(id);
-		} else {
-			this.expandedSidebarSections.add(id);
+			this.revealedSidebarSection = null;
+
+			return;
 		}
+
+		this.expandedSidebarSections.add(id);
+		this.revealedSidebarSection = id;
+		clearTimeout(this.revealTimer);
+		this.revealTimer = setTimeout(() => (this.revealedSidebarSection = null), SIDEBAR_ROW_FADE_MS);
 	}
 
 	private loadSidebarExpanded(): boolean {
 		if (!browser || deviceStore.isMobile) return false;
 
-		return localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY) === 'true';
+		const saved = localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY);
+
+		// an installed desktop app opens with its sidebar shown until the user closes it
+		if (saved === null) return deviceStore.isDesktopWebApp;
+
+		return saved === 'true';
 	}
 
 	private loadSidebarWidth(): number | null {

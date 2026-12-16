@@ -1098,6 +1098,8 @@ class DFlashModel(Qwen3Model):
     _ROPE_PERMUTE_SUFFIXES = (
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
         "self_attn.q_norm.weight",
         "self_attn.k_norm.weight",
     )

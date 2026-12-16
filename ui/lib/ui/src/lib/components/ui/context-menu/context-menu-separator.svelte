@@ -11,7 +11,7 @@
 
 <ContextMenuPrimitive.Separator
 	bind:ref
-	class={cn('-mx-1 my-1 h-px bg-border/20', className)}
+	class={cn('-mx-1 my-1 h-px bg-divider', className)}
 	data-slot="context-menu-separator"
 	{...restProps}
 />

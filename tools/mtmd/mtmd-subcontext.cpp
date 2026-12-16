@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -520,6 +522,27 @@ void mtmd_subcontext::warmup_steps() {
                     reserve_step(batch, p);
                 }
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                const auto & batch = batch1;
+                const std::vector<int32_t> codes((size_t) g::n_rows_max * g::n_codebooks, 0);
+                const std::vector<float>   feats((size_t) g::n_rows_max * model.reverb.code_head->ne[0]);
+                const std::vector<int32_t> wav_codes((size_t) g::n_wav_frames_max * g::n_codebooks, 0);
+                mtmd_subctx_encode_params p;
+                p.imgs        = &batch;
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                p.codes       = &codes;
+                reserve_step(batch, p);
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT;
+                p.codes       = nullptr;
+                p.feats       = &feats;
+                reserve_step(batch, p);
+                p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                p.codes       = &wav_codes;
+                p.feats       = nullptr;
+                reserve_step(batch, p);
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 using g = mtmd_graph_yue2_gen;
@@ -731,6 +754,7 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
 
 bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec) {
     mtmd_image_f32_batch imgs;
+    imgs.is_audio = model.modality == MTMD_MODALITY_AUDIO;
     mtmd_image_f32 img_copy = *img;
     imgs.entries.push_back(std::move(img_copy));
 
@@ -768,6 +792,7 @@ static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hpa
 static std::vector<c2w_state_slot> list_enc_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
     switch (model.proj_type) {
         case PROJECTOR_TYPE_LFM3A:   return list_lfm3a_state_slots(hparams, model);
+        case PROJECTOR_TYPE_FISH_RT_A: return list_fish_rt_a_state_slots(hparams, model);
         case PROJECTOR_TYPE_GEMMA4A: return list_gemma4a_state_slots(hparams, model);
         case PROJECTOR_TYPE_VIBEVOICE_ASR: return list_vibevoice_asr_state_slots(hparams, model);
         case PROJECTOR_TYPE_MOSHI:   return list_moshi_state_slots(hparams, model);
@@ -818,10 +843,63 @@ mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
     return st.release();
 }
 
+bool mtmd_subcontext::encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames) {
+    GGML_ASSERT(params->imgs->entries.size() == 1 && params->out_embd != nullptr);
+    const mtmd_image_f32 & clip = params->imgs->entries[0];
+    const auto &  buf      = clip.get_ro_buf();
+    const int64_t n_frames = clip.nx();
+    const int64_t n_mel    = clip.ny();
+    const int64_t n_embd   = model.n_mmproj_embd();
+    GGML_ASSERT((int64_t) buf.size() == n_frames * n_mel);
+
+    auto & out = *params->out_embd;
+    GGML_ASSERT(out.size() == (size_t) n_embd * model.n_output_tokens(&clip));
+
+    // without a stream, a zero state encodes the clip from its start
+    std::unique_ptr<mtmd_subctx_enc_state> own;
+    mtmd_subctx_enc_state * st = params->enc_state;
+    if (st == nullptr) {
+        own.reset(enc_state_init(0));
+        if (!own) {
+            return false;
+        }
+        st = own.get();
+    }
+
+    size_t n_out = 0;
+    for (int64_t off = 0; off < n_frames; off += max_frames) {
+        const int64_t n_cur = std::min<int64_t>(max_frames, n_frames - off);
+
+        std::vector<float> data((size_t) n_cur * n_mel);
+        for (int64_t r = 0; r < n_mel; r++) {
+            std::copy_n(buf.data() + r * n_frames + off, n_cur, data.data() + r * n_cur);
+        }
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.emplace_back();
+        batch.entries[0].set_size({(int) n_cur, (int) n_mel}, false, true);
+        batch.entries[0].cpy_buf(data);
+
+        std::vector<float> embd((size_t) n_embd * model.n_output_tokens(&batch.entries[0]));
+        mtmd_subctx_encode_params pp = *params;
+        pp.imgs      = &batch;
+        pp.out_embd  = &embd;
+        pp.enc_state = st;
+        if (!encode(&pp)) {
+            return false;
+        }
+        GGML_ASSERT(n_out + embd.size() <= out.size());
+        std::copy(embd.begin(), embd.end(), out.begin() + n_out);
+        n_out += embd.size();
+    }
+    GGML_ASSERT(n_out == out.size());
+    return true;
+}
+
 mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     const auto & hparams = model.hparams;
     if (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
-            model.proj_type == PROJECTOR_TYPE_MOSHI) {
+            model.proj_type == PROJECTOR_TYPE_MOSHI || model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
         // see list_enc_state_slots()
         const auto slots = list_enc_state_slots(hparams, model);
         auto st = std::make_unique<mtmd_subctx_enc_state>();
@@ -1047,7 +1125,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return encode_kokoro(params);
     }
     if (model.proj_type == PROJECTOR_TYPE_LFM3A && imgs.entries[0].nx() > mtmd_graph_lfm3a::max_frames) {
-        return mtmd_graph_lfm3a::encode_pieces(this, params);
+        return encode_audio_pieces(params, mtmd_graph_lfm3a::max_frames);
+    }
+    if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A && imgs.entries[0].nx() > mtmd_graph_fish_rt_a::max_frames) {
+        return encode_audio_pieces(params, mtmd_graph_fish_rt_a::max_frames);
     }
 
     if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
@@ -2039,6 +2120,23 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             {
                 set_input_f32("inp_feats", *params->feats);
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT) {
+                    set_input_f32("inp_feats", *params->feats);
+                } else {
+                    // frame-major codes -> table rows, only the embd table has a mask row
+                    const bool    embd    = params->gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                    const int32_t n_entry = embd ? g::n_codes : g::mask_code;
+                    std::vector<int32_t> ids(params->codes->size());
+                    for (size_t i = 0; i < ids.size(); i++) {
+                        const int32_t c = (int32_t) (i % g::n_codebooks);
+                        ids[i] = c * n_entry + std::clamp<int32_t>((*params->codes)[i], 0, n_entry - 1);
+                    }
+                    set_input_i32("inp_codes", ids);
+                }
+            } break;
         case PROJECTOR_TYPE_VOXCPM2_GEN:
             {
                 auto set_positions = [&](const char * name) {
@@ -2308,6 +2406,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_ZONOS3_SPKENC:
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // do nothing
             } break;
@@ -2391,7 +2490,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     ggml_backend_tensor_get(params->gen_state->slots[0], &base, 0, sizeof(float));
                     set_lfm3a_window_inputs((int) base, (int) ggml_nelements(get_inp_tensor("positions")), hparams.wav_tfm_swa);
                 } else {
-                    // rows of the merged per-codebook tables; a masked codebook (-1) takes row 0, the mask drops it
+                    // a masked codebook (-1) takes row 0, the mask drops it
                     std::vector<int32_t> codes(n_cb, -1);
                     if (params->codes) {
                         GGML_ASSERT(params->codes->size() == (size_t) n_cb);
@@ -2408,7 +2507,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         } else {
                             mask[i] = 1.0f;
                         }
-                        codes[i] += (int32_t) (i * n_vocab);
                     }
                     set_input_i32("inp_codes", codes);
                     if (ggml_graph_get_tensor(gf, "inp_mask") != nullptr) {
@@ -2826,6 +2924,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
             } break;
         case PROJECTOR_TYPE_LFM3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
                 const int n_pos = model.n_output_tokens(&imgs.entries.front());
@@ -2846,6 +2945,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 if (ggml_graph_get_tensor(gf, "spk_prev") != nullptr) {
                     set_input_f32("spk_prev", params->enc_state->spk_prev);
                 }
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                GGML_ASSERT(imgs.entries.size() == 1);
+                std::vector<int32_t> positions(ggml_nelements(get_inp_tensor("positions")));
+                for (size_t i = 0; i < positions.size(); i++) {
+                    positions[i] = (int32_t) i;
+                }
+                set_input_i32("positions", positions);
             } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
@@ -3127,7 +3235,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return n_frames;
     };
 
-    if (model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC && params->out_codes) {
+    if ((model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC || model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC) && params->out_codes) {
         read_ref_codes(*params->out_codes);
         return true;
     }
@@ -3146,9 +3254,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (model.proj_type == PROJECTOR_TYPE_CHATTERBOX && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
         ggml_tensor * fsq = ggml_graph_get_tensor(gf, "out_fsq");
         GGML_ASSERT(fsq != nullptr && params->out_codes);
+        if (fsq->type != GGML_TYPE_F32 || fsq->ne[0] != 8 || fsq->ne[1] <= 0 || fsq->ne[1] > INT_MAX ||
+            !ggml_is_matrix(fsq) || !ggml_is_contiguous(fsq) ||
+            (uint64_t) fsq->ne[1] > std::numeric_limits<size_t>::max() / (8 * sizeof(float))) {
+            LOG_ERR("%s: invalid Chatterbox tokenizer output shape or type\n", __func__);
+            return false;
+        }
         const int n_tok = (int) fsq->ne[1];
         std::vector<float> h((size_t) 8 * n_tok);
-        ggml_backend_tensor_get(fsq, h.data(), 0, ggml_nbytes(fsq));
+        const size_t n_bytes = ggml_nbytes(fsq);
+        if (n_bytes > h.size() * sizeof(float)) {
+            LOG_ERR("%s: Chatterbox tokenizer output exceeds the readback buffer\n", __func__);
+            return false;
+        }
+        ggml_backend_tensor_get(fsq, h.data(), 0, n_bytes);
 
         // fsq round to base 3: h in (-1, 1) maps to digits {0, 1, 2}
         params->out_codes->resize(n_tok);
@@ -3222,9 +3341,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         // hift: f0 -> harmonic source -> source stft on the host, then the vocoder graph and the istft
         ggml_tensor * f0_t = ggml_graph_get_tensor(gf, "out_f0");
         GGML_ASSERT(f0_t != nullptr);
-        const int n_mel_out = (int) ggml_nelements(f0_t);
+        if (f0_t->type != GGML_TYPE_F32 || f0_t->ne[0] != 1 || f0_t->ne[1] != mel->ne[1] ||
+            f0_t->ne[1] <= 0 || f0_t->ne[1] > INT_MAX || !ggml_is_matrix(f0_t) ||
+            !ggml_is_contiguous(f0_t) || (uint64_t) f0_t->ne[1] > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            LOG_ERR("%s: invalid Chatterbox pitch output shape or type\n", __func__);
+            return false;
+        }
+        const int n_mel_out = (int) f0_t->ne[1];
         std::vector<float> f0(n_mel_out);
-        ggml_backend_tensor_get(f0_t, f0.data(), 0, ggml_nbytes(f0_t));
+        const size_t n_bytes = ggml_nbytes(f0_t);
+        if (n_bytes > f0.size() * sizeof(float)) {
+            LOG_ERR("%s: Chatterbox pitch output exceeds the readback buffer\n", __func__);
+            return false;
+        }
+        ggml_backend_tensor_get(f0_t, f0.data(), 0, n_bytes);
 
         // SineGen: f0 upsampled x480, 9 harmonics with cumulative phase, uv gating and noise, merged by l_linear + tanh
         const int ups_total = 480;
@@ -3384,7 +3514,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
         // drop the tail audio that comes from the code-0 rear padding, drama3, fish_s2, yue2 and minimax_music3 have no padding
         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
-                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
+                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN && model.proj_type != PROJECTOR_TYPE_REVERB_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
             const int64_t n_frames_w = hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
@@ -3395,7 +3525,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
     if (params->enc_state != nullptr && (model.proj_type == PROJECTOR_TYPE_LFM3A || model.proj_type == PROJECTOR_TYPE_GEMMA4A || model.proj_type == PROJECTOR_TYPE_VIBEVOICE_ASR ||
-                                         model.proj_type == PROJECTOR_TYPE_MOSHI)) {
+                                         model.proj_type == PROJECTOR_TYPE_MOSHI || model.proj_type == PROJECTOR_TYPE_FISH_RT_A)) {
         const auto & slots = params->enc_state->slots;
         size_t i = 0;
         for (const auto & slot : list_enc_state_slots(hparams, model)) {

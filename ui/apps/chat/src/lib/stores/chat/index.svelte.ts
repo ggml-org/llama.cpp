@@ -26,17 +26,19 @@ import {
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
-import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
+import { draftMessagesStore } from '#lib/stores/chat/drafts.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
 import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
-import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -80,6 +82,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		{ response: string; messageId: string; model?: string | null }
 	>();
 	errorDialogState = $state<ErrorDialogState | null>(null);
+	// true while any conversation has a local pipe, not only the active one
+	isAnyLoading = $derived(this.activity.hasLocal);
 	// true while the active conversation has a local pipe (send, attach or resume-wait)
 	isLoading = $derived(this.activity.isLocal(conversationsStore.activeConversation?.id ?? ''));
 	// true while the active conversation streams reasoning content but no visible content yet
@@ -739,6 +743,28 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * Saves the system message written in the chat form or its dialog. A new chat keeps it
 	 * pending until the first message is sent, so no empty conversation is created.
 	 */
+	/**
+	 * Hand the message queued while `convId` is busy back to its input box as
+	 * a draft: when the user cancels it, or the run ends without it (stopped or
+	 * failed). It is not sent on its own, but stays with the user to edit or
+	 * send again; a reply still streaming carries on.
+	 */
+	returnQueuedMessages(convId: string): void {
+		const queued = [
+			agenticStore.consumePendingSteeringMessage(convId),
+			this.consumePendingMessage(convId)
+		].filter((msg) => msg !== null);
+
+		if (queued.length === 0) return;
+
+		draftMessagesStore.returnQueuedMessage(
+			convId,
+			queued.map((msg) => msg.content).join('\n\n'),
+			queued.flatMap((msg) => msg.extras ?? []),
+			conversationsStore.activeConversation?.id === convId
+		);
+	}
+
 	async saveSystemPrompt(content: string): Promise<void> {
 		if (!conversationsStore.activeConversation) {
 			this.pendingSystemMessage = content;
@@ -790,9 +816,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// Cancel any in-flight pre-encode request
 		this.cancelPreEncode();
 
-		// Consume MCP resource attachments - converts them to extras and clears the live store
-		const resourceExtras = mcpStore.consumeResourceAttachmentsAsExtras();
-		const allExtras = resourceExtras.length > 0 ? [...(extras || []), ...resourceExtras] : extras;
+		// Attachments an extension holds outside the form go with this message, and are cleared at their source
+		const pendingExtras = extensions
+			.contributions('composerAttachments')
+			.flatMap((source) => source.consume());
+		const allExtras = pendingExtras.length > 0 ? [...(extras || []), ...pendingExtras] : extras;
 
 		let isNewConversation = false;
 
@@ -944,6 +972,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async stopGenerationForChat(convId: string): Promise<void> {
+		// before the first await: the flow winding down must find no queued message to send
+		this.returnQueuedMessages(convId);
 		await this.savePartialResponseIfNeeded(convId);
 		// tell the server to stop the generation, not just drop the HTTP socket. without this the
 		// detached drain keeps producing tokens until eos or max_tokens. use the frozen identity
@@ -959,7 +989,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.setChatLoading(convId, false);
 		this.clearChatStreaming(convId);
 		this.processing.setState(convId, null);
-		this.clearPendingMessage(convId);
 	}
 
 	async streamChatCompletion(
@@ -1195,7 +1224,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// keep whatever was streamed so far, the message stays in memory and in DB
 				await this.savePartialResponseIfNeeded(convId);
 				cleanupStreamingState();
-				this.clearPendingMessage(convId);
+				this.returnQueuedMessages(convId);
 
 				const contextInfo = (
 					error as Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }
@@ -1304,8 +1333,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		};
 		const toolPolicy = this.toolPolicy();
 
-		// a chat without tools sends the classic request below
-		if (toolsStore.isAvailable) {
+		// a plain chat sends the classic request below
+		if (agentMode.enabled) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1526,7 +1555,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		content: string,
 		extras?: DatabaseMessageExtra[]
 	): Promise<boolean> {
-		if (this.sendsAfterCompaction.delete(convId) || !toolsStore.isAvailable) return false;
+		if (this.sendsAfterCompaction.delete(convId) || !agentMode.enabled) return false;
 
 		const messages = [...conversationsStore.activeMessages];
 		const context = contextTokensOf(messages);

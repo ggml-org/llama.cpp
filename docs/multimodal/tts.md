@@ -7,6 +7,7 @@ llama.cpp supports audio generation via `libmtmd`. The following tools can be us
 Supported models:
 - [Qwen3-TTS](#qwen3-tts)
 - [Pocket TTS](#pocket-tts)
+- [Phonon](#phonon)
 - [Soprano](#soprano)
 - [LFM3-Audio](#lfm3-audio)
 - [Chatterbox](#chatterbox)
@@ -19,6 +20,7 @@ Supported models:
 - [Kokoro](#kokoro)
 - [tiny-voca](#tiny-voca)
 - [VoxCPM2](#voxcpm2)
+- [Reverb-TTS](#reverb-tts)
 
 The sections below list the params supported by each model, with `llama-tts` examples. In `llama-server`, the same options are set with `--tts-lang` and `--tts-voice`, or per request (see the [`/tts` endpoint](../../tools/server/README.md#post-tts-generate-speech-audio-from-text)).
 
@@ -83,6 +85,31 @@ The [upstream repository](https://huggingface.co/kyutai/pocket-tts) holds one co
 ```sh
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --outfile pocket-tts.gguf
 python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --outfile mmproj-pocket-tts.gguf
+```
+
+## Phonon
+
+[Phonon](https://huggingface.co/collections/gradium/phonon) from Gradium is built on Pocket TTS and uses the same pipeline. There is no voice encoder, so a voice is selected with `--tts-voice`.
+
+Available params:
+- `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices))
+- `--tts-speaker-file` is not supported
+- Note: `lang` is not used, the language is a property of the weights. The text is not normalized (numbers, dates, ...), unlike the official runtime
+
+Example usage:
+
+```sh
+llama-tts -m phonon-31m-en.gguf \
+    -mm mmproj-phonon-31m-en.gguf \
+    -p "Hello from Phonon." \
+    --output out.wav
+```
+
+**Note for GGUF conversion:**
+
+```sh
+python convert_hf_to_gguf.py path/to/phonon-31m-en --outfile phonon-31m-en.gguf
+python convert_hf_to_gguf.py path/to/phonon-31m-en --mmproj --outfile mmproj-phonon-31m-en.gguf
 ```
 
 ## Soprano
@@ -528,3 +555,49 @@ hf download openbmb/VoxCPM2 --local-dir VoxCPM2
 python convert_hf_to_gguf.py VoxCPM2 --outfile VoxCPM2.gguf
 python convert_hf_to_gguf.py VoxCPM2 --mmproj --outfile mmproj-VoxCPM2.gguf
 ```
+
+## Reverb-TTS
+
+[Reverb-TTS](https://huggingface.co/software-mansion/Reverb-TTS) (weights CC BY-NC 4.0): a pruned OmniVoice, a non-causal Qwen3 backbone (0.3B) that fills a grid of masked codec frames, 8 codebooks of the Higgs Audio v2 codec at 25 frames per second. The length of the take is estimated from the text, then 8 passes over all the frames commit codebooks 0-1 and two more passes decide codebooks 2-7. The mmproj holds the codebook embeddings and heads, the codec decoder (24 kHz audio) and the codec encoder (DAC + HuBERT) for voice cloning.
+
+Available params:
+- `--tts-lang` can be `de`, `en`, `es`, `fr`, `it`, `pl`, `pt` (default: `en`), it is the language of the text
+- `--tts-voice` selects one of the 16 preset voices of the release (default: `en_male_narrator_1`), e.g. `de_female_standard`, `en_female_narrator`, `pl_male_standard`
+- Voice cloning: `--tts-speaker-file` with 3 to 10 s of clean speech (truncated to the first 20 s) and `--tts-speaker-text` with its exact transcript, which is required
+- The text must be in spoken form: write numbers, dates, units and symbols as words. The reference package does it with [Verbalis](https://github.com/software-mansion-labs/Verbalis), which is not part of llama.cpp
+- A text estimated over 30 s is spoken in pieces of about 15 s, cut at sentence ends. The prompt (text and reference frames) and the frames of a piece each fit in one ubatch, so a large `-ub` allows longer references and pieces
+- `llama-server` takes `speed`, which divides the estimated length, and `flow_steps`, the number of main passes (default 8)
+- `--temp`, `--top-k` and `--top-p` are not used
+- Not supported yet: the attention bias of the polish passes towards the reference frames (`polish_bias` of the reference), codebooks 2-7 may differ from the reference
+
+Example usage:
+
+```sh
+llama-tts -m Reverb-TTS.gguf \
+    -mm mmproj-Reverb-TTS.gguf \
+    --tts-voice en_female_narrator \
+    -p "Hello! This is a preset voice speaking." \
+    --output out.wav
+```
+
+Voice cloning:
+
+```sh
+llama-tts -m Reverb-TTS.gguf \
+    -mm mmproj-Reverb-TTS.gguf \
+    --tts-speaker-file reference.wav \
+    --tts-speaker-text "The exact transcript of the reference recording." \
+    -p "Hello, this is my cloned voice." \
+    --output out.wav
+```
+
+**Note for GGUF conversion:**
+
+Convert the root of the release, the weights are read from `model/safetensors/fp32` (or `fp16`), the quantized variants are not supported. The converter downloads the codec ([eustlb/higgs-audio-v2-tokenizer](https://huggingface.co/eustlb/higgs-audio-v2-tokenizer), at the revision pinned by the reference package) and stores the preset voices of `voices/` in the mmproj:
+
+```sh
+hf download software-mansion/Reverb-TTS --revision v1.0.0 --include "model/safetensors/fp32/*" "model/tokenizer*" "voices/*" --local-dir Reverb-TTS
+python convert_hf_to_gguf.py Reverb-TTS --outfile Reverb-TTS.gguf
+python convert_hf_to_gguf.py Reverb-TTS --mmproj --outfile mmproj-Reverb-TTS.gguf
+```
+

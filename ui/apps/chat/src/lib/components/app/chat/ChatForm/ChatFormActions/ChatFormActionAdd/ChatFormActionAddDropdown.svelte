@@ -3,11 +3,8 @@
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { cn } from '@ggml-org/llama-ui/utils';
-	import { File, Folder, MessageSquare, Plus } from '@lucide/svelte';
-	import {
-		ChatFormActionAddMcpServersSubmenu,
-		ChatFormActionAddToolsSubmenu
-	} from '#lib/components/app/index.ts';
+	import { Folder, MessageSquare, Paperclip, Plus } from '@lucide/svelte';
+	import { ChatFormActionAddToolsRow } from '#lib/components/app/chat/index.ts';
 	import {
 		ATTACHMENT_MENU_TEXT,
 		attachmentTooltipText,
@@ -16,7 +13,8 @@
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
 	import { AttachmentAction } from '#lib/enums/index.ts';
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
-	import { mcpStore, toolsStore } from '#lib/stores/index.ts';
+	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 
 	interface Props {
 		class?: string;
@@ -25,6 +23,11 @@
 	let { class: className = '' }: Props = $props();
 
 	const chatFormActions = getChatFormActionsContext();
+	const toolsPanel = useToolsPanel();
+	// the folder the Computer works in, offered while the Computer is on
+	const computerOn = $derived(
+		!!toolsPanel.computerGroup && toolsPanel.isGroupChecked(toolsPanel.computerGroup)
+	);
 
 	let dropdownOpen = $state(false);
 	// The system message action moves focus to the message editor, so the menu
@@ -48,7 +51,16 @@
 </script>
 
 <div class="flex items-center gap-1 {className}">
-	<DropdownMenu.Root bind:open={dropdownOpen}>
+	<DropdownMenu.Root
+		bind:open={dropdownOpen}
+		onOpenChange={(open) => {
+			if (!open) return;
+
+			chatFormActions.onAddMenuOpen?.();
+			// look for the MCP servers' tools again: one added since may not be connected yet
+			toolsPanel.handleOpen();
+		}}
+	>
 		<!-- ignoreNonKeyboardFocus prevents the tooltip from flashing when the
 		     menu closes and focus returns to the trigger -->
 		<Tooltip.Root ignoreNonKeyboardFocus>
@@ -63,9 +75,7 @@
 						)}
 						disabled={chatFormActions.disabled}
 					>
-						<span class="sr-only"
-							>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</span
-						>
+						<span class="sr-only">{attachmentTooltipText(agentMode.enabled, false)}</span>
 
 						<Plus class={ICON_CLASS_DEFAULT} />
 					</DropdownMenu.Trigger>
@@ -73,7 +83,7 @@
 			</Tooltip.Trigger>
 
 			<Tooltip.Content>
-				<p>{attachmentTooltipText(toolsStore.isAvailable, mcpStore.isFeatureEnabled)}</p>
+				<p>{attachmentTooltipText(agentMode.enabled, false)}</p>
 			</Tooltip.Content>
 		</Tooltip.Root>
 
@@ -91,7 +101,7 @@
 				class="flex cursor-pointer items-center gap-2"
 				onclick={() => attachmentMenu.callbacks[AttachmentAction.FILE_UPLOAD]()}
 			>
-				<File class={ICON_CLASS_DEFAULT} />
+				<Paperclip class={ICON_CLASS_DEFAULT} />
 
 				<span class="flex min-w-0 items-center gap-2">
 					<span>{ATTACHMENT_MENU_TEXT.ADD_FILES}</span>
@@ -126,7 +136,7 @@
 				<span>{ATTACHMENT_MENU_TEXT.SYSTEM_MESSAGE}</span>
 			</DropdownMenu.Item>
 
-			{#if chatFormActions.onWorkingDirectoryClick}
+			{#if computerOn && chatFormActions.onWorkingDirectoryClick}
 				<DropdownMenu.Item
 					class="flex cursor-pointer items-center gap-2"
 					onclick={() => {
@@ -141,20 +151,17 @@
 				</DropdownMenu.Item>
 			{/if}
 
-			<!-- every chat has the browser's tools, a plain one too -->
-			{#if toolsStore.isAvailable}
-				<ChatFormActionAddToolsSubmenu
+			<!-- what the chat can call: every tool, the MCP servers' too. The servers themselves are
+			     a click away in the sidebar; the Computer is on with `--agent`, and a chat switches
+			     its tools off in Tools -->
+			{#if agentMode.enabled}
+				<ChatFormActionAddToolsRow
 					onTools={() => {
 						// the panel takes the focus, not the menu's trigger
 						suppressCloseAutoFocus = true;
 						chatFormActions.onToolsClick?.();
 					}}
 				/>
-			{/if}
-
-			<!-- the MCP servers while Enable MCP is on, with or without llama-server's agentic features -->
-			{#if toolsStore.isAvailable && mcpStore.isFeatureEnabled}
-				<ChatFormActionAddMcpServersSubmenu />
 			{/if}
 		</DropdownMenu.Content>
 	</DropdownMenu.Root>

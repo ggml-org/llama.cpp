@@ -3,10 +3,8 @@
 	import { Globe, Loader2 } from '@lucide/svelte';
 	import { CollapsibleContentBlock } from '#lib/components/app/index.ts';
 	import { AgenticSectionType } from '#lib/enums/index.ts';
-	import { mcpStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, SearchResult } from '#lib/types/index.ts';
 	import {
-		buildProxiedIconUrl,
 		extractSearchQuery,
 		extractSearchResults,
 		faviconForUrl,
@@ -75,7 +73,7 @@
 </script>
 
 {#snippet pill(result: SearchResult)}
-	{@const faviconUrl = buildProxiedIconUrl(faviconForUrl(result.url), mcpStore.isProxyAvailable)}
+	{@const faviconUrl = faviconForUrl(result.url)}
 	{@const safeUrl = sanitizeExternalUrl(result.url)}
 	{@const showHoverCard = safeUrl !== null && hasDetails(result)}
 	{#if safeUrl}
