@@ -654,7 +654,7 @@ bool server_http_context::start() {
             return false;
         }
         std::string display_host = common_http_format_host(host);
-        if (host == "127.0.0.1") {
+        if (host == "127.0.0.1" || host == "::1") {
             std::vector<std::string> addrs;
             httplib::hosted_at("localhost", addrs);
             if (std::find(addrs.begin(), addrs.end(), host) != addrs.end()) {
