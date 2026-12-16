@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1197,6 +1199,89 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+// streams the pieces through the Qwen3 parser the way the server does: a partial result per piece, then the final result
+static std::vector<json> responses_stream_events(common_chat_templates_inputs inputs, const std::vector<std::string> & pieces) {
+    std::ifstream file("models/templates/Qwen-Qwen3-0.6B.jinja");
+    std::stringstream tmpl;
+    tmpl << file.rdbuf();
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, tmpl.str()));
+
+    common_chat_msg user;
+    user.role    = "user";
+    user.content = "q";
+    inputs.messages              = {user};
+    inputs.add_generation_prompt = true;
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+    task_result_state state(common_chat_session(tmpls.get(), nullptr, inputs));
+
+    std::vector<json> events;
+    for (const auto & piece : pieces) {
+        server_task_result_cmpl_partial partial{};
+        partial.res_type  = TASK_RESPONSE_TYPE_OAI_RESP;
+        partial.n_decoded = 1;
+        partial.content   = common_chat_input(piece);
+        partial.update(state);
+        for (const auto & event : partial.to_json_oaicompat_resp()) {
+            events.push_back(event);
+        }
+    }
+    server_task_result_cmpl_final final_result{};
+    final_result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+    final_result.stop     = STOP_TYPE_EOS;
+    final_result.update(state);
+    for (const auto & event : final_result.to_json_oaicompat_resp_stream()) {
+        events.push_back(event);
+    }
+    return events;
+}
+
+static void test_responses_stream_item_order(testing & t, const std::vector<json> & events, const std::vector<std::string> & types) {
+    std::vector<size_t> open;
+    json done_items = json::array();
+    for (const auto & event : events) {
+        const json & data = event.at("data");
+        if (event.at("event") == "response.output_item.added") {
+            t.assert_true("previous item done before the next is added", open.empty());
+            open.push_back(data.at("output_index").get<size_t>());
+        } else if (event.at("event") == "response.output_item.done") {
+            t.assert_true("done for the open item", open.size() == 1 && open[0] == data.at("output_index").get<size_t>());
+            open.clear();
+            done_items.push_back(data.at("item"));
+        }
+    }
+    t.assert_true("last item done", open.empty());
+    t.assert_true("done items match the response output", done_items == events.back().at("data").at("response").at("output"));
+    if (t.assert_equal("item count", types.size(), done_items.size())) {
+        for (size_t i = 0; i < types.size(); ++i) {
+            t.assert_true("item type", done_items[i].at("type") == types[i]);
+        }
+    }
+}
+
+static void test_responses_stream_items(testing & t) {
+    common_chat_tool weather;
+    weather.name       = "get_weather";
+    weather.parameters = R"({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})";
+    common_chat_templates_inputs tools;
+    tools.tools               = {weather};
+    tools.parallel_tool_calls = true;
+    const std::string paris = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n";
+    const std::string rome  = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>";
+
+    t.test("reasoning then message", [&](testing & t) {
+        const auto events = responses_stream_events({}, {"<think>\nThinking.", "\n</think>\n\n", "Done."});
+        test_responses_stream_item_order(t, events, {"reasoning", "message"});
+    });
+    t.test("message then calls", [&](testing & t) {
+        const auto events = responses_stream_events(tools, {"Checking.\n", paris, rome});
+        test_responses_stream_item_order(t, events, {"message", "function_call", "function_call"});
+    });
+    t.test("reasoning then call", [&](testing & t) {
+        const auto events = responses_stream_events(tools, {"<think>\nThinking.", "\n</think>\n\n", rome});
+        test_responses_stream_item_order(t, events, {"reasoning", "function_call"});
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1234,6 +1319,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("responses_stream_items",          test_responses_stream_items);
 
     return t.summary();
 }

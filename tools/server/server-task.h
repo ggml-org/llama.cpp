@@ -158,6 +158,10 @@ struct task_result_state {
     const std::string oai_resp_reasoning_id;
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
+    // output items already finished with output_item.done by a partial result
+    bool   oai_resp_reasoning_done = false;
+    bool   oai_resp_message_done   = false;
+    size_t oai_resp_fc_done        = 0;
 
     task_result_state(common_chat_session session = {});
 
@@ -453,6 +457,9 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
+    bool   oai_resp_reasoning_done = false;
+    bool   oai_resp_message_done   = false;
+    size_t oai_resp_fc_done        = 0;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
@@ -467,6 +474,9 @@ struct server_task_result_cmpl_final : server_task_result {
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+        oai_resp_reasoning_done = state.oai_resp_reasoning_done;
+        oai_resp_message_done = state.oai_resp_message_done;
+        oai_resp_fc_done = state.oai_resp_fc_done;
     }
 
     json to_json_non_oaicompat();
@@ -526,6 +536,11 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
+    bool   oai_resp_reasoning_done = false;
+    bool   oai_resp_message_done   = false;
+    size_t oai_resp_fc_done        = 0;
+    // the accumulated message, kept only when this chunk finishes an output item
+    common_chat_msg oai_resp_msg;
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
