@@ -31,7 +31,39 @@ if (!('Suspending' in WebAssembly) && !process.execArgv.includes('--experimental
 const root = resolve(process.env.LLAMA_UI_SOURCE_ROOT || resolve(app, '../../..'));
 const cache = resolve(app, 'node_modules/.cache/agent/trynix');
 const revision = '670604710d4e2d3f4079dd11782e31437542da50';
-const sdk = 'wasi-sdk-35.0-arm64-linux';
+const sdkHashes: Record<string, string> = {
+	'arm64-linux': '9f80f1cf1a9fcbcd205a9ac1f0a73b3e979b1f21a91838969429a4fd6401c76d',
+	'arm64-macos': '257b6c4cf1fa06006418c59e7c53a5ccf7d7020a8f18698ddef5550c17db3109',
+	'arm64-windows': '954213d3a1dd008ae82d0b028a1721f51dc1dd4c41b1ec12595b8c7ebff4e7c5',
+	'riscv64-linux': 'd05bf40ae35a65ff1261b5b294145477ea5bcbd8f3dcce648e901eb0d03e7e31',
+	'x86_64-linux': '92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72',
+	'x86_64-macos': '6499bc021cfe4d9130505ea54e3fa2334c994db8839051fb400eefbbe55f3b52',
+	'x86_64-windows': '1b7b1a913800d15a033e70ec0d2ea5809023e683e08d0d57fd88c752545935ab'
+};
+const arch = process.arch === 'x64' ? 'x86_64' : process.arch;
+const os =
+	process.platform === 'darwin'
+		? 'macos'
+		: process.platform === 'win32'
+			? 'windows'
+			: process.platform;
+const host = `${arch}-${os}`;
+const flags = [
+	'--driver-mode=g++',
+	'-std=c++17',
+	'-Oz',
+	'-DNDEBUG',
+	'-Ivendor',
+	'-mexec-model=reactor',
+	'-fwasm-exceptions',
+	'-mllvm',
+	'-wasm-use-legacy-eh=false',
+	'-lunwind',
+	'-Wl,--strip-all,--initial-memory=67108864,--threads=1',
+	'-Wl,--export=malloc,--export=free,--export=agent_init,--export=agent_tick,--export=agent_push,--export=agent_free',
+	'tools/agent/agent-core.cpp',
+	'-o'
+];
 const libraries = [
 	{
 		name: '89n0gcl1yjp37ycca45rn50h7lms5p6f-glibc-2.40-66',
@@ -86,14 +118,18 @@ async function download(url: string) {
 	return Buffer.from(await response.arrayBuffer());
 }
 
-async function unpack(name: string, url: string, sha512: string) {
+async function unpack(name: string, url: string, checksum: string, algorithm = 'sha512') {
 	const dir = resolve(cache, name);
 
 	if (existsSync(dir)) return;
 
 	const bytes = await download(url);
 
-	if (createHash('sha512').update(bytes).digest('base64') !== sha512)
+	if (
+		createHash(algorithm)
+			.update(bytes)
+			.digest(algorithm === 'sha512' ? 'base64' : 'hex') !== checksum
+	)
 		throw new Error(`Invalid ${name} archive`);
 
 	const tmp = `${dir}.${process.pid}`;
@@ -107,16 +143,47 @@ async function unpack(name: string, url: string, sha512: string) {
 	}
 }
 
+async function getSdk(platform: string) {
+	const sdk = `wasi-sdk-35.0-${platform}`;
+
+	await unpack(
+		sdk,
+		`https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${sdk}.tar.gz`,
+		sdkHashes[platform],
+		'sha256'
+	);
+
+	return resolve(cache, sdk);
+}
+
 async function build() {
+	if (!sdkHashes[host]) return buildEmulated();
+
+	const sdk = await getSdk(host);
+	const clang = resolve(sdk, 'bin', os === 'windows' ? 'clang.exe' : 'clang');
+	const tmp = resolve(cache, `agent-core-${process.pid}.wasm`);
+
+	try {
+		console.log(`Compiling with ${clang}`);
+		execFileSync(clang, [...flags, tmp], { cwd: root, stdio: 'inherit', timeout: 120000 });
+
+		return readFileSync(tmp);
+	} catch (error) {
+		if (!['ENOENT', 'ENOEXEC'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+
+		return buildEmulated();
+	} finally {
+		rmSync(tmp, { force: true });
+	}
+}
+
+async function buildEmulated() {
 	const kernel = 'unkernel-0.3.0-261211-8c60aa6';
 	const xz = 'xz-decompress-0.2.3';
 
-	await Promise.all([
-		unpack(
-			sdk,
-			`https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${sdk}.tar.gz`,
-			'/EqS1nuWxpYMxXZYrQZ10611uTPJK5V0eIWkRGkzlCQhn4RIeiqHftKJCyGrZJkXNMIJuKnqOyO/XlzAKckGyQ=='
-		),
+	console.log('Compiling with unkernel');
+	const [sdk] = await Promise.all([
+		getSdk('arm64-linux'),
 		unpack(
 			revision,
 			`https://codeload.github.com/fzakaria/trynix/tar.gz/${revision}`,
@@ -170,7 +237,7 @@ async function build() {
 
 	try {
 		await vm.mount('/share', files, { readOnly: true });
-		await vm.mount('/sdk', nodeFs(resolve(cache, sdk)), { readOnly: true });
+		await vm.mount('/sdk', nodeFs(sdk), { readOnly: true });
 		const work = new MemoryFs();
 
 		for (const file of inputs) work.writeFile(file, readFileSync(resolve(root, file)));
@@ -182,11 +249,7 @@ async function build() {
 			ln -s ${libs[0]}/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
 			export LD_LIBRARY_PATH=${libs.join(':')}
 			cd /src
-			/sdk/bin/clang --driver-mode=g++ -std=c++17 -Oz -DNDEBUG -Ivendor -mexec-model=reactor \\
-				-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -lunwind \\
-				-Wl,--strip-all,--initial-memory=67108864,--threads=1 \\
-				-Wl,--export=malloc,--export=free,--export=agent_init,--export=agent_tick,--export=agent_push,--export=agent_free \\
-				tools/agent/agent-core.cpp -o agent-core.wasm
+			/sdk/bin/clang ${flags.join(' ')} agent-core.wasm
 		`;
 		const job = await vm.spawn('/bin/sh', ['-ec', command], { pty: false });
 

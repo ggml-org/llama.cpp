@@ -63,12 +63,12 @@ The app reaches the llama-server on its own origin by default (llama-server serv
 
 The switch in the sidebar selects where the agent runs and which conversations you see. If `/props` reports `agent_enabled: true`, Llama Chat defaults to **Server** and remembers your choice for that server URL. Otherwise it hides the switch and uses **Browser**. Switching modes doesn't copy or migrate conversations.
 
-| | Browser | Server |
-|---|---|---|
-| History | IndexedDB in this browser | Shared by clients of the same llama-server |
-| Default tools | `get_datetime`, `search_chat`, `run_javascript` | All native tools unless restricted with `--tools` |
-| Additional tools | Custom tools and browser MCP extensions | Stdio MCP servers configured on llama-server |
-| Closing the tab | Stops the run | The run continues on the server |
+|                  | Browser                                         | Server                                            |
+| ---------------- | ----------------------------------------------- | ------------------------------------------------- |
+| History          | IndexedDB in this browser                       | Shared by clients of the same llama-server        |
+| Default tools    | `get_datetime`, `search_chat`, `run_javascript` | All native tools unless restricted with `--tools` |
+| Additional tools | Custom tools and browser MCP extensions         | Stdio MCP servers configured on llama-server      |
+| Closing the tab  | Stops the run                                   | The run continues on the server                   |
 
 To pair the first browser, open the link printed by `llama-server` or paste the code into Llama Chat. For another device, open **Settings > General > Pair another device** in a paired browser. You can also continue in browser mode without pairing. See [agent authentication](../../../tools/agent/README.md#authentication).
 
@@ -76,7 +76,9 @@ To pair the first browser, open the link printed by `llama-server` or paste the 
 
 Use Node.js 24.20 or later to build Llama Chat and a llama-server to talk to.
 
-`npm run dev` and `npm run build` compile `agent-core.wasm` in Node.js. The first build downloads WASI SDK and runs its ARM64 Linux compiler in unkernel. TryNix unpacks the Linux libraries. The toolchain and compiled modules are cached in `node_modules/.cache/agent/trynix`. Chat-only builds skip this step.
+`npm run dev` and `npm run build` compile `agent-core.wasm` with WASI SDK. On the first build, Node.js downloads the SDK for your platform and checks its SHA-256 digest. If there is no native SDK for your platform, Node.js runs the Linux ARM64 compiler in unkernel with libraries unpacked by TryNix.
+
+The SDK and compiled modules are cached in `node_modules/.cache/agent/trynix`. Chat-only builds skip this step.
 
 Browser tools need WebAssembly exception references (`exnref`). If the browser cannot load the module, you can still chat without tools or use server mode.
 
@@ -111,21 +113,21 @@ Llama Chat is the first app on Llama UI, and the reference for the line between 
 
 The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its sources in its own build, with no install of the library (see `scripts/vite-plugin-llama-ui.ts`). Data flows one way, through these layers:
 
-| Layer          | Lives in                  | What it holds                                                                                             |
-| -------------- | ------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Routes         | `src/routes`              | `/`, `/chat/[id]`, `/models`, `/mcp-servers`, `/settings`, `/search`                                      |
-| App components | `src/lib/components/app`  | Chat, navigation, models, settings and dialogs, grouped by area                                           |
-| UI components  | `ui/lib/ui`               | shadcn-svelte on bits-ui, from Llama UI                                                                   |
-| Voice          | `ui/lib/voice`            | Microphone capture, transcription and dictation, from Llama Voice (`@ggml-org/llama-voice`)               |
-| Hugging Face   | `ui/lib/huggingface`      | A Hugging Face account: sign-in and sharing conversations as agent traces (`@ggml-org/llama-huggingface`) |
-| MCP client     | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
-| Hooks          | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |
-| Stores         | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
-| Agent loop     | `tools/agent`             | The same C++ state machine compiled to WASM in the browser or native code in llama-server                |
-| Harness helpers | `ui/lib/harness`         | Trace formatting, tool activity summaries, streaming helpers and shared types                            |
-| Services       | `src/lib/services`        | Browser and server agent clients, the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox |
-| Extensions     | `src/lib/extensions`      | Features the app is composed with, its own tools and MCP: what they add to the app's extension points     |
-| Storage + API  | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/agent/ws`, `/slots`             |
+| Layer           | Lives in                  | What it holds                                                                                             |
+| --------------- | ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Routes          | `src/routes`              | `/`, `/chat/[id]`, `/models`, `/mcp-servers`, `/settings`, `/search`                                      |
+| App components  | `src/lib/components/app`  | Chat, navigation, models, settings and dialogs, grouped by area                                           |
+| UI components   | `ui/lib/ui`               | shadcn-svelte on bits-ui, from Llama UI                                                                   |
+| Voice           | `ui/lib/voice`            | Microphone capture, transcription and dictation, from Llama Voice (`@ggml-org/llama-voice`)               |
+| Hugging Face    | `ui/lib/huggingface`      | A Hugging Face account: sign-in and sharing conversations as agent traces (`@ggml-org/llama-huggingface`) |
+| MCP client      | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
+| Hooks           | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |
+| Stores          | `src/lib/stores`          | Application state as Svelte 5 runes: chat, conversations, the agentic loop, tools, models, settings       |
+| Agent loop      | `tools/agent`             | The same C++ state machine compiled to WASM in the browser or native code in llama-server                 |
+| Harness helpers | `ui/lib/harness`          | Trace formatting, tool activity summaries, streaming helpers and shared types                             |
+| Services        | `src/lib/services`        | Browser and server agent clients, the llama-server API, IndexedDB, the Hugging Face Hub, the tool sandbox |
+| Extensions      | `src/lib/extensions`      | Features the app is composed with, its own tools and MCP: what they add to the app's extension points     |
+| Storage + API   | the browser, llama-server | IndexedDB and localStorage; llama-server's `/v1`, `/props`, `/models`, `/agent/ws`, `/slots`              |
 
 ```mermaid
 flowchart LR
