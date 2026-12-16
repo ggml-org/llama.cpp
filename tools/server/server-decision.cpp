@@ -510,7 +510,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             }
             question.low  = range[0].get<double>();
             question.high = range[1].get<double>();
-            if (!std::isfinite(question.low) || !std::isfinite(question.high) || question.low >= question.high) {
+            if (!std::isfinite(question.high - question.low) || question.low >= question.high) {
                 throw err("\"range\" must go from low to high");
             }
             question.n_values = D1_MAX_VALUES;
@@ -518,11 +518,11 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 const json & step = q.at("step");
                 const double n_steps = step.is_number() ? (question.high - question.low) / step.get<double>() : 0.0;
                 // python math.isclose, a finer step is read on the maximum number of values
-                if (!step.is_number() || step.get<double>() <= 0.0 || !std::isfinite(n_steps) ||
+                if (!step.is_number() || step.get<double>() <= 0.0 || !std::isfinite(n_steps) || std::round(n_steps) < 1.0 ||
                     std::fabs(n_steps - std::round(n_steps)) > 1e-9 * std::max(std::fabs(n_steps), std::fabs(std::round(n_steps)))) {
                     throw err("\"step\" must be above 0 and divide the range");
                 }
-                question.n_values = std::min(D1_MAX_VALUES, (size_t) std::round(n_steps) + 1);
+                question.n_values = (size_t) std::min((double) D1_MAX_VALUES, std::round(n_steps) + 1.0);
             }
             question.unit = q.contains("unit") ? q.at("unit") : json();
             if (!question.unit.is_null() && !question.unit.is_string()) {
@@ -1980,8 +1980,29 @@ void server_decision_context::fill_task_d1omni(
     }
 }
 
+std::vector<size_t> server_decision_set_tokens(const std::vector<server_task> & tasks) {
+    std::vector<size_t> n_tokens = { 0 };
+    for (const auto & task : tasks) {
+        size_t n_state = 0;
+        int32_t last = 0;
+        for (const int32_t scope : task.decision.attn_scope) {
+            if (scope == 0) {
+                n_state++;
+                continue;
+            }
+            if (scope != last) {
+                n_tokens.push_back(0);
+                last = scope;
+            }
+            n_tokens.back()++;
+        }
+        n_tokens[0] = n_state;
+    }
+    return n_tokens;
+}
+
 // lfm3-d1 packs the questions of a state as d1 attention.py pack_set does
-std::vector<size_t> server_decision_context::split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params) const {
+std::vector<size_t> server_decision_context::split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params, const std::vector<size_t> & n_tokens, size_t n_ubatch) const {
     if (!is_lfm3_d1()) {
         return {};
     }
@@ -1997,12 +2018,27 @@ std::vector<size_t> server_decision_context::split_sets(const std::vector<server
         }
         return n_max;
     };
+    auto fits_ubatch = [&](size_t set_size) {
+        for (size_t i = 0; i < questions.size() && !n_tokens.empty(); i += set_size) {
+            size_t n = n_tokens[0];
+            for (size_t j = i; j < std::min(questions.size(), i + set_size); j++) {
+                n += n_tokens[j + 1];
+            }
+            if (n > n_ubatch) {
+                return false;
+            }
+        }
+        return true;
+    };
     // the largest set size that fits, so that the answers are the ones of the reference with this set size
     size_t set_size = params.set_size > 0 ? params.set_size : COMMON_DECISION_LFM3_D1_SET_SIZE;
     while (set_size > 1 && n_max_positions(set_size) > COMMON_DECISION_LFM3_D1_MAX_OUTPUTS) {
         if (params.set_size > 0) {
             throw std::invalid_argument(string_format("the questions of a set are read at more than %d positions, use a smaller \"set_size\"", COMMON_DECISION_LFM3_D1_MAX_OUTPUTS));
         }
+        set_size--;
+    }
+    while (params.set_size == 0 && set_size > 1 && !fits_ubatch(set_size)) {
         set_size--;
     }
 

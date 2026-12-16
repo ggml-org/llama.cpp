@@ -449,6 +449,32 @@ def test_systemone_d1_media():
         assert_answers_close(answers[qid], lone[qid], 0.02)
 
 
+def test_systemone_d1_small_ubatch():
+    global server
+    server = ServerPreset.tinydecision("lfm3-d1-omni")
+    server.n_batch = 512
+    server.n_ubatch = 512
+    server.start()
+
+    def request(questions, images=[], **options):
+        return server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": questions, "images": images, **options})
+
+    # the questions do not fit in one ubatch together, they are read in smaller sets
+    questions = {f"q{i}": {"type": "noul", "instructions": f"Is this about topic {i}? " + "Read all of it. " * 15} for i in range(12)}
+    res = request(questions)
+    assert res.status_code == 200
+    assert list(res.body["answers"].keys()) == list(questions.keys())
+    assert res.body["usage"]["input_tokens"] > 512
+    assert request(questions, set_size=12).status_code == 400
+
+    # one question cannot be split
+    boxes = {"type": "boxes", "instructions": "Every word."}
+    res = request({"every": boxes}, [get_img_url("IMG_BASE64_URI_0")])
+    assert res.status_code == 400
+    assert "batch size" in res.body["error"]["message"]
+    assert request({"every": {**boxes, "max": 1}}, [get_img_url("IMG_BASE64_URI_0")]).status_code == 200
+
+
 def test_systemone_d1_typed():
     global server
     server = ServerPreset.tinydecision("lfm3-d1-omni")

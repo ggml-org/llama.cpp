@@ -148,7 +148,8 @@ struct server_decision_context {
             server_task & task) const;
 
     // lfm3-d1: the end of each set of questions packed in one prompt, empty if each question has its own prompt
-    std::vector<size_t> split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params) const;
+    // n_tokens: see server_decision_set_tokens(), if given the sets also fit in n_ubatch when the request has no "set_size"
+    std::vector<size_t> split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params, const std::vector<size_t> & n_tokens = {}, size_t n_ubatch = 0) const;
 
     // set the prompt of these questions packed after their state, the result has the scores of all their options
     void fill_task_set(
@@ -245,6 +246,9 @@ private:
 // each group is one parent and its children, it takes at most n_slots slots
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
+
+// lfm3-d1: number of tokens of the state, then of each question in order, from the tasks of fill_task_set()
+std::vector<size_t> server_decision_set_tokens(const std::vector<server_task> & tasks);
 
 // order the media as the joint head reads them: images, then audio, then video
 // throw std::invalid_argument on a video if allow_video is false

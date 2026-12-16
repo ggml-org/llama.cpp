@@ -1945,7 +1945,7 @@ Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not suppo
   - `noul`: Optional. An object with the descriptions of `true` and `false`.
 - `multiple`: Optional, lfm3-d1 and lfm3-d1-omni. For a `choice`, `true` answers yes or no for each option.
 - `range`, `step`, `unit`: lfm3-d1 and lfm3-d1-omni, for a `number`: the estimate is read on the values from `range[0]` to `range[1]`, `step` apart (at most 128 values, 128 values if there is no `step`). `unit` is optional text.
-- `max`: Optional, lfm3-d1 and lfm3-d1-omni, for `boxes`: the number of instances that are read, 1 to 16 (16 by default).
+- `max`: Optional, lfm3-d1 and lfm3-d1-omni, for `boxes`: the number of instances that are read, 1 to 16 (16 by default). If the question does not fit in `--ubatch-size`, use a smaller value or increase `--ubatch-size`.
 
 A `box` or `boxes` question needs exactly one image in the request.
 
@@ -1953,7 +1953,7 @@ lfm3-d1 and lfm3-d1-omni also take these optional fields:
 
 - `score_readout`: How a `score` answer is read from its probabilities: `median` (default, the first level whose cumulative probability reaches one half), `mean` (the expected level, not rounded) or `argmax` (the most probable level).
 - `abstain_below`: A share in (0, 1]. A `choice` with an "I don't know" option (its description, or its key if there is none, is "I don't know" or "I do not know", optionally followed by "the answer") picks it when the best other option has less than this share of the probability of the other options. Off by default.
-- `set_size`: The number of questions read in one pass after the state, from 1 (each question alone). By default 16, as the models were trained, or less if the questions of a set need more than 256 positions; the answers are then the ones of the reference with that set size.
+- `set_size`: The number of questions read in one pass after the state, from 1 (each question alone). By default 16, as the models were trained, or less if the questions of a set need more than 256 positions or do not fit in `--ubatch-size`; the answers are then the ones of the reference with that set size.
 
 The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained. An lfm3-d1 pass reads its answers at 256 positions at most: a `multiple` choice uses one position per option, a `box` 5 and `boxes` 5 per instance, see `set_size` below.
 
