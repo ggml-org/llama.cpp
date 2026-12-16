@@ -16360,6 +16360,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // medium batches with a long KV, the keys of a job are split between workgroups
+    for (int hs : { 64, 128, 512, }) {
+        for (auto [nh, nb] : { std::pair{ 2, 128 }, std::pair{ 8, 20 }, std::pair{ 8, 64 }, }) {
+            for (bool sinks : { true, false, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {4, 1}, 4352, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
