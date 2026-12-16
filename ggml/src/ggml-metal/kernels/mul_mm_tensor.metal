@@ -9,6 +9,7 @@ constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+constant short   FC_mul_mm_nrb          [[function_constant(FC_MUL_MM + 6)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 
 // each block_q contains 16*nl weights
@@ -35,26 +36,20 @@ struct mul_mm_tensor_dequant<SA, block_f8_e4m3, nl, dequantize_func, T0, T1> {
 };
 
 template<
+    int NRB,
     typename SA, typename SB,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<SA>::type &),
     typename T0, typename T1>
-kernel void kernel_mul_mm_tensor(
+static inline void mul_mm_tensor_impl(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
         device const char * srcB,
         device       char * dst,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig [[threadgroup_position_in_grid]],
-        ushort tiitg [[thread_index_in_threadgroup]],
-        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiitg) {
     using SA_4x4 = typename value_type_4x4<SA>::type;
-    using SA_8x8 = typename value_type_8x8<SA>::type;
-    using SB_2x4 = typename value_type_2x4<SB>::type;
-    using SB_8x8 = typename value_type_8x8<SB>::type;
     using T0_4x4 = typename value_type_4x4<T0>::type;
-    using T1_2x4 = typename value_type_2x4<T1>::type;
-
-    (void) sgitg;
 
     // Matrix dimensions: A(M,K) x B(K,N) -> C(M,N)
     const int K = args.ne00;
@@ -70,7 +65,6 @@ kernel void kernel_mul_mm_tensor(
     const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
 
     // Tile dimensions
-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
 
     // Tile offsets in output matrix
@@ -116,7 +110,7 @@ kernel void kernel_mul_mm_tensor(
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     // Accumulate partial results over K dimension
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
@@ -188,14 +182,40 @@ kernel void kernel_mul_mm_tensor(
     cT.store(tD);
 }
 
-// src0 is already stored in the operand type, so the A operand can wrap device memory directly
-template<typename SA, typename T1>
-kernel void kernel_mul_mm_tensor_direct(
+template<
+    typename SA, typename SB,
+    typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<SA>::type &),
+    typename T0, typename T1>
+kernel void kernel_mul_mm_tensor(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
         device const char * srcB,
         device       char * dst,
-        uint3  tgpig [[threadgroup_position_in_grid]]) {
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    (void) sgitg;
+
+    constexpr int NRB_BASE = SZ_SIMDGROUP * N_MM_SIMD_GROUP_X;
+    constexpr int NRB_MAX  = NRB_BASE * N_MM_BLOCK_X;
+
+    if (FC_mul_mm_nrb == NRB_BASE) {
+        mul_mm_tensor_impl<NRB_BASE, SA, SB, block_q, nl, dequantize_func, T0, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    } else if (FC_mul_mm_nrb == 2 * NRB_BASE) {
+        mul_mm_tensor_impl<2 * NRB_BASE, SA, SB, block_q, nl, dequantize_func, T0, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    } else {
+        mul_mm_tensor_impl<NRB_MAX, SA, SB, block_q, nl, dequantize_func, T0, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    }
+}
+
+template<int NRB, typename SA, typename T1>
+static inline void mul_mm_tensor_direct_impl(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        uint3  tgpig) {
     const int K = args.ne00;
     const int M = args.ne0;
     const int N = args.ne1;
@@ -206,7 +226,6 @@ kernel void kernel_mul_mm_tensor_direct(
 
     const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
 
-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
 
     const int ra = tgpig.y * NRA;
@@ -232,7 +251,7 @@ kernel void kernel_mul_mm_tensor_direct(
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     mm.run(tB, tA, cT);
 
@@ -242,6 +261,26 @@ kernel void kernel_mul_mm_tensor_direct(
 
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);
+}
+
+// src0 is already stored in the operand type, so the A operand can wrap device memory directly
+template<typename SA, typename T1>
+kernel void kernel_mul_mm_tensor_direct(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]]) {
+    constexpr int NRB_BASE = SZ_SIMDGROUP * N_MM_SIMD_GROUP_X;
+    constexpr int NRB_MAX  = NRB_BASE * N_MM_BLOCK_X;
+
+    if (FC_mul_mm_nrb == NRB_BASE) {
+        mul_mm_tensor_direct_impl<NRB_BASE, SA, T1>(args, srcA, srcB, dst, tgpig);
+    } else if (FC_mul_mm_nrb == 2 * NRB_BASE) {
+        mul_mm_tensor_direct_impl<2 * NRB_BASE, SA, T1>(args, srcA, srcB, dst, tgpig);
+    } else {
+        mul_mm_tensor_direct_impl<NRB_MAX, SA, T1>(args, srcA, srcB, dst, tgpig);
+    }
 }
 
 template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
