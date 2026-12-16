@@ -15,6 +15,15 @@ set(UI_SOURCE_GLOBS
 )
 
 set(UI_SOURCE_FILES
+    ../simple/App.svelte
+    ../simple/app.css
+    ../simple/main.js
+    ../simple/simple.html
+    ../simple/package.json
+    ../simple/package-lock.json
+    ../simple/tsconfig.json
+    ../simple/vite.config.js
+    scripts/build-simple.mjs
     package.json
     package-lock.json
     src/.gitignore

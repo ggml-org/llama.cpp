@@ -18,6 +18,9 @@ on:
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
       'ui/apps/chat/**.*',
+      'ui/apps/simple/**',
+      'tools/agent/**',
+      'scripts/ui-assets.cmake',
       'ui/lib/ui/**.*',
       'ui/lib/voice/**.*',
       'ui/lib/harness/**.*',
@@ -31,6 +34,9 @@ on:
       '.github/workflows/ui-self-hosted.yml',
       '.github/workflows/ui-build-self-hosted.yml',
       'ui/apps/chat/**.*',
+      'ui/apps/simple/**',
+      'tools/agent/**',
+      'scripts/ui-assets.cmake',
       'ui/lib/ui/**.*',
       'ui/lib/voice/**.*',
       'ui/lib/harness/**.*',
@@ -60,7 +66,7 @@ concurrency:
 
 jobs:
   ui-build:
-    name: Build static output
+    name: Build Chat and Simple
     uses: ./.github/workflows/ui-build-self-hosted.yml
     permissions:
       actions: write

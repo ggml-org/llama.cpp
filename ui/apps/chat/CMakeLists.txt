@@ -69,7 +69,7 @@ set(UI_H   "${CMAKE_CURRENT_BINARY_DIR}/ui.h")
 # The script uses copy_if_different semantics, so the library below only
 # recompiles when the generated contents actually change.
 add_custom_target(llama-ui-assets ALL
-    BYPRODUCTS ${UI_CPP} ${UI_H}
+    BYPRODUCTS ${UI_CPP} ${UI_H} "${CMAKE_CURRENT_BINARY_DIR}/simple.h"
     COMMAND ${CMAKE_COMMAND}
         "-DUI_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
         "-DUI_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"

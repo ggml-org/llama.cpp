@@ -30,11 +30,15 @@ jobs:
         run: npm ci
         working-directory: ui/apps/chat
 
-      - name: Build application
+      - name: Build Chat (/agent) and Simple (/)
         run: npm run build
         working-directory: ui/apps/chat
 
-      - name: Upload built UI
+      - name: Check both UI entry points
+        working-directory: ui/apps/chat/dist
+        run: test -s index.html && test -s simple.html
+
+      - name: Upload Chat and Simple
         uses: actions/upload-artifact@v6
         with:
           name: llama-ui.zip

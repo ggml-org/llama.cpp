@@ -44,7 +44,7 @@ jobs:
         run: npm ci
         working-directory: ui/apps/chat
 
-      - name: Build application
+      - name: Build Chat (/agent) and Simple (/)
         env:
           LLAMA_BUILD_NUMBER: ${{ steps.version.outputs.ui_version }}
         run: npm run build
@@ -54,7 +54,11 @@ jobs:
         run: npx vitest --project=unit --run tests/unit/pwa.spec.ts
         working-directory: ui/apps/chat
 
-      - name: Upload built UI
+      - name: Check both UI entry points
+        working-directory: ui/apps/chat/dist
+        run: test -s index.html && test -s simple.html
+
+      - name: Upload Chat and Simple
         uses: actions/upload-artifact@v7
         with:
           name: llama-ui.zip

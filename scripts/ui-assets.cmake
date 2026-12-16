@@ -205,7 +205,7 @@ function(emit_files dist_dir)
     endforeach()
     string(SHA256 fingerprint "${fp}")
 
-    if(EXISTS "${EMBED_STAMP}" AND EXISTS "${UI_CPP}" AND EXISTS "${UI_H}")
+    if(EXISTS "${EMBED_STAMP}" AND EXISTS "${UI_CPP}" AND EXISTS "${UI_H}" AND EXISTS "${UI_BINARY_DIR}/simple.h")
         file(READ "${EMBED_STAMP}" fp_saved)
         string(STRIP "${fp_saved}" fp_saved)
         if(fp_saved STREQUAL "${fingerprint}")
@@ -219,6 +219,15 @@ function(emit_files dist_dir)
     file(REMOVE "${EMBED_STAMP}")
 
     ui_validate_assets("${assets}" "${dist_dir}")
+
+    set(simple_header "")
+    if("simple.html" IN_LIST assets)
+        list(REMOVE_ITEM assets "simple.html")
+        file(READ "${dist_dir}/simple.html" simple_hex HEX)
+        string(REGEX REPLACE "(..)" "0x\\1," simple_bytes "${simple_hex}")
+        set(simple_header "#define LLAMA_SIMPLE_UI 1\nstatic const unsigned char simple_html[] = {${simple_bytes}};\n")
+    endif()
+    file(CONFIGURE OUTPUT "${UI_BINARY_DIR}/simple.h" CONTENT "@simple_header@" @ONLY)
 
     set(embed_dir "${dist_dir}")
     set(use_gzip FALSE)
@@ -314,7 +323,7 @@ endfunction()
 function(npm_build_should_skip out_var)
     set(${out_var} FALSE PARENT_SCOPE)
 
-    if(NOT EXISTS "${DIST_DIR}/index.html")
+    if(NOT EXISTS "${DIST_DIR}/index.html" OR NOT EXISTS "${DIST_DIR}/simple.html")
         return()
     endif()
 
@@ -386,6 +395,12 @@ function(stage_sources)
         DESTINATION "${WORK_DIR}"
         NO_SOURCE_PERMISSIONS
         PATTERN "node_modules" EXCLUDE
+    )
+    file(COPY "${UI_SOURCE_DIR}/../simple/"
+        DESTINATION "${STAGE_DIR}/apps/simple"
+        NO_SOURCE_PERMISSIONS
+        PATTERN "node_modules" EXCLUDE
+        PATTERN "dist" EXCLUDE
     )
 
     # what the app reads of the packages: Llama UI's sources and dependency list,

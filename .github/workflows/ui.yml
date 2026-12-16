@@ -14,6 +14,9 @@ on:
       '.github/workflows/ui.yml',
       '.github/workflows/ui-build.yml',
       'ui/apps/chat/**.*',
+      'ui/apps/simple/**',
+      'tools/agent/**',
+      'scripts/ui-assets.cmake',
       'ui/lib/**.*',
       'tools/server/tests/**.*'
     ]
@@ -23,6 +26,9 @@ on:
       '.github/workflows/ui.yml',
       '.github/workflows/ui-build.yml',
       'ui/apps/chat/**.*',
+      'ui/apps/simple/**',
+      'tools/agent/**',
+      'scripts/ui-assets.cmake',
       'ui/lib/**.*',
       'tools/server/tests/**.*'
     ]
@@ -48,7 +54,7 @@ concurrency:
 
 jobs:
   ui-build:
-    name: Build static output
+    name: Build Chat and Simple
     uses: ./.github/workflows/ui-build.yml
     permissions:
       actions: write

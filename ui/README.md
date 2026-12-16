@@ -11,7 +11,8 @@ ui/
 │   ├── demo/         @ggml-org/llama-demo: scripted demo videos for PRs and docs
 │   └── huggingface/  @ggml-org/llama-huggingface: a Hugging Face account, and sharing to it
 └── apps/
-    └── chat/       Llama Chat, the chat app that llama-server serves
+    ├── chat/       Llama Chat at /agent
+    └── simple/     Hello World at /
 ```
 
 - [`lib/ui`](lib/ui/README.md) draws the parts and handles interaction, with no business logic. It is built with
@@ -37,6 +38,13 @@ ui/
 
 Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building,
 checking and testing `apps/chat` needs no install in `lib/ui`, `lib/voice`, `lib/harness`, `lib/mcp` or `lib/demo`.
+
+Run `npm ci` and `npm run build` in `ui/apps/chat` to build both apps. The first Vite build writes Chat to
+`dist/index.html` and its assets. The second installs Simple's dependencies when needed and adds a self-contained
+`dist/simple.html`. CI uploads this one directory. `LLAMA_UI_OUT_DIR` redirects both builds.
+
+At embedding time, `scripts/ui-assets.cmake` puts `simple.html` in `simple.h` for `server-http.cpp` and the
+remaining assets in `ui.cpp` for `tools/agent`. Older bundles without `simple.html` still serve Chat at `/`.
 
 The split between library and app is not finished. Llama Chat takes its tokens, fonts, surfaces and base components
 from `lib/ui`, but still has its own versions of what the library holds above those (ActionIcon, SearchInput, Logo,

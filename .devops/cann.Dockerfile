@@ -35,6 +35,7 @@ COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
 COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
+COPY ui/apps/simple/ /app/ui/apps/simple/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM ${CANN_BASE_IMAGE} AS build
