@@ -344,6 +344,8 @@ static void ggml_openvino_spill_unmap(void * view) {
 
 constexpr size_t BYTES_PER_MIB = 1024 * 1024;
 constexpr int DEFAULT_LAZY_HOST_THRESHOLD_MB = 2048;
+// A lazy buffer of at least this size is the weights and takes the spill file; a smaller one is demand-zero memory.
+constexpr size_t SPILL_FILE_MIN_BYTES = 2048 * BYTES_PER_MIB;
 constexpr const char * OPENVINO_NPU_DEVICE_NAME = "NPU";
 
 static size_t ggml_openvino_lazy_host_threshold_bytes() {
@@ -496,6 +498,11 @@ struct ggml_backend_openvino_buffer_context {
         const bool lazy_host_alloc = lazy || ((strict_mmap || spill_big) && size >= lazy_host_threshold);
 
         if (try_allocate_npu_l0_host_buffer(lazy_host_alloc)) {
+            return true;
+        }
+
+        // Lazy scratch, such as the compute buffer, does not need the spill file and its limiter slows it down
+        if (lazy_host_alloc && !lazy && size < SPILL_FILE_MIN_BYTES && allocate_anonymous_buffer()) {
             return true;
         }
 
