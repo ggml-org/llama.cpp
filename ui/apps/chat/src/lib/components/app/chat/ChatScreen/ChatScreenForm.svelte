@@ -3,8 +3,8 @@
 	import { SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
-	import type { FileProcessingResult } from '#lib/types/index.ts';
+	import { chatStore, conversationsStore, deviceStore, serverStore } from '#lib/stores/index.ts';
+	import type { DatabaseMessageExtra, FileProcessingResult } from '#lib/types/index.ts';
 	import { reportAttachmentReadFailures } from '#lib/utils/browser-only.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -26,8 +26,9 @@
 		onSend?: (
 			message: string,
 			files: ChatUploadedFile[],
+			attachments: DatabaseMessageExtra[],
 			accept: (result?: FileProcessingResult) => boolean
-		) => Promise<void>;
+		) => Promise<boolean>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
 	}
@@ -103,15 +104,19 @@
 	let hasLoadingAttachments = $derived(isAttaching || uploadedFiles.some((f) => f.isLoading));
 	let message = $state('');
 	let pendingFiles: ChatUploadedFile[] | undefined;
+	// attachments already processed for sending, e.g. those of a queued message handed back
+	let attachments = $state<DatabaseMessageExtra[]>([]);
 	let previousIsLoading = $derived(isLoading);
 
 	let isSystemMode = $state(false);
 	let stashedDraft = $state<{ files: ChatUploadedFile[]; message: string } | null>(null);
 
 	const { clearDraft } = useDraftMessages({
+		getAttachments: () => attachments,
 		getChatId: () => chatId,
 		getFiles: () => (isSystemMode ? (stashedDraft?.files ?? []) : uploadedFiles),
 		getMessage: () => (isSystemMode ? (stashedDraft?.message ?? '') : message),
+		setAttachments: (a) => (attachments = a),
 		setFiles: (f) => (uploadedFiles = f),
 		setMessage: (m) => (message = m)
 	});
@@ -124,10 +129,11 @@
 		if (isSystemMode) return handleSystemSubmit();
 
 		if (
-			(!message.trim() && uploadedFiles.length === 0) ||
+			(!message.trim() && uploadedFiles.length === 0 && attachments.length === 0) ||
 			disabled ||
 			hasLoadingAttachments ||
-			pendingFiles
+			pendingFiles ||
+			serverStore.isConnecting
 		)
 			return;
 
@@ -140,17 +146,22 @@
 		const originalMessage = message;
 		const originalChatId = chatId;
 		const files = [...uploadedFiles];
+		const preparedAttachments = [...attachments];
 
 		pendingFiles = files;
 
 		try {
-			await onSend?.(message.trim(), files, (result) => {
+			await onSend?.(message.trim(), files, preparedAttachments, (result) => {
 				if (pendingFiles !== files) return false;
 
 				// Release preparation before streaming so the user can compose the next draft.
 				pendingFiles = undefined;
 
-				if (disabled || hasLoadingAttachments || isSystemMode || chatId !== originalChatId)
+				if (disabled ||
+					hasLoadingAttachments ||
+					serverStore.isConnecting ||
+					isSystemMode ||
+					chatId !== originalChatId)
 					return false;
 
 				if (result?.failedFiles.length) {
@@ -162,7 +173,9 @@
 				if (
 					message !== originalMessage ||
 					files.length !== uploadedFiles.length ||
-					files.some((file, index) => file !== uploadedFiles[index])
+					files.some((file, index) => file !== uploadedFiles[index]) ||
+					preparedAttachments.length !== attachments.length ||
+					preparedAttachments.some((attachment, index) => attachment !== attachments[index])
 				) {
 					toast.info('Message changed while preparing attachments. Send again.');
 
@@ -176,6 +189,7 @@
 				} else {
 					message = '';
 					uploadedFiles = [];
+					attachments = [];
 					clearDraft();
 				}
 
@@ -299,10 +313,12 @@
 		bind:this={chatFormRef}
 		bind:uploadedFiles
 		bind:value={message}
+		attachments={isSystemMode ? [] : attachments}
 		class="mx-auto max-w-3xl {className}"
 		{disabled}
 		expandable
 		{isLoading}
+		onAttachmentRemove={(index) => (attachments = attachments.filter((_, i) => i !== index))}
 		onFileMention={isSystemMode ? undefined : onFileMention}
 		onFilesAdd={handleFilesAdd}
 		{onStop}

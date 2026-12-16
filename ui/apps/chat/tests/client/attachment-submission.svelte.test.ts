@@ -190,6 +190,42 @@ describe('attachment failure at submission', () => {
 		await expect.poll(() => editor(container).state.doc.toString()).toBe('');
 	});
 
+	it('keeps preprocessed attachments through a failed file read and retry', async () => {
+		const send = vi.spyOn(chatStore, 'sendMessage').mockResolvedValue();
+
+		draftMessagesStore.saveDraftMessage(undefined, 'returned prompt', [], [existingExtra]);
+		const { container } = render(Harness, { surface: 'screen' });
+
+		await expect.poll(() => editor(container).state.doc.toString()).toBe('returned prompt');
+		await upload(container, 'new.wav');
+		const failure = failRead('new.wav');
+
+		await page.getByRole('button', { exact: true, name: 'Send' }).click();
+		await expect
+			.element(page.getByText('Could not read: new.wav. Retry or remove these files.'))
+			.toBeVisible();
+		expect(send).not.toHaveBeenCalled();
+		expect(container.textContent).toContain('existing.txt');
+
+		failure.mockRestore();
+		await page.getByRole('button', { exact: true, name: 'Send' }).click();
+		await expect.poll(() => send.mock.calls.length).toBe(1);
+		expect(send.mock.calls[0][1]?.map((extra) => extra.name)).toEqual(['existing.txt', 'new.wav']);
+		await expect.poll(() => editor(container).state.doc.toString()).toBe('');
+	});
+
+	it('sends preprocessed attachments without a new file or message', async () => {
+		const send = vi.spyOn(chatStore, 'sendMessage').mockResolvedValue();
+
+		draftMessagesStore.saveDraftMessage(undefined, '', [], [existingExtra]);
+		render(Harness, { surface: 'screen' });
+
+		await expect.element(page.getByText('existing.txt')).toBeVisible();
+		await page.getByRole('button', { exact: true, name: 'Send' }).click();
+		await expect.poll(() => send.mock.calls.length).toBe(1);
+		expect(send.mock.calls[0]).toEqual(['', [existingExtra]]);
+	});
+
 	it.each([false, true])(
 		'preserves saved editing and the save-only choice (%s)',
 		async (saveOnly) => {

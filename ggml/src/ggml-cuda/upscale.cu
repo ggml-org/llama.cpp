@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "upscale.cuh"
 
 static __global__ void upscale_f32(const float * x, float * dst,

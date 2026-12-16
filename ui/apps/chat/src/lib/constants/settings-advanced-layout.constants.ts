@@ -122,10 +122,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	{
 		groups: [
 			{
-				keys: [SETTINGS_KEYS.USE_HUGGING_FACE_HUB],
-				title: 'Hugging Face hub'
-			},
-			{
 				keys: [
 					SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY,
 					SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
