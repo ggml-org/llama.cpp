@@ -27,6 +27,7 @@
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
 		SIDEBAR_KEYS_TEXT,
+		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_MAX_WIDTH,
 		SIDEBAR_MIN_WIDTH,
 		SIDEBAR_OVERSTRETCH_PX,
@@ -719,6 +720,7 @@
 
 				<!-- on a phone only the conversations scroll, fading out above the pinned keys; under the rail they stay mounted, hidden and inert, so they keep their scroll position -->
 				<div
+					{...{ [SIDEBAR_LIST_SCROLLER_ATTRIBUTE]: '' }}
 					class="flex min-h-0 flex-1 flex-col overflow-y-auto max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)] {isCollapsedRail
 						? 'opacity-0 transition-opacity duration-150'
 						: 'opacity-(--sidebar-fade)'}"
