@@ -65,7 +65,8 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     // The kernel reads and writes each pair as two adjacent elements.
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
-    if (!ggml_hrx_elem_strides(src, ss) || !ggml_hrx_elem_strides(op, ds) || ss[0] != 1 || ds[0] != 1) {
+    if (!ggml_hrx_launch_strides(src, ss) || !ggml_hrx_launch_strides(op, ds) || !ggml_hrx_unit_stride0(src, ss) ||
+        !ggml_hrx_unit_stride0(op, ds)) {
         return false;
     }
     // Counts and spans are 32-bit launch scalars.
@@ -111,8 +112,8 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node, 
 
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
-    ggml_hrx_elem_strides(src, ss);
-    ggml_hrx_elem_strides(node, ds);
+    ggml_hrx_launch_strides(src, ss);
+    ggml_hrx_launch_strides(node, ds);
 
     ggml_hrx_kernel_desc desc;
     desc.symbol = rope_kernel;

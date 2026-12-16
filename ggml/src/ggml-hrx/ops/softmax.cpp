@@ -19,7 +19,8 @@ bool ggml_hrx_supports_soft_max(const ggml_hrx_device_context * dev, const ggml_
     }
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
-    if (!ggml_hrx_elem_strides(src, ss) || !ggml_hrx_elem_strides(op, ds) || ss[0] != 1 || ds[0] != 1) {
+    if (!ggml_hrx_launch_strides(src, ss) || !ggml_hrx_launch_strides(op, ds) || !ggml_hrx_unit_stride0(src, ss) ||
+        !ggml_hrx_unit_stride0(op, ds)) {
         return false;
     }
     if (mask != nullptr) {
@@ -27,7 +28,7 @@ bool ggml_hrx_supports_soft_max(const ggml_hrx_device_context * dev, const ggml_
         if (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) {
             return false;
         }
-        if (!ggml_hrx_elem_strides(mask, ms) || ms[0] != 1 || mask->ne[0] != src->ne[0] || mask->ne[1] < src->ne[1] ||
+        if (!ggml_hrx_launch_strides(mask, ms) || !ggml_hrx_unit_stride0(mask, ms) || mask->ne[0] != src->ne[0] || mask->ne[1] < src->ne[1] ||
             src->ne[2] % mask->ne[2] != 0 || src->ne[3] % mask->ne[3] != 0) {
             return false;
         }
@@ -52,8 +53,8 @@ bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
     int64_t ms[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
-    ggml_hrx_elem_strides(src, ss);
-    ggml_hrx_elem_strides(node, ds);
+    ggml_hrx_launch_strides(src, ss);
+    ggml_hrx_launch_strides(node, ds);
 
     // Without a mask, the kernel does not read this binding. Bind src instead.
     const ggml_tensor * mask_buf = mask != nullptr ? mask : src;
@@ -62,7 +63,7 @@ bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     int64_t m_span = 1;
     const char * mask_type = "0";
     if (mask != nullptr) {
-        ggml_hrx_elem_strides(mask, ms);
+        ggml_hrx_launch_strides(mask, ms);
         m_ne2     = mask->ne[2];
         m_ne3     = mask->ne[3];
         m_span    = (int64_t) (ggml_nbytes(mask) / ggml_type_size(mask->type));

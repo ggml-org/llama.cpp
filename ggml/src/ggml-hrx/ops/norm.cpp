@@ -13,10 +13,10 @@ static bool ggml_hrx_supports_row_norm(const ggml_tensor * op, bool elem_strided
     }
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
-    if (!ggml_hrx_elem_strides(src, ss) || !ggml_hrx_elem_strides(op, ds)) {
+    if (!ggml_hrx_launch_strides(src, ss) || !ggml_hrx_launch_strides(op, ds)) {
         return false;
     }
-    if (!elem_strided && (ss[0] != 1 || ds[0] != 1)) {
+    if (!elem_strided && (!ggml_hrx_unit_stride0(src, ss) || !ggml_hrx_unit_stride0(op, ds))) {
         return false;
     }
     float eps;
@@ -42,8 +42,8 @@ static bool ggml_hrx_row_norm(ggml_backend_hrx_context * ctx,
 
     int64_t ss[GGML_MAX_DIMS];
     int64_t ds[GGML_MAX_DIMS];
-    ggml_hrx_elem_strides(src, ss);
-    ggml_hrx_elem_strides(node, ds);
+    ggml_hrx_launch_strides(src, ss);
+    ggml_hrx_launch_strides(node, ds);
 
     uint32_t eps_bits;
     memcpy(&eps_bits, node->op_params, sizeof(uint32_t));

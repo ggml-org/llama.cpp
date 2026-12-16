@@ -9,7 +9,7 @@ static bool ggml_hrx_rows_q4_k_ok(const ggml_tensor * t) {
         return false;
     }
     for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-        if (t->nb[i] % 2 != 0) {
+        if (t->nb[i] % 2 != 0 || (t->ne[i] != 1 && t->nb[i] >= INT_MAX)) {
             return false;
         }
     }
@@ -27,11 +27,11 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
-    if (!ggml_hrx_elem_strides(ids, s) || !ggml_hrx_fits_i32(ids) || !ggml_hrx_fits_i32(op)) {
+    if (!ggml_hrx_launch_strides(ids, s) || !ggml_hrx_fits_i32(ids) || !ggml_hrx_fits_i32(op)) {
         return false;
     }
     switch (src->type) {
-        case GGML_TYPE_F32:  return ggml_hrx_elem_strides(src, s) && ggml_hrx_fits_i32(src);
+        case GGML_TYPE_F32:  return ggml_hrx_launch_strides(src, s) && ggml_hrx_fits_i32(src);
         case GGML_TYPE_Q4_K: return ggml_hrx_rows_q4_k_ok(src);
         default:             return false;
     }
@@ -52,7 +52,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx,
     }
 
     int64_t is[GGML_MAX_DIMS];
-    ggml_hrx_elem_strides(ids, is);
+    ggml_hrx_launch_strides(ids, is);
 
     if (src->type == GGML_TYPE_Q4_K) {
         ggml_hrx_kernel_desc desc;
@@ -64,14 +64,14 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx,
         return ggml_hrx_dispatch(ctx, kernel, { n },
             {
                 n, node->ne[0], node->ne[1], node->ne[2],
-                src->ne[1], (int64_t) src->nb[1], (int64_t) src->nb[2], (int64_t) src->nb[3], (int64_t) ggml_nbytes(src),
+                src->ne[1], src->ne[1] > 1 ? (int64_t) src->nb[1] : 0, src->ne[2] > 1 ? (int64_t) src->nb[2] : 0, src->ne[3] > 1 ? (int64_t) src->nb[3] : 0, (int64_t) ggml_nbytes(src),
                 is[0], is[1], is[2], ggml_hrx_span(ids),
             },
             { src, ids, node });
     }
 
     int64_t ss[GGML_MAX_DIMS];
-    ggml_hrx_elem_strides(src, ss);
+    ggml_hrx_launch_strides(src, ss);
 
     // The rows kernels need all indices below 2^31 - 8.
     const bool    rows   = node->ne[0] % 4 == 0 && ss[0] == 1 && n <= INT_MAX - 4096 && ggml_hrx_span(src) <= INT_MAX - 4096;
