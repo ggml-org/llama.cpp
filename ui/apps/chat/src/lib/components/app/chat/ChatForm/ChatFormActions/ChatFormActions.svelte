@@ -300,7 +300,7 @@
 	{/snippet}
 
 	{#if showRecord && !showStop}
-		<div class="flex items-center">
+		<div class="flex items-center gap-0.5">
 			<ChatFormActionVoiceMenu {disabled} />
 
 			{@render record(false)}
