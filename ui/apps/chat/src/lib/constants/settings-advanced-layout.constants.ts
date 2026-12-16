@@ -18,7 +18,6 @@ import Bot from '@lucide/svelte/icons/bot';
 import Box from '@lucide/svelte/icons/box';
 import Code from '@lucide/svelte/icons/code';
 import Database from '@lucide/svelte/icons/database';
-import Funnel from '@lucide/svelte/icons/funnel';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
 import SquarePen from '@lucide/svelte/icons/square-pen';
@@ -65,6 +64,8 @@ export interface SettingsAdvancedSection extends SettingsSection {
 	hasOwnPage?: boolean;
 }
 
+/** Registry sections whose settings the advanced settings do not show, not even under Other. */
+const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES];
 /** Where a registry setting that no group names ends up, so none is lost. */
 const OTHER_GROUP_TITLE = 'Other';
 const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
@@ -141,13 +142,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		icon: Box,
 		slug: SETTINGS_SECTION_SLUGS.MODELS,
 		title: SETTINGS_SECTION_TITLES.MODELS
-	},
-	{
-		groups: [],
-		icon: Funnel,
-		registrySlug: SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES,
-		slug: SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES,
-		title: SETTINGS_SECTION_TITLES.SAMPLING_PENALTIES
 	},
 	{
 		groups: [
@@ -237,9 +231,11 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 	// what the first page already has is left out here
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
 		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
-	const all = SETTINGS_CHAT_SECTIONS.flatMap((section) => section.fields ?? []).filter(
-		(field) => !isOnFirstPage(field)
-	);
+	const all = SETTINGS_CHAT_SECTIONS.filter(
+		(section) => !HIDDEN_REGISTRY_SLUGS.includes(section.slug)
+	)
+		.flatMap((section) => section.fields ?? [])
+		.filter((field) => !isOnFirstPage(field));
 	const byKey = new Map(all.map((field) => [field.key, field]));
 	const placed = new Set<string>();
 	const resolve = (title: string, keys: string[] = [], isAdvanced = false): SettingsFieldGroup => ({
