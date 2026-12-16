@@ -3,7 +3,7 @@
  * themselves are the registry's (settings.constants.ts); this only says where each one goes.
  * The settings of the first level (the essential ones) are left out here.
  */
-import { AGENT_ENABLED } from './app.constants';
+import { AGENT_ENABLED, MODELS_MANAGER_ENABLED } from './app.constants';
 import {
 	SETTINGS_ADVANCED_SWITCH_FIELDS,
 	SETTINGS_CHAT_SECTIONS,
@@ -67,10 +67,11 @@ export interface SettingsAdvancedSection extends SettingsSection {
 const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLING_PENALTIES];
 /**
  * Settings the advanced settings do not show, not even under Other. The voice ones are in the
- * menu beside the chat form's microphone, auto-compact is in the context panel, and the input's
- * are kept for the agent app.
+ * menu beside the chat form's microphone, auto-compact is in the context panel, the input's are
+ * kept for the agent app, and the models manager is off for now.
  */
 const HIDDEN_KEYS: readonly string[] = [
+	...(MODELS_MANAGER_ENABLED ? [] : [SETTINGS_KEYS.SHOW_MODELS_MANAGER]),
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
 	SETTINGS_KEYS.DISABLE_REASONING_PARSING,
@@ -121,16 +122,12 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	},
 	{
 		groups: [
-			{ keys: [SETTINGS_KEYS.SHOW_MODELS_MANAGER], title: 'Models manager' },
+			{ keys: [SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS], title: 'Hugging Face' },
 			{
 				keys: [
+					SETTINGS_KEYS.MODEL_NAME_STYLE,
 					SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY,
-					SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
-					SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-					SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
-					SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-					SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
-					SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR
+					SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR
 				],
 				title: 'Names'
 			}

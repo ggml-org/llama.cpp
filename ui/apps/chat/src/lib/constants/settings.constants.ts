@@ -20,9 +20,16 @@ import Moon from '@lucide/svelte/icons/moon';
 import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SlidersVertical from '@lucide/svelte/icons/sliders-vertical';
 import Sun from '@lucide/svelte/icons/sun';
+import Tags from '@lucide/svelte/icons/tags';
 import TextCursorInput from '@lucide/svelte/icons/text-cursor-input';
+import Type from '@lucide/svelte/icons/type';
 import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
-import { SettingsPlatform, SyncableParameterType, VoiceInputMode } from '#lib/enums/index.ts';
+import {
+	ModelNameStyle,
+	SettingsPlatform,
+	SyncableParameterType,
+	VoiceInputMode
+} from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import { ColorMode } from '#lib/enums/ui.enums.ts';
 import type {
@@ -123,6 +130,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Adds Models to the sidebar, to load and configure models.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
 				label: 'Enable Models Manager',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Let the search look for models on Hugging Face too, besides the suggested ones.',
+				key: SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS,
+				label: 'Search Hugging Face models',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -330,49 +344,22 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: false,
-				help: 'Display full raw model identifiers (e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0") instead of parsed names with badges.',
-				key: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				label: 'Show raw model names',
-				type: SettingsFieldType.CHECKBOX
+				defaultValue: ModelNameStyle.SHORT,
+				help: 'Short: the name alone. Detailed: the organization and every badge too. Raw: the full identifier, e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0".',
+				key: SETTINGS_KEYS.MODEL_NAME_STYLE,
+				label: 'Model names',
+				options: [
+					{ icon: Type, label: 'Short', value: ModelNameStyle.SHORT },
+					{ icon: Tags, label: 'Detailed', value: ModelNameStyle.DETAILED },
+					{ icon: Code, label: 'Raw', value: ModelNameStyle.RAW }
+				],
+				type: SettingsFieldType.SELECT
 			},
 			{
 				defaultValue: false,
 				help: 'Show the modality and capability icons (vision, audio, reasoning, tools) on the models selector rows.',
 				key: SETTINGS_KEYS.SHOW_MODEL_CAPABILITIES_IN_SELECTOR,
 				label: 'Show model modalities & capabilities in models selector',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button, as a pair. Off keeps the button to the model name alone; the badges stay in the list.',
-				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
-				label: 'Show quantization and draft badges in the models selector button',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'The models selector list shows the parameters, quantization and drafts of each model. On, it also shows the rest of its badges: tags (e.g. "chat", "Instruct") and aliases.',
-				key: SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR,
-				label: 'Show all model badges in models selector',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet. Raw names already carry it, so it stays out of the way under them.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
-				label: 'Show organization name in model selector',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep organization names on a phone too, where the model selector is narrow. Applies only while organization names are always shown.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-				label: 'Always show organization names on mobile',
-				platform: SettingsPlatform.MOBILE,
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
