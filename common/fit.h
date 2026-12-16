@@ -95,6 +95,8 @@ struct common_device_memory_data {
     size_t  compute;
     size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
+    size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+    bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;

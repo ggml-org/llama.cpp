@@ -1266,7 +1266,8 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
-        int64_t  compute_main = 0; // compute buffers of the main context on the devices, without those of a draft
+        // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
+        std::vector<int64_t> dft_own;
     };
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
@@ -1276,10 +1277,7 @@ void common_moe_cache_fit(common_params & params) {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
             m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
-            m.compute_main = 0;
-            for (size_t i = 0; i < m.devs.size(); i++) {
-                m.compute_main += (int64_t) m.mem[i].compute;
-            }
+            m.dft_own.assign(m.devs.size(), 0);
 
             // a draft model or an MTP context uses the same devices
             if (has_draft || spec_mtp) {
@@ -1296,12 +1294,19 @@ void common_moe_cache_fit(common_params & params) {
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
                     n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                // it allocates its graphs in the compute buffers of the main context, unless the cache keeps experts in them
+                const bool shared = devs_dft == m.devs && m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
                 for (size_t j = 0; j < devs_dft.size(); j++) {
                     for (size_t i = 0; i < m.devs.size(); i++) {
                         if (devs_dft[j] == m.devs[i]) {
                             m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
                             m.mem[i].context += mem_dft[j].context;
-                            m.mem[i].compute += mem_dft[j].compute;
+                            if (shared) {
+                                m.dft_own[i]     = (int64_t) std::min(m.mem[i].compute, mem_dft[j].compute);
+                                m.mem[i].compute = std::max(m.mem[i].compute, mem_dft[j].compute);
+                            } else {
+                                m.mem[i].compute += mem_dft[j].compute;
+                            }
                         }
                     }
                 }
@@ -1329,20 +1334,21 @@ void common_moe_cache_fit(common_params & params) {
     };
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
     // the free memory of an integrated GPU is the RAM, which the host weights need too
-    auto room_dev = [&](const measurement & m, size_t i) {
+    // dft_own: a draft context does not share the compute buffers of the main context
+    auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
         const auto & host = m.mem.back();
         const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared;
+        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, the cache splits its size among the devices by their free memory
-    auto room = [&](const measurement & m) {
+    auto room = [&](const measurement & m, bool dft_own = false) {
         double sum = 0.0;
         for (size_t i = 0; i < m.devs.size(); i++) {
             sum += weight(m, i);
         }
         int64_t res = INT64_MAX;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            const int64_t r = room_dev(m, i);
+            const int64_t r = room_dev(m, i, dft_own);
             if (r <= 0) {
                 return r;
             }
@@ -1426,6 +1432,7 @@ void common_moe_cache_fit(common_params & params) {
     // devices that lend their compute buffers to the cache while only small ubatches run (see llama_moe_cache::borrow) lose no cache to them during generation:
     // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
     // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
+    // a draft context has compute buffers of its own when the cache keeps experts in those of the main context, which is taken as given for the larger ubatches
     // a preset can set the ubatch and the batch size too
     static const int32_t n_ubatch_default = common_params().n_ubatch;
     static const int32_t n_batch_default  = common_params().n_batch;
@@ -1437,11 +1444,41 @@ void common_moe_cache_fit(common_params & params) {
     if ((uint32_t) std::max(params.n_parallel, 1) > n_lent) {
         n_lent = 0;
     }
-    std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
-    if (!keep.n_ubatch && params.n_ubatch == n_ubatch_default) {
+    // the size of the experts that the cache keeps in the compute buffers during generation with the current params
+    // measured with the cache in place, at the size that it has if a draft context shares the compute buffers: a smaller cache keeps at least as many layers there
+    measurement m_cache; // the last measurement with the cache in place, without one if there is none
+    auto measure_lent = [&](const measurement & m) {
+        m_cache = m;
+        if (n_lent == 0 || params.n_ubatch <= (int32_t) n_lent) {
+            return (int64_t) 0;
+        }
+        const int64_t size = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
+        if (size <= 0) {
+            return (int64_t) 0;
+        }
+        params.moe_cache_size = (size_t) size;
+        measurement mc;
+        const bool ok = measure(mc);
+        params.moe_cache_size = size_user;
+        if (!ok) {
+            return (int64_t) 0;
+        }
+        int64_t res = 0;
+        for (size_t i = 0; i < mc.devs.size(); i++) {
+            res += (int64_t) mc.mem[i].moe_borrow;
+        }
+        m_cache = mc;
+        return res;
+    };
+    int64_t lent = -1; // not measured
+    const bool    ubatch_fit = !keep.n_ubatch && params.n_ubatch == n_ubatch_default;
+    const int32_t b_base     = params.n_batch;
+    if (ubatch_fit) {
         const int32_t ub_base   = params.n_ubatch;
-        const int32_t b_base    = params.n_batch;
-        const int64_t room_base = room(m);
+        if (std::any_of(m.dft_own.begin(), m.dft_own.end(), [](int64_t v) { return v > 0; })) {
+            lent = measure_lent(m);
+        }
+        const int64_t room_base = room(m, lent > 0);
         // the batch size limits the ubatch, unless it can grow with it
         const bool    b_free = n_lent > 0 && !keep.n_batch && b_base == n_batch_default;
         const int32_t ub_max = b_free ? 8192 : n_lent > 0 ? b_base : std::min(b_base, (int32_t) 2048);
@@ -1458,24 +1495,19 @@ void common_moe_cache_fit(common_params & params) {
             measurement m_ub;
             const bool ok = measure(m_ub);
             params.moe_cache_size = size_user;
-            const int64_t room_ub = ok ? room(m_ub) : 0;
+            const int64_t room_ub = ok ? room(m_ub, n_lent > 0) : 0;
             if (ok && (size_user > 0 ? room_ub >= (int64_t) size_user : room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4))) {
-                m = m_ub;
+                m    = m_ub;
+                lent = -1;
             } else {
                 params.n_ubatch = ub_base;
                 params.n_batch  = b_base;
             }
         }
-        int64_t compute = 0;
-        for (size_t i = 0; i < m.devs.size(); i++) {
-            compute += m.mem[i].compute;
-        }
-        line_ubatch = string_format("%d%s (%" PRId64 " MiB of compute buffers on the devices%s)", params.n_ubatch,
-            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "", compute/MiB,
-            n_lent > 0 ? ", the cache can use them during generation" : "");
     }
-    // the part of the compute buffers that holds experts during generation
-    const int64_t lent = n_lent > 0 && params.n_ubatch > (int32_t) n_lent ? m.compute_main : 0;
+    if (lent < 0) {
+        lent = measure_lent(m);
+    }
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
     bool cuda = true;
@@ -1505,7 +1537,7 @@ void common_moe_cache_fit(common_params & params) {
     // CPU share: the CPU takes the misses that the upload link is too slow for, and they are not cached
     // so the share falls as the cache holds more of the experts, and with most of them cached a share only costs
     // the compute buffers that are lent to the cache hold experts during generation too
-    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
+    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
     const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
     if (!keep.cpu_share) {
@@ -1575,6 +1607,7 @@ void common_moe_cache_fit(common_params & params) {
             if (!measure(mc)) {
                 break;
             }
+            m_cache = mc;
             // the device that is short lowers the size by its part of the cache
             double scale = 1.0;
             int64_t cache = 0;
@@ -1602,10 +1635,26 @@ void common_moe_cache_fit(common_params & params) {
         if (m.devs.size() == 1) {
             const auto & d = m.mem[0];
             line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) d.compute/MiB, margin(0)/MiB, host_model/MiB);
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
         }
+    }
+
+    std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
+    if (ubatch_fit) {
+        int64_t compute    = 0;
+        int64_t experts    = 0;
+        bool    dft_shared = false;
+        for (size_t i = 0; i < m_cache.devs.size(); i++) {
+            compute   += (int64_t) m_cache.mem[i].compute;
+            experts   += (int64_t) m_cache.mem[i].moe_borrow;
+            dft_shared = dft_shared || m_cache.dft_own[i] > 0;
+        }
+        line_ubatch = string_format("%d%s (%" PRId64 " MiB of compute buffers on the devices%s%s)", params.n_ubatch,
+            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "", compute/MiB,
+            dft_shared ? ", shared with the draft context" : "",
+            experts > 0 ? string_format(", the cache keeps %" PRId64 " MiB of experts in them during generation", experts/MiB).c_str() : "");
     }
 
     LOG_INF("%s: MoE cache arguments, %" PRId64 " MiB of %s in the CPU:\n", __func__, host_experts/MiB, placement_user ? "weights" : "experts");
