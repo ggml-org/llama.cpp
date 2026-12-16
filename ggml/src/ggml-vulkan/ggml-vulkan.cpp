@@ -212,24 +212,24 @@ void ggml_vk_print_device_fault_info(const vk_device& device) {
         return;
     }
 
-    if (fault_info.description[0] != '\0') {
-        GGML_LOG_ERROR("ggml_vulkan: device fault on %s: %s\n", device->name.c_str(), fault_info.description);
-    }
-
+    std::ostringstream oss;
     for (uint32_t i = 0; i < fault_counts.addressInfoCount; i++) {
         const auto& info = address_infos[i];
-        GGML_LOG_CONT("  address fault %u: type=%d address=0x%llx precision=0x%llx\n",
-                i, (int)info.addressType,
-                (unsigned long long)info.reportedAddress,
-                (unsigned long long)info.addressPrecision);
+        oss << "  address fault " << i << ":";
+        oss << " type=" << info.addressType;
+        oss << " address=0x" << std::hex << info.reportedAddress << std::dec;
+        oss << " precision=0x" << std::hex << info.addressPrecision << std::dec;
+        oss << "\n";
     }
     for (uint32_t i = 0; i < fault_counts.vendorInfoCount; i++) {
         const auto& info = vendor_infos[i];
-        GGML_LOG_CONT("  vendor fault %u: %s (code=0x%llx data=0x%llx)\n",
-                i, info.description,
-                (unsigned long long)info.vendorFaultCode,
-                (unsigned long long)info.vendorFaultData);
+        oss << "  vendor fault " << i << ": " << info.description;
+        oss << " (code=0x" << std::hex << info.vendorFaultCode << std::dec;
+        oss << " data=0x" << std::hex << info.vendorFaultData << std::dec;
+        oss << ")\n";
     }
+
+    GGML_LOG_ERROR("ggml_vulkan: device fault on %s: %s\n%s", device->name.c_str(), fault_info.description, oss.str().c_str());
 }
 uint64_t ggml_vk_get_node_flops(const ggml_tensor * node) {
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
@@ -263,30 +263,30 @@ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node) {
     }
     return 0;
 }
-void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end) {
+std::string ggml_vk_format_node_list(const ggml_cgraph * cgraph, int start, int end) {
     uint64_t total_flops = 0;
     int n_ops = 0;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
     for (int j = start; j <= end && j < cgraph->n_nodes; j++) {
         uint64_t flops = ggml_vk_get_node_flops(cgraph->nodes[j]);
         total_flops += flops;
         n_ops++;
+        oss << "  node " << j << ": " << cgraph->nodes[j]->name << " (" << ggml_op_name(cgraph->nodes[j]->op) << ")";
         if (flops > 0) {
-            GGML_LOG_CONT("  node %d: %s (%s) [%.2f GFLOP]\n",
-                    j, cgraph->nodes[j]->name, ggml_op_name(cgraph->nodes[j]->op),
-                    flops / 1e9);
-        } else {
-            GGML_LOG_CONT("  node %d: %s (%s)\n",
-                    j, cgraph->nodes[j]->name, ggml_op_name(cgraph->nodes[j]->op));
+            oss << " [" << flops / 1e9 << " GFLOP]";
         }
+        oss << "\n";
     }
-    GGML_LOG_CONT("  total: %d ops, %.2f GFLOP\n", n_ops, total_flops / 1e9);
+    oss << "  total: " << n_ops << " ops, " << total_flops / 1e9 << " GFLOP\n";
+    return oss.str();
 }
 void ggml_vk_print_device_lost_info(const vk_device& device) {
     ggml_vk_print_device_fault_info(device);
     if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
-        GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n",
-                device->name.c_str(), device->diag_prev_start, device->diag_prev_end);
-        ggml_vk_print_node_list(device->diag_cgraph, device->diag_prev_start, device->diag_prev_end);
+        GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n%s",
+                device->name.c_str(), device->diag_prev_start, device->diag_prev_end,
+                ggml_vk_format_node_list(device->diag_cgraph, device->diag_prev_start, device->diag_prev_end).c_str());
     } else {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s\n", device->name.c_str());
     }
@@ -18936,9 +18936,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } catch (vk::DeviceLostError &) {
                 if (!ctx->device->device_lost.exchange(true)) {
                     ggml_vk_print_device_fault_info(ctx->device);
-                    GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
-                            ctx->device->name.c_str(), start, end);
-                    ggml_vk_print_node_list(cgraph, start, end);
+                    GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n%s",
+                            ctx->device->name.c_str(), start, end,
+                            ggml_vk_format_node_list(cgraph, start, end).c_str());
                 }
             }
             ctx->device->device.resetFences({ ctx->fence });
