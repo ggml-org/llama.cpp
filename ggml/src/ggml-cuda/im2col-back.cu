@@ -1,9 +1,7 @@
 #include "common-context.cuh"
 #include "im2col-back.cuh"
 
-// im2col_back: gradient of [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
-// Each thread computes one input-gradient element by accumulating all kernel
-// positions that mapped to it during the forward pass.
+// Each thread sums the output gradients that map to one input element.
 template <bool is_2D>
 static __global__ void im2col_back_kernel(
         const float * grad, float * dst,
@@ -24,8 +22,7 @@ static __global__ void im2col_back_kernel(
         float sum = 0.0f;
         for (int64_t ikh = 0; ikh < (is_2D ? KH : 1); ikh++) {
             for (int64_t ikw = 0; ikw < KW; ikw++) {
-                // Forward: iiw_out = iiw_in * s0 + ikw * d0 - p0, so a source input
-                // position contributes only when the inverse lands on integer output.
+                // Backward mapping: iow = (iiw + p0 - ikw * d0) / s0.
                 const int64_t tmpw = iiw + p0 - ikw * d0;
                 if (tmpw % s0 != 0) {
                     continue;
