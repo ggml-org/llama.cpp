@@ -253,3 +253,41 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #endif
 }
 #endif
+
+// Each row group uses num_blocks_per_row groups of 16 threads. Its row offset is rs = ix / num_blocks_per_row.
+// temp[j][n] holds the partial sum of the row rs + n*row_groups. Move it to the slot of that row and reduce.
+#define MMV_MOVE_ROW_GROUPS(G)                                                       \
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {                                 \
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {                             \
+            rows[j][r] = (r % G == rs) ? temp[j][r / G] : FLOAT_TYPE(0);              \
+        }                                                                            \
+    }
+
+void reduce_result_row_groups(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint row_groups, const in uint rs, const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t tid) {
+    FLOAT_TYPE rows[NUM_COLS][NUM_ROWS];
+    if (row_groups == 2) {
+        MMV_MOVE_ROW_GROUPS(2)
+    } else if (row_groups == 4) {
+        MMV_MOVE_ROW_GROUPS(4)
+    } else {
+        MMV_MOVE_ROW_GROUPS(8)
+    }
+    reduce_result(rows, d_offset, first_row, NUM_ROWS, tid);
+}
+
+// Compare against specialization constants to avoid runtime division in the common path.
+uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uint num_rows) {
+    if (num_rows != NUM_ROWS) {
+        return 1;
+    }
+    if (NUM_ROWS % 2 == 0 && it_size % 2 == 0 && num_blocks_per_row == it_size / 2) {
+        return 2;
+    }
+    if (NUM_ROWS % 4 == 0 && it_size % 4 == 0 && num_blocks_per_row == it_size / 4) {
+        return 4;
+    }
+    if (NUM_ROWS % 8 == 0 && it_size % 8 == 0 && num_blocks_per_row == it_size / 8) {
+        return 8;
+    }
+    return 1;
+}
