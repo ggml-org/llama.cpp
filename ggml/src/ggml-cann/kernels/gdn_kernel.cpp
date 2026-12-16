@@ -357,18 +357,18 @@ private:
             // dav-m200 has no usable Brcb, so materialize the column broadcast
             Broadcast<float, 2, 1>(prod, sums, dst_shape, col_shape, bcast_tmp);
             RowMul(prod, prod, k_loc, cr, s);
+            Add(m, m, prod, cr * s);
 #else
-            // One 32B block per delta; a strided Mul computes the outer product with src0=k reused on every repeat and src1=delta8 reused on every block.
+            // One 32B block per delta; a strided vmla accumulates the outer product into M.
             Brcb(delta8, sums, (uint8_t) (cr / 8), BrcbRepeatParams(1, 8));
             const BinaryRepeatParams rp(1, 1, 0, s / 8, 0, 1);
             if (s <= 64) {
-                Mul(prod, k_loc, delta8, s, cr, rp);
+                MulAddDst(m, k_loc, delta8, (uint64_t) s, cr, rp);
             } else {
-                Mul(prod, k_loc, delta8, 64, cr, rp);
-                Mul(prod[64], k_loc[64], delta8, s - 64, cr, rp);
+                MulAddDst(m, k_loc, delta8, (uint64_t) 64, cr, rp);
+                MulAddDst(m[64], k_loc[64], delta8, (uint64_t) (s - 64), cr, rp);
             }
 #endif
-            Add(m, m, prod, cr * s);
 
             if (write_out) {
                 RowMul(prod, m, q_loc, cr, s);
