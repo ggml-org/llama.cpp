@@ -96,14 +96,9 @@ public:
 #endif
         pipe.InitBuffer(sums_buf, chunk_rows * sizeof(float));
         pipe.InitBuffer(part_buf, chunk_rows * sizeof(float));
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
         // one 32B block per delta value for the strided outer product below
         pipe.InitBuffer(delta8_buf, chunk_rows * 8 * sizeof(float));
-#endif
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
-        // The v200 column broadcast materializes an [s, chunk_rows] tile in the shared buffer; undersizing it silently corrupts the buffers that follow in the UB.
-        pipe.InitBuffer(bcast_tmp_buf, chunk_rows * s * sizeof(float) + 64);
-#else
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
         pipe.InitBuffer(bcast_tmp_buf, BCAST_TMP_BYTES);
 #endif
 #if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
@@ -158,13 +153,26 @@ private:
     __aicore__ inline void RowSum(const LocalTensor<float> & dst, const LocalTensor<float> & src,
             const LocalTensor<float> & part, uint32_t rows, uint32_t cols) {
         const int32_t row_stride_blocks = (int32_t) (cols / 8);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+        // The dav-m200 repeat-reduce costs about seven cycles per repeat regardless of the mask width, while an add costs one, so fold the upper half of each wide row onto the lower half first (in place: both callers pass the throwaway product tile).
+        uint32_t reduce_cols = cols;
+        if (cols == 128) {
+            LocalTensor<float> work = src;
+            BinaryRepeatParams fold_rp(1, 1, 1, row_stride_blocks, row_stride_blocks, row_stride_blocks);
+            Add(work, work, work[64], 64, rows, fold_rp);
+            reduce_cols = 64;
+        }
+        const uint32_t first = reduce_cols < 64 ? reduce_cols : 64;
+#else
+        const uint32_t reduce_cols = cols;
         const uint32_t first = cols < 64 ? cols : 64;
+#endif
 
         ReduceRepeat<ReduceType::SUM>(dst, src, (int32_t) first, (int32_t) rows, 1, 1, row_stride_blocks);
 
         uint32_t off = first;
-        while (off < cols) {
-            const uint32_t mask = (cols - off) < 64 ? (cols - off) : 64;
+        while (off < reduce_cols) {
+            const uint32_t mask = (reduce_cols - off) < 64 ? (reduce_cols - off) : 64;
             ReduceRepeat<ReduceType::SUM>(part, src[off], (int32_t) mask, (int32_t) rows, 1, 1,
                     row_stride_blocks);
             Add(dst, dst, part, rows);
@@ -320,10 +328,8 @@ private:
         LocalTensor<float> prod  = prod_buf.Get<float>();
         LocalTensor<float> sums  = sums_buf.Get<float>();
         LocalTensor<float> part  = part_buf.Get<float>();
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
-        LocalTensor<uint8_t> bcast_tmp = bcast_tmp_buf.Get<uint8_t>();
-#else
-        LocalTensor<float>   delta8    = delta8_buf.Get<float>();
+        LocalTensor<float> delta8 = delta8_buf.Get<float>();
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
         LocalTensor<uint8_t> reduce_tmp = reduce_tmp_buf.Get<uint8_t>();
 #endif
 
@@ -331,7 +337,7 @@ private:
             const uint32_t cr = (rows_per - jl) < chunk_rows ? (rows_per - jl) : chunk_rows;
             uint32_t dst_shape[2] = { cr, s };
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
-            uint32_t col_shape[2] = { cr, 1 };
+            (void) dst_shape;
 #endif
 
             LocalTensor<float> m = state_buf.Get<float>()[jl * s];
@@ -364,10 +370,15 @@ private:
 
             // M += delta k^T
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
-            // dav-m200 has no usable Brcb, so materialize the column broadcast
-            Broadcast<float, 2, 1>(prod, sums, dst_shape, col_shape, bcast_tmp);
-            RowMul(prod, prod, k_loc, cr, s);
-            Add(m, m, prod, cr * s);
+            // The dav-m200 Brcb is software (a transpose per 8 values) but still several times cheaper than materializing the column broadcast, and it needs no scalar read per row.
+            Brcb(delta8, sums, (uint8_t) (cr / 8), BrcbRepeatParams(1, 8));
+            const BinaryRepeatParams mla_rp(1, 1, 0, s / 8, 0, 1);
+            if (s <= 64) {
+                MulAddDst(m, k_loc, delta8, (uint64_t) s, cr, mla_rp);
+            } else {
+                MulAddDst(m, k_loc, delta8, (uint64_t) 64, cr, mla_rp);
+                MulAddDst(m[64], k_loc[64], delta8, (uint64_t) (s - 64), cr, mla_rp);
+            }
 #else
             // One 32B block per delta; a strided vmla accumulates the outer product into M.
             Brcb(delta8, sums, (uint8_t) (cr / 8), BrcbRepeatParams(1, 8));
@@ -418,9 +429,7 @@ private:
 #endif
     TBuf<TPosition::VECCALC> sums_buf;
     TBuf<TPosition::VECCALC> part_buf;
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
     TBuf<TPosition::VECCALC> delta8_buf;
-#endif
     TBuf<TPosition::VECCALC> bcast_tmp_buf;
     TBuf<TPosition::VECCALC> reduce_tmp_buf;
 
