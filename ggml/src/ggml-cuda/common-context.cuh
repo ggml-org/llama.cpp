@@ -188,7 +188,7 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#ifdef GGML_CUDA_HAS_CUBLASLT
     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
 #endif
 
@@ -273,7 +273,7 @@ struct ggml_backend_cuda_context {
         return cublas_handles[device][curr_stream_no];
     }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#ifdef GGML_CUDA_HAS_CUBLASLT
     cublasLtHandle_t cublaslt_handle() {
         if (cublaslt_handles[device] == nullptr) {
             ggml_cuda_set_device(device);

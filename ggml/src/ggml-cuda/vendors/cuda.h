@@ -3,7 +3,6 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cublas_v2.h>
-#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -13,6 +12,15 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #ifdef GGML_USE_NCCL
 #include <nccl.h>
 #endif // GGML_USE_NCCL
+
+#ifndef GGML_USE_MACUDA
+#define GGML_CUDA_INTERNAL_CACHE_OPS
+#define GGML_CUDA_HAS_CUBLAS_POINTER_MODE
+#if CUDART_VERSION >= 11080
+#include <cublasLt.h>
+#define GGML_CUDA_HAS_CUBLASLT
+#endif
+#endif // GGML_USE_MACUDA
 
 #if CUDART_VERSION >= 11080
 #include <cuda_fp8.h>
