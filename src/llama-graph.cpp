@@ -2978,9 +2978,22 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         ggml_tensor * embd_dup   = ggml_dup(ctx0, inp->mixed_embd);
         inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
 
-        // tok_embd in host memory -> the token path runs on CPU, keep the mixed path there too
+        // find the backend that runs the GET_ROWS, same rule as the scheduler
+        // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
+        ggml_backend_t backend_tok = nullptr;
+        if (tok_embd->buffer) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
+                    backend_tok = backend;
+                }
+            }
+        }
+
+        // if the token path runs on CPU, keep the mixed path there too
         // otherwise the splits change with the selected path and the graph is reallocated
-        if (tok_no_mm && tok_embd->buffer && ggml_backend_buffer_is_host(tok_embd->buffer) && backend_cpu) {
+        if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
             ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
             ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
         }

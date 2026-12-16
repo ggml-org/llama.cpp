@@ -28,6 +28,7 @@ import time
 import wave
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import requests
 
@@ -35,6 +36,11 @@ SENT = "I was charged twice for my order last week and nobody has replied, this 
 
 # n_ctx:n_batch:n_ubatch:n_parallel:flash_attn
 DEFAULT_CONFIGS = "4096:512:512:1:auto,4096:1024:1024:2:on,8192:2048:2048:4:off"
+
+
+def _print(text: str):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
 
 
 def make_png(w: int = 64, h: int = 64) -> str:
@@ -158,7 +164,7 @@ def parse_buffers(text: str) -> dict:
 def run_config(args, cfg: dict, cfg_name: str, image: str, audio: dict) -> dict:
     log_path = os.path.join(args.log_dir, f"server_{cfg_name}.log")
     srv = Server(args, cfg, log_path)
-    out = {"cfg": cfg_name, "results": [], "died": None, "buffers": {}, "log": log_path}
+    out: dict[str, Any] = {"cfg": cfg_name, "results": [], "died": None, "buffers": {}, "log": log_path}
     try:
         if not srv.wait_ready(args.start_timeout):
             out["died"] = "server did not start"
@@ -248,19 +254,19 @@ def main():
         bad = [(c, s, m) for c, s, m in out["results"] if not (isinstance(s, int) and s < 500)]
         n_bad += len(bad) + (1 if out["died"] else 0)
         bufs = ", ".join(f"{k}={v:.1f} MiB" for k, v in out["buffers"].items()) or "?"
-        print(f"== {name}: {dict(counts)} in {time.time() - t0:.0f}s")
-        print(f"   compute buffers: {bufs}")
+        _print(f"== {name}: {dict(counts)} in {time.time() - t0:.0f}s")
+        _print(f"   compute buffers: {bufs}")
         if out["died"]:
-            print(f"   SERVER DIED: {out['died']}")
-            print(f"   log: {out['log']}")
+            _print(f"   SERVER DIED: {out['died']}")
+            _print(f"   log: {out['log']}")
         errs = collections.Counter(re.sub(r"\d+", "N", m)[:150] for _, s, m in bad)
         for msg, n in errs.most_common(5):
-            print(f"   {n}x {msg}")
+            _print(f"   {n}x {msg}")
 
     if args.json:
         with open(args.json, "w") as f:
             json.dump(all_out, f, indent=1)
-    print(f"logs: {args.log_dir}")
+    _print(f"logs: {args.log_dir}")
     sys.exit(1 if n_bad else 0)
 
 
