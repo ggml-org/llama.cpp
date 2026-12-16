@@ -2309,8 +2309,8 @@ struct llama_moe_cache::impl {
         return layers[il].cpu_map;
     }
 
-    // a device offloads the MUL_MAT_ID of n_tokens tokens from the host experts
-    bool offloads(int64_t n_tokens) const {
+    // device dev offloads the MUL_MAT_ID of n_tokens tokens from the host experts
+    static bool offloads(ggml_backend_dev_t dev, int64_t n_expert_used, int64_t n_tokens) {
         ggml_tensor probe = {};
         probe.op    = GGML_OP_MUL_MAT_ID;
         probe.type  = GGML_TYPE_F32;
@@ -2318,12 +2318,14 @@ struct llama_moe_cache::impl {
         probe.ne[1] = n_expert_used;
         probe.ne[2] = n_tokens;
         probe.ne[3] = 1;
-        for (const device & d : devices) {
-            if (ggml_backend_offload_op(d.backend, &probe)) {
-                return true;
-            }
-        }
-        return false;
+        return ggml_backend_dev_offload_op(dev, &probe);
+    }
+
+    // a device offloads the MUL_MAT_ID of n_tokens tokens from the host experts
+    bool offloads(int64_t n_tokens) const {
+        return std::any_of(devices.begin(), devices.end(), [&](const device & d) {
+            return offloads(ggml_backend_get_device(d.backend), n_expert_used, n_tokens);
+        });
     }
 
     // group ig is cached in the compute buffer of its device
@@ -3135,6 +3137,17 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
     return pimpl->borrow_n_tokens;
 }
 
+uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev) {
+    if (model.hparams.n_expert == 0 || ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) != SIZE_MAX) {
+        return 0;
+    }
+    uint32_t n_tokens = (uint32_t) impl::max_batch;
+    while (n_tokens > 0 && impl::offloads(dev, model.hparams.n_expert_used_max(), n_tokens)) {
+        n_tokens--;
+    }
+    return n_tokens;
+}
+
 std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
     return pimpl->borrow_backends();
 }
@@ -3195,4 +3208,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
 
 size_t llama_mem_available() {
     return llama_moe_cache_mem_available();
+}
+
+uint32_t llama_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
+    return llama_moe_cache::borrow_n_tokens(*model, dev);
 }

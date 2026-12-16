@@ -1266,6 +1266,7 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        int64_t  compute_main = 0; // compute buffers of the main context on the devices, without those of a draft
     };
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
@@ -1275,6 +1276,10 @@ void common_moe_cache_fit(common_params & params) {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
             m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+            m.compute_main = 0;
+            for (size_t i = 0; i < m.devs.size(); i++) {
+                m.compute_main += (int64_t) m.mem[i].compute;
+            }
 
             // a draft model or an MTP context uses the same devices
             if (has_draft || spec_mtp) {
@@ -1352,6 +1357,7 @@ void common_moe_cache_fit(common_params & params) {
 
     // the params as given, if no cache can be set up
     const int32_t         n_ubatch_user  = params.n_ubatch;
+    const int32_t         n_batch_user   = params.n_batch;
     const llama_load_mode load_mode_user = params.load_mode;
     const float           cpu_share_user = params.moe_cache_cpu_share;
     const int32_t         threads_user[] = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
@@ -1361,6 +1367,7 @@ void common_moe_cache_fit(common_params & params) {
         }
         params.moe_cache_size            = size_user;
         params.n_ubatch                  = n_ubatch_user;
+        params.n_batch                   = n_batch_user;
         params.load_mode                 = load_mode_user;
         params.moe_cache_cpu_share       = cpu_share_user;
         params.cpuparams.n_threads       = threads_user[0];
@@ -1416,35 +1423,59 @@ void common_moe_cache_fit(common_params & params) {
     const int64_t host_experts = placement_user ? host_model : host_model - host_before;
 
     // ubatch: a prompt uploads the experts that it uses once per ubatch, so larger is faster, and the compute buffers of the devices grow with it
-    // taken when it costs at most a quarter of the room of the cache
-    // a preset can set the ubatch too, and no more than 2048 is picked here
+    // devices that lend their compute buffers to the cache while only small ubatches run (see llama_moe_cache::borrow) lose no cache to them during generation:
+    // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
+    // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
+    // a preset can set the ubatch and the batch size too
     static const int32_t n_ubatch_default = common_params().n_ubatch;
+    static const int32_t n_batch_default  = common_params().n_batch;
+    // the ubatches of up to n_lent tokens keep experts in the compute buffers, 0 if a device does not lend its buffer or with more sequences than that
+    uint32_t n_lent = m.devs.empty() ? 0 : UINT32_MAX;
+    for (size_t i = 0; i < m.devs.size(); i++) {
+        n_lent = std::min(n_lent, m.mem[i].moe_borrow_n_tokens);
+    }
+    if ((uint32_t) std::max(params.n_parallel, 1) > n_lent) {
+        n_lent = 0;
+    }
     std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
     if (!keep.n_ubatch && params.n_ubatch == n_ubatch_default) {
         const int32_t ub_base   = params.n_ubatch;
+        const int32_t b_base    = params.n_batch;
         const int64_t room_base = room(m);
-        for (int32_t ub : { std::min(params.n_batch, (int32_t) 2048), (int32_t) 1024 }) {
-            if (ub <= ub_base || ub > params.n_batch || params.n_ubatch != ub_base) {
+        // the batch size limits the ubatch, unless it can grow with it
+        const bool    b_free = n_lent > 0 && !keep.n_batch && b_base == n_batch_default;
+        const int32_t ub_max = b_free ? 8192 : n_lent > 0 ? b_base : std::min(b_base, (int32_t) 2048);
+        int32_t ub_prev = 0;
+        for (int32_t ub : { 8192, 4096, 2048, 1024 }) {
+            ub = std::min(ub, ub_max);
+            if (ub == ub_prev || ub <= ub_base || params.n_ubatch != ub_base || (params.n_ctx > 0 && ub > params.n_ctx)) {
                 continue;
             }
+            ub_prev = ub;
             params.n_ubatch       = ub;
+            params.n_batch        = std::max(b_base, ub);
             params.moe_cache_size = 0;
             measurement m_ub;
             const bool ok = measure(m_ub);
             params.moe_cache_size = size_user;
             const int64_t room_ub = ok ? room(m_ub) : 0;
-            if (ok && (size_user > 0 ? room_ub >= (int64_t) size_user : room_base - room_ub <= room_base/4)) {
+            if (ok && (size_user > 0 ? room_ub >= (int64_t) size_user : room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4))) {
                 m = m_ub;
             } else {
                 params.n_ubatch = ub_base;
+                params.n_batch  = b_base;
             }
         }
         int64_t compute = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
             compute += m.mem[i].compute;
         }
-        line_ubatch = string_format("%d (%" PRId64 " MiB of compute buffers on the devices)", params.n_ubatch, compute/MiB);
+        line_ubatch = string_format("%d%s (%" PRId64 " MiB of compute buffers on the devices%s)", params.n_ubatch,
+            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "", compute/MiB,
+            n_lent > 0 ? ", the cache can use them during generation" : "");
     }
+    // the part of the compute buffers that holds experts during generation
+    const int64_t lent = n_lent > 0 && params.n_ubatch > (int32_t) n_lent ? m.compute_main : 0;
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
     bool cuda = true;
@@ -1473,8 +1504,9 @@ void common_moe_cache_fit(common_params & params) {
 
     // CPU share: the CPU takes the misses that the upload link is too slow for, and they are not cached
     // so the share falls as the cache holds more of the experts, and with most of them cached a share only costs
+    // the compute buffers that are lent to the cache hold experts during generation too
     const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
-    const double  cached     = host_experts > 0 ? std::min((double) size_first/(double) host_experts, 1.0) : 1.0;
+    const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
     if (!keep.cpu_share) {
         std::string why;
@@ -1583,9 +1615,10 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d\n", __func__, placement_user ? "" : "-cmoe ",
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_user ? "" : "-cmoe ",
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
-        params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch);
+        params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
+        params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "");
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {

@@ -632,6 +632,7 @@ struct common_params {
         bool threads       = false;
         bool threads_batch = false;
         bool n_ubatch      = false;
+        bool n_batch       = false;
         bool cpu_share     = false;
     } moe_cache_fit_keep;
 

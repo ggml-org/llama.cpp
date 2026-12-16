@@ -108,6 +108,9 @@ public:
     // the largest ubatch that copies no host experts to a device, 0 if none
     uint32_t borrow_n_tokens() const;
 
+    // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
+    static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
+
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 

@@ -109,6 +109,7 @@ struct llama_device_memory_data {
     int64_t free;
     llama_memory_breakdown_data mb;
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
+    uint32_t moe_borrow_n_tokens = 0; // see llama_moe_cache_borrow_n_tokens (devices only)
 };
 
 // TODO: convert to C-style data structure
@@ -126,6 +127,10 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_mem_available();
+
+// the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
+// 0 if dev does not lend its compute buffer
+LLAMA_API uint32_t llama_moe_cache_borrow_n_tokens(const struct llama_model * model, ggml_backend_dev_t dev);
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
