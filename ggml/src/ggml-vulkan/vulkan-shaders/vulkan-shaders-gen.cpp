@@ -173,7 +173,8 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     auto const &string_to_spv_dst = [&](const std::string &name, const std::string &source,
             std::map<std::string, std::string> dict) {
         string_to_spv(name, source, dict, fp16, coopmat, coopmat2, f16acc);
-        dict["D_TYPE"] = "uint16_t";
+        // the native bf16-dst variant converts with a single OpFConvert
+        dict["D_TYPE"] = dict.count("USE_NATIVE_BF16") ? "bfloat16_t" : "uint16_t";
         dict["DATA_D_BF16"] = "1";
         string_to_spv(name, source, dict, fp16, coopmat, coopmat2, f16acc, "_bf16");
     };
@@ -264,6 +265,15 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             if (!dot2) {
                 string_to_spv_dst(shader_name + "_bf16", source_name, merge_maps(merge_maps(base_dict, float_type_dict_bf16), {{"TO_FLOAT_TYPE", to_float_type}, {"DATA_A_BF16", "1"}, {"LOAD_VEC_A", load_vec_a}, {"LOAD_VEC_B", "4"}, {"B_TYPE", coopmat2 ? "bfloat16_t" : "u16vec4"}, {"B_TYPE_SCALAR", coopmat2 ? "bfloat16_t" : "uint16_t"}, {"B_TYPEV4", "bf16vec4"}, {"D_TYPE", "float"}, {"B_IS_FLOAT", "1"}, {"DATA_B_BF16", "1"}}));
             }
+        }
+
+        // Native bf16 buffers: TO_FLOAT_TYPE is the identity macro, so the
+        // FLOAT_TYPEVx constructor performs the conversion (vector OpFConvert on
+        // the scalar path, identity on coopmat1). A bare scalar type would make
+        // glslang splat component 0 of the vector loads. Coopmat2 already
+        // declares bfloat16_t natively.
+        if (!coopmat2 && !dot2 && !f16acc) {
+            string_to_spv_dst(shader_name + "_bf16_native", source_name, merge_maps(merge_maps(base_dict, float_type_dict_bf16), {{"TO_FLOAT_TYPE(x)", "(x)"}, {"DATA_A_BF16", "1"}, {"LOAD_VEC_A", load_vec_a}, {"LOAD_VEC_B", "4"}, {"B_TYPE", "bf16vec4"}, {"B_TYPE_SCALAR", "bfloat16_t"}, {"B_TYPEV4", "bf16vec4"}, {"D_TYPE", "float"}, {"B_IS_FLOAT", "1"}, {"DATA_B_BF16", "1"}, {"USE_NATIVE_BF16", "1"}}));
         }
     }
 
@@ -480,12 +490,19 @@ void process_shaders() {
 
         auto const &dmmv_spv = [&](const std::string& b_sfx, const std::string& d_sfx, const std::string& sub_sfx,
                                    const std::map<std::string, std::string>& b_dict, bool id, const std::string& variant_suffix) {
-            std::map<std::string, std::string> d_dict = d_sfx == "f32" ? std::map<std::string, std::string>{{"D_TYPE", "float"}} : dmmv_bf16_dict;
+            std::map<std::string, std::string> d_dict;
+            if (d_sfx == "f32") {
+                d_dict = {{"D_TYPE", "float"}};
+            } else if (variant_suffix == "_native" && tname == "bf16") {
+                d_dict = {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}};
+            } else {
+                d_dict = dmmv_bf16_dict;
+            }
             std::map<std::string, std::string> dict = {{data_a_key, "1"}};
             if (id) dict["MUL_MAT_ID"] = "1";
             if (b_sfx == "f32") dict["MAT_VEC_BF16_INPUT"] = "1";
             if (variant_suffix == "_ocp") dict["USE_OCP_FP4"] = "1";
-            if (variant_suffix == "_native") dict["USE_NATIVE_FP8"] = "1";
+            if (variant_suffix == "_native") dict[tname == "f8_e4m3" ? "USE_NATIVE_FP8" : "USE_NATIVE_BF16"] = "1";
             std::map<std::string, std::string> sub_dict;
             if (sub_sfx == "_subgroup") sub_dict["USE_SUBGROUP_ADD"] = "1";
             if (sub_sfx == "_subgroup_no_shmem") sub_dict["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
@@ -501,7 +518,7 @@ void process_shaders() {
                     dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "");
                     if (tname == "mxfp4" || tname == "nvfp4") {
                         dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_ocp");
-                    } else if (tname == "f8_e4m3") {
+                    } else if (tname == "f8_e4m3" || tname == "bf16") {
                         dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_native");
                     }
                 }
@@ -512,7 +529,7 @@ void process_shaders() {
                 dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "");
                 if (tname == "mxfp4" || tname == "nvfp4") {
                     dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_ocp");
-                } else if (tname == "f8_e4m3") {
+                } else if (tname == "f8_e4m3" || tname == "bf16") {
                     dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_native");
                 }
             }
@@ -671,6 +688,8 @@ void process_shaders() {
     string_to_spv("stream_k_fixup", "mul_mat_stream_k_fixup.comp", {});
     string_to_spv("split_k_reduce_bf16", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("stream_k_fixup_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
+    string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("stream_k_fixup_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
@@ -696,6 +715,8 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}});
+    string_to_spv("quantize_q8_1_bf16_x4_native", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("quantize_q8_1_bf16_x4_native_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
 
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
@@ -1076,7 +1097,7 @@ void write_output_files(const char * header, const char * source) {
             write_mat_vec_shaders(tname, "f32", false, "_ocp");
             write_mat_vec_shaders(tname, "f16", false, "_ocp");
             write_mat_vec_shaders(tname, "f32", true, "_ocp");
-        } else if (tname == "f8_e4m3") {
+        } else if (tname == "f8_e4m3" || tname == "bf16") {
             write_mat_vec_shaders(tname, "f32", false, "_native");
             write_mat_vec_shaders(tname, "f16", false, "_native");
             write_mat_vec_shaders(tname, "f32", true, "_native");

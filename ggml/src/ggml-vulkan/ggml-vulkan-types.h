@@ -918,6 +918,7 @@ struct vk_device_struct {
     bool dot2_f16 {};
     bool ocp_fp4 {};
     bool float8_native {};
+    bool bf16_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};

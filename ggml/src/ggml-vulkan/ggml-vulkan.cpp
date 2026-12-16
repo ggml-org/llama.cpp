@@ -2967,6 +2967,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
 #define MATMUL_SHADER_F32(NAME) vk_matmul_shaders{{NAME ## _len, NAME ## _data}, {}}
 #define MATMUL_SHADERS(NAME) vk_matmul_shaders{{NAME ## _len, NAME ## _data}, {NAME ## _bf16_len, NAME ## _bf16_data}}
+#define BF16_MATMUL_SHADERS(NATIVE, SW) (device->bf16_native ? MATMUL_SHADERS(NATIVE) : MATMUL_SHADERS(SW))
 
     using spec_fn_t = std::function<std::vector<uint32_t>(const std::vector<uint32_t>&, bool)>;
     auto const &create_mm_pipelines = [&](
@@ -3418,7 +3419,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32",  MATMUL_SHADERS(matmul_f16_f32_cm1),  sizeof(vk_mat_mat_push_constants), 3);
         }
         if (device->coopmat_bf16_support) {
-            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", MATMUL_SHADERS(matmul_bf16_cm1), sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native_cm1, matmul_bf16_cm1), sizeof(vk_mat_mat_push_constants), 3);
         }
         for (const auto type : non_lut_quant_types) {
             if (device->coopmat_acc_f16_support) {
@@ -3495,7 +3496,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_subgroup_f16_f32", MATMUL_SHADERS(matmul_id_subgroup_f16_f32_cm1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
         if (device->coopmat_bf16_support) {
-            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_subgroup_bf16", MATMUL_SHADERS(matmul_id_subgroup_bf16_cm1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_subgroup_bf16", BF16_MATMUL_SHADERS(matmul_id_subgroup_bf16_native_cm1, matmul_id_subgroup_bf16_cm1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
         for (const auto type : non_lut_quant_types) {
             if (device->coopmat_acc_f16_support) {
@@ -3604,7 +3605,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             sg_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm, "matmul_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_f16_f32), sizeof(vk_mat_mat_push_constants), 3);
             sg_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32",        SPV_DOT2(matmul_f16_f32),        sizeof(vk_mat_mat_push_constants), 3);
             // BF16 - no dot2
-            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", MATMUL_SHADERS(matmul_bf16), sizeof(vk_mat_mat_push_constants), 3);
+            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native, matmul_bf16), sizeof(vk_mat_mat_push_constants), 3);
 
             for (const auto type : non_lut_quant_types) {
                 sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
@@ -3629,7 +3630,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, true},  tc_id, "matmul_id_subgroup_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_subgroup_f16_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_subgroup_f16_f32",        SPV_DOT2(matmul_id_subgroup_f16_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 // BF16 id - no dot2
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_subgroup_bf16", MATMUL_SHADERS(matmul_id_subgroup_bf16), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_subgroup_bf16", BF16_MATMUL_SHADERS(matmul_id_subgroup_bf16_native, matmul_id_subgroup_bf16), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_subgroup_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_subgroup_quant_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_subgroup_quant_f32",        SPV_DOT2(matmul_id_subgroup_quant_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
@@ -3651,7 +3652,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, true},  tc_mm, "matmul_id_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_f16_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f16_f32",        SPV_DOT2(matmul_id_f16_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 // BF16 id - no dot2
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16", MATMUL_SHADERS(matmul_id_bf16), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16", BF16_MATMUL_SHADERS(matmul_id_bf16_native, matmul_id_bf16), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_quant_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_quant_f32",        SPV_DOT2(matmul_id_quant_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -3696,7 +3697,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             sg_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16", MATMUL_SHADERS(matmul_f32_f16_fp32), sizeof(vk_mat_mat_push_constants), 3);
             sg_create({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f16",     MATMUL_SHADERS(matmul_f16_fp32),     sizeof(vk_mat_mat_push_constants), 3);
             sg_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32", MATMUL_SHADERS(matmul_f16_f32_fp32), sizeof(vk_mat_mat_push_constants), 3);
-            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16",  MATMUL_SHADERS(matmul_bf16_fp32),    sizeof(vk_mat_mat_push_constants), 3);
+            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16",  BF16_MATMUL_SHADERS(matmul_bf16_native_fp32, matmul_bf16_fp32),    sizeof(vk_mat_mat_push_constants), 3);
 
             for (const auto type : non_lut_quant_types) {
                 sg_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_quant_f32", MATMUL_SHADERS(matmul_quant_f32_fp32), sizeof(vk_mat_mat_push_constants), 3);
@@ -3735,7 +3736,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_subgroup_f32_f32", MATMUL_SHADERS(matmul_id_subgroup_f32_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_id, "matmul_id_subgroup_f16",     MATMUL_SHADERS(matmul_id_subgroup_f16_fp32),     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_id, "matmul_id_subgroup_f16_f32", MATMUL_SHADERS(matmul_id_subgroup_f16_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_subgroup_bf16",  MATMUL_SHADERS(matmul_id_subgroup_bf16_fp32),    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_id, "matmul_id_subgroup_bf16",  BF16_MATMUL_SHADERS(matmul_id_subgroup_bf16_native_fp32, matmul_id_subgroup_bf16_fp32),    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_subgroup_quant_f32", MATMUL_SHADERS(matmul_id_subgroup_quant_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
                 }
@@ -3748,7 +3749,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 sg_create({GGML_TYPE_F32, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f32_f32", MATMUL_SHADERS(matmul_id_f32_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_mm, "matmul_id_f16",     MATMUL_SHADERS(matmul_id_f16_fp32),     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 sg_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_f16_f32", MATMUL_SHADERS(matmul_id_f16_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16",  MATMUL_SHADERS(matmul_id_bf16_fp32),    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_mm, "matmul_id_bf16",  BF16_MATMUL_SHADERS(matmul_id_bf16_native_fp32, matmul_id_bf16_fp32),    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 for (const auto type : non_lut_quant_types) {
                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_quant_f32", MATMUL_SHADERS(matmul_id_quant_f32_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
                 }
@@ -3776,10 +3777,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
         spec_fn_t bf16_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
         if (!tc_bf16_filtered.empty()) {
-            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", MATMUL_SHADERS(matmul_bf16_fp32), sizeof(vk_mat_mat_push_constants), 3, bf16_spec);
+            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native_fp32, matmul_bf16_fp32), sizeof(vk_mat_mat_push_constants), 3, bf16_spec);
         }
         if (!tc_bf16_id_filtered.empty()) {
-            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", MATMUL_SHADERS(matmul_id_bf16_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_spec);
+            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", BF16_MATMUL_SHADERS(matmul_id_bf16_native_fp32, matmul_id_bf16_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_spec);
         }
     }
 
@@ -3915,6 +3916,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #define OCP_DMMV_SHADERS(NAME, REDUC) (device->ocp_fp4 ? NAME ## _ocp[REDUC] : NAME[REDUC])
 
 #define FP8_DMMV_SHADERS(NAME, REDUC) (device->float8_native ? NAME ## _native[REDUC] : NAME[REDUC])
+#define BF16_DMMV_SHADERS(NAME, REDUC) (device->bf16_native ? NAME ## _native[REDUC] : NAME[REDUC])
 
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
@@ -3931,7 +3933,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F32 ][i], arr_dmmv_f32_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, false, use_subgroups, force_subgroup_size);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F16 ][i], arr_dmmv_f16_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
-            create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_BF16][i], arr_dmmv_bf16_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
+            create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_BF16][i], BF16_DMMV_SHADERS(arr_dmmv_bf16_f32, reduc), mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_Q1_0][i], arr_dmmv_q1_0_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_Q2_0][i], arr_dmmv_q2_0_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_Q4_0][i], arr_dmmv_q4_0_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
@@ -3961,7 +3963,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_F32 ][i], arr_dmmv_f32_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, false, use_subgroups, force_subgroup_size);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_F16 ][i], arr_dmmv_f16_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_BF16][i], arr_dmmv_bf16_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_BF16][i], BF16_DMMV_SHADERS(arr_dmmv_bf16_f16, reduc), mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_Q1_0][i], arr_dmmv_q1_0_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_Q2_0][i], arr_dmmv_q2_0_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_Q4_0][i], arr_dmmv_q4_0_f16[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, true, use_subgroups, force_subgroup_size);
@@ -4031,7 +4033,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F32 ], arr_dmmv_id_f32_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1, 1, 1}, {wg_size_subgroup, 1}, false, use_subgroups, force_subgroup_size);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F16 ], arr_dmmv_id_f16_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {wg_size_subgroup, 2}, false, use_subgroups, force_subgroup_size);
-        create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_BF16], arr_dmmv_id_bf16_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {wg_size_subgroup, 2}, false, use_subgroups, force_subgroup_size);
+        create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_BF16], BF16_DMMV_SHADERS(arr_dmmv_id_bf16_f32, reduc), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {wg_size_subgroup, 2}, false, use_subgroups, force_subgroup_size);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_Q1_0], arr_dmmv_id_q1_0_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, true, use_subgroups, force_subgroup_size);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_Q2_0], arr_dmmv_id_q2_0_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, true, use_subgroups, force_subgroup_size);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_Q4_0], arr_dmmv_id_q4_0_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, true, use_subgroups, force_subgroup_size);
@@ -4086,6 +4088,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #undef OCP_DMMV_SHADERS
 #undef FP8_DMMV_SHADERS
+#undef BF16_DMMV_SHADERS
 
 
     // dequant shaders
@@ -4190,9 +4193,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, sizeof(vk_matmul_reduce_push_constants), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup, "stream_k_fixup", stream_k_fixup_len, stream_k_fixup_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
-    // bf16 stores are software (uint16_t + fp32_to_bf16), no device feature needed
-    ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
+    // bf16 stores are software (uint16_t + fp32_to_bf16), no device feature needed;
+    // native variants declare bfloat16_t and require shaderBFloat16Type
+    if (device->bf16_native) {
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_native_len, split_k_reduce_bf16_native_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_native_len, stream_k_fixup_bf16_native_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
+    } else {
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix)
@@ -4270,10 +4279,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", quantize_q8_1_bf16_x4_subgroup_len, quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", quantize_q8_1_bf16_x4_len, quantize_q8_1_bf16_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_len : quantize_q8_1_bf16_x4_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_data : quantize_q8_1_bf16_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     }
 
     if (device->coopmat_fp8_support && !device->coopmat2_fp8_support) {
@@ -4326,6 +4335,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 #undef MATMUL_SHADER_F32
+#undef BF16_MATMUL_SHADERS
     if (device->coopmat_fp8_support || device->coopmat2_fp8_support) {
         auto create_fp8_quantize = [&](std::array<vk_pipeline, 2> & pipelines, const std::string & name, size_t len, const char * data) {
             for (uint32_t aligned : {0u, 1u}) {
@@ -5934,6 +5944,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->float8_native = shader_float8_extension && shader_float8_features.shaderFloat8 &&
                                 vk12_features.storageBuffer8BitAccess &&
                                 !getenv("GGML_VK_DISABLE_FP8_NATIVE");
+
+        // The native variants carry an OpCapability Float16 from the shader
+        // include chain, so they also need shaderFloat16 (covered by device->fp16)
+        device->bf16_native = device->bf16 && device->fp16 && !getenv("GGML_VK_DISABLE_BF16_NATIVE");
 
 #if defined(VK_KHR_workgroup_memory_explicit_layout)
         device->workgroup_memory_explicit_layout = workgroup_memory_explicit_layout_support &&

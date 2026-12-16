@@ -9,7 +9,13 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer S4 {vec4 data_s4[];};
 #ifdef DATA_D_BF16
+#ifdef USE_NATIVE_BF16
+layout (binding = 1) writeonly buffer D4 {bf16vec4 data_d4[];};
+#define D_PACKV4 bf16vec4
+#else
 layout (binding = 1) writeonly buffer D4 {u16vec4 data_d4[];};
+#define D_PACKV4 u16vec4
+#endif
 layout (binding = 2) readonly buffer SCALE {float data_scale[];};
 #else
 layout (binding = 1) buffer D4 {vec4 data_d4[];};
@@ -105,7 +111,7 @@ void main() {
                 result.w *= data_scale[i0 + 3];
             }
         }
-        data_d4[dst_idx / 4] = u16vec4(FLOAT_TO_D(result.x), FLOAT_TO_D(result.y), FLOAT_TO_D(result.z), FLOAT_TO_D(result.w));
+        data_d4[dst_idx / 4] = D_PACKV4(FLOAT_TO_D(result.x), FLOAT_TO_D(result.y), FLOAT_TO_D(result.z), FLOAT_TO_D(result.w));
 #else
         data_d4[dst_idx / 4] = result;
 #endif

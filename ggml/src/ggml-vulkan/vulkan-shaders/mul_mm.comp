@@ -13,7 +13,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
-#if defined(DATA_A_BF16) && defined(COOPMAT)
+#if defined(DATA_A_BF16) && (defined(COOPMAT) || defined(USE_NATIVE_BF16))
 #extension GL_EXT_bfloat16 : enable
 #endif
 #ifdef COOPMAT
@@ -86,7 +86,11 @@ layout (binding = 0) readonly buffer A_SCALAR {float data_a_scalar[];};
 #elif defined(DATA_A_F16)
 layout (binding = 0) readonly buffer A_SCALAR {float16_t data_a_scalar[];};
 #elif defined(DATA_A_BF16)
+#ifdef USE_NATIVE_BF16
+layout (binding = 0) readonly buffer A_SCALAR {bfloat16_t data_a_scalar[];};
+#else
 layout (binding = 0) readonly buffer A_SCALAR {uint16_t data_a_scalar[];};
+#endif
 #elif defined(DATA_A_F8_E4M3)
 layout (binding = 0) readonly buffer A_SCALAR {uint8_t data_a_scalar[];};
 #endif

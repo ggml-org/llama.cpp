@@ -31,16 +31,26 @@ layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 
 #ifdef MAT_VEC_BF16_INPUT
 layout (constant_id = 3) const bool B_IS_BF16 = false;
+#ifdef USE_NATIVE_BF16
+layout (binding = 1) readonly buffer B_BF16 {bfloat16_t data_b_bf16[];};
+layout (binding = 1) readonly buffer BV2_BF16 {bf16vec2 data_b_bf16_v2[];};
+layout (binding = 1) readonly buffer BV4_BF16 {bf16vec4 data_b_bf16_v4[];};
+#else
 layout (binding = 1) readonly buffer B_BF16 {uint16_t data_b_bf16[];};
 layout (binding = 1) readonly buffer BV2_BF16 {u16vec2 data_b_bf16_v2[];};
 layout (binding = 1) readonly buffer BV4_BF16 {u16vec4 data_b_bf16_v4[];};
+#endif
 #endif
 
 #ifndef MMQ
 float load_b_scalar(uint idx) {
 #ifdef MAT_VEC_BF16_INPUT
     if (B_IS_BF16) {
+#ifdef USE_NATIVE_BF16
+        return float(data_b_bf16[idx]);
+#else
         return bf16_to_fp32(uint32_t(data_b_bf16[idx]));
+#endif
     }
 #endif
     return float(data_b[idx]);
@@ -50,7 +60,11 @@ float load_b_scalar(uint idx) {
 vec2 load_b_vec2(uint idx) {
 #ifdef MAT_VEC_BF16_INPUT
     if (B_IS_BF16) {
+#ifdef USE_NATIVE_BF16
+        return vec2(data_b_bf16_v2[idx]);
+#else
         return uintBitsToFloat(uvec2(data_b_bf16_v2[idx]) << 16);
+#endif
     }
 #endif
     return vec2(data_b_v2[idx]);
@@ -61,7 +75,11 @@ vec2 load_b_vec2(uint idx) {
 vec4 load_b_vec4(uint idx) {
 #ifdef MAT_VEC_BF16_INPUT
     if (B_IS_BF16) {
+#ifdef USE_NATIVE_BF16
+        return vec4(data_b_bf16_v4[idx]);
+#else
         return uintBitsToFloat(uvec4(data_b_bf16_v4[idx]) << 16);
+#endif
     }
 #endif
     return vec4(data_b_v4[idx]);
@@ -74,7 +92,11 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #if defined(DATA_D_BF16)
 // bf16 dst: D and any fused bias/scale operands carry bf16, the f32 weight scale needs its own view
 layout (binding = 3) readonly buffer Fuse0f { float data_fuse0f[]; };
+#ifdef USE_NATIVE_BF16
+#define FUSE_READ(x) float(x)
+#else
 #define FUSE_READ(x) bf16_to_fp32(uint32_t(x))
+#endif
 #define WEIGHT_SCALE_READ(idx) data_fuse0f[idx]
 #else
 #define FUSE_READ(x) float(x)
