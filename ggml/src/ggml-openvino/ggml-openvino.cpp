@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <openvino/core/parallel.hpp>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/core/version.hpp>
 #include <openvino/op/constant.hpp>
@@ -679,6 +680,7 @@ ov_weight_buffer & ov_weight_buffer_of(ov_weight_buffer_registry & reg, void * d
 // Write the released buffers again from the model files. Call with reg.mutex held.
 bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
 #if defined(__linux__) || defined(_WIN32)
+    const int64_t t_start = ggml_time_us();
     std::vector<ggml_openvino_file> files(reg.files.size(), ggml_openvino_no_file);
     auto close_files = [&files]() {
         for (ggml_openvino_file f : files) {
@@ -689,7 +691,7 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
     };
     size_t total = 0;
     bool restored = false;
-    std::vector<uint8_t> src;
+    std::vector<const ov_weight_write *> writes;
     for (auto & b : reg.buffers) {
         if (!b.released) {
             continue;
@@ -715,36 +717,52 @@ bool ov_restore_weight_buffers(ov_weight_buffer_registry & reg) {
                     return false;
                 }
             }
-            src.resize(w.size);
-            if (!ggml_openvino_file_read(files[w.file], w.file_offset, src.data(), w.size)) {
-                GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, file.path.c_str(),
-                               ggml_openvino_file_error().c_str());
-                close_files();
-                return false;
-            }
-            if (w.processed) {
-                try {
-                    process_weight_tensor(w.tensor, src.data(), w.tensor->data);
-                } catch (const std::exception & e) {
-                    GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, w.tensor->name, e.what());
-                    close_files();
-                    return false;
-                }
-            } else {
-                memcpy((char *) w.tensor->data + w.offset, src.data(), w.size);
-            }
+            writes.push_back(&w);
             total += w.size;
         }
-        b.released = false;
-        b.partly_released = false;
-        restored = true;
     }
+    // Each write is a different tensor, so the tensors are read and processed in parallel.
+    std::atomic<bool> failed{false};
+    ov::parallel_for(writes.size(), [&](size_t i) {
+        if (failed) {
+            return;
+        }
+        const ov_weight_write & w = *writes[i];
+        std::vector<uint8_t> src(w.size);
+        if (!ggml_openvino_file_read(files[w.file], w.file_offset, src.data(), w.size)) {
+            GGML_LOG_ERROR("%s: cannot read %s: %s\n", __func__, reg.files[w.file].path.c_str(),
+                           ggml_openvino_file_error().c_str());
+            failed = true;
+            return;
+        }
+        if (w.processed) {
+            try {
+                process_weight_tensor(w.tensor, src.data(), w.tensor->data);
+            } catch (const std::exception & e) {
+                GGML_LOG_ERROR("%s: failed to process weight tensor %s: %s\n", __func__, w.tensor->name, e.what());
+                failed = true;
+            }
+        } else {
+            memcpy((char *) w.tensor->data + w.offset, src.data(), w.size);
+        }
+    });
     close_files();
+    if (failed) {
+        return false;
+    }
+    for (auto & b : reg.buffers) {
+        if (b.released) {
+            b.released = false;
+            b.partly_released = false;
+            restored = true;
+        }
+    }
     if (restored) {
         reg.generation.fetch_add(1);
     }
     if (total > 0) {
-        GGML_LOG_INFO("%s: wrote %zu MB of host weights again from the model file\n", __func__, total / 1024 / 1024);
+        GGML_LOG_INFO("%s: wrote %zu MB of host weights again from the model file in %.1f s\n", __func__,
+                      total / 1024 / 1024, (ggml_time_us() - t_start) / 1e6);
     }
 #else
     GGML_UNUSED(reg);
