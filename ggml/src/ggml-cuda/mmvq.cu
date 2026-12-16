@@ -1003,7 +1003,7 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
 
-                if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
+                if (threadIdx.x == uint32_t(i) && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
                     float result = tmp[j][i];
                     if constexpr (has_fusion) {
                         if constexpr (type == GGML_TYPE_NVFP4) {
