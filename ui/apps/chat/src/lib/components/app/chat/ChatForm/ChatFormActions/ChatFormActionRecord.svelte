@@ -30,8 +30,6 @@
 		unavailableReason?: string | null;
 		/** A quieter (tertiary) button, beside the main one: send or stop. */
 		secondary?: boolean;
-		/** With `secondary`: filled like the stop button it stands beside, not bare. */
-		filled?: boolean;
 		onMicClick?: () => void;
 		/**
 		 * A mouse or the focus is on the button: a press may follow, the microphone can open
@@ -46,7 +44,6 @@
 		action = VOICE_MODE_MESSAGE.voiceMessage,
 		class: className = '',
 		disabled = false,
-		filled = false,
 		hint = null,
 		isLoading = false,
 		isRecording = false,
@@ -173,13 +170,7 @@
 		onpointerleave={handlePointerLeave}
 		onpointermove={handlePointerMove}
 		type="button"
-		variant={isRecording || showWarning
-			? 'ghost'
-			: secondary
-				? filled
-					? 'secondary'
-					: 'tertiary'
-				: 'default'}
+		variant={isRecording || showWarning ? 'ghost' : secondary ? 'tertiary' : 'default'}
 	>
 		<span class="sr-only"
 			>{isRecording

@@ -284,11 +284,10 @@
 		</Button>
 	{/if}
 
-	{#snippet record(filled: boolean)}
+	{#snippet record()}
 		<ChatFormActionRecord
 			action={voice?.action}
 			{disabled}
-			{filled}
 			hint={voice?.hint}
 			{micWarning}
 			{onMicClick}
@@ -299,11 +298,11 @@
 		/>
 	{/snippet}
 
-	{#if showRecord && !showStop}
+	{#if showRecord}
 		<div class="flex items-center gap-0.5">
 			<ChatFormActionVoiceMenu {disabled} />
 
-			{@render record(false)}
+			{@render record()}
 		</div>
 	{/if}
 
@@ -328,10 +327,5 @@
 			showErrorState={showModelSelector && hasModelSelected && !isSelectedModelInCache}
 			tooltipLabel={submitTooltip}
 		/>
-	{/if}
-
-	<!-- while a reply streams, the microphone is the last button, filled like stop -->
-	{#if showRecord && showStop}
-		{@render record(true)}
 	{/if}
 </div>

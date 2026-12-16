@@ -116,7 +116,7 @@ describe('the microphone', () => {
 		expect(state.value).toContain('Hello');
 	});
 
-	it('stays after the stop button while a reply streams, looking like it', async () => {
+	it('stays in its place while a reply streams, with stop where send was', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
 		const { recorder, screen } = await renderForm({ isLoading: true });
@@ -127,12 +127,12 @@ describe('the microphone', () => {
 
 		await expect.element(mic).toBeEnabled();
 
-		// the last button of the row, filled like the stop button before it
+		// stop takes the send button's place at the end of the row, after the microphone
 		const stop = screen.getByRole('button', { exact: true, name: 'Stop' }).element();
 		const micButton = mic.element();
 
-		expect(stop.compareDocumentPosition(micButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		expect(micButton.getAttribute('data-variant')).toBe(stop.getAttribute('data-variant'));
+		expect(micButton.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(stop.parentElement?.lastElementChild).toBe(stop);
 
 		await mic.click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
