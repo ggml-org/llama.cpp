@@ -107,35 +107,46 @@ export function useSmoothHeight(
 		run(element, start, end);
 	}
 
+	let retargetFrame = 0;
+
+	/** The content changed while the element eases: it eases on to the new height from where it is. */
+	function retarget() {
+		retargetFrame = 0;
+
+		const element = getElement();
+
+		// only an easing under way follows the content: typing grows the element at once
+		if (!element || !animation) return;
+
+		const current = shownHeight(element);
+		const elapsedMs = Number(animation.currentTime ?? 0);
+		const start = from;
+
+		stop(element);
+
+		const end = settledHeight(element);
+
+		// the same end: the easing goes on where it was
+		if (Math.abs(end - to) < 1) {
+			run(element, start, end, elapsedMs);
+
+			return;
+		}
+
+		if (Math.abs(end - current) >= 1) run(element, current, end);
+		else element.style.removeProperty('transition-property');
+	}
+
+	// the next frame, not the observer's callback: a layout change in there would be observed in the same loop
 	const observer =
 		typeof ResizeObserver === 'undefined'
 			? null
 			: new ResizeObserver(() => {
-					const element = getElement();
-
-					// only an easing under way follows the content: typing grows the element at once
-					if (!element || !animation) return;
-
-					const current = shownHeight(element);
-					const elapsedMs = Number(animation.currentTime ?? 0);
-					const start = from;
-
-					stop(element);
-
-					const end = settledHeight(element);
-
-					// the same end: the easing goes on where it was
-					if (Math.abs(end - to) < 1) {
-						run(element, start, end, elapsedMs);
-
-						return;
-					}
-
-					if (Math.abs(end - current) >= 1) run(element, current, end);
-					else element.style.removeProperty('transition-property');
+					if (animation && !retargetFrame) retargetFrame = requestAnimationFrame(retarget);
 				});
 
 	onDestroy(() => {
+		cancelAnimationFrame(retargetFrame);
 		observer?.disconnect();
 		animation?.cancel();
 	});
