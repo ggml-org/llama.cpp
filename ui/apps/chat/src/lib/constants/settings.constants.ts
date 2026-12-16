@@ -12,7 +12,6 @@ import { TOOL_CALL_SHOWN_ARG_DEFAULT } from '@ggml-org/llama-harness';
 import { VOICE_MICROPHONE_AUTO } from '@ggml-org/llama-voice';
 import AudioLines from '@lucide/svelte/icons/audio-lines';
 import Code from '@lucide/svelte/icons/code';
-import Database from '@lucide/svelte/icons/database';
 import Funnel from '@lucide/svelte/icons/funnel';
 import ListRestart from '@lucide/svelte/icons/list-restart';
 import Mic from '@lucide/svelte/icons/mic';
@@ -343,7 +342,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			{
 				defaultValue: false,
 				help: 'Show open chats as tabs above the conversation.',
-				isEssential: true,
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',
 				platform: SettingsPlatform.DESKTOP,
@@ -589,13 +587,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		title: SETTINGS_SECTION_TITLES.EXTENSIONS
 	},
 
-	// Data: import and export
-	{
-		icon: Database,
-		settings: [],
-		slug: SETTINGS_SECTION_SLUGS.IMPORT_EXPORT,
-		title: SETTINGS_SECTION_TITLES.IMPORT_EXPORT
-	},
 	// Sampling
 	{
 		icon: Funnel,
@@ -921,8 +912,7 @@ export const SETTINGS_CHAT_SECTIONS: SettingsSection[] = SETTINGS_REGISTRY.map(t
 
 /**
  * Sections that show without Advanced settings: General, which then lists the essential
- * settings of every section and holds the data's import and export, and the MCP servers, which
- * the Enable MCP switch beside them turns on.
+ * settings of every section, and the MCP servers, which the Enable MCP switch beside them turns on.
  */
 const ESSENTIAL_SECTION_SLUGS: readonly string[] = [
 	SETTINGS_SECTION_SLUGS.GENERAL,
@@ -949,11 +939,6 @@ export const SETTINGS_FEATURE_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS
 export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
 	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
 );
-
-/** The models manager switch, among the feature switches in General: the models are an app surface of their own, not a hidden preference. */
-export const SETTINGS_MODELS_MANAGER_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
-	(section) => section.fields ?? []
-).filter((field) => field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER);
 
 /** The few settings most people change, from every section, as General lists them. */
 export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(

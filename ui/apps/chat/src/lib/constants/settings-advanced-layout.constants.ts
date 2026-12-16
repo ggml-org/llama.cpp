@@ -9,7 +9,6 @@ import {
 	SETTINGS_CHAT_SECTIONS,
 	SETTINGS_ESSENTIAL_FIELDS,
 	SETTINGS_FEATURE_FIELDS,
-	SETTINGS_MODELS_MANAGER_FIELDS,
 	SETTINGS_SECTION_SLUGS,
 	SETTINGS_SECTION_TITLES
 } from './settings.constants';
@@ -18,6 +17,7 @@ import { SYSTEM_MESSAGE_PLACEHOLDER } from './ui.constants';
 import Bot from '@lucide/svelte/icons/bot';
 import Box from '@lucide/svelte/icons/box';
 import Code from '@lucide/svelte/icons/code';
+import Database from '@lucide/svelte/icons/database';
 import Funnel from '@lucide/svelte/icons/funnel';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
@@ -47,6 +47,8 @@ interface SettingsLayoutSection {
 	requiresAgent?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
 	registrySlug?: string;
+	/** Drawn by its own tab, with no groups of fields. */
+	hasOwnPage?: boolean;
 	groups: SettingsLayoutGroup[];
 }
 
@@ -93,6 +95,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	},
 	{
 		groups: [
+			{ keys: [SETTINGS_KEYS.CONVERSATION_TABS], title: 'Conversations' },
 			{
 				keys: [
 					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
@@ -121,6 +124,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 	},
 	{
 		groups: [
+			{ keys: [SETTINGS_KEYS.SHOW_MODELS_MANAGER], title: 'Models manager' },
 			{
 				keys: [
 					SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY,
@@ -182,6 +186,13 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		title: SETTINGS_SECTION_TITLES.VOICE
 	},
 	{
+		groups: [],
+		hasOwnPage: true,
+		icon: Database,
+		slug: SETTINGS_SECTION_SLUGS.IMPORT_EXPORT,
+		title: SETTINGS_SECTION_TITLES.IMPORT_EXPORT
+	},
+	{
 		groups: [
 			{
 				keys: [SETTINGS_KEYS.SHOW_RAW_OUTPUT_SWITCH, SETTINGS_KEYS.SHOW_BUILD_VERSION],
@@ -215,20 +226,17 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
 
 /**
  * The advanced settings' sections with their fields: the agent's only on a server that offers its
- * tools. A section or group left with no field is dropped; a registry setting no group names is
- * listed under Other in the first section. The API key is never here: General lists it for a
- * server that asks for one. The tools have no section of their own: the tools panel beside the
+ * tools. A section or group left with no field is dropped, but for a section with its own page; a
+ * registry setting no group names is listed under Other in the first section. The API key is never
+ * here: General lists it for a server that asks for one. The tools have no section of their own: the tools panel beside the
  * chat form covers them.
  * @param serverOffersTools - llama-server offers its tools or its proxy
  */
 export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAdvancedSection[] {
 	const offersAgent = AGENT_ENABLED && serverOffersTools;
-	// what the first page already has is left out here: General's Features list the models
-	// manager's switch
+	// what the first page already has is left out here
 	const isOnFirstPage = (field: SettingsFieldConfig) =>
-		Boolean(field.isEssential) ||
-		field.key === SETTINGS_KEYS.API_KEY ||
-		field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER;
+		Boolean(field.isEssential) || field.key === SETTINGS_KEYS.API_KEY;
 	const all = SETTINGS_CHAT_SECTIONS.flatMap((section) => section.fields ?? []).filter(
 		(field) => !isOnFirstPage(field)
 	);
@@ -270,6 +278,7 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 		return {
 			fields: groups.flatMap((group) => group.fields),
 			groups,
+			hasOwnPage: section.hasOwnPage,
 			icon: section.icon,
 			slug: section.slug,
 			title: section.title
@@ -292,7 +301,7 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 		sections[0].groups.push({ fields: others, title: OTHER_GROUP_TITLE });
 	}
 
-	return sections.filter((section) => section.groups.length > 0);
+	return sections.filter((section) => section.hasOwnPage || section.groups.length > 0);
 }
 
 /** General's groups in the settings search, in the order General lists their settings. */
@@ -322,8 +331,8 @@ export interface SettingsSearchScope {
 
 /**
  * Every section a search for settings looks through, in the order the settings show them: General
- * with its groups, the MCP servers and the data, which draw pages of their own, then the advanced
- * sections. A setting for another kind of device is still here: the search leaves it out.
+ * with its groups, the MCP servers, which draw a page of their own, then the advanced sections. A
+ * setting for another kind of device is still here: the search leaves it out.
  */
 export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdvancedSection[] {
 	const { ADVANCED, DISPLAY, FEATURES, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
@@ -334,13 +343,7 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 			fields: scope.apiKeyRequired ? [...display, ...SETTINGS_API_KEY_FIELDS] : display,
 			title: DISPLAY
 		},
-		{
-			fields: [
-				...(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []),
-				...SETTINGS_MODELS_MANAGER_FIELDS
-			],
-			title: FEATURES
-		},
+		{ fields: AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : [], title: FEATURES },
 		{ fields: SETTINGS_ESSENTIAL_FIELDS.filter(isText), title: SYSTEM_MESSAGE },
 		{ fields: SETTINGS_ADVANCED_SWITCH_FIELDS, title: ADVANCED }
 	].filter((group) => group.fields.length > 0);
@@ -348,9 +351,7 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 		(section) => section.slug === SETTINGS_SECTION_SLUGS.GENERAL
 	);
 	const ownPages = SETTINGS_CHAT_SECTIONS.filter(
-		(section) =>
-			section.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT ||
-			(section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS && scope.mcpServersShown)
+		(section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS && scope.mcpServersShown
 	).map(
 		(section): SettingsAdvancedSection => ({
 			fields: [],
