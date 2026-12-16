@@ -1,3 +1,7 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "mma.cuh"
 
@@ -83,7 +87,7 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
 #pragma unroll
         for (int i = 0; i < tile_t::ne; ++i) {
             const int r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
-            ggml_cuda_memcpy_1<4>(t.x + i, data + m.index(r, c));
+            t.x[i] = *reinterpret_cast<const nv_bfloat162 *>(data + m.index(r, c));
         }
     } else {
 #pragma unroll

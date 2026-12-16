@@ -435,7 +435,7 @@ static void ggml_zendnn_compute_forward_mul_mat_id(
     int64_t total_rows = 0;
     int     n_active_experts = 0;
     // group rows by expert (preprocessing step)
-    for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+    for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *)((const char *)ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
@@ -777,6 +777,9 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         {
+            if (op->type != GGML_TYPE_F32) { // the result is written as F32
+                return false;
+            }
             const ggml_tensor * weights = op->src[0];
             const ggml_tensor * inputs = op->src[1];
 

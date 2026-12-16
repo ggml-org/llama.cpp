@@ -327,9 +327,9 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
         dma_queue * dma_q = th->dma_q;
 
         const uint32_t tile_size = htp_tensor_get_tile_size(src_w->type);
-        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src_w->type);
         const uint32_t ne00 = src_w->ne[0];
         const uint32_t ne01 = src_w->ne[1];
+        const uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(src_w->type, ne00);
         const size_t dst_row_size = dst->nb[1];
         const uint32_t dst_elem_size = (dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
         const float * w_scale_base = mmctx->vtcm_scales[widx];
@@ -1705,12 +1705,13 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
     }
 }
 
-static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type) {
+static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type, uint32_t ne00) {
+    const bool packed = htp_mm_hvx_use_packed_tiles(type, ne00);
     switch (type) {
         case HTP_TYPE_Q4_0:
             mmctx->type         = "q4_0_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q4_0_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q4_0_32x2;
+            mmctx->vec_dot_32x1 = packed ? tiled_vec_dot_q4_0_32x1_packed : tiled_vec_dot_q4_0_32x1;
+            mmctx->vec_dot_32x2 = packed ? tiled_vec_dot_q4_0_32x2_packed : tiled_vec_dot_q4_0_32x2;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
@@ -1720,8 +1721,8 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             return 0;
         case HTP_TYPE_Q8_0:
             mmctx->type         = "q8_0_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q8_0_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q8_0_32x2;
+            mmctx->vec_dot_32x1 = packed ? tiled_vec_dot_q8_0_32x1_packed : tiled_vec_dot_q8_0_32x1;
+            mmctx->vec_dot_32x2 = packed ? tiled_vec_dot_q8_0_32x2_packed : tiled_vec_dot_q8_0_32x2;
             return 0;
         case HTP_TYPE_Q5_0:
             mmctx->type         = "q5_0_tiled-f32";
@@ -1757,8 +1758,8 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
         case HTP_TYPE_IQ4_NL:
         case HTP_TYPE_IQ4_XS:
             mmctx->type         = "iq4nl_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_iq4nl_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_iq4nl_32x2;
+            mmctx->vec_dot_32x1 = packed ? tiled_vec_dot_iq4nl_32x1_packed : tiled_vec_dot_iq4nl_32x1;
+            mmctx->vec_dot_32x2 = packed ? tiled_vec_dot_iq4nl_32x2_packed : tiled_vec_dot_iq4nl_32x2;
             return 0;
         case HTP_TYPE_IQ2_XXS:
             mmctx->type         = "iq2xxs_tiled-f32";
@@ -1908,7 +1909,7 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
         case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
         case HTP_MM_KERNEL_HVX_QUANT_ROW:
         default: {
-            if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) != 0) {
+            if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type, ne00) != 0) {
                 return HTP_STATUS_NO_SUPPORT;
             }
 
@@ -2236,7 +2237,7 @@ int hvx_mm_matmul_id(struct htp_ops_context * octx, const struct htp_mmid_mappin
         ? resolve_hvx_tiled_store_row_scaled_fn(dst_elem_size, scalar_exp)
         : resolve_hvx_tiled_store_row_fn(dst_elem_size, false, sizeof(float));
 
-    if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) == 0) {
+    if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type, ne00) == 0) {
         return hvx_mm_matmul_id_impl(octx, mmctx, act_nrows > 1 ? hvx_mm_id_tiled : hvx_mv_id_tiled);
     }
     return HTP_STATUS_NO_SUPPORT;
@@ -2402,7 +2403,7 @@ int hvx_mm_matmul_id_nx(struct htp_ops_context * octx, const struct htp_mmid_map
     mmctx->cur_m_start          = 0;
     mmctx->cur_m_rows           = act_nrows;
 
-    if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type) == 0) {
+    if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type, src0->ne[0]) == 0) {
         return hvx_mm_matmul_id_nx_impl(octx, mmctx, act_nrows > 1 ? hvx_mm_id_nx_tiled : hvx_mv_id_nx_tiled);
     }
     return HTP_STATUS_NO_SUPPORT;
@@ -2432,7 +2433,7 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
     for (uint32_t p = 0; p < n_weights; ++p) {
         const struct htp_tensor * sw = octx->src[p];
         if (!sw) continue;
-        if (hvx_mm_init_tiled_vec_dot(mmctx, sw->type) != 0) {
+        if (hvx_mm_init_tiled_vec_dot(mmctx, sw->type, sw->ne[0]) != 0) {
             return HTP_STATUS_NO_SUPPORT;
         }
         mmctx->vec_dot_32x1_nx[p] = mmctx->vec_dot_32x1;
