@@ -1077,6 +1077,7 @@ struct llama_moe_cache::impl {
     };
 
     struct binding {
+        int32_t id;           // device
         int32_t il;
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
@@ -1104,7 +1105,9 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
-    std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
+    // host experts -> cached experts, one binding for each device that caches them
+    // the layers that share their experts (e.g. the loop passes of inkling2_loop) can be on different devices with a layer split
+    std::unordered_map<const ggml_tensor *, std::vector<binding>> bindings;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
@@ -1478,7 +1481,7 @@ struct llama_moe_cache::impl {
                             ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
-                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                    set_binding(l.experts[ip], { g.id, il, (int32_t) ip, cached, bound });
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -2117,7 +2120,7 @@ struct llama_moe_cache::impl {
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
                 if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
+                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
             }
@@ -2333,12 +2336,39 @@ struct llama_moe_cache::impl {
         return borrow_build != nullptr && !borrow_build->devs[id].banks.empty();
     }
 
-    ggml_tensor * get_experts(const ggml_tensor * w) const {
+    void set_binding(const ggml_tensor * w, const binding & b) {
+        std::vector<binding> & bs = bindings[w];
+        const auto it = std::find_if(bs.begin(), bs.end(), [&](const binding & o) { return o.id == b.id; });
+        if (it != bs.end()) {
+            *it = b;
+        } else {
+            bs.push_back(b);
+        }
+    }
+
+    const binding * find_binding_dev(const ggml_tensor * w, int32_t id) const {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return nullptr;
         }
-        const binding & b = it->second;
+        const auto ib = std::find_if(it->second.begin(), it->second.end(), [&](const binding & b) { return b.id == id; });
+        return ib != it->second.end() ? &*ib : nullptr;
+    }
+
+    // the binding of w on the device of layer il
+    const binding * find_binding(const ggml_tensor * w, int32_t il) const {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return nullptr;
+        }
+        return find_binding_dev(w, groups[layers[il].ig].id);
+    }
+
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const {
+        const binding * pb = find_binding(w, il);
+        return pb != nullptr ? get_experts(*pb) : nullptr;
+    }
+
+    ggml_tensor * get_experts(const binding & b) const {
         const int32_t ig = layers[b.il].ig;
         if (is_borrowed(ig)) {
             return build_has_banks(groups[ig].id) ? borrow_build->devs[groups[ig].id].banks[b.ip] : nullptr;
@@ -2346,12 +2376,12 @@ struct llama_moe_cache::impl {
         return b.cached;
     }
 
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
-        const auto it = bindings.find(w);
-        if (it == bindings.end()) {
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
+        const binding * pb = find_binding(w, il);
+        if (pb == nullptr) {
             return nullptr;
         }
-        const binding & b = it->second;
+        const binding & b = *pb;
         const int32_t ig = layers[b.il].ig;
         if (is_borrowed(ig) && groups[ig].scale_rows[b.ip][kind] > 0) {
             return build_has_banks(groups[ig].id) ? borrow_build->devs[groups[ig].id].scale_banks[b.ip][kind] : nullptr;
@@ -2360,14 +2390,18 @@ struct llama_moe_cache::impl {
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it = bindings.find(w);
-        if (it == bindings.end()) {
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        if (it_dev == devices.end()) {
             return 0;
         }
-        const binding & b = it->second;
+        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        if (pb == nullptr) {
+            return 0;
+        }
+        const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
         // the large ubatches overwrite the borrowed banks
-        if (is_borrowed(layers[b.il].ig) || backend != devices[g.id].backend) {
+        if (is_borrowed(layers[b.il].ig)) {
             return 0;
         }
         // a graph that looks up this group on the device: the host does not know the cache
@@ -2599,7 +2633,7 @@ struct llama_moe_cache::impl {
         // layers that share their experts (inkling2_loop, metis16) cannot be split
         auto shared = [&](const group & g) {
             return std::any_of(g.layers.begin(), g.layers.end(), [&](int32_t il) {
-                return std::any_of(layers[il].experts.begin(), layers[il].experts.end(), [&](const ggml_tensor * w) { return bindings.at(w).il != il; });
+                return std::any_of(layers[il].experts.begin(), layers[il].experts.end(), [&](const ggml_tensor * w) { return find_binding(w, il)->il != il; });
             });
         };
         // experts outside host memory need the regular cache for every ubatch
@@ -2850,16 +2884,29 @@ bool llama_moe_cache::required(const llama_model & model) {
     return false;
 }
 
-ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
-    return pimpl->get_experts(w);
+ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
+    return pimpl->get_experts(w, il);
 }
 
-void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w) const {
+std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
+    std::vector<ggml_tensor *> res;
     const auto it = pimpl->bindings.find(w);
-    if (it == pimpl->bindings.end() || !pimpl->is_borrowed(pimpl->layers[it->second.il].ig)) {
+    if (it != pimpl->bindings.end()) {
+        for (const auto & b : it->second) {
+            if (ggml_tensor * cached = pimpl->get_experts(b)) {
+                res.push_back(cached);
+            }
+        }
+    }
+    return res;
+}
+
+void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const {
+    const auto * b = pimpl->find_binding(w, il);
+    if (b == nullptr || !pimpl->is_borrowed(pimpl->layers[b->il].ig)) {
         return;
     }
-    ggml_backend_t backend = pimpl->backend(it->second.il);
+    ggml_backend_t backend = pimpl->backend(b->il);
     GGML_ASSERT(ggml_backend_supports_op(backend, mm));
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
@@ -2904,13 +2951,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (w == nullptr) {
             continue;
         }
-        ggml_tensor * experts = pimpl->get_experts(w);
+        ggml_tensor * experts = pimpl->get_experts(w, il);
         if (experts == nullptr) {
             return skip();
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
-        ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
-        ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
+        ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : nullptr;
+        ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps || layer.weight_before_ffn ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         ggml_tensor * mm  = ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s);
         g.set_prec_mm_id(mm, w);
@@ -2947,7 +2994,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             if (w == nullptr) {
                 continue;
             }
-            filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w), filled);
+            filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
             ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
         }
 
@@ -3057,8 +3104,8 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     return experts;
 }
 
-ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
-    return pimpl->get_scales(w, kind);
+ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
+    return pimpl->get_scales(w, kind, il);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {

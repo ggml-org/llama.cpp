@@ -61,13 +61,16 @@ public:
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 
-    // the experts of w in the cache, nullptr if w is not cached
+    // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
-    ggml_tensor * get_experts(const ggml_tensor * w) const;
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+
+    // the experts of w in the caches of all devices
+    std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
 
     // a matmul that reads the cached experts of w runs on the device of the cache
     // unlike weights, the banks in a compute buffer do not keep the matmul on their device
-    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w) const;
+    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -81,7 +84,7 @@ public:
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
