@@ -1812,14 +1812,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         const std::string prefix = std::string(llm_arch_name(arch)) + ".decision.calibration.";
         for (int64_t i = 0; i < gguf_get_n_kv(ctx); i++) {
             const std::string key = gguf_get_key(ctx, i);
-            if (key.rfind(prefix, 0) != 0) {
-                continue;
+            if (key.rfind(prefix, 0) == 0) {
+                ml.get_arr(key, decision_calibration[key.substr(prefix.size())]);
             }
-            if (gguf_get_kv_type(ctx, i) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, i) != GGUF_TYPE_FLOAT32) {
-                throw std::runtime_error(format("%s must be an array of float32", key.c_str()));
-            }
-            const float * data = (const float *) gguf_get_arr_data(ctx, i);
-            decision_calibration[key.substr(prefix.size())].assign(data, data + gguf_get_arr_n(ctx, i));
         }
     }
 

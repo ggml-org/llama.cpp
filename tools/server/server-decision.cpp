@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <functional>
 #include <cmath>
 #include <stdexcept>
 
@@ -1160,7 +1159,6 @@ static std::string decision_py_text(const json & val) {
     return val.is_string() ? val.get<std::string>() : decision_py_repr(val);
 }
 
-
 static std::string decision_py_dumps(const json & val, int indent, const std::string & item_sep, const std::string & key_sep, bool ensure_ascii) {
     std::string out;
     decision_py_dump(out, val, indent, 0, item_sep, key_sep, ensure_ascii);
@@ -1306,7 +1304,6 @@ size_t server_decision_context::n_outputs(const server_decision_question & quest
     }
     return question.options.size();
 }
-
 
 // label codes follow prompt.py of the model repo
 void server_decision_context::d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const {
@@ -1983,11 +1980,6 @@ void server_decision_context::fill_task_d1omni(
     }
 }
 
-//
-// joint prompt (clef)
-//
-
-// given to the template: text between the pieces of the prompt, and at the start of the span of a question or of an option
 // lfm3-d1 packs the questions of a state as d1 attention.py pack_set does
 std::vector<size_t> server_decision_context::split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params) const {
     if (!is_lfm3_d1()) {
@@ -2115,6 +2107,11 @@ void server_decision_context::fill_task_set(
     decision_check_box_media(questions, task.tokens);
 }
 
+//
+// joint prompt (clef)
+//
+
+// given to the template: text between the pieces of the prompt, and at the start of the span of a question or of an option
 static const std::string CLEF_MARKER        = "<<clef:";
 static const std::string CLEF_SEP           = "<<clef:sep>>";
 static const std::string CLEF_MARK_QUESTION = "<<clef:question>>";
@@ -2565,20 +2562,14 @@ json server_decision_context::format_answer(const server_decision_question & que
         for (auto & knot : table) {
             std::swap(knot.first, knot.second);
         }
-        const double s_max = *std::max_element(s.begin(), s.end());
-        std::vector<double> probs(n);
-        double sum = 0.0;
-        for (size_t i = 0; i < n; i++) {
-            probs[i] = std::exp((double) s[i] - s_max);
-            sum += probs[i];
-        }
+        const std::vector<double> probs  = decision_softmax(s.data(), n);
         const std::vector<double> values = decision_grid(question);
         const double levels[3] = { decision_through(table, 0.1), decision_through(table, 0.5), decision_through(table, 0.9) };
         double quantiles[3] = { values.back(), values.back(), values.back() };
         bool   is_set[3]    = { false, false, false };
         double mass = 0.0;
         for (size_t i = 0; i < n; i++) {
-            mass += probs[i] / sum;
+            mass += probs[i];
             for (size_t k = 0; k < 3; k++) {
                 if (!is_set[k] && mass >= levels[k]) {
                     quantiles[k] = values[i];
