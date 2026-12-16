@@ -614,7 +614,7 @@ static __global__ void mul_mat_q(
 
     // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
     // and the JIWZ order on GB10):
-    if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
+    if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
             (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
         NO_DEVICE_CODE;
@@ -884,7 +884,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 
     // Skip unused template specializations for faster compilation:
-    if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
+    if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
         NO_DEVICE_CODE;
         return;
     }
