@@ -98,6 +98,20 @@ def test_completion_stream_vs_non_stream():
     assert content_stream == res_non_stream.body["content"]
 
 
+def test_completion_stream_multiple_prompts():
+    server.start()
+    chunks = server.make_stream_request("POST", "/v1/completions", data={
+        "prompt": ["Hello", "Goodbye"],
+        "max_tokens": 2,
+        "stream": True,
+    })
+    indices = set()
+    for chunk in chunks:
+        assert isinstance(chunk, dict)
+        indices.update(choice["index"] for choice in chunk["choices"])
+    assert indices == {0, 1}
+
+
 def test_completion_connection_reuse():
     server.start()
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=30)
