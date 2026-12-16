@@ -312,7 +312,7 @@ ggml-openvino: GGML_OPENVINO_EXACT_ZERO_POINT=yes is not valid, use 1 (on) or 0 
 ggml-openvino: unknown environment variable GGML_OPENVINO_DEVCE is ignored
 ```
 
-Related recipes: [Lower memory use](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#lower-memory-use), [Accuracy and quantization tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#accuracy-and-quantization-tuning), [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#compiled-model-cache).
+Related recipes: [Lower memory use](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#lower-memory-use), [Accuracy and quantization tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#accuracy-and-quantization-tuning), [NPU tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-tuning), [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#compiled-model-cache).
 
 ### Basic
 
@@ -371,7 +371,7 @@ Notes:
 
 ### Advanced tuning
 
-The defaults fit most models. The variables below trade one property for another, for example speed for accuracy. Which value to use for a model or a device: [Accuracy and quantization tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#accuracy-and-quantization-tuning).
+The defaults fit most models. The variables below trade one property for another, for example speed for accuracy. Which value to use for a model or a device: [Accuracy and quantization tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#accuracy-and-quantization-tuning). What each NPU setting changes (first load, RAM, speed, accuracy): [NPU tuning](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-tuning).
 
 <details>
 <summary>Advanced tuning variables</summary>
@@ -480,7 +480,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Image input fails on the NPU because of dynamic shapes. NPU image input, also for Qwen3-VL, is a work in progress.
   - **Workaround:** use the CPU or the GPU. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - `llama-server -np N` with N greater than 1 needs the unified KV cache (`--kv-unified`). Without it, requests fail with `n_seq > 1 is not supported on NPU`. Without `-np`, llama-server uses 4 slots with the unified KV cache. See [llama-server](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#llama-server).
-- `llama-perplexity` gives a wrong result at `-c 1024` and above with the default `-ub 512`.
+- `llama-perplexity` can give a wrong result unless `-ub` equals the prefill chunk size and `-b` is at most `-c`. For example, the default `-ub 512` is wrong at `-c 1024` and above, and `-ub 128` with the default chunk size (256) is wrong on some models.
   - **Workaround:** set `-b` to at most `-c`, so that each batch holds one sequence. Set `-ub` to the prefill chunk size (default 256).
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
@@ -500,6 +500,8 @@ Debug output, switches that turn a default optimization off, experimental option
   - **Workaround:** set `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`. See [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#compiled-model-cache).
 - With `GGML_OPENVINO_KV_SLICE=0`, `llama-bench -d` fails on the NPU.
   - **Workaround:** keep the default (`1`). See [KV cache binding](../../ggml/src/ggml-openvino/dev_doc/README.md#kv-cache-binding).
+- Gemma 4 E2B: the default decode graph is much less accurate than the prefill graph. `llama-perplexity -b 1 -ub 1`, which runs every token through the decode graph, gives a much higher perplexity than with the default batch sizes.
+  - **Workaround:** `GGML_OPENVINO_NPU_CONFIG=NPUW_LLM_GENERATE_HINT=BEST_PERF`. See [NPU decode hint](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-decode-hint).
 - Lunar Lake NPU: decode slows down sharply when the context is large. The context size at which this starts depends on the model.
   - **Workaround:** pass the smallest context that fits the use, for example `-c 512`, or `-c 256` for larger models. See [NPU context and prefill chunk](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-context-and-prefill-chunk).
 - Lunar Lake NPU: `granite-4.0-1b` gives wrong output. The activations of the model exceed the FP16 range, and the NPU computes in FP16. The model runs correctly on CPU and GPU.

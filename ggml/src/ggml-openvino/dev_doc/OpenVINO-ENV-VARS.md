@@ -301,7 +301,7 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 
 | Property | Type | Backend default | OpenVINO default | Description |
 |---|---|---|---|---|
-| `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. Fewer threads lower the RAM peak of a large model compile. |
+| `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. |
 | `LOG_LEVEL` | String | unset | `LOG_ERROR` | Log level of the NPU plugin, for example `LOG_INFO`. |
 | `NPUW_LLM_GENERATE_HINT` | String | unset | `FAST_COMPILE` | Properties of the decode graph, as in the NPUW LLM pipeline. `BEST_PERF`: `NPUW_ONLINE_PIPELINE=NONE`. See the notes. |
 | `NPUW_UNFOLD_IREQS` | Boolean | `NO`, see the notes | `NO` | One infer request for each part, also for repeating blocks. |

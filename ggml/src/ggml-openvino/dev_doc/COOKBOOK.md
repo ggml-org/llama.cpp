@@ -25,6 +25,7 @@
 - [Lower memory use](#lower-memory-use)
 - [Accuracy and quantization tuning](#accuracy-and-quantization-tuning)
   - [NPU weight precision](#npu-weight-precision)
+- [NPU tuning](#npu-tuning)
 - [Large MoE models](#large-moe-models)
   - [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu)
   - [MoE models on the GPU](#moe-models-on-the-gpu)
@@ -691,12 +692,12 @@ export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
 
 ### NPU plugin properties
 
-Use when: you select the NPU compiler, lower the memory peak of the NPU compilation, or want more NPU plugin logs.
+Use when: you select the NPU compiler, set the number of compiler threads, or want more NPU plugin logs.
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
 # NPU_COMPILER_TYPE=PLUGIN: the compiler in OpenVINO instead of the one in the NPU driver
-# COMPILATION_NUM_THREADS=1: one compiler thread, for a lower memory peak
+# COMPILATION_NUM_THREADS=1: one compiler thread. On the tested dense models, the RAM peak stays the same.
 # LOG_LEVEL=LOG_INFO: more NPU plugin logs
 export GGML_OPENVINO_NPU_CONFIG="NPU_COMPILER_TYPE=PLUGIN,COMPILATION_NUM_THREADS=1,LOG_LEVEL=LOG_INFO"
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 512 -lv 4
@@ -1013,6 +1014,50 @@ Notes:
 - To find the `Q8_0` tensors of a file, list its tensor types, for example with `gguf-py`: `python3 gguf-py/gguf/scripts/gguf_dump.py <model>.gguf | grep Q8_0`.
 - Small `Q4_K_M` models lose the most accuracy with the default 4-bit weights, for example Qwen3-0.6B, Qwen3.5-0.8B, Llama-3.2-1B and gemma-4-E2B. With `int8`, the perplexity of Qwen3.5-0.8B, Qwen3.5-2B and gemma-4-E2B is close to the ggml CPU backend.
 - `int8` on a `Q4_K_M` model: prompt processing is usually faster, and decode is slower. The decode cost depends on the model and on the NPU: Lunar Lake and Panther Lake differ.
+
+## NPU tuning
+
+Use when: you trade the first load time, the RAM, the speed and the accuracy on the NPU.
+
+The defaults give correct output and fit most models. Each row changes one default. You can use settings from different rows together.
+
+| Setting | First load | RAM | Prompt speed | Decode speed | Accuracy |
+|---|---|---|---|---|---|
+| `GGML_OPENVINO_NPU_CONFIG=NPUW_LLM_GENERATE_HINT=BEST_PERF` | longer | same or a little higher | same | faster | same, better decode on Gemma 4 E2B |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=512` | same or longer | same | faster | same | same |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=128` | shorter | same | slower | same | same |
+| `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` | shorter | a little lower | faster | faster | lower |
+| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` | same or longer | a little lower | same | same or faster | lower on some models |
+| `GGML_OPENVINO_RELEASE_WEIGHTS=1` or `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | same | peak a little lower, much lower after the load | same or a little slower | same or a little slower | same |
+| `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, first run | same | higher | same | same | same |
+| `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, later runs | much shorter | lower | same | same | same |
+| `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` with the cache, later runs | much shorter | much lower | same | same | same |
+
+Fastest prompt and decode, compiled once:
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+export GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF"
+export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
+export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
+# First run: compiles and writes the cache. The cache takes disk space.
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+# Later runs: same settings, a short load and a lower RAM peak
+export GGML_OPENVINO_SELF_CONTAINED_MMAP=1
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+```
+
+Verify: with `-lv 4`, the `ggml-openvino: settings from the environment:` line lists the variables in effect, and the log shows `GGML OpenVINO: NPU config override NPUW_LLM_GENERATE_HINT=BEST_PERF`.
+
+Notes:
+
+- `BEST_PERF`: the first load grows with `-c`. See [NPU decode hint](#npu-decode-hint).
+- `GGML_OPENVINO_PREFILL_CHUNK_SIZE`: with `llama-perplexity`, set `-ub` to the chunk size. See [Perplexity](#perplexity).
+- `GGML_OPENVINO_RELEASE_WEIGHTS=1`: a prompt that reaches a new prefill KV window first writes the weights again from the model file, so that prompt takes longer. The backend ignores it with the compiled model cache. See [Lower memory use](#lower-memory-use).
+- `GGML_OPENVINO_MEMORY_OPTIMIZE=1` on the NPU sets `GGML_OPENVINO_RELEASE_WEIGHTS=1` and `GGML_OPENVINO_REDUCE_COMPILE_MEM=1`.
+- The first run that writes the cache needs more RAM than a run without the cache.
+- `NPUW_FUNCALL_ASYNC=NO,COMPILATION_NUM_THREADS=1` in `GGML_OPENVINO_NPU_CONFIG`: on the tested dense models, the RAM peak stays the same and decode is slower. These properties are for large MoE models: [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu).
+- Check the accuracy of a setting with the [perplexity](#perplexity) against the ggml CPU backend.
 
 ## Large MoE models
 
