@@ -550,7 +550,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
     const uint idx = a_offset + ib + iqs;
-    return e4m3_to_fp32(unpack8(data_a_packed32[idx / 4]));
+    return e4m3_to_fp32(data_a_packed32[idx / 4]);
 }
 #endif
 
