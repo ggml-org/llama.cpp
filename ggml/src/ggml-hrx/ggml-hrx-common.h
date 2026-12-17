@@ -7,6 +7,7 @@
 #include "loom-jit.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -112,6 +113,37 @@ inline bool ggml_hrx_elem_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS
 // Config of the kernels that use @ggml.elementwise.wg_size.
 inline std::pair<std::string, std::string> ggml_hrx_elementwise_wg_config(const ggml_hrx_device_context * dev) {
     return { "ggml.elementwise.wg_size", std::to_string(dev->tune->elementwise_wg_size) };
+}
+
+// Elements between the first and the last element of the tensor view.
+inline int64_t ggml_hrx_span(const ggml_tensor * t) {
+    return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
+}
+
+// Indices and spans are 32-bit launch scalars.
+inline bool ggml_hrx_fits_i32(const ggml_tensor * t) {
+    return ggml_nelements(t) < INT_MAX && ggml_hrx_span(t) < INT_MAX;
+}
+
+// The kernel does not use the stride of a size-1 dim. Set it to 0.
+inline bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
+    if (!ggml_hrx_elem_strides(t, s)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] == 1) {
+            s[i] = 0;
+        }
+        if (s[i] >= INT_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True if a launch of x * y * z workgroups is inside the limits of the device.
+inline bool ggml_hrx_launch_fits(const ggml_hrx_device_context * dev, int64_t x, int64_t y, int64_t z) {
+    return x <= dev->arch->max_workgroups_x && y <= dev->arch->max_workgroups_yz && z <= dev->arch->max_workgroups_yz;
 }
 
 // Workgroups of a grid-stride kernel that moves n f32 values, 4 for each lane in one pass.
