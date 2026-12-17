@@ -79,6 +79,10 @@ LLAMA_API bool llama_quant_tensor_allows_quantization(
         const quantize_state_impl * qs,
         const ggml_tensor * tensor);
 
+// The type that target_bpw_type() uses for this tensor
+// It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
+LLAMA_API ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type);
+
 // Compute quantization type assignments for a list of tensors.
 // All tensors should be quantizable (use llama_quant_tensor_allows_quantization to filter).
 // result_types: caller-allocated array of n_tensors elements, filled with assigned types.
@@ -108,6 +112,10 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
+    uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
+    size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
+    bool compute_shareable = false; // see llama_get_compute_shareable
 };
 
 // TODO: convert to C-style data structure
@@ -116,9 +124,27 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
+LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
+
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+
+// RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+LLAMA_API size_t llama_get_memory_available();
+
+// the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
+// 0 if dev does not lend its compute buffer
+LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_model * model, ggml_backend_dev_t dev);
+
+// size of the experts that the MoE cache of the context keeps in the compute buffer of dev while only small ubatches run, 0 if none
+// for a model that is loaded without allocations: of those that it would keep there
+LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// whether the context and one that is paired with it (llama_context_params::ctx_other) on the same devices use the same compute buffers
+// e.g. a draft context and its target, false if the MoE cache keeps experts in them
+LLAMA_API bool llama_get_compute_shareable(const struct llama_context * ctx);
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
@@ -194,6 +220,11 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // same as above, but only the rows of the given tokens, in order (n_tokens * n_embd elements)
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
+
+// weights of the loaded model with this name, writing to them changes the model
+// can be more than one, e.g. tied embeddings loaded in 2 buffers
+// It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
+LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
 
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
