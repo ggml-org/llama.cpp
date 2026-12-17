@@ -525,6 +525,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
     const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
 
     // with kv_rows the kernel iterates over the mask columns
@@ -558,6 +559,13 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+
+    // RDNA3.5, small batches with long K/V: pad GQA 6 to 8 columns so that K/V are read once per K/V head.
+    // With fewer than 8 K/V heads or 32768 K/V cells the kernels without padding are faster.
+    // Not with sinks: the kernel would read sinks past the last Q head for the padded columns.
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && gqa_ratio == 6 && Q->ne[1] <= 8 && K->ne[2] >= 8 && n_kv >= 32768 && !sinks) {
+        return 8;
+    }
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
