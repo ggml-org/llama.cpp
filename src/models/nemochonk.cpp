@@ -393,7 +393,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));

@@ -206,14 +206,19 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        int64_t              n_upd) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
+    // a token is n_upd updates of the state: the pending rows and the op count updates
+    const int64_t n_pend       = (cparams.n_rs_seq + 1)*n_upd;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_steps      = n_seq_tokens*n_upd;
+
+    GGML_ASSERT(k->ne[2] == n_steps);
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
@@ -249,7 +254,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+        const int64_t n_st = std::min(n_steps, n_pend);
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
@@ -267,16 +272,16 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_steps, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+            ggml_row_size(result->type, S_v*H_v*n_steps), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+            ggml_row_size(result->type, S_v*H_v*n_steps*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     store_inputs();
@@ -293,9 +298,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        int64_t              n_upd) {
     if (cparams.rs_replay) {
-        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
+        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il, n_upd);
     }
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots
