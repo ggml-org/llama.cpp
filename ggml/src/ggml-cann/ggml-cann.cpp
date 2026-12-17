@@ -25,7 +25,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
-#include "ggml-cann/kernels/gdn.h"
+#include "ggml-cann/kernels/gdn/gdn.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 

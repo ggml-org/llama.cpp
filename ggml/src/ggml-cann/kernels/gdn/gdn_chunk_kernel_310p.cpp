@@ -55,7 +55,7 @@
 #include "kernel_operator.h"
 #include "adv_api/matmul/matmul_intf.h"
 
-#include "gdn_chunk310p.h"
+#include "gdn_chunk_kernel_310p.h"
 
 using namespace AscendC;
 

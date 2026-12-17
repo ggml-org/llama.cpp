@@ -48,7 +48,7 @@
 #include "lib/matmul_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 
-#include "gdn_chunk_kernel.h"
+#include "gdn_chunk_kernel_910b.h"
 
 // kernels/CMakeLists.txt only adds this file for dav-2201 (910B). The AscendC compiler runs a host pass without __NPU_ARCH__ (which emits the launch stub) and a device pass with it, so both have to see the kernel.
 #if !defined(__NPU_ARCH__) || (__NPU_ARCH__ == 2201)

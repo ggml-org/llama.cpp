@@ -77,7 +77,7 @@ if (CANN_INSTALL_DIR)
     target_compile_definitions(ggml-cann PRIVATE "-D${SOC_TYPE_COMPILE_OPTION}")
 
     # host side of the custom operators: the regular compiler builds these into ggml-cann, the device kernels in kernels/ are built by AscendC below
-    target_sources(ggml-cann PRIVATE kernels/gdn.cpp)
+    target_sources(ggml-cann PRIVATE kernels/gdn/gdn.cpp)
     target_include_directories(ggml-cann PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
     # AscendC custom kernels: the kernels/ directory is compiled by the AscendC toolchain for SOC_TYPE and linked into ggml-cann.
@@ -120,12 +120,12 @@ if (CANN_INSTALL_DIR)
                 target_link_libraries(ggml-cann PRIVATE ggml_cann_kernels)
                 target_compile_definitions(ggml-cann PRIVATE GGML_CANN_CUSTOM_KERNELS)
                 if (SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P")
-                    # host-side matmul tiling for the chunked GDN kernel (kernels/gdn.cpp)
+                    # host-side matmul tiling for the chunked GDN kernel (kernels/gdn/gdn.cpp)
                     target_include_directories(ggml-cann PRIVATE ${ASCEND_CANN_PACKAGE_LINUX_PATH}/asc/include)
                     target_link_libraries(ggml-cann PRIVATE tiling_api platform)
                 endif()
                 if (SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_910B")
-                    # host-side matmul tiling for the chunked GDN kernel in kernels/gdn_chunk_kernel.cpp
+                    # host-side matmul tiling for the chunked GDN kernel in kernels/gdn/gdn_chunk_kernel_910b.cpp
                     target_link_libraries(ggml-cann PRIVATE tiling_api platform)
                 endif()
                 set(GGML_CANN_ASC_ENABLED ON)

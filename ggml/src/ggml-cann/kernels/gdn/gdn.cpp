@@ -27,14 +27,14 @@
 #if defined(GGML_CANN_CUSTOM_KERNELS) && (defined(ASCEND_910B) || defined(ASCEND_310P))
 
 #include "cann_utils.h"
-#include "kernels/gdn_kernel.h"
+#include "kernels/gdn/gdn_kernel.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 #if defined(ASCEND_310P)
-#include "kernels/gdn_chunk310p.h"
+#include "kernels/gdn/gdn_chunk_kernel_310p.h"
 
 #include "tiling/matrix/matmul_tiling.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -43,7 +43,7 @@
 #endif
 
 #if defined(ASCEND_910B)
-#include "kernels/gdn_chunk_kernel.h"
+#include "kernels/gdn/gdn_chunk_kernel_910b.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/tiling_api.h"
 #endif
@@ -58,7 +58,7 @@ extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStrea
         uint64_t p18);
 
 #if defined(ASCEND_310P)
-// Launch stub of the 310P chunked prefill kernel (kernels/gdn_chunk310p.cpp).
+// Launch stub of the 310P chunked prefill kernel (kernels/gdn/gdn_chunk_kernel_310p.cpp).
 extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state_in,
         void * out, void * state_out, void * ws, void * tiling,
@@ -242,7 +242,7 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst, void *
 #if defined(ASCEND_910B)
 namespace {
 
-// Chunked prefill kernel (kernels/gdn_chunk_kernel.cpp): one block per (head, sequence), 64-token chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles the kernel, and every other shape keeps the value kernel below.
+// Chunked prefill kernel (kernels/gdn/gdn_chunk_kernel_910b.cpp): one block per (head, sequence), 64-token chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles the kernel, and every other shape keeps the value kernel below.
 constexpr uint32_t GDN_CHUNK_C         = 64;
 constexpr uint32_t GDN_CHUNK_D         = 128;
 constexpr uint32_t GDN_CHUNK_WS_END    = 770048;  // per-block workspace bytes, must match the kernel
