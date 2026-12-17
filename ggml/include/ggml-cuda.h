@@ -13,8 +13,8 @@ extern "C" {
 #elif defined(GGML_USE_MUSA)
 #define GGML_CUDA_NAME "MUSA"
 #define GGML_CUBLAS_NAME "muBLAS"
-#elif defined(GGML_USE_PPU)
-#define GGML_CUDA_NAME "PPU"
+#elif defined(GGML_USE_HGGC)
+#define GGML_CUDA_NAME "HGGC"
 #define GGML_CUBLAS_NAME "ACBLAS"
 #else
 #define GGML_CUDA_NAME "CUDA"
