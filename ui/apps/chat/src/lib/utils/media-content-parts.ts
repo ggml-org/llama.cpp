@@ -1,5 +1,5 @@
 import { getAudioInputFormat } from './audio-format';
-import { capImageDataURLSize } from './cap-img-size';
+import { capImageDataUrlSize } from './cap-img-size';
 import { AttachmentType, ContentPartType } from '#lib/enums/index.ts';
 import type { AudioInputFormat } from '#lib/types/api.js';
 import type {
@@ -27,7 +27,7 @@ export async function imageContentPart(
 	maxMegapixels: number
 ): Promise<ImageContentPart> {
 	return {
-		image_url: { url: await capImageDataURLSize(image.base64Url, maxMegapixels) },
+		image_url: { url: await capImageDataUrlSize(image.base64Url, maxMegapixels) },
 		type: ContentPartType.IMAGE_URL
 	};
 }

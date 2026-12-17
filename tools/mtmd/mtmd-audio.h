@@ -216,8 +216,14 @@ struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     void initialize() override;
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 
-  private:
+  protected:
     mtmd_audio_cache cache;
+};
+
+// fish_rt_a: same mel config as qwen3a, but center=False and a fixed floor, the whole clip in one entry
+struct mtmd_audio_preprocessor_fish_rt : mtmd_audio_preprocessor_qwen3a {
+    using mtmd_audio_preprocessor_qwen3a::mtmd_audio_preprocessor_qwen3a;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
 struct mtmd_audio_preprocessor_dots3note : mtmd_audio_preprocessor {
@@ -261,7 +267,7 @@ struct mtmd_audio_preprocessor_pockettts : mtmd_audio_preprocessor {
 };
 
 // chatterbox reference front-end: one clip gives five entries, used by position in mtmd.cpp
-//   0: CAMPPlus kaldi fbank            [80 x n_frames]  (mel major)
+//   0: CAMPPlus kaldi fbank, flow cap  [80 x n_frames]  (mel major)
 //   1: s3 tokenizer log-mel, flow cap  [n_mel x n_frames] (mel major)
 //   2: s3 tokenizer log-mel, t3 cap    [n_mel x n_frames] (mel major)
 //   3: s3gen prompt features           [n_frames x 80]  (frame major, 24 kHz mel rate)
@@ -305,6 +311,12 @@ struct mtmd_audio_preprocessor_parakeet : mtmd_audio_preprocessor {
 // one chunk per recording: the raw log-mel of its valid frames
 struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_parakeet {
     mtmd_audio_preprocessor_nemotron_transcribe(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+};
+
+// long audio is cut at the quietest point near the max chunk length, each chunk is normalized on its own
+struct mtmd_audio_preprocessor_cohere_asr_v2 : mtmd_audio_preprocessor_parakeet {
+    mtmd_audio_preprocessor_cohere_asr_v2(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 

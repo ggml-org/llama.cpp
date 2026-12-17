@@ -6,12 +6,14 @@
 	import SidebarNavigationSelectionBar from './SidebarNavigationSelectionBar.svelte';
 	import SidebarNavigationShowMore from './SidebarNavigationShowMore.svelte';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
+	import { FolderPlus, MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
-		SIDEBAR_ROW_SLIDE_MS,
+		SIDEBAR_FLUSH_ROWS_CLASS,
+		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
+		SIDEBAR_SECTION_RADIUS_CLASS,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
 	} from '#lib/constants/index.ts';
 	import { SidebarSectionKind } from '#lib/enums/index.ts';
@@ -24,8 +26,9 @@
 	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { buildConversationTree } from '#lib/utils/index.ts';
+	import { untrack } from 'svelte';
 	import { flip } from 'svelte/animate';
-	import { slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class: string;
@@ -45,6 +48,7 @@
 		allSelectedArePinned: boolean;
 		pinStateIsMixed: boolean;
 		onSelectAllToggle: () => void;
+		onBulkArchive: () => void;
 		onBulkPinToggle: () => void;
 		onBulkExport: () => void;
 		onBulkDelete: () => void;
@@ -58,6 +62,7 @@
 		conversations,
 		currentChatId,
 		isSelectionMode = false,
+		onBulkArchive,
 		onBulkDelete,
 		onBulkExport,
 		onBulkPinToggle,
@@ -92,30 +97,33 @@
 
 	// Every group is a section of its own, between Pinned and Recent. A pinned
 	// chat stays in Pinned; any other chat in a group shows in its section only,
-	// with its forks nested under it as in Recent.
+	// with its forks nested under it as in Recent. None of them show a filed-away
+	// chat: the search dialog is where those are found.
 	let groupSections = $derived(
 		groupsStore.groups.map((group) => ({
 			group,
 			items: conversationTree.filter(
-				({ conversation }) => conversation.groupId === group.id && !conversation.pinned
+				({ conversation }) =>
+					conversation.groupId === group.id && !conversation.pinned && !conversation.archived
 			)
 		}))
 	);
 
 	let pinnedConversations = $derived(
-		conversationTree.filter(({ conversation }) => conversation.pinned)
+		conversationTree.filter(({ conversation }) => conversation.pinned && !conversation.archived)
 	);
 
 	let unpinnedConversations = $derived(
 		conversationTree.filter(
-			({ conversation }) => !conversation.pinned && !groupsStore.groupIdOf(conversation)
+			({ conversation }) =>
+				!conversation.pinned && !conversation.archived && !groupsStore.groupIdOf(conversation)
 		)
 	);
 
 	/** How long the other sections take to slide aside for a moved one. */
 	const SECTION_MOVE_MS = 200;
 
-	// Pinned, the groups, then Recent by default; dragging a heading reorders them
+	// Pinned, the groups, then Recent; dragging a heading reorders them
 	let savedSections = $derived(
 		uiStore.orderSidebarSections([
 			...(pinnedConversations.length > 0
@@ -139,43 +147,117 @@
 		return [...savedSections].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
 	});
 
+	let listRoot: HTMLElement | undefined = $state();
+	let recentList: HTMLElement | undefined = $state();
+
+	// Recent takes the room the sidebar has left: as many rows as fit above its "Show more" row,
+	// never fewer than the other sections show
+	let recentPreviewCount = $state(SIDEBAR_SECTION_PREVIEW_COUNT);
+
+	function fitRecent() {
+		const scroller = listRoot?.closest<HTMLElement>(`[${SIDEBAR_LIST_SCROLLER_ATTRIBUTE}]`);
+		const firstRow = recentList?.firstElementChild;
+		const last = listRoot?.lastElementChild;
+
+		if (
+			!scroller ||
+			!(firstRow instanceof HTMLElement) ||
+			!last ||
+			uiStore.isSidebarSectionExpanded(SIDEBAR_SECTION_IDS.RECENT) ||
+			sidebarDragStore.sectionId ||
+			sidebarDragStore.convId
+		) {
+			return;
+		}
+
+		const rowHeight = firstRow.offsetHeight;
+
+		if (rowHeight === 0) return;
+
+		const contentBottom =
+			last.getBoundingClientRect().bottom -
+			scroller.getBoundingClientRect().top +
+			scroller.scrollTop;
+		const room =
+			scroller.clientHeight - parseFloat(getComputedStyle(scroller).paddingBottom) - contentBottom;
+		const shownRows = Math.min(recentPreviewCount, unpinnedConversations.length);
+
+		recentPreviewCount = Math.max(
+			SIDEBAR_SECTION_PREVIEW_COUNT,
+			shownRows + Math.floor(room / rowHeight)
+		);
+	}
+
+	$effect(() => {
+		const scroller = listRoot?.closest(`[${SIDEBAR_LIST_SCROLLER_ATTRIBUTE}]`);
+
+		if (!listRoot || !scroller || typeof ResizeObserver === 'undefined') return;
+
+		// the sections come and go with pins and groups
+		void sections;
+
+		const observer = new ResizeObserver(() => fitRecent());
+
+		observer.observe(scroller);
+
+		for (const child of listRoot.children) observer.observe(child);
+
+		return () => observer.disconnect();
+	});
+
+	$effect(() => {
+		void unpinnedConversations.length;
+		void uiStore.isSidebarSectionExpanded(SIDEBAR_SECTION_IDS.RECENT);
+		untrack(fitRecent);
+	});
+
 	// a section lists its first chats until its "Show more" row opens all of it
 	function previewOf<T extends { conversation: DatabaseConversation }>(
 		sectionId: string,
-		items: T[]
+		items: T[],
+		count = SIDEBAR_SECTION_PREVIEW_COUNT
 	): T[] {
 		// a dragged chat leaves its section until it is dropped somewhere
 		const shown = items.filter(({ conversation }) => conversation.id !== sidebarDragStore.convId);
 
-		return uiStore.isSidebarSectionExpanded(sectionId)
-			? shown
-			: shown.slice(0, SIDEBAR_SECTION_PREVIEW_COUNT);
+		return uiStore.isSidebarSectionExpanded(sectionId) ? shown : shown.slice(0, count);
 	}
 
 	function findConversation(convId: string) {
 		return conversationsStore.conversations.find((item) => item.id === convId);
 	}
 
+	// a chat pinned but filed away is not in Pinned, so Pinned can still take it back
 	function isPinned(convId: string): boolean {
-		return Boolean(findConversation(convId)?.pinned);
+		const conversation = findConversation(convId);
+
+		return Boolean(conversation?.pinned && !conversation.archived);
 	}
 
-	// the chats Ungrouped shows: neither pinned nor in a group that is still there
+	// the chats Ungrouped shows: not pinned, not archived, not in a group that is still there
 	function isUngrouped(convId: string): boolean {
 		const conversation = findConversation(convId);
 
-		return Boolean(conversation && !conversation.pinned && !groupsStore.groupIdOf(conversation));
+		return Boolean(
+			conversation &&
+			!conversation.pinned &&
+			!conversation.archived &&
+			!groupsStore.groupIdOf(conversation)
+		);
 	}
 
-	/** Dropping on Pinned pins the chat, wherever it came from. */
+	/** Dropping on Pinned brings the chat back and pins it, wherever it came from. */
 	async function handleDropPinned(convId: string) {
 		const conversation = conversationsStore.conversations.find((item) => item.id === convId);
 
-		if (conversation && !conversation.pinned)
-			await conversationsStore.toggleConversationPin(convId);
+		if (!conversation) return;
+
+		if (conversation.archived) await conversationsStore.setConversationArchived(convId, false);
+
+		if (!conversation.pinned) await conversationsStore.toggleConversationPin(convId);
 	}
 
-	/** Dropping on Recent unpins the chat and takes it out of its group. */
+	/** Dropping on Recent unpins the chat, takes it out of its group and back from the archive. */
 	async function handleDropRecent(convId: string) {
 		const conversation = conversationsStore.conversations.find((item) => item.id === convId);
 
@@ -184,25 +266,35 @@
 		if (conversation.pinned) await conversationsStore.toggleConversationPin(convId);
 
 		if (conversation.groupId) await conversationsStore.setConversationGroup(convId, null);
+
+		if (conversation.archived) await conversationsStore.setConversationArchived(convId, false);
 	}
 </script>
 
 <!-- rows and headings open their own menus; anywhere else, down to the empty
      space under the last section, offers the same actions as the Recent heading -->
 <ContextMenuActions bind:open={listMenuOpen} actions={recentActions} disabled={isSelectionMode}>
-	<!-- a phone spaces its sections a little wider than the rows inside them -->
-	<div class="flex flex-1 flex-col gap-7 md:gap-4">
+	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen one slight gap keeps their surfaces apart, and the first one off the sidebar's actions -->
+	<div
+		bind:this={listRoot}
+		class="flex flex-1 flex-col gap-7 md:gap-(--sidebar-section-gap) md:pt-(--sidebar-section-gap)"
+	>
 		{#each sections as section (section.id)}
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
 			<!-- the dragged section follows the pointer and, let go, glides into its slot;
-			     the others slide aside, the dragged one is already where the pointer is -->
+			     the others slide aside, the dragged one is already where the pointer is.
+			     Sections that come or move otherwise, such as on load, don't slide -->
 			<div
-				animate:flip={{ duration: isDragged ? 0 : SECTION_MOVE_MS }}
+				animate:flip={{
+					duration: sidebarDragStore.sectionId && !isDragged ? SECTION_MOVE_MS : 0
+				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
+					// inset less than the sidebar's actions by the section's own padding, which keeps its rows in line with them
+					'md:mx-[calc(var(--sidebar-padding)-var(--sidebar-section-padding))]',
 					// opaque under its tint, so the sections it passes do not show through
-					isDragged && 'sidebar-drag-surface relative z-20 rounded-lg',
+					isDragged && ['sidebar-drag-surface relative z-20', SIDEBAR_SECTION_RADIUS_CLASS],
 					isDragged &&
 						sidebarDragStore.settling &&
 						'transition-transform duration-200 ease-out-quint'
@@ -228,6 +320,7 @@
 			<SidebarNavigationSelectionBar
 				{allVisibleSelected}
 				class="sticky top-0 z-10 m-2 mt-0"
+				{onBulkArchive}
 				{onBulkDelete}
 				{onBulkExport}
 				{onBulkPinToggle}
@@ -243,8 +336,8 @@
 	</div>
 </ContextMenuActions>
 
-{#snippet showMore(sectionId: string, total: number)}
-	{#if total > SIDEBAR_SECTION_PREVIEW_COUNT}
+{#snippet showMore(sectionId: string, total: number, count = SIDEBAR_SECTION_PREVIEW_COUNT)}
+	{#if total > count}
 		<!-- only an opened section is long enough for its row to need to stick -->
 		<li class={uiStore.isSidebarSectionExpanded(sectionId) ? SIDEBAR_SHOW_MORE_ROW_CLASS : 'p-0'}>
 			<SidebarNavigationShowMore
@@ -258,6 +351,7 @@
 {#snippet conversationItem(conversation: DatabaseConversation, depth = 0)}
 	<SidebarNavigationConversationItem
 		conversation={{
+			archived: conversation.archived,
 			currNode: conversation.currNode,
 			forkedFromConversationId: conversation.forkedFromConversationId,
 			groupId: conversation.groupId,
@@ -285,12 +379,12 @@
 		holds={(convId) => isPinned(convId)}
 		onDrop={handleDropPinned}
 		sectionId={SIDEBAR_SECTION_IDS.PINNED}
+		tinted
 	>
 		{#snippet heading()}
 			<div class="whitespace-nowrap {className}">
 				<SidebarNavigationSectionHeading
 					dragId={SIDEBAR_SECTION_IDS.PINNED}
-					icon={Pin}
 					label="Pinned"
 					onToggle={() => uiStore.toggleSidebarSection(SIDEBAR_SECTION_IDS.PINNED)}
 					open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
@@ -300,10 +394,10 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col md:gap-0.5 {className}">
+				<ul class="flex w-full min-w-0 flex-col {SIDEBAR_FLUSH_ROWS_CLASS} {className}">
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}
@@ -320,6 +414,7 @@
 {#snippet recentSection()}
 	<SidebarNavigationDropZone
 		class="flex flex-col whitespace-nowrap {className}"
+		highlighted={recentMenuOpen || recentDropdownOpen}
 		holds={(convId) => isUngrouped(convId)}
 		onDrop={handleDropRecent}
 		sectionId={SIDEBAR_SECTION_IDS.RECENT}
@@ -356,10 +451,16 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.RECENT)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col md:gap-0.5">
-					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations) as { conversation, depth } (conversation.id)}
+				<!-- the empty note is no row, so it keeps its own height -->
+				<ul
+					bind:this={recentList}
+					class="flex w-full min-w-0 flex-col {conversations.length
+						? SIDEBAR_FLUSH_ROWS_CLASS
+						: ''}"
+				>
+					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations, recentPreviewCount) as { conversation, depth } (conversation.id)}
 						<li
-							transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }}
+							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.RECENT)}
 							class="group/item relative p-0"
 						>
 							{@render conversationItem(conversation, depth)}
@@ -372,7 +473,11 @@
 						</li>
 					{/if}
 
-					{@render showMore(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations.length)}
+					{@render showMore(
+						SIDEBAR_SECTION_IDS.RECENT,
+						unpinnedConversations.length,
+						recentPreviewCount
+					)}
 				</ul>
 			</Collapsible.Content></Collapsible.Root
 		>

@@ -36,6 +36,8 @@ class StableLMModel(TextModel):
         self.gguf_writer.add_parallel_residual(hparams["use_parallel_residual"] if "use_parallel_residual" in hparams else True)
         self.gguf_writer.add_layer_norm_eps(self.find_hparam(["layer_norm_eps", "norm_eps"]))
         self.gguf_writer.add_file_type(self.ftype)
+        if (rope_theta := self.rope_parameters.get("rope_theta")) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
 
     _q_norms: list[dict[str, Tensor]] | None = None
     _k_norms: list[dict[str, Tensor]] | None = None
@@ -53,9 +55,8 @@ class StableLMModel(TextModel):
             self._q_norms[bid][name] = data_torch
 
             if len(self._q_norms[bid]) >= n_head:
-                return self._stack_qk_norm(bid, n_head, self._q_norms[bid], "q_layernorm")
-            else:
-                return
+                yield from self._stack_qk_norm(bid, n_head, self._q_norms[bid], "q_layernorm")
+            return
 
         if name.find("k_layernorm.norms") != -1:
             assert bid is not None
@@ -66,9 +67,8 @@ class StableLMModel(TextModel):
             self._k_norms[bid][name] = data_torch
 
             if len(self._k_norms[bid]) >= n_kv_head:
-                return self._stack_qk_norm(bid, n_kv_head, self._k_norms[bid], "k_layernorm")
-            else:
-                return
+                yield from self._stack_qk_norm(bid, n_kv_head, self._k_norms[bid], "k_layernorm")
+            return
 
         yield from super().modify_tensors(data_torch, name, bid)
 

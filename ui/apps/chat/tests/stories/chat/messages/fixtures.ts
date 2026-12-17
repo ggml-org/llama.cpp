@@ -748,7 +748,6 @@ export interface ChatStorySeed {
 
 // Pinned so stories look the same whatever the viewer has in localStorage.
 const STORY_SETTINGS_DEFAULTS: Record<string, SettingsConfigValue> = {
-	enableContinueGeneration: false,
 	renderThinkingAsMarkdown: true,
 	renderUserContentAsMarkdown: true,
 	showAgenticTurnStats: false,

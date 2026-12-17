@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -9,14 +10,25 @@
 namespace jinja {
 
 // allow differentiate between user input strings and template strings
-// transformations should handle this information as follows:
-// - one-to-one (e.g., uppercase, lowercase): preserve is_input flag
-// - one-to-many (e.g., strip): if input string is marked as is_input, all resulting parts should be marked as is_input
-// - many-to-one (e.g., concat): if ALL input parts are marked as is_input, resulting part should be marked as is_input
+// mark is a bitfield, 0 means template string, non-zero means input
+// bit 0 (MARK_INPUT) is set on all input, other bits are defined by downstream code
+// transformations should handle the mark as follows:
+// - one-to-one (e.g., uppercase, lowercase): preserve the mark
+// - one-to-many (e.g., strip): all resulting parts keep the mark of the input string
+// - many-to-one (e.g., concat): resulting part gets the bits common to ALL input parts
+//   so it stays input only if ALL input parts are input
+constexpr uint32_t MARK_INPUT = 1u;
+
+// add MARK_INPUT to a non-zero mark
+inline uint32_t mark_normalize(uint32_t mark) {
+    return mark ? (mark | MARK_INPUT) : 0;
+}
+
 struct string_part {
-    bool is_input = false; // may skip parsing special tokens if true
+    uint32_t mark = 0;
     std::string val;
 
+    bool is_input() const { return mark != 0; }
     bool is_uppercase() const;
     bool is_lowercase() const;
 };
@@ -24,18 +36,18 @@ struct string_part {
 struct string {
     std::vector<string_part> parts;
     string() = default;
-    string(const std::string & v, bool user_input = false) {
-        parts.push_back({user_input, v});
+    string(const std::string & v, uint32_t mark = 0) {
+        parts.push_back({mark_normalize(mark), v});
     }
     string(int v) {
-        parts.push_back({false, std::to_string(v)});
+        parts.push_back({0, std::to_string(v)});
     }
     string(double v) {
-        parts.push_back({false, std::to_string(v)});
+        parts.push_back({0, std::to_string(v)});
     }
 
-    // mark all parts as user input
-    void mark_input();
+    // set mark on all parts, overwrite the old mark, 0 means unmark
+    void mark_input(uint32_t mark = MARK_INPUT);
 
     std::string str() const;
     size_t length() const;
@@ -43,11 +55,12 @@ struct string {
     bool equals(const string & other) const;
     std::optional<char> byte_at(size_t index) const;
     void hash_update(hasher & hash) const noexcept;
-    bool all_parts_are_input() const;
+    // bits set in ALL parts, 0 if there is no part
+    uint32_t common_mark() const;
     bool is_uppercase() const;
     bool is_lowercase() const;
 
-    // mark this string as input if other has ALL parts as input
+    // add the bits common to ALL parts of other
     void mark_input_based_on(const string & other);
 
     string & append(const string & other);

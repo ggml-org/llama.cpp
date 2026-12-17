@@ -3,6 +3,7 @@ import clipVideoUrl from '../../fixtures/assets/clip.webm';
 import hfLogoUrl from '../../fixtures/assets/hf-logo.svg';
 import toneAudioUrl from '../../fixtures/assets/tone.wav';
 import { AttachmentType, SpecialFileType } from '#lib/enums/index.ts';
+import type { MCPResourceAttachment } from '#lib/extensions/mcp/types.ts';
 import type {
 	DatabaseMessageExtraAudioFile,
 	DatabaseMessageExtraImageFile,
@@ -11,8 +12,7 @@ import type {
 	DatabaseMessageExtraMcpResource,
 	DatabaseMessageExtraPdfFile,
 	DatabaseMessageExtraTextFile,
-	DatabaseMessageExtraVideoFile,
-	MCPResourceAttachment
+	DatabaseMessageExtraVideoFile
 } from '#lib/types/index.ts';
 
 export { clipVideoUrl, hfLogoUrl, photoUrl, toneAudioUrl };
@@ -209,6 +209,14 @@ export const uploadedNotes = createUploadedFile('notes.md', 'text/markdown', {
 
 export const uploadedPdf = createUploadedFile('attention-is-all-you-need.pdf', 'application/pdf', {
 	size: 2_215_244,
+	textContent: samplePdfText
+});
+
+// the form draws a page of a PDF it is about to send as images, so its chip previews like an image
+export const uploadedPdfPages = createUploadedFile('scanned-invoice.pdf', 'application/pdf', {
+	pdfPageCount: 3,
+	preview: photoUrl,
+	size: 351_048,
 	textContent: samplePdfText
 });
 

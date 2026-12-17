@@ -11,7 +11,7 @@
 		Wrench
 	} from '@lucide/svelte';
 	import { ChatMessageStatisticsBadge } from '#lib/components/app/index.ts';
-	import { DEFAULT_PERFORMANCE_TIME, MS_PER_SECOND } from '#lib/constants/index.ts';
+	import { DEFAULT_PERFORMANCE_TIME, MS_PER_SECOND, STATS_UNITS } from '#lib/constants/index.ts';
 	import { ChatMessageStatisticsMode, ChatMessageStatsView } from '#lib/enums/index.ts';
 	import { useNow } from '#lib/hooks/use-now.svelte.ts';
 	import type { ChatMessageAgenticTimings } from '#lib/types/chat.js';
@@ -197,7 +197,9 @@
 	</Tooltip.Root>
 {/snippet}
 
-<div class="inline-flex items-center text-caption text-muted-foreground">
+<!-- the view toggle and the numbers it switches between, with room between them: the row this
+     sits in owns the spacing to anything else, so the numbers add no padding of their own -->
+<div class="inline-flex items-center gap-1 text-caption text-muted-foreground">
 	{#if isSwitchable}
 		<div
 			class="inline-flex items-center gap-0.5 rounded-md bg-(--surface-muted) p-0.5 shadow-(--elevation-inset)"
@@ -239,22 +241,11 @@
 		</div>
 	{/if}
 
-	<div class="flex items-center gap-1 max-md:pt-1 md:px-1">
+	<!-- the row this sits in owns the spacing, so the numbers add no padding of their own to the
+	     gap between them and the model's name beside them -->
+	<div class="flex items-center gap-1 max-md:pt-1">
 		{#if activeView === ChatMessageStatsView.GENERATION && hasGenerationStats}
-			<ChatMessageStatisticsBadge
-				class="bg-transparent"
-				icon={WholeWord}
-				tooltipLabel="Generated tokens"
-				value="{predictedTokens?.toLocaleString()} tokens"
-			/>
-
-			<ChatMessageStatisticsBadge
-				class="bg-transparent"
-				icon={Clock}
-				tooltipLabel="Generation time"
-				value={formattedTime}
-			/>
-
+			<!-- the whole task first, what the turn cost end to end, then the inference that cost it -->
 			{#if formattedTaskTime !== undefined}
 				<ChatMessageStatisticsBadge
 					class="bg-transparent"
@@ -266,9 +257,23 @@
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
+				icon={WholeWord}
+				tooltipLabel="Decoded tokens"
+				value="{predictedTokens?.toLocaleString()} tokens"
+			/>
+
+			<ChatMessageStatisticsBadge
+				class="bg-transparent"
+				icon={Clock}
+				tooltipLabel="Decode time"
+				value={formattedTime}
+			/>
+
+			<ChatMessageStatisticsBadge
+				class="bg-transparent"
 				icon={Gauge}
-				tooltipLabel="Generation speed"
-				value="{fixedFormatter.format(tokensPerSecond)} t/s"
+				tooltipLabel="Decode speed"
+				value="{fixedFormatter.format(tokensPerSecond)} {STATS_UNITS.TOKENS_PER_SECOND}"
 			/>
 		{:else if activeView === ChatMessageStatsView.TOOLS && hasAgenticStats}
 			<ChatMessageStatisticsBadge
@@ -294,6 +299,13 @@
 		{:else if activeView === ChatMessageStatsView.SUMMARY && hasAgenticStats}
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
+				icon={Clock}
+				tooltipLabel="Total task time"
+				value={formattedAgenticTotalTime}
+			/>
+
+			<ChatMessageStatisticsBadge
+				class="bg-transparent"
 				icon={Layers}
 				tooltipLabel="Agentic turns (LLM calls)"
 				value="{agenticTimings!.turns.toLocaleString()} turns"
@@ -302,36 +314,29 @@
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={WholeWord}
-				tooltipLabel="Total tokens generated"
+				tooltipLabel="Total tokens decoded"
 				value="{agenticTimings!.llm.predicted_n.toLocaleString()} tokens"
-			/>
-
-			<ChatMessageStatisticsBadge
-				class="bg-transparent"
-				icon={Clock}
-				tooltipLabel="Total task time"
-				value={formattedAgenticTotalTime}
 			/>
 		{:else if hasPromptStats && (mode === ChatMessageStatisticsMode.READING || isSwitchable)}
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={WholeWord}
-				tooltipLabel="Prompt tokens"
+				tooltipLabel="Prefill tokens"
 				value="{promptTokens?.toLocaleString()} tokens"
 			/>
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Clock}
-				tooltipLabel="Prompt processing time"
+				tooltipLabel="Prefill time"
 				value={formattedPromptTime ?? '0s'}
 			/>
 
 			<ChatMessageStatisticsBadge
 				class="bg-transparent"
 				icon={Gauge}
-				tooltipLabel="Prompt processing speed"
-				value="{fixedFormatter.format(promptTokensPerSecond!)} tokens/s"
+				tooltipLabel="Prefill speed"
+				value="{fixedFormatter.format(promptTokensPerSecond!)} {STATS_UNITS.TOKENS_PER_SECOND}"
 			/>
 		{/if}
 	</div>
