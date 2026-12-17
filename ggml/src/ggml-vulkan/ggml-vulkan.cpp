@@ -7751,6 +7751,20 @@ static uint32_t ggml_vk_batch_stride(const ggml_tensor * tensor) {
     return (uint32_t)(tensor->nb[2] / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type));
 }
 
+// mul_mm.comp divides the batch and expert strides by the vector load widths.
+static bool ggml_vk_mul_mm_batch_aligned(const vk_device & device, ggml_type type_a,
+        uint64_t batch_a, uint32_t stride_batch_a, uint64_t batch_b, uint32_t stride_batch_b) {
+    if (device->coopmat2 && (type_a != GGML_TYPE_BF16 || device->coopmat_bf16_support)) {
+        return true;
+    }
+    const bool fp16 = device->fp16 || device->coopmat_support;
+    const uint32_t vec_b = fp16 && type_a != GGML_TYPE_BF16 ? matmul_fp16_vector_width : 4;
+    // Block-quantized A strides are already multiples of a full block.
+    const uint32_t vec_a = type_a == GGML_TYPE_F8_E4M3 ? 4 : vec_b;
+    return (batch_a <= 1 || stride_batch_a % vec_a == 0) &&
+           (batch_b <= 1 || stride_batch_b % vec_b == 0);
+}
+
 vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to) {
 
     // Choose "contiguous copy" shader if src/dst are contiguous
@@ -8238,12 +8252,9 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
-    // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
     const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
-    const bool batch_aligned = !f16_cm1 ||
-        ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
-         (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
-    const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
+    const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 &&
+        ggml_vk_mul_mm_batch_aligned(ctx->device, mmp_type_a, ne02 * ne03, stride_batch_x, ne12 * ne13, stride_batch_y);
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
@@ -9653,14 +9664,16 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1 || quantize_y_fp8;
     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
 
+    ggml_type mmp_type_a = src0->type;
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true);
+        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, y_kernel_type, ggml_prec_get_acc(dst), true);
 
     const bool qx_needs_dequant = mmp_map == nullptr || (x_non_contig && !quantize_y_fp8);
 
     if (qx_needs_dequant) {
         // dequant src0 to f16
-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(dst), true);
+        mmp_type_a = f16_type;
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, y_kernel_type, ggml_prec_get_acc(dst), true);
     }
 
     GGML_ASSERT(mmp_map != nullptr);
@@ -9673,9 +9686,13 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
+
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
-                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
+                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 &&
+                                        ggml_vk_mul_mm_batch_aligned(ctx->device, mmp_type_a, n_as, stride_batch_x, nei1, stride_batch_y);
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
 
@@ -9899,9 +9916,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
 
-    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
     uint32_t stride_b_y = quantize_y_fp8 ? fp8_stride : y_staged_row_stride;
-    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
     if (quantize_y_fp8) {
         stride_batch_y = fp8_stride * fp8_cols;
     }
