@@ -4,6 +4,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
+#include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-task.h"
@@ -592,6 +593,21 @@ static void test_utf8(testing & t) {
         t.assert_equal("cut 4-byte (3/4)", (size_t) 1, validate_utf8("a\xF0\x9F\x98"));
         t.assert_equal("cut only",         (size_t) 0, validate_utf8("\xF0\x9F\x98"));
         t.assert_equal("full then cut",    (size_t) 4, validate_utf8("\xF0\x9F\x98\x80\xC3"));
+    });
+
+    t.test("realtime text split across tokens", [](testing & t) {
+        common_chat_input pending;
+        pending.append("a\xE6", 1);
+        const auto first = server_realtime_take_text(pending);
+        t.assert_equal("complete prefix", std::string("a"), first.text);
+        pending.append("\xB5", 2);
+        t.assert_true("still incomplete", server_realtime_take_text(pending).empty());
+        pending.append("\x84", 3);
+        const auto last = server_realtime_take_text(pending);
+        t.assert_true("valid delta", is_valid_utf8(last.text));
+        t.assert_equal("joined text", std::string("a\xE6\xB5\x84"), first.text + last.text);
+        t.assert_true("token alignment", last.tokens == llama_tokens({LLAMA_TOKEN_NULL, 2, 3}));
+        t.assert_true("drained", pending.empty());
     });
 
     t.test("is_valid_utf8", [](testing & t) {
