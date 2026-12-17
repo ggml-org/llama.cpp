@@ -186,10 +186,16 @@ def test_service_spawn_router_options(monkeypatch, tmp_path):
         assert arg in message
     assert "test-router-key" not in message and "wrong-key" not in message
 
+    (tmp_path / "key.txt").write_text("wrong-key\n")
+    res = _spawn(["-hf", MODEL], cwd=str(tmp_path), env={"LLAMA_ARG_API_KEY_FILE": "key.txt"}, check_router_options=True)
+    assert res.status_code == 400
+    assert "LLAMA_ARG_API_KEY_FILE" in res.body["error"]["message"]
+    assert "wrong-key" not in res.body["error"]["message"]
+
     (tmp_path / "key.txt").write_text("test-router-key\n")
     res = _spawn(["-hf", MODEL, "--models-max", "04", "--models-memory-margin", "0", "--models-autoload",
-                  "--timeout", "71", "--no-agent", "--api-key-file", "key.txt"],
-                 cwd=str(tmp_path), check_router_options=True)
+                  "--timeout", "71", "--no-agent"],
+                 cwd=str(tmp_path), env={"LLAMA_ARG_API_KEY_FILE": "key.txt"}, check_router_options=True)
     assert res.status_code == 200
 
 
@@ -385,6 +391,12 @@ def test_llama_serve_through_service():
                                   env=env, capture_output=True, text=True, timeout=15)
         assert conflict.returncode == 1
         assert "--port" in conflict.stderr
+
+        conflict = subprocess.run([llama, "serve", "-hf", MODEL], env={**env, "LLAMA_API_KEY": "test-secret"},
+                                  capture_output=True, text=True, timeout=15)
+        assert conflict.returncode == 1
+        assert "LLAMA_API_KEY" in conflict.stderr
+        assert "test-secret" not in conflict.stderr
 
         # Ctrl+C releases the model, the service keeps running
         proc.send_signal(signal.SIGINT)

@@ -273,6 +273,7 @@ bool server_service::init(const common_params & params,
             {"build",   std::string(llama_build_info())},
             {"running", running},
             {"check_router_options", true},
+            {"check_api_key_env", true},
         });
         return res;
     };

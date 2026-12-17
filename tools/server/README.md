@@ -495,7 +495,7 @@ llama-server.exe -m models\7B\ggml-model.gguf -c 2048
 The above command will start a server that by default listens on `127.0.0.1:9931`.
 You can consume the endpoints with Postman or NodeJS with axios library. You can visit the web front end at the same url.
 
-To share one address across models started from different terminals, see [Service mode (run as daemon)](#service-mode-run-as-daemon).
+By default, `llama serve` with a model uses a background router and starts it if needed. Models started from different terminals use the same host and port. See [Service mode (run as daemon)](#service-mode-run-as-daemon).
 
 ### Docker
 
@@ -2705,6 +2705,10 @@ For systemd or launchd, use `llama service run` to keep the router in the foregr
 - **Router options apply to all models.**
   - When `llama serve` starts the service, it passes along `--host`, `--port`, `--api-key`, `--agent`, `--models-max` and other router options.
   - If the service is already running, omit these options or match its current settings, including defaults and values from environment variables.
+  - If you set `LLAMA_API_KEY` or `LLAMA_ARG_API_KEY_FILE`, `llama serve` refuses to start the model when the service uses different keys or has authentication disabled.
+- **Clients can access other cached models.**
+  - With `--host 0.0.0.0`, remote clients that can access the router can also list and load other models in its cache.
+  - `--no-models-autoload` only changes the default. Clients can still use `?autoload=true` or `POST /models/load`.
 - **Restarting the service stops all models.**
   - `llama service start` does not reconfigure a running service. Use `llama service restart` to change its settings.
   - New arguments replace the entire previous set. Include any authentication options you want to keep.
@@ -2756,7 +2760,7 @@ The response `{"model": "local"}` confirms that the router started the model. Ch
 - `args` overrides the service's model arguments. Relative model paths are resolved against `cwd`.
 - `name` defaults to the name derived from the model arguments. Set `replace` to `true` to unload a running model of the same name first.
 - Router options cannot change the running service. Set `check_router_options` to `true` to reject conflicting options as `llama serve` does. By default, the service skips this check.
-- `env` accepts string values. The service forwards variables known to the argument parser, `LLAMA_CACHE`, and backend or device variables with the prefixes `GGML_`, `CUDA_`, `HIP_`, `ROCR_`, `HSA_`, `MUSA_`, `SYCL_`, `ONEAPI_` and `ZE_`. It ignores router-reserved and unknown variables and logs a warning.
+- `env` accepts string values. The service forwards variables known to the argument parser, `LLAMA_CACHE`, and backend or device variables with the prefixes `GGML_`, `CUDA_`, `HIP_`, `ROCR_`, `HSA_`, `MUSA_`, `SYCL_`, `ONEAPI_` and `ZE_`. With `check_router_options`, it uses `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE` only to check authentication settings. It ignores other router-reserved and unknown variables and logs a warning.
 
 ## API errors
 

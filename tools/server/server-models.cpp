@@ -369,23 +369,38 @@ common_preset server_models_router_options(const common_preset & preset) {
     return router;
 }
 
-static void check_router_options(const common_preset & preset, const common_params & current, const std::string & cwd) {
+static void check_router_options(const common_preset & preset, const common_params & current,
+                                 const common_preset_context & ctx, const server_models::spawn_options & opts) {
     auto router = server_models_router_options(preset);
-    if (router.options.empty()) {
+    common_preset auth;
+    for (const char * key : { "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE" }) {
+        auto it = opts.env.find(key);
+        if (it != opts.env.end()) {
+            auth.set_option(ctx, key, it->second);
+        }
+    }
+    if (router.options.empty() && auth.options.empty()) {
         return;
     }
     common_params wanted;
-    for (auto & [opt, value] : router.options) {
-        if (!cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
-            value = (std::filesystem::u8path(cwd) / std::filesystem::u8path(value)).string();
-        }
-    }
     try {
-        router.apply_to_params(wanted);
+        for (auto * source : { &auth, &router }) {
+            for (auto & [opt, value] : source->options) {
+                if (!opts.cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
+                    value = (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(value)).string();
+                }
+            }
+            source->apply_to_params(wanted);
+        }
     } catch (const std::exception &) {
         throw std::invalid_argument("invalid router options");
     }
     std::vector<std::string> differ;
+    for (const auto & [opt, value] : auth.options) {
+        if (!ROUTER_OPTIONS.at(opt.env).matches(current, wanted)) {
+            differ.push_back(opt.env);
+        }
+    }
     for (const auto & [opt, value] : router.options) {
         if (!ROUTER_OPTIONS.at(opt.env).matches(current, wanted)) {
             differ.push_back(!opt.args_neg.empty() && value == "0" ? opt.args_neg.back() : opt.args.back());
@@ -1565,7 +1580,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         throw std::invalid_argument(e.what());
     }
     if (opts.check_router_options) {
-        check_router_options(preset, base_params, opts.cwd);
+        check_router_options(preset, base_params, ctx_preset, opts);
     }
     unset_reserved_args(preset, false);
 
@@ -1617,6 +1632,9 @@ std::string server_models::spawn(const spawn_options & opts) {
 
     std::vector<std::string> env;
     for (const auto & [key, value] : opts.env) {
+        if (opts.check_router_options && (key == "LLAMA_API_KEY" || key == "LLAMA_ARG_API_KEY_FILE")) {
+            continue;
+        }
         if (is_spawn_env_allowed(ctx_preset, key)) {
             env.push_back(key + "=" + value);
         } else {

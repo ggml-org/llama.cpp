@@ -204,7 +204,7 @@ static bool check_no_model_args(const std::vector<std::string> & args) {
 }
 
 // the lock of the service once it answers, nullopt when it does not in time or alive() turns false
-static std::optional<server_service_lock> wait_service(const std::function<bool()> & alive, bool * checks_options = nullptr) {
+static std::optional<server_service_lock> wait_service(const std::function<bool()> & alive, json * service_status = nullptr) {
     for (int i = 0; i < 300; i++) {
         auto lock = server_service_lock::read();
         if (lock.has_value()) {
@@ -213,8 +213,8 @@ static std::optional<server_service_lock> wait_service(const std::function<bool(
                 // a crashed service leaves its lock, and the next one answers before it writes its own
                 const json status = json::parse(res.body);
                 if (res.status == 200 && json_value(status, "pid", 0) == lock->pid) {
-                    if (checks_options) {
-                        *checks_options = json_value(status, "check_router_options", false);
+                    if (service_status) {
+                        *service_status = status;
                     }
                     return lock;
                 }
@@ -405,13 +405,24 @@ static int serve_through_service(const std::vector<std::string> & args) {
             return 1;
         }
     }
-    bool checks_options = false;
-    auto lock = wait_service(server_service_running, &checks_options);
+    json status;
+    auto lock = wait_service(server_service_running, &status);
     if (!lock.has_value()) {
         fprintf(stderr, "error: the llama service does not answer, see %s\n", server_service_log_path().string().c_str());
         return 1;
     }
-    if (!wanted.options.empty() && !checks_options) {
+    auto env = server_models_spawn_env();
+    for (const char * key : { "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE" }) {
+        const char * value = std::getenv(key);
+        if (value && *value) {
+            if (!json_value(status, "check_api_key_env", false)) {
+                fprintf(stderr, "error: the running service cannot check %s, run 'llama service restart'\n", key);
+                return 1;
+            }
+            env[key] = value;
+        }
+    }
+    if (!wanted.options.empty() && !json_value(status, "check_router_options", false)) {
         fprintf(stderr, "error: the running service cannot check router options, run 'llama service restart'\n");
         return 1;
     }
@@ -420,7 +431,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
     json body = {
         {"args", args},
         {"cwd",  std::filesystem::current_path(ec).string()},
-        {"env",  server_models_spawn_env()},
+        {"env",  env},
         {"check_router_options", true},
     };
     std::string name;
