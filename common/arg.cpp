@@ -3502,7 +3502,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ex == LLAMA_EXAMPLE_CLI ?
         "select built-in tools for local --agent sessions (default: all, use \"none\" to disable built-ins)" :
         "experimental: select built-in tools for the server-side agent (default: all, use \"none\" to disable built-ins)\n"
-        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat",
+        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat, subagent",
         [](common_params & params, const std::string & value) {
             params.server_tools = parse_csv_row(value);
         }

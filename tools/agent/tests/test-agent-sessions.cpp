@@ -48,7 +48,35 @@ int main() {
     inference.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
         auto body = json::parse(req.body);
         auto msgs = body.at("messages");
-        if (msgs.back().at("content") == "summarize now") {
+        auto call = [&](const std::string & name, const json & args) {
+            json tool = {{"index", 0}, {"id", "task"}, {"type", "function"},
+                         {"function", {{"name", name}, {"arguments", args.dump()}}}};
+            json chunk = {{"choices", {{{"delta", {{"tool_calls", {tool}}}}, {"finish_reason", "tool_calls"}}}}};
+            res.set_content("data: " + chunk.dump() + "\n\n", "text/event-stream");
+        };
+        if (msgs.back()["content"] == "delegate" || msgs.back()["content"] == "edit") {
+            const bool explore = msgs.back()["content"] == "delegate";
+            call("subagent", {{"type", explore ? "explore" : "general"}, {"prompt", explore ? "inspect" : "change"}});
+        } else if (msgs.back()["content"] == "inspect" || msgs.back()["content"] == "change") {
+            CHECK(msgs.size() == 2 && msgs.front()["content"] == "system rules");
+            CHECK(body.at("model") == "test-model" && body.at("top_k") == 7);
+            CHECK(body.at("tools").size() == (msgs.back()["content"] == "inspect" ? 1 : 2));
+            for (const auto & tool : body.at("tools")) {
+                auto name = tool.at("function").at("name");
+                CHECK(name == "get_datetime" || (msgs.back()["content"] == "change" && name == "write_file"));
+            }
+            call("write_file", {{"path", "forbidden"}, {"content", "never"}});
+        } else if (msgs.back()["role"] == "tool" && msgs.back()["tool_call_id"] == "task") {
+            const auto result = msgs.back().at("content").get<std::string>();
+            if (msgs.at(1)["content"] == "inspect" || msgs.at(1)["content"] == "change") {
+                CHECK(result.find(msgs.at(1)["content"] == "inspect" ? "Unknown tool" : "user denied") != std::string::npos);
+                res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"child answer\"}}]}\n\n", "text/event-stream");
+            } else {
+                CHECK(msgs.at(1)["content"] == "delegate" && result == "child answer");
+                CHECK(msgs.size() == 4 || (msgs.size() == 8 && msgs.at(5)["content"] == "edit"));
+                res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"parent answer\"}}]}\n\n", "text/event-stream");
+            }
+        } else if (msgs.back().at("content") == "summarize now") {
             CHECK(!body.contains("tools") && msgs.size() == 3 && msgs[0]["role"] == "system");
             res.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"saved summary\"}}]}\n\n", "text/event-stream");
         } else if (msgs.back().at("content") == "after summary") {
@@ -108,7 +136,7 @@ int main() {
     inference.wait_until_ready();
     agent_native_params params;
     params.base_url = "http://127.0.0.1:" + std::to_string(port);
-    params.tools = {"write_file", "search_chat", "get_datetime"};
+    params.tools = {"write_file", "search_chat", "get_datetime", "subagent"};
     params.cwd = dir.string();
     std::string id;
     std::string parent;
@@ -227,6 +255,32 @@ int main() {
         a.call("session.permissions.reset", {{"session", other}});
         a.call("session.send", {{"session", other}, {"content", {image}}});
         CHECK(a.next("permission").at("args").at("path") == "no");
+    }
+    {
+        agent_native_sessions sessions(params, dir.string());
+        test_client a{sessions};
+        auto task = a.call("session.create", {{"system", "system rules"}, {"model", "test-model"}}).at("id");
+        a.call("session.subscribe", {{"session", task}});
+        a.next("snapshot");
+        json send = {{"session", task}, {"content", "delegate"}, {"tools", {"subagent", "get_datetime", "write_file"}},
+                     {"sampling", {{"top_k", 7}}}};
+        a.call("session.send", send);
+        CHECK(a.next("message")["message"]["content"] == "delegate");
+        CHECK(a.next("message")["message"]["tool_calls"][0]["function"]["name"] == "subagent");
+        CHECK(a.next("message")["message"]["content"] == "child answer");
+        CHECK(a.next("message")["message"]["content"] == "parent answer");
+        CHECK(a.next("done")["reason"] == "complete");
+        send["content"] = "edit";
+        a.call("session.send", send);
+        auto permission = a.next("permission");
+        CHECK(permission["args"]["path"] == "forbidden");
+        a.call("session.permission", {{"session", task}, {"id", permission.at("id")}, {"option", "reject_once"}});
+        CHECK(a.next("done")["reason"] == "complete");
+        a.call("session.send", send);
+        CHECK(a.next("permission")["args"]["path"] == "forbidden");
+        a.call("session.cancel", {{"session", task}});
+        CHECK(a.next("done")["reason"] == "aborted");
+        CHECK(!fs::exists(dir / "forbidden"));
     }
     inference.stop();
     listener.join();

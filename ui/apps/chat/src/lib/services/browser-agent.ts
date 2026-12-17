@@ -1,4 +1,4 @@
-import type { AgentCore } from './agent-core.ts';
+import { type AgentCore, createAgentCore } from './agent-core.ts';
 import type {
 	HarnessEvent,
 	InferenceClient,
@@ -10,10 +10,12 @@ import type {
 	RunTimings,
 	Tool,
 	ToolCall,
+	ToolContext,
 	ToolResult,
 	TurnStats
 } from '@ggml-org/llama-harness';
 import { AgentInput as Input, AgentOutput as Output } from '#lib/enums/agent-core.enums.ts';
+import { BuiltInTool } from '#lib/enums/tools.enums.ts';
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
 
 function totals(previous: Partial<LlmTotals> = {}, current: LlmTimings = {}): LlmTotals {
@@ -25,13 +27,73 @@ function totals(previous: Partial<LlmTotals> = {}, current: LlmTimings = {}): Ll
 	};
 }
 
+type BrowserOptions = RunOptions & {
+	approve(call: ToolCall): Promise<boolean>;
+	exploreTool?(name: string): boolean;
+};
+
+async function runSubagent(
+	client: InferenceClient,
+	messages: Message[],
+	tools: Tool[],
+	options: BrowserOptions,
+	call: ToolCall,
+	context: ToolContext
+): Promise<ToolResult> {
+	const { prompt, type } = JSON.parse(call.function.arguments);
+
+	if ((type !== 'explore' && type !== 'general') || typeof prompt !== 'string' || !prompt.trim())
+		throw new Error('Expected a non-empty prompt and type explore or general');
+
+	const selected = tools.filter(({ definition }) => {
+		const name = definition.function.name;
+
+		return name !== BuiltInTool.SUBAGENT && (type === 'general' || options.exploreTool?.(name));
+	});
+	const history: Message[] = [
+		...messages.filter((message) => message.role === 'system'),
+		{ content: prompt, role: 'user' }
+	];
+	const core = await createAgentCore();
+
+	let answer = '';
+	let progress = '';
+
+	try {
+		for await (const event of runBrowserAgent(core, client, history, selected, context.signal, {
+			approve: options.approve,
+			interrupted: options.interrupted,
+			maxTurns: Math.min(options.maxTurns || 12, 12)
+		})) {
+			if (event.type === 'tool_call') {
+				progress += `${event.toolCall.function.name}\n`;
+				context.update(progress);
+			}
+
+			if (event.type === 'message' && event.final) answer = event.content;
+
+			if (event.type === 'error') throw event.error;
+
+			if (event.type === 'done') {
+				if (event.reason === 'complete' && answer) return { content: answer };
+
+				throw new Error(`Subagent returned no complete answer: ${event.reason}`);
+			}
+		}
+
+		throw new Error('Subagent stopped');
+	} finally {
+		core.free();
+	}
+}
+
 export async function* runBrowserAgent(
 	core: AgentCore,
 	client: InferenceClient,
 	messages: Message[],
 	tools: Tool[],
 	signal: AbortSignal | undefined,
-	options: RunOptions & { approve(call: ToolCall): Promise<boolean> }
+	options: BrowserOptions
 ): AsyncGenerator<HarnessEvent> {
 	const inputs = createAsyncQueue<() => void>();
 	const stats: RunTimings = {
@@ -138,7 +200,7 @@ export async function* runBrowserAgent(
 		try {
 			if (!tool) throw new Error(`Unknown tool: ${call.function.name}`);
 
-			result = await tool.execute(call, {
+			const context: ToolContext = {
 				signal,
 				update(content) {
 					const raw = content.slice(previous.length);
@@ -146,7 +208,12 @@ export async function* runBrowserAgent(
 					previous = content;
 					inputs.push(() => core.push(Input.TOOL_CHUNK, { raw, re }));
 				}
-			});
+			};
+
+			result =
+				call.function.name === BuiltInTool.SUBAGENT && options.exploreTool
+					? await runSubagent(client, history, tools, options, call, context)
+					: await tool.execute(call, context);
 		} catch (error) {
 			result = { content: String(error), isError: true };
 		}

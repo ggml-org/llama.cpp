@@ -221,6 +221,73 @@ describe('agentic flow', () => {
 		expect(send).not.toHaveBeenCalled();
 	});
 
+	it('keeps explore calls and results out of the parent history', async () => {
+		mockTools(
+			ToolSource.BROWSER,
+			BuiltInTool.SUBAGENT,
+			BuiltInTool.BROWSER_GET_DATETIME,
+			BuiltInTool.BROWSER_RUN_JAVASCRIPT
+		);
+		const task = {
+			function: {
+				arguments: JSON.stringify({ prompt: 'inspect', type: 'explore' }),
+				name: BuiltInTool.SUBAGENT
+			},
+			id: 'task'
+		};
+		const requests = mockTurns(
+			(options) => options.onToolCallChunk?.(JSON.stringify([task])),
+			(options) =>
+				options.onToolCallChunk?.(
+					toolCalls(BuiltInTool.SUBAGENT, BuiltInTool.BROWSER_RUN_JAVASCRIPT)
+				),
+			(options) => options.onChunk?.('child answer'),
+			(options) => options.onChunk?.('parent answer')
+		);
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(requests[1]).toEqual([{ content: 'inspect', role: 'user' }]);
+		expect(requests[2].slice(-2).map((msg) => msg.content)).toEqual([
+			'Error: Unknown tool: subagent',
+			'Error: Unknown tool: run_javascript'
+		]);
+		expect(requests[3]).toHaveLength(3);
+		expect(requests[3][2]).toMatchObject({
+			content: 'child answer',
+			role: 'tool',
+			tool_call_id: 'task'
+		});
+		expect(named('onChunk')).toEqual([['onChunk', 'parent answer']]);
+	});
+
+	it('returns a failed child inference to the parent as a tool result', async () => {
+		mockTools(ToolSource.BROWSER, BuiltInTool.SUBAGENT);
+		const task = {
+			function: {
+				arguments: JSON.stringify({ prompt: 'try this', type: 'general' }),
+				name: BuiltInTool.SUBAGENT
+			},
+			id: 'task'
+		};
+		const requests = mockTurns(
+			(options) => options.onToolCallChunk?.(JSON.stringify([task])),
+			() => {
+				throw new Error('child failure');
+			},
+			(options) => options.onChunk?.('recovered')
+		);
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(requests[2].at(-1)).toMatchObject({
+			content: expect.stringContaining('child failure'),
+			role: 'tool',
+			tool_call_id: 'task'
+		});
+		expect(named('onChunk')).toEqual([['onChunk', 'recovered']]);
+	});
+
 	it('runs a tool call, then lets the model answer', async () => {
 		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
 

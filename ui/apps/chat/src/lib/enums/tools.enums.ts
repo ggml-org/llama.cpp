@@ -85,7 +85,8 @@ export enum BuiltInTool {
 	SERVER_GET_INFO = 'get_info',
 	SERVER_GREP_SEARCH = 'grep_search',
 	SERVER_READ_FILE = 'read_file',
-	SERVER_WRITE_FILE = 'write_file'
+	SERVER_WRITE_FILE = 'write_file',
+	SUBAGENT = 'subagent'
 }
 
 /** Wire values of the `search_chats` `message_selection` parameter */

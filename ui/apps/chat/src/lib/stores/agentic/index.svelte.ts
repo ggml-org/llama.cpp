@@ -30,7 +30,7 @@ import {
 	IMAGE_MIME_TO_EXTENSION,
 	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
-import { ToolPermissionDecision } from '#lib/enums/index.ts';
+import { BuiltInTool, ToolPermissionDecision, ToolSource } from '#lib/enums/index.ts';
 import {
 	AttachmentType,
 	HarnessEventType,
@@ -533,6 +533,13 @@ class AgenticStore {
 
 					return decision !== ToolPermissionDecision.DENY;
 				},
+				exploreTool:
+					toolsStore.getToolSource(BuiltInTool.SUBAGENT) === ToolSource.BROWSER
+						? (name) =>
+								toolsStore.getToolSource(name) === ToolSource.BROWSER &&
+								(name === BuiltInTool.BROWSER_GET_DATETIME ||
+									name === BuiltInTool.BROWSER_SEARCH_CHATS)
+						: undefined,
 				interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 				maxTurns: agenticConfig.maxTurns,
 				onTurnLimit: async () => {
