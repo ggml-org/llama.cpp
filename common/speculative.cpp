@@ -209,6 +209,8 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual bool requires_host_sampling() const { return false; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -3130,6 +3132,12 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     return n_max;
 }
 
+bool common_speculative_requires_host_sampling(const common_speculative * spec) {
+    return spec && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl->requires_host_sampling();
+    });
+}
+
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
     const bool has_length = spec->synth_len != -1.0;
     const bool has_rates  = !spec->synth_rates.empty();
@@ -3707,6 +3715,48 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+bool common_draft_tree::prepare_batch(common_batch & batch, const std::vector<int32_t> & rows, int32_t offset) const {
+    if (rows.size() != tokens.size() + 1) {
+        return false;
+    }
+    for (int32_t row : rows) {
+        if (row < offset || row >= offset + batch.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+llama_tokens common_speculative_verify(common_speculative * spec, llama_seq_id seq_id,
+        common_sampler * smpl, llama_context * ctx_tgt, std::vector<int32_t> & rows,
+        bool replay, std::mt19937 & synth_rng) {
+    const auto draft = spec->dparams.at(seq_id).get_tree();
+    common_sampler_accept_params params;
+
+    const bool synthetic = !spec->synth_probs.empty();
+    if (replay) {
+        // Reuse the saved decisions even when the drafter normally supplies probabilities.
+        params.policy = synthetic ? COMMON_SAMPLER_ACCEPT_SYNTHETIC_REPLAY : COMMON_SAMPLER_ACCEPT_REPLAY;
+    } else if (synthetic) {
+        params.policy      = COMMON_SAMPLER_ACCEPT_SYNTHETIC;
+        params.synth_probs = &spec->synth_probs;
+        params.synth_rng   = &synth_rng;
+    } else {
+        params.policy = draft.probs ? COMMON_SAMPLER_ACCEPT_REJECTION : COMMON_SAMPLER_ACCEPT_MATCH;
+    }
+
+    auto accepted = common_sampler_sample_and_accept_n(smpl, ctx_tgt, draft, rows, params);
+    rows.resize(accepted.size());
+    return accepted;
+}
+
+bool common_speculative_commit(common_speculative * spec, llama_seq_id seq_id, const common_memory & mem,
+        llama_pos pos_next, const std::vector<int32_t> & rows, const llama_tokens & accepted) {
+    GGML_ASSERT(!accepted.empty() && rows.size() == accepted.size());
+    common_speculative_accept(spec, seq_id, accepted.size() - 1);
+    return mem.seq_commit_path(seq_id, pos_next);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
