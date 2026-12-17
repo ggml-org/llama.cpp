@@ -1718,9 +1718,9 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
-            slot.callback_on_release = [this](int id_slot) {
+            slot.callback_on_release = [this](int /* id_slot */) {
                 n_slot_release++;
-                queue_tasks.pop_deferred_task(id_slot);
+                start_deferred_tasks();
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -2150,6 +2150,16 @@ private:
     }
 
     // return true if at least one slot has been cleared
+    // the requests that wait for a slot can start again, one for each idle slot
+    // select() defers them again if they still cannot start, for example while a request is paused
+    void start_deferred_tasks() {
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                queue_tasks.pop_deferred_task(slot.id);
+            }
+        }
+    }
+
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
@@ -4070,13 +4080,8 @@ private:
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
 
-                // to prevent starvation, requests that waited while a request was paused can start again, one for each idle slot
-                // select() defers them again if a request is still paused
-                for (const auto & other : slots) {
-                    if (!other.is_processing()) {
-                        queue_tasks.pop_deferred_task(other.id);
-                    }
-                }
+                // to prevent starvation, requests that waited while a request was paused can start again
+                start_deferred_tasks();
             }
         });
 
