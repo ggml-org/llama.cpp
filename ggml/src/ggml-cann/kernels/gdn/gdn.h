@@ -33,8 +33,4 @@ struct ggml_backend_cann_context;
 // GDN operator, implemented by kernels/gdn_kernel.cpp. Replay and snapshots follow ggml_gated_delta_net_ext.
 void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 
-// GDN operator that writes the recurrent state into the cache at state_out instead of the snapshot tail of dst, so the caller's state copy is not needed. slot_stride is the distance in float elements between snapshot slots.
-void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tensor * dst,
-        void * state_out, int64_t slot_stride);
-
 #endif // GGML_CANN_GDN_H

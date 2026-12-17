@@ -5,17 +5,8 @@
 
 set(GGML_CANN_KERNEL_SOURCES
     gdn/gdn_kernel.cpp
+    gdn/gdn_chunk_kernel.cpp
 )
-
-# dav-m200 (310P) only: the chunked GDN prefill kernel.
-if (SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P")
-    list(APPEND GGML_CANN_KERNEL_SOURCES gdn/gdn_chunk_kernel_310p.cpp)
-endif()
-
-# dav-2201 (910B) only: the chunked GDN prefill kernel.
-if (CMAKE_ASC_ARCHITECTURES STREQUAL "dav-2201")
-    list(APPEND GGML_CANN_KERNEL_SOURCES gdn/gdn_chunk_kernel_910b.cpp)
-endif()
 
 ascendc_library(ggml_cann_kernels STATIC ${GGML_CANN_KERNEL_SOURCES})
 

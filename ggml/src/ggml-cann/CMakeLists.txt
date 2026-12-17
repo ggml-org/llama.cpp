@@ -125,7 +125,7 @@ if (CANN_INSTALL_DIR)
                     target_link_libraries(ggml-cann PRIVATE tiling_api platform)
                 endif()
                 if (SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_910B")
-                    # host-side matmul tiling for the chunked GDN kernel in kernels/gdn/gdn_chunk_kernel_910b.cpp
+                    # host-side matmul tiling for the chunked GDN kernel in kernels/gdn/gdn_chunk_kernel.cpp
                     target_link_libraries(ggml-cann PRIVATE tiling_api platform)
                 endif()
                 set(GGML_CANN_ASC_ENABLED ON)

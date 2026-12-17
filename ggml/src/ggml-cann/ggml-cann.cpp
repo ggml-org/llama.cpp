@@ -2255,84 +2255,6 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
     return false;
 }
 
-// views and no-ops that do not execute anything in the graph loop below
-static bool ggml_cann_is_view_or_noop(const ggml_tensor * t) {
-    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
-}
-
-struct ggml_cann_gdn_fused_cache {
-    void *  state_out   = nullptr;
-    int64_t slot_stride = 0;
-};
-
-/**
- * @brief Match a gated_delta_net followed by the cpy that scatters its state snapshots into the cache, so the kernel can write the state and the cpy can be skipped.
- *
- * The four replay-input cpys are left in the graph: only the first real node after the GDN is matched.
- *
- * @return Number of graph nodes to skip from the GDN node on success, 0 otherwise.
- */
-static int ggml_cann_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
-        ggml_cann_gdn_fused_cache & fused_state_cpy) {
-    const ggml_tensor * gdn = cgraph->nodes[node_idx];
-    // the kernel skips the snapshot tail, so the gdn output must not be a graph output
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
-        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-        return 0;
-    }
-
-    const ggml_tensor * src_v     = gdn->src[2];
-    const int64_t       S_v       = src_v->ne[0];
-    const int64_t       H         = src_v->ne[1];
-    const int64_t       n_tokens  = src_v->ne[2];
-    const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
-    const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
-    const int64_t       n_written = n_tokens < K ? n_tokens : K;    // newest n_written slots are written
-
-    // snapshot tail starts right after the attention scores
-    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
-
-    // the snapshot cpy is the first real node after the gdn (skip views/no-ops)
-    const ggml_tensor * cpy  = nullptr;
-    int                 skip = 0;
-    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
-        const ggml_tensor * n = cgraph->nodes[j];
-        if (ggml_cann_is_view_or_noop(n)) {
-            continue;
-        }
-        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-            return 0;
-        }
-        cpy  = n;
-        skip = j - node_idx;
-    }
-    if (cpy == nullptr) {
-        return 0;
-    }
-
-    const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
-    const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
-
-    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
-    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
-        !ggml_is_contiguous(src)) {
-        return 0;
-    }
-
-    // dst is the [D, n_seqs, n_written] cache view; nb[1] == D is the per-seq stride the kernel assumes, and ggml_cpy pins src to the same element count.
-    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
-        dst->ne[0] != D || dst->ne[1] != n_seqs || dst->ne[2] != n_written || dst->ne[3] != 1 ||
-        dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
-        return 0;
-    }
-
-    fused_state_cpy.state_out   = dst->data; // rollback group 0 (newest)
-    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
-    return skip;
-}
-
 /**
  * @brief Evaluate the computation graph and optionally capture or execute it using CANN graph API.
  *
@@ -2362,18 +2284,6 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     if (!use_cann_graph || cann_graph_capture_required) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
-            // gdn state cache fusion is always on: the match is strict and the state written is numerically identical to the copy it replaces
-            if (node->op == GGML_OP_GATED_DELTA_NET) {
-                ggml_cann_gdn_fused_cache gdn_fused;
-                const int gdn_skip = ggml_cann_try_gdn_cache_fusion(cgraph, i, gdn_fused);
-                if (gdn_skip > 0) {
-                    GGML_LOG_DEBUG("%s: fused gdn state copy for %s (skipped %d nodes)\n",
-                            __func__, node->name, gdn_skip);
-                    ggml_cann_gated_delta_net_fused(*cann_ctx, node, gdn_fused.state_out, gdn_fused.slot_stride);
-                    i += gdn_skip;
-                    continue;
-                }
-            }
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
                     ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
