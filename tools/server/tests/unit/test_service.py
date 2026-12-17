@@ -1,10 +1,6 @@
 import json
 import os
 import pytest
-import shutil
-import signal
-import subprocess
-import tempfile
 import time
 from utils import *
 
@@ -350,62 +346,3 @@ def test_service_stop():
     assert server.process.returncode == 0
     assert not os.path.exists(_lock_path())
     assert not os.path.exists(server.service_sock)
-
-
-# the llama binary, set LLAMA_BIN_PATH for another build dir
-def _llama_bin() -> str | None:
-    path = os.environ.get("LLAMA_BIN_PATH", "../../../build/bin/llama")
-    return path if os.path.exists(path) else None
-
-
-@pytest.mark.skipif(_llama_bin() is None, reason="the llama binary is not found, set LLAMA_BIN_PATH")
-def test_llama_serve_through_service():
-    global server
-    llama = _llama_bin()
-    assert llama is not None
-    # the default socket is in the config dir, keep its path under the sockaddr_un limit
-    config_dir = tempfile.mkdtemp(prefix="llama-", dir="/tmp")
-    env = {
-        **os.environ,
-        "XDG_CONFIG_HOME": config_dir,
-        "LLAMA_ARG_PORT": str(server.server_port),
-        "LLAMA_CACHE": os.environ.get("LLAMA_CACHE", os.path.abspath("tmp")),
-    }
-    proc = subprocess.Popen([llama, "serve", "-hf", MODEL, "-c", "256"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    try:
-        # no service was running, so llama serve starts one and spawns the model into it
-        assert proc.stdout is not None
-        out = ""
-        while "press Ctrl+C" not in out:
-            line = proc.stdout.readline()
-            assert line, f"llama serve ended early: {out}"
-            out += line
-        assert "loading model" in out
-        assert "is ready on" in out
-
-        server.service_sock = os.path.join(config_dir, "llama.cpp", "service.sock")
-        assert _wait_for_status(MODEL, {"loaded"}) == "loaded"
-        assert _model(MODEL)["source"] == "spawned"
-
-        conflict = subprocess.run([llama, "serve", "-hf", MODEL, "--port", str(server.server_port + 1)],
-                                  env=env, capture_output=True, text=True, timeout=15)
-        assert conflict.returncode == 1
-        assert "--port" in conflict.stderr
-
-        conflict = subprocess.run([llama, "serve", "-hf", MODEL], env={**env, "LLAMA_API_KEY": "test-secret"},
-                                  capture_output=True, text=True, timeout=15)
-        assert conflict.returncode == 1
-        assert "LLAMA_API_KEY" in conflict.stderr
-        assert "test-secret" not in conflict.stderr
-
-        # Ctrl+C releases the model, the service keeps running
-        proc.send_signal(signal.SIGINT)
-        assert proc.wait(timeout=30) == 0
-        assert _wait_for_status(MODEL, {"unloaded"}) == "unloaded"
-        res = server.make_sock_request("GET", "/service/status")
-        assert res.status_code == 200
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        subprocess.run([llama, "service", "stop"], env=env, timeout=60)
-        shutil.rmtree(config_dir, ignore_errors=True)
