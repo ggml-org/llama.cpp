@@ -34,8 +34,7 @@ class PixtralModel(LlavaVisionModel):
 
         if self.global_config.get("gdp") is not None:
             self.gguf_writer.add_vision_preproc_image_size(self.find_vparam(["max_image_size"]))
-            # TODO: honor bicubic_f32 in mtmd, Pixtral still resizes in uint8
-            self.gguf_writer.add_vision_image_resize_algo("bicubic_f32")
+            self.gguf_writer.add_vision_image_resize_algo("bicubic_opencv")
 
         # spatial_merge_size
         if self.find_vparam(["mm_projector_id"], optional=True) == "patch_merge":
