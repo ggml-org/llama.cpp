@@ -139,7 +139,7 @@ struct ComputeParams {
     struct ReplayBatch {
         std::vector<int64_t> row_pairs;
         std::vector<int64_t> reset_rows;
-        std::vector<int64_t> counts;
+        std::vector<int32_t> counts;
     };
 
     std::optional<ReplayBatch> replay;

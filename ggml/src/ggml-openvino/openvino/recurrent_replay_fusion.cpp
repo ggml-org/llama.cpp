@@ -6,7 +6,6 @@
 #include "op_table.h"
 #include "utils.h"
 
-#include <array>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/reshape.hpp>
@@ -21,47 +20,36 @@ const ggml_tensor * cache_root(const ggml_tensor * node) {
 }
 }  // namespace
 
-bool standalone_replay_op_supported(bool conv) {
-#ifdef GGML_OPENVINO_STANDALONE_REPLAY_DEV_OPS
+bool gdn_replay_op_supported() {
+#ifdef GGML_OPENVINO_GDN_REPLAY
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1)) {
         return false;
     }
-    static const auto supported = [] {
-        auto probe = [](bool convolution) {
-            ParameterVector parameters;
-            auto param = [&](const element::Type & type, const PartialShape & shape) {
-                auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameters.push_back(input);
-                return input;
-            };
-            const auto f32 = element::f32;
-            std::shared_ptr<Node> node;
-            if (convolution) {
-                node = std::make_shared<ov::op::internal::CausalConv1DReplay>(
-                    OutputVector{param(f32, {1, -1, -1, 128}), param(f32, {1, 1, 128, 4}), param(f32, {1, -1, 6, 128}),
-                                 param(element::i64, {-1}), param(element::boolean, {})});
-            } else {
-                node = std::make_shared<ov::op::internal::GatedDeltaNetReplay>(
-                    OutputVector{param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 1, 128}),
-                                 param(f32, {-1, -1, 2, 128}), param(f32, {-1, 2, 128, 128}),
-                                 param(f32, {-1, -1, 2, 1}), param(f32, {-1, -1, 2, 1}), param(f32, {-1, 3, 1, 128}),
-                                 param(f32, {-1, 3, 2, 128}), param(f32, {-1, 3, 2, 1}), param(f32, {-1, 3, 2, 1}),
-                                 param(element::i64, {-1}), param(element::boolean, {})},
-                    false);
-            }
-            auto model = std::make_shared<Model>(node->outputs(), parameters);
-            try {
-                auto ops = ov_singleton_core().query_model(model, ggml_openvino_get_device_name());
-                return ops.count(node->get_friendly_name()) != 0;
-            } catch (const ov::Exception &) {
-                return false;
-            }
+    static const bool supported = [] {
+        ParameterVector parameters;
+        auto param = [&](const element::Type & type, const PartialShape & shape) {
+            auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+            parameters.push_back(input);
+            return input;
         };
-        return std::array{probe(false), probe(true)};
+        const auto f32 = element::f32;
+        try {
+            auto node = std::make_shared<ov::op::internal::GatedDeltaNet>(
+                OutputVector{param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 1, 128}),
+                             param(f32, {-1, -1, 2, 128}), param(f32, {-1, 2, 128, 128}),
+                             param(f32, {-1, -1, 2, 1}), param(f32, {-1, -1, 2, 1}), param(f32, {-1, 3, 1, 128}),
+                             param(f32, {-1, 3, 2, 128}), param(f32, {-1, 3, 2, 1}), param(f32, {-1, 3, 2, 1}),
+                             param(element::i32, {-1}), param(element::boolean, {})},
+                ov::op::internal::GatedDeltaNet::HeadMapping::INTERLEAVED);
+            auto model = std::make_shared<Model>(node->outputs(), parameters);
+            auto ops = ov_singleton_core().query_model(model, ggml_openvino_get_device_name());
+            return ops.count(node->get_friendly_name()) != 0;
+        } catch (const ov::Exception &) {
+            return false;
+        }
     }();
-    return supported[conv];
+    return supported;
 #else
-    (void) conv;
     return false;
 #endif
 }
@@ -204,9 +192,8 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
         GGML_LOG_INFO("ggml-openvino: replay fusion: %zu convolution, %zu GDN groups\n", size_t(conv),
                       m_groups.size() - conv);
         if (!m_groups.empty()) {
-            GGML_LOG_INFO("ggml-openvino: compact replay uses %s convolution, %s GDN\n",
-                          standalone_replay_op_supported(true) ? "native" : "standard",
-                          standalone_replay_op_supported(false) ? "native" : "standard");
+            GGML_LOG_INFO("ggml-openvino: compact replay uses standard convolution, %s GDN\n",
+                          gdn_replay_op_supported() ? "12-input" : "standard");
         }
     }
 }
@@ -234,7 +221,6 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
         }
         return OutputVector(context.get_output_names().size(), bank_input(root ? root : group.banks[0]));
     }
-    const bool native = standalone_replay_op_supported(group.conv);
     OutputVector banks;
     for (const auto bank : group.banks) {
         auto input = bank_input(bank);
@@ -253,18 +239,19 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
         banks.push_back(active_bank);
     }
     const recurrent_replay::ActiveReplayInputs active{context.get_input("rs_replay_counts"),
-                                                      context.get_input("rs_replay_keep")};
+                                                      context.get_input("rs_replay_commit_live")};
     if (group.conv) {
         auto x = bank_input(group.current);
         const auto history = m_graph->nodes[index]->src[1]->ne[0] - 1;
         auto pattern =
             v0::Constant::create(element::i64, Shape{4}, std::vector<int64_t>{1, 1, group.current->ne[0], history + 1});
         auto weights = std::make_shared<v1::Reshape>(context.get_input(1), pattern, false);
-        auto replay = ov::recurrent_replay::build_conv(banks[0], x, weights, active, native);
+        auto replay = ov::recurrent_replay::build_conv(banks[0], x, weights, active);
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = {replay[1],
                                                                                     replay_cache_rows_prefix};
         return {replay[0]};
     }
+    const bool native = gdn_replay_op_supported();
     auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active, native);
     for (size_t i = 0; i < group.banks.size(); ++i) {
         const auto prefix = i == 0 && native ? replay_state_rows_prefix : replay_cache_rows_prefix;

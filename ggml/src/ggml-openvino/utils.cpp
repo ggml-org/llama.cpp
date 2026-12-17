@@ -854,7 +854,9 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
             }
         } else if (param_name == "rs_replay_counts") {
             const auto & values = ggml_decoder->get_compute_params().replay.value().counts;
-            std::copy(values.begin(), values.end(), input_tensor.data<int64_t>());
+            std::copy(values.begin(), values.end(), input_tensor.data<int32_t>());
+        } else if (param_name == "rs_replay_commit_live") {
+            *input_tensor.data<char>() = extra_input->second.value != 0;
         } else {
             if (extra_input->second.type == ov::element::i64) {
                 *input_tensor.data<int64_t>() = extra_input->second.value;
@@ -1354,7 +1356,7 @@ bool stageable_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                      const std::string & name,
                      const ov::Tensor & t) {
     static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
-    if (host_get_rows && t.get_byte_size() > 0) {
+    if (host_get_rows && t.get_byte_size() > 0 && ggml_decoder->get_model_extra_inputs().count(name) == 0) {
         const auto * src = ggml_decoder->get_input_ggml_tensor(name);
         if (src != nullptr && src->op == GGML_OP_GET_ROWS) {
             return true;
@@ -1954,10 +1956,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 uint64_t extra_cfg =
                     ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
                 if (ggml_decoder->get_compute_params().replay) {
-                    const int native_ops = ov::frontend::ggml::standalone_replay_op_supported(false) +
-                                           2 * ov::frontend::ggml::standalone_replay_op_supported(true);
-                    // Identify compact replay and the standalone ops actually used.
-                    extra_cfg = extra_cfg * 131 + 8 + native_ops;
+                    // Separate i32 GDN replay blobs from earlier replay graphs.
+                    extra_cfg = extra_cfg * 131 + (ov::frontend::ggml::gdn_replay_op_supported() ? 14 : 12);
                 } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }

@@ -3,6 +3,10 @@
 //
 #pragma once
 
+#ifdef GGML_OPENVINO_GDN_REPLAY
+#    include <openvino/op/gated_delta_net.hpp>
+#else
+
 #include "openvino/op/op.hpp"
 
 namespace ov::op::internal {
@@ -66,3 +70,4 @@ private:
 };
 
 }  // namespace ov::op::internal
+#endif
