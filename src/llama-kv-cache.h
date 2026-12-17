@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // allocate K/V tensors in zero-copy host-mapped device memory (per-layer buffers) when supported
+                       bool   offload_mapped = false);
 
     ~llama_kv_cache() = default;
 

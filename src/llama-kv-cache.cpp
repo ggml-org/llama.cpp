@@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   offload_mapped) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -109,8 +110,24 @@ llama_kv_cache::llama_kv_cache(
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
-    // create a context for each buffer type
-    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+    // create one context per buffer type, or per layer for mapped host KV to stay under WDDM per-allocation caps
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> mapped_ctxs;
+    bool warned_no_mapped = false;
+
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft, bool separate_ctx) -> ggml_context * {
+        if (separate_ctx) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*2u*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+            mapped_ctxs.emplace_back(buft, ctx);
+            return ctx;
+        }
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
@@ -213,16 +230,32 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
+        bool is_mapped_layer = false;
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
-
             dev_name = ggml_backend_dev_name(dev);
+
+            if (offload_mapped && dev) {
+                using fn_dev_mapped_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                auto fn = reg ? (fn_dev_mapped_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_mapped_buffer_type") : nullptr;
+                ggml_backend_buffer_type_t mapped_buft = fn ? fn(dev) : nullptr;
+                if (mapped_buft) {
+                    buft = mapped_buft;
+                    dev_name = ggml_backend_buft_name(buft);
+                    is_mapped_layer = true;
+                } else if (!warned_no_mapped) {
+                    LLAMA_LOG_WARN("%s: backend device %s does not support zero-copy mapped KV buffers; falling back to device VRAM\n",
+                            __func__, dev_name);
+                    warned_no_mapped = true;
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = ctx_for_buft(buft, is_mapped_layer);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -278,6 +311,17 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+    if (!mapped_ctxs.empty()) {
+        size_t total_mapped = 0;
+        const char * mapped_name = "CUDA_Mapped";
+        for (auto & [buft, ctx] : mapped_ctxs) {
+            ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache mapped");
+            total_mapped += ggml_backend_buffer_get_size(buf);
+            mapped_name = ggml_backend_buffer_name(buf);
+        }
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu per-layer pinned host buffers, 0 MiB VRAM)\n",
+                __func__, mapped_name, total_mapped/1024.0/1024.0, mapped_ctxs.size());
     }
 
     {
