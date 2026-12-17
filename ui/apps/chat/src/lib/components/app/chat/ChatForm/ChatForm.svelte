@@ -1055,7 +1055,6 @@
 							{disabled}
 							inline={isSingleRow}
 							isLoading={isLoading && !systemMode}
-							isReasoning={chatStore.isReasoning}
 							{isSendWaiting}
 							isVoiceRefining={voice.isRefining}
 							micWarning={micUnavailableReason ?? micError}
