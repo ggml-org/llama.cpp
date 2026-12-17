@@ -63,6 +63,8 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    bool uses_kv_rows() const { return kv_rows_active; }
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -357,6 +359,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
