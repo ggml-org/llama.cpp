@@ -29,6 +29,14 @@ const GFM_SAMPLES: [string, string[]][] = [
     ["call Foo::bar[0], arr[0][1], cite [1][2], see file.ts:12[1]", ">::note<"],
   ],
   [
+    "a ![chart][c] and ![missing][m], ``` ruby fence below\n\n``` ruby\nputs 1\n```\n\n[c]: https://x.y/c.png",
+    [
+      '<img src="https://x.y/c.png" alt="chart"',
+      "and ![missing][m],",
+      "language-ruby",
+    ],
+  ],
+  [
     "Euler $e^{i\\pi}+1=0$ and price $5 and $10.\n\n$$\n\\int_0^1 x\\,dx\n$$\n\nand \\(a_b\\)",
     ['class="katex"', "katex-display", "and price $5 and $10."],
   ],
