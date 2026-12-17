@@ -1,0 +1,66 @@
+#version 450
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ggml_internal_host_call: copy tensors to host memory, as host_call_store in ggml-cuda/internal-ops.cu
+// the host memory gets the number of elements >= 0 of the first tensor and, if it is not 0, the tensors from byte 64 on,
+// each padded to 64 bytes. One workgroup, the tensors are small. All of it is read and written through buffer device addresses
+
+#define BLOCK_SIZE 256
+#define MAX_ARGS   4
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer I32 { int  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32 { uint v[]; };
+
+layout(push_constant) uniform parameter {
+    uint64_t src[MAX_ARGS];
+    uint64_t host;
+    uint64_t dst;            // [1]
+    uint     n_unit[MAX_ARGS]; // units of 4 bytes
+    uint     n_args;
+} p;
+
+shared int s_part[BLOCK_SIZE];
+shared int s_count;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    I32 cond = I32(p.src[0]);
+    int n = 0;
+    for (uint i = tid; i < p.n_unit[0]; i += BLOCK_SIZE) {
+        n += cond.v[i] >= 0 ? 1 : 0;
+    }
+    s_part[tid] = n;
+    barrier();
+
+    if (tid == 0) {
+        int count = 0;
+        for (int i = 0; i < BLOCK_SIZE; ++i) {
+            count += s_part[i];
+        }
+        s_count = count;
+    }
+    barrier();
+    const int count = s_count;
+
+    if (count > 0) {
+        uint64_t offset = 64ul;
+        for (uint a = 0; a < p.n_args; ++a) {
+            U32 s = U32(p.src[a]);
+            U32 d = U32(p.host + offset);
+            for (uint i = tid; i < p.n_unit[a]; i += BLOCK_SIZE) {
+                d.v[i] = s.v[i];
+            }
+            offset += (uint64_t(p.n_unit[a])*4ul + 63ul) & ~63ul;
+        }
+    }
+
+    if (tid == 0) {
+        I32(p.dst).v[0]  = count;
+        I32(p.host).v[0] = count;
+    }
+}

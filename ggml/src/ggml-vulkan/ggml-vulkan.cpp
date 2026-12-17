@@ -4631,6 +4631,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_book_push_constants),   {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cache_fill_u32, "cache_fill_u32", cache_fill_u32_len, cache_fill_u32_data, "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_host_call,      "host_call",      host_call_len,      host_call_data,      "main", 1, sizeof(vk_op_host_call_push_constants),    {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_host_add_v4,    "host_add_v4",    host_add_v4_len,    host_add_v4_data,    "main", 1, sizeof(vk_op_host_add_push_constants),     {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_host_add_f32,   "host_add_f32",   host_add_f32_len,   host_add_f32_data,   "main", 1, sizeof(vk_op_host_add_push_constants),     {1, 1, 1}, {}, 1);
     }
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
@@ -15161,6 +15164,10 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (subctx) {
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
+        // these commands may read what the function of a host call leaves in host memory
+        if (ctx->host_call_gated) {
+            ggml_vk_host_call_join(ctx);
+        }
         ggml_vk_submit(subctx, {});
         ctx->submit_pending = true;
         ggml_vk_synchronize(ctx);
@@ -15884,6 +15891,11 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             memset(mset.dst, mset.val, mset.n);
         }
 
+        // these commands read what the function of a host call leaves in host memory
+        if (ctx->host_call_gated) {
+            ggml_vk_host_call_join(ctx);
+        }
+
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(subctx, ctx->fence);
         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
@@ -15977,6 +15989,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->device->device.destroyEvent(event);
     }
     ctx->gc.events.clear();
+
+    ggml_vk_host_call_free(ctx);
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
@@ -16521,6 +16535,8 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
     bool do_transfer = !ctx->compute_ctx.expired();
+
+    ggml_vk_host_call_join(ctx);
 
     if (ggml_vk_submit_transfer_ctx(ctx)) {
         ctx->submit_pending = true;
@@ -17587,8 +17603,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
             total_flops += node_flops;
 
-            // Flush the current batch before recording a node that would push it over the flop threshold
-            if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
+            // Flush the current batch before recording a node that would push it over the flop threshold,
+            // and before the first node that takes the result of a host call: the nodes before it do not wait for the function
+            const bool host_gate = ctx->host_call_pending && !ctx->host_call_gated && ggml_vk_internal_op_reads_host_call(cgraph->nodes[i]);
+            if (submitted_nodes > 0 && (host_gate || (flops_per_submit != 0 && batch_flops + node_flops >= flops_per_submit))) {
                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
                 ggml_vk_ctx_end(flush_ctx);
                 flush_ctx->exit_tensor_idx = -1;
@@ -17596,6 +17614,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
                 submit_after(submit_node_idx, i - 1);
                 submit_node_idx = i;
+            }
+            if (host_gate) {
+                ctx->host_call_gated = true;
             }
 
             batch_flops += node_flops;
@@ -17873,10 +17894,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        // the commands up to a host call are submitted with it, its function is called when they are done
+        const bool host_call = ggml_vk_internal_op_is_host_call(cgraph->nodes[i]);
+        if (host_call && ctx->host_call_pending && !ctx->host_call_gated) {
+            // no node took the result of the call before
+            ggml_vk_host_call_join(ctx);
+        }
+
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
-                      (almost_ready && !ctx->almost_ready_fence_pending);
+                      (almost_ready && !ctx->almost_ready_fence_pending) ||
+                      host_call;
 
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
 
@@ -17918,6 +17947,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (submit && enqueued) {
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
         }
+        if (host_call && enqueued) {
+            ggml_vk_host_call_post(ctx, cgraph->nodes[i]);
+        }
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->epilogue = nullptr;
@@ -17932,6 +17964,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         compute_ctx = ctx->compute_ctx.lock();
         ggml_vk_ctx_end(compute_ctx);
 
+        ggml_vk_host_call_join(ctx);
         ggml_vk_submit(compute_ctx, ctx->fence);
         VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
         ctx->device->device.resetFences({ ctx->fence });
@@ -18428,6 +18461,9 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
     ggml_vk_ctx_end(compute_ctx);
 
+    if (ctx->host_call_gated) {
+        ggml_vk_host_call_join(ctx);
+    }
     ggml_vk_submit(compute_ctx, {});
     ctx->submit_pending = true;
     vkev->cmd_buffer = cmd_buf;

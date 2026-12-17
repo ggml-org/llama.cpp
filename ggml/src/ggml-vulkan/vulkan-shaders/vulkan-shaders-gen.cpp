@@ -809,6 +809,9 @@ void process_shaders() {
     string_to_spv("cache_book",     "cache_book.comp",   {});
     string_to_spv("cache_fill_v4",  "cache_fill.comp",   {{"UNIT", "uvec4"}, {"UNIT_SIZE", "16"}});
     string_to_spv("cache_fill_u32", "cache_fill.comp",   {{"UNIT", "uint"},  {"UNIT_SIZE", "4"}});
+    string_to_spv("host_call",      "host_call.comp",    {});
+    string_to_spv("host_add_v4",    "host_add.comp",     {{"UNIT", "vec4"},  {"UNIT_SIZE", "16"}});
+    string_to_spv("host_add_f32",   "host_add.comp",     {{"UNIT", "float"}, {"UNIT_SIZE", "4"}});
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {

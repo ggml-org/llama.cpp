@@ -1135,6 +1135,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cache_book;
     vk_pipeline pipeline_cache_fill_v4;
     vk_pipeline pipeline_cache_fill_u32;
+    vk_pipeline pipeline_host_call;
+    vk_pipeline pipeline_host_add_v4;
+    vk_pipeline pipeline_host_add_f32;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1444,6 +1447,13 @@ struct ggml_backend_vk_context {
     std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
     // the copies of ggml_internal_cache_fill since the last sync: a node that takes the result of one of them follows it
     std::vector<const ggml_tensor *> unsynced_cache_fills;
+
+    // ggml_internal_host_call: a thread of the backend waits for the commands up to the call and calls the function,
+    // while this thread records and submits the commands that follow. The commands from the first node that takes
+    // the result of the call on are submitted when the function has returned
+    struct vk_host_caller * host_caller = nullptr;
+    bool host_call_pending  = false; // a call was posted and is not joined yet
+    bool host_call_gated    = false; // the commands recorded since the last submit follow the result of that call
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.

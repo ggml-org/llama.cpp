@@ -244,6 +244,14 @@ bool ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggm
 // the sources that the op updates in place
 std::vector<const ggml_tensor *> ggml_vk_internal_op_writes(const ggml_tensor * node);
 bool ggml_vk_internal_op_is_cache_fill(const ggml_tensor * node);
+bool ggml_vk_internal_op_is_host_call(const ggml_tensor * node);
+// true if the node takes the result of a ggml_internal_host_call
+bool ggml_vk_internal_op_reads_host_call(const ggml_tensor * node);
+// after the commands of a ggml_internal_host_call were submitted: have its function called when they are done
+void ggml_vk_host_call_post(ggml_backend_vk_context * ctx, const ggml_tensor * node);
+// wait for the function of the last call
+void ggml_vk_host_call_join(ggml_backend_vk_context * ctx);
+void ggml_vk_host_call_free(ggml_backend_vk_context * ctx);
 
 // graph
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);

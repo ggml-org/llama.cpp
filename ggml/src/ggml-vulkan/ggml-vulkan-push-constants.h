@@ -1353,6 +1353,7 @@ struct vk_op_cache_assign_push_constants {
     uint64_t last_use;
     uint64_t clock;
     uint64_t decay;
+    uint64_t carry;
     int32_t  layer;
     int32_t  n_slots;
     int32_t  n_expert;
@@ -1360,6 +1361,8 @@ struct vk_op_cache_assign_push_constants {
     int32_t  n_decay;
     int32_t  n_ids;
     int32_t  n_tokens;
+    int32_t  share_q;
+    int32_t  n_zero;
 };
 
 struct vk_op_cache_book_push_constants {
@@ -1382,5 +1385,22 @@ struct vk_op_cache_fill_push_constants {
     uint64_t rows;
     uint64_t row_size;
     uint32_t n;
+    uint32_t n_unit;
+};
+
+// see host_call.comp and host_add.comp, the addresses are buffer device addresses
+struct vk_op_host_call_push_constants {
+    uint64_t src[4];
+    uint64_t host;
+    uint64_t dst;
+    uint32_t n_unit[4];
+    uint32_t n_args;
+};
+
+struct vk_op_host_add_push_constants {
+    uint64_t ticket;
+    uint64_t rows;
+    uint64_t host;
+    uint64_t dst;
     uint32_t n_unit;
 };
