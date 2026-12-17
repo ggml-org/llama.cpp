@@ -3552,10 +3552,21 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     if (!params.ans_widths.empty()) {
-        // ANS learns the acceptance and the cycle times while serving
-        const int32_t n_min = std::clamp(params.draft.n_min, 0, n_max_effective);
-        result->pruner = std::make_unique<common_speculative_pruner>(params.ans_widths, n_max_effective, n_min);
-        SPC_INF("draft suffix pruning enabled, %s\n", result->pruner->describe().c_str());
+        std::vector<int> valid_widths;
+        for (const int width : params.ans_widths) {
+            if (width <= params.draft.n_min || width > n_max_effective + 1) {
+                SPC_WRN("Invalid ANS width: %d, ignoring\n", width);
+            } else {
+                valid_widths.push_back(width);
+            }
+        }
+        if (!valid_widths.empty()) {
+            // ANS needs sorted, unique widths
+            std::sort(valid_widths.begin(), valid_widths.end());
+            valid_widths.erase(std::unique(valid_widths.begin(), valid_widths.end()), valid_widths.end());
+            result->pruner = std::make_unique<common_speculative_pruner>(valid_widths, n_seq);
+            SPC_INF("draft suffix pruning enabled with %d widths\n", (int) valid_widths.size());
+        }
     }
 
     return result.release();
@@ -3723,10 +3734,9 @@ void common_speculative_draft(common_speculative * spec) {
     }
 }
 
-void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, bool replay) {
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     if (spec->pruner) {
-        // a replay counts the token that the target added after the accepted part of the draft
-        spec->pruner->accept(seq_id, replay && n_accepted > 0 ? n_accepted - 1 : n_accepted);
+        spec->pruner->accept(seq_id, n_accepted);
     }
 
     common_speculative_impl * impl = spec->impl_last[seq_id];

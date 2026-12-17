@@ -1,13 +1,10 @@
 #include "speculative-prune.h"
 
-#include "common.h"
 #include "ggml.h"
-#include "log.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 
 // the online acceptance estimator of vLLM (vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py)
 static constexpr double  ANS_SLOPE_INIT     = 0.5;   // cold start: the median of five model families
@@ -22,9 +19,10 @@ static constexpr double  ANS_COST_DECAY   = 1.0 / 32.0;   // the weight of a wid
 static constexpr size_t  ANS_COST_MIN     = 3;            // the samples of a width before ANS uses its time
 static constexpr int64_t ANS_COST_REFRESH = 256;          // a width without a sample in this many cycles is used again
 static constexpr double  ANS_COST_OUTLIER = 3.0;          // a sample above this times the fit does not count
+static constexpr size_t  ANS_COST_RECENT  = 16;           // a width's time is the median of this many latest samples
+static constexpr size_t  ANS_COST_EXPLORE = 3;            // the samples that one exploration of a width takes
 static constexpr double  ANS_RATE_DECAY   = 1.0 / 128.0;  // EMA of the decode rate
 static constexpr int64_t ANS_RATE_MIN     = 16;           // the cycles before the Dinkelbach rule replaces the ratio rule
-static constexpr int64_t ANS_LOG_CYCLES   = 1000;
 
 static double ans_feature(float p) {
     const double q = std::clamp((double) p, 1e-12, 1.0 - 1e-12);
@@ -32,29 +30,11 @@ static double ans_feature(float p) {
 }
 
 common_speculative_pruner::common_speculative_pruner(
-        const std::vector<int> & widths, size_t n_max, size_t n_min) {
-    // a width above the draft length plus one means the whole draft, e.g. 8 for a drafter that drafts 6 tokens
-    const int n_rows = static_cast<int>(n_max) + 1;
-    std::vector<int> menu;
+        const std::vector<int> & widths, uint32_t n_seq) : costs(widths.back() + 1), seqs(n_seq) {
     for (const int width : widths) {
-        if (width < 1) {
-            throw std::runtime_error("ANS widths must be at least 1");
-        }
-        menu.push_back(std::min(width, n_rows));
+        costs[width].used = true;
     }
-    std::sort(menu.begin(), menu.end());
-    menu.erase(std::unique(menu.begin(), menu.end()), menu.end());
-
-    for (const int width : menu) {
-        if (static_cast<size_t>(width) > n_min) {
-            costs.push_back({ width, 0.0 });
-        }
-    }
-    if (costs.empty()) {
-        throw std::runtime_error("no ANS width is above the minimum draft length");
-    }
-
-    slope = ANS_SLOPE_INIT;
+    const size_t n_max = static_cast<size_t>(widths.back()) - 1;
     intercept.assign(n_max, ANS_INTERCEPT_INIT);
     sum_wff.assign(n_max, 0.0);
     sum_wf.assign(n_max, 0.0);
@@ -62,23 +42,21 @@ common_speculative_pruner::common_speculative_pruner(
     sum_rf.assign(n_max, 0.0);
     sum_r.assign(n_max, 0.0);
     sum_n.assign(n_max, 0.0);
+    slope = ANS_SLOPE_INIT;
 }
 
 size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<float> & probabilities) {
-    auto & seq = state(seq_id);
+    auto & seq = seqs[seq_id];
     const int64_t t_us = ggml_time_us();
 
-    // the previous cycle of this sequence ends where this one starts
-    if (seq.verified && seq.t_us >= 0 && seq.i_cost < costs.size()) {
+    if (seq.verified && seq.t_us >= 0 && seq.width > 0) {
         const double ms = (t_us - seq.t_us) / 1000.0;
         const double n_tokens = static_cast<double>(seq.n_accepted);
 
-        // the cycle is a sample of its width only if the cycle before had the same width: the first cycle at a width
-        // can include building its graph, which costs as much as a few cycles and would make a width that ANS uses
-        // rarely look slow, so that ANS would use it even less
-        auto & cost = costs[seq.i_cost];
+        // the cycle is a sample of its width only if the cycle before had the same width
+        auto & cost = costs[seq.width];
         const double fit = cost.ms + ms_per_token * n_tokens;
-        if (seq.i_cost_prev == seq.i_cost && (cost.n_samples < ANS_COST_MIN || fit <= 0.0 || ms < ANS_COST_OUTLIER * fit)) {
+        if (seq.previous_width == seq.width && (cost.n_samples < ANS_COST_MIN || fit <= 0.0 || ms < ANS_COST_OUTLIER * fit)) {
             const double keep = 1.0 - ANS_COST_DECAY;
             cost.s_n  = keep * cost.s_n  + 1.0;
             cost.s_a  = keep * cost.s_a  + n_tokens;
@@ -87,6 +65,16 @@ size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<fl
             cost.s_at = keep * cost.s_at + n_tokens * ms;
             cost.n_samples++;
             cost.last_cycle = n_cycles;
+            const double t0 = ms - ms_per_token * n_tokens;
+            if (cost.recent.size() < ANS_COST_RECENT) {
+                cost.recent.push_back(t0);
+            } else {
+                cost.recent[cost.i_recent] = t0;
+                cost.i_recent = (cost.i_recent + 1) % ANS_COST_RECENT;
+            }
+            if (cost.explore > 0) {
+                cost.explore--;
+            }
             fit_costs();
         }
 
@@ -101,10 +89,9 @@ size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<fl
         n_rate++;
     }
 
-    seq.i_cost_prev = seq.verified ? seq.i_cost : costs.size();
-    seq.pending     = false;
+    seq.previous_width = seq.verified ? seq.width : 0;
     seq.verified    = false;
-    seq.i_cost      = costs.size();
+    seq.width       = 0;
     seq.t_us        = t_us;
     n_cycles++;
 
@@ -116,24 +103,27 @@ size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<fl
         seq.p_accept[i] = i < intercept.size() ? 1.0 / (1.0 + std::exp(-(slope * seq.feature[i] + intercept[i]))) : 0.0;
     }
 
-    // the widths that this draft can fill
-    size_t n_fit = 0;
-    while (n_fit < costs.size() && static_cast<size_t>(costs[n_fit].width) - 1 <= n) {
-        n_fit++;
-    }
+    // the widest width that this draft can fill
+    const size_t w_max = std::min(costs.size() - 1, n + 1);
 
-    size_t best = costs.size();
+    size_t best = 0;
 
-    // a width with too few samples, or without a recent one, is used until it has a new sample (two cycles or more)
-    for (size_t i = 0; i < n_fit; ++i) {
-        const auto & cost = costs[i];
+    // a width with too few samples, or without a recent one, is explored
+    for (size_t w = 1; w <= w_max; ++w) {
+        auto & cost = costs[w];
+        if (!cost.used) {
+            continue;
+        }
         const bool timed = cost.n_samples >= ANS_COST_MIN && n_cycles - cost.last_cycle <= ANS_COST_REFRESH;
-        if (!timed && (best == costs.size() || cost.n_samples <= costs[best].n_samples)) {
-            best = i;
+        if (!timed && cost.explore == 0) {
+            cost.explore = ANS_COST_EXPLORE;
+        }
+        if (cost.explore > 0 && (best == 0 || cost.n_samples <= costs[best].n_samples)) {
+            best = w;
         }
     }
 
-    if (best == costs.size()) {
+    if (best == 0) {
         // Dinkelbach: the best (1 + expected) - rate * time maximizes the tokens per time over many cycles; the
         // per-cycle ratio (1 + expected) / time serves until the rate is known
         const bool   dinkelbach = n_rate >= ANS_RATE_MIN;
@@ -143,56 +133,49 @@ size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<fl
         double expected   = 0.0;
         double best_value = -std::numeric_limits<double>::infinity();
         size_t i_pos      = 0;
-        for (size_t i = 0; i < n_fit; ++i) {
-            const size_t n_keep = static_cast<size_t>(costs[i].width) - 1;
-            for (; i_pos < n_keep; ++i_pos) {
+        for (size_t w = 1; w <= w_max; ++w) {
+            if (!costs[w].used) {
+                continue;
+            }
+            for (; i_pos < w - 1; ++i_pos) {
                 survival *= seq.p_accept[i_pos];
                 expected += survival;
             }
-            const double time  = costs[i].ms + ms_per_token * expected;
+            const double time  = costs[w].ms + ms_per_token * expected;
             const double value = dinkelbach ? (1.0 + expected) - rate * time : (1.0 + expected) / time;
             if (value > best_value) {
                 best_value = value;
-                best = i;
+                best = w;
             }
         }
     }
 
-    if (n_cycles % ANS_LOG_CYCLES == 0) {
-        LOG_INF("%s: %s\n", __func__, describe().c_str());
-    }
-
-    if (best == costs.size()) {
+    if (best == 0) {
         // the draft is shorter than every width: verify all of it, and learn from it without timing it
-        seq.pending = true;
         seq.n_kept  = n;
         return n;
     }
 
-    const size_t n_keep = static_cast<size_t>(costs[best].width) - 1;
-    seq.i_cost = best;
+    const size_t n_keep = best - 1;
+    seq.width = best;
     seq.n_kept = n_keep;
     if (n_keep == 0) {
         // no draft: the target decodes one token and no accept follows
         seq.verified   = true;
         seq.n_accepted = 0;
-    } else {
-        seq.pending = true;
     }
     return n_keep;
 }
 
 void common_speculative_pruner::accept(llama_seq_id seq_id, size_t n_accepted) {
-    auto & seq = state(seq_id);
-    if (!seq.pending) {
-        // a cycle that ANS did not prune (a draft without probabilities) cannot be timed
+    auto & seq = seqs[seq_id];
+    if (seq.n_kept == 0) {
+        // no draft that ANS pruned waits for this result: learn nothing and do not time the cycle
         seq.verified = false;
         return;
     }
-
-    seq.pending    = false;
     seq.verified   = true;
-    seq.n_accepted = std::min(n_accepted, seq.n_kept);
+    seq.n_accepted = n_accepted;
 
     // labels: an accepted position is 1, the first rejected one is 0, and the positions after it have none
     for (size_t i = 0; i < intercept.size() && i < seq.n_kept && i <= seq.n_accepted; ++i) {
@@ -207,6 +190,7 @@ void common_speculative_pruner::accept(llama_seq_id seq_id, size_t n_accepted) {
         sum_r[i]   += y - p;
         sum_n[i]   += 1.0;
     }
+    seq.n_kept = 0;
 
     if (++n_updates % ANS_REFIT_CYCLES == 0) {
         refit();
@@ -241,7 +225,8 @@ void common_speculative_pruner::refit() {
     }
 }
 
-// least squares of the cycle times: a time per width and one time per accepted token for all widths
+// the time per accepted token by least squares over all widths, and the time of each width as the median of its
+// latest samples, which a slow sample (a graph capture after the KV cache grew) does not move
 void common_speculative_pruner::fit_costs() {
     double num = 0.0;
     double den = 0.0;
@@ -253,38 +238,18 @@ void common_speculative_pruner::fit_costs() {
     }
     ms_per_token = den > 1e-9 ? std::max(0.0, num / den) : 0.0;
     for (auto & cost : costs) {
-        if (cost.s_n > 0.0) {
+        if (!cost.recent.empty()) {
+            std::vector<double> v = cost.recent;
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
             // a noisy slope must not make a width look free
-            cost.ms = std::max((cost.s_t - ms_per_token * cost.s_a) / cost.s_n, 0.25 * cost.s_t / cost.s_n);
+            cost.ms = std::max(v[v.size() / 2], 0.25 * cost.s_t / cost.s_n);
         }
     }
 }
 
 void common_speculative_pruner::begin(llama_seq_id seq_id) {
-    // the time since the last cycle of the previous prompt is not a cycle time
-    auto & seq = state(seq_id);
-    seq.pending     = false;
+    auto & seq = seqs[seq_id];
     seq.verified    = false;
+    seq.n_kept      = 0;
     seq.t_us        = -1;
-}
-
-common_speculative_pruner::seq_state & common_speculative_pruner::state(llama_seq_id seq_id) {
-    GGML_ASSERT(seq_id >= 0);
-    if (static_cast<size_t>(seq_id) >= seqs.size()) {
-        seqs.resize(static_cast<size_t>(seq_id) + 1);
-    }
-    return seqs[seq_id];
-}
-
-std::string common_speculative_pruner::describe() const {
-    std::string result = "learned online, widths";
-    for (const auto & cost : costs) {
-        result += string_format(" %d (%.2f ms)", cost.width, cost.ms);
-    }
-    result += string_format(", %.3f ms per accepted token, rate %.3f tokens/ms, slope %.3f, intercepts",
-            ms_per_token, rate_ms > 0.0 ? rate_tokens / rate_ms : 0.0, slope);
-    for (const double b : intercept) {
-        result += string_format(" %.2f", b);
-    }
-    return result;
 }
