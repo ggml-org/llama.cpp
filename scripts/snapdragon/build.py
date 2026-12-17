@@ -134,8 +134,8 @@ def main():
         args.no_docker = True
         if platform.system() != "Windows":
             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
-        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only))
-    elif target_type == "android" and args.no_docker and not args.opencl_only:
+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
+    elif target_type == "android" and args.no_docker and not args.opencl_only and not args.stub:
         toolchain = load_hexagon_toolchain()
         os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
 
@@ -247,7 +247,7 @@ def main():
     else:
         # Docker-based build
         logger.info("Running Docker-based cross-compilation build...")
-        if target_type == "android" and not args.opencl_only:
+        if target_type == "android" and not args.opencl_only and not args.stub:
             toolchain = load_hexagon_toolchain()
             image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
         else:

@@ -44,13 +44,13 @@ def get_hexagon_tools_dir(hexagon_dir):
     return Path(paths["HEXAGON_TOOLS_ROOT"])
 
 
-def validate_windows_sdks(hex_only=False, opencl_only=False):
+def validate_windows_sdks(hex_only=False, opencl_only=False, hex_stub=False):
     opencl_config = SDK_CONFIGS[1]
     opencl_dir = os.environ.get("OPENCL_SDK_ROOT")
     missing = []
 
     paths = {}
-    if not opencl_only:
+    if not opencl_only and not hex_stub:
         toolchain = load_hexagon_toolchain()
         paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
     if not hex_only and (not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir))):

@@ -45,6 +45,8 @@ Select the SDKs to install with `--hexagon` and `--opencl`; use both to prepare 
 
 The standard Snapdragon preset enables both backends. For a full Hexagon-only application build, configure that preset with `-DGGML_OPENCL=OFF`, then build all targets before installing. `--hex-only` builds only the backend and skeleton targets. For an OpenCL-only application build, use `build.py --target windows --opencl-only`, or configure with `-DGGML_HEXAGON=OFF -DGGML_OPENCL=ON`. OpenCL-only builds validate only the OpenCL SDK and do not consume the Hexagon manifest. Use separate build directories for each configuration.
 
+`--stub` builds the Hexagon host backend without the Hexagon SDK or manifest validation. OpenCL SDK validation still applies when OpenCL is selected. Combine `--stub --hex-only` to build only the stub backend without either SDK.
+
 Either use the trimmed down version (optimized for CI) from
 
     https://github.com/snapdragon-toolchain/opencl-sdk/releases/download/v2.3.2/adreno-opencl-sdk-v2.3.2-arm64-wos.tar.xz
