@@ -80,6 +80,8 @@ def test_service_status_and_lock():
         lock = json.load(f)
     assert lock["pid"] == server.process.pid
     assert lock["port"] == server.server_port
+    assert lock["url"].startswith("http://")
+    assert lock["url"].endswith(f":{server.server_port}")
     assert lock["sock"] == os.path.abspath(server.service_sock)
     assert "--service-sock" in lock["args"]
 
@@ -111,7 +113,7 @@ def test_service_starts_over_stale_lock():
     # a crashed service left its service.json, and its pid now belongs to another process
     os.makedirs(os.path.dirname(_lock_path()), exist_ok=True)
     with open(_lock_path(), "w") as f:
-        json.dump({"pid": os.getpid(), "host": "127.0.0.1", "port": 1, "sock": server.service_sock, "build": "b0", "args": []}, f)
+        json.dump({"pid": os.getpid(), "port": 1, "url": "http://127.0.0.1:1", "sock": server.service_sock, "build": "b0", "args": []}, f)
     server.start()
     res = server.make_sock_request("GET", "/service/status")
     assert res.status_code == 200

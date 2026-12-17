@@ -206,7 +206,7 @@ static int service_start(const std::vector<std::string> & args) {
 
     auto lock = server_service_lock::read();
     if (lock.has_value() && server_service_running()) {
-        printf("service is already running (pid %d) at http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
+        printf("service is already running (pid %d) at %s\n", lock->pid, lock->url.c_str());
         return 0;
     }
 
@@ -239,7 +239,7 @@ static int service_start(const std::vector<std::string> & args) {
             try {
                 auto res = server_service_request(lock->sock, "GET", "/service/status");
                 if (res.status == 200) {
-                    printf("service started (pid %d), listening on http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
+                    printf("service started (pid %d), listening on %s\n", lock->pid, lock->url.c_str());
                     return 0;
                 }
             } catch (const std::exception &) {
@@ -303,7 +303,7 @@ static int service_status() {
         }
         json status = json::parse(res.body);
         printf("service is running (pid %d)\n", json_value(status, "pid", lock->pid));
-        printf("  address: http://%s:%d\n", lock->host.c_str(), lock->port);
+        printf("  address: %s\n", lock->url.c_str());
         printf("  socket:  %s\n", lock->sock.c_str());
         printf("  build:   %s\n", json_value(status, "build", std::string()).c_str());
         const auto running = json_value(status, "running", std::vector<std::string>());
@@ -500,7 +500,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
                 printf("\n");
             }
             ready = true;
-            printf("model %s is ready on http://%s:%d\n", name.c_str(), lock->host.c_str(), lock->port);
+            printf("model %s is ready on %s\n", name.c_str(), lock->url.c_str());
             printf("for the legacy behavior, use the llama-server command\n");
             printf("press Ctrl+C to release the model, the service keeps running ('llama service stop' stops it)\n");
             fflush(stdout);

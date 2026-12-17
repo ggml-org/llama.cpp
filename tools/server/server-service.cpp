@@ -79,8 +79,8 @@ std::optional<server_service_lock> server_service_lock::read() {
         json data = json::parse(raw);
         server_service_lock lock;
         lock.pid   = json_value(data, "pid",   0);
-        lock.host  = json_value(data, "host",  std::string());
         lock.port  = json_value(data, "port",  0);
+        lock.url   = json_value(data, "url",   std::string());
         lock.sock  = json_value(data, "sock",  std::string());
         lock.build = json_value(data, "build", std::string());
         lock.args  = json_value(data, "args",  std::vector<std::string>());
@@ -96,8 +96,8 @@ void server_service_lock::write() const {
     common_create_directories(server_service_dir(), ec);
     json data = {
         {"pid",   pid},
-        {"host",  host},
         {"port",  port},
+        {"url",   url},
         {"sock",  sock},
         {"build", build},
         {"args",  args},
@@ -220,7 +220,6 @@ bool server_service::init(const common_params & params,
                           const wrap_t & wrap,
                           std::function<void()> stop_server) {
     sock = params.service_sock;
-    host = params.hostnames.empty() ? "" : params.hostnames[0];
 
     // httplib reports a socket path that does not fit in sockaddr_un as a failed bind
     if (sock.size() > sizeof(sockaddr_un::sun_path)) {
@@ -381,11 +380,16 @@ void server_service::stop() {
     ctx->stop();
 }
 
-void server_service::write_lock(int port, int argc, char ** argv) {
+void server_service::write_lock(const server_http_context & ctx_http, int argc, char ** argv) {
     server_service_lock lock;
     lock.pid   = server_service_current_pid();
-    lock.host  = host;
-    lock.port  = port;
+    lock.port  = ctx_http.port;
+    for (const auto & address : ctx_http.listening_addresses) {
+        if (!string_starts_with(address, "unix://")) {
+            lock.url = address;
+            break;
+        }
+    }
     lock.sock  = sock;
     lock.build = llama_build_info();
     for (int i = 1; i < argc; i++) {

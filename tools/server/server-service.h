@@ -29,8 +29,8 @@ std::filesystem::path server_service_log_path();
 
 struct server_service_lock {
     int         pid  = 0;
-    std::string host;
     int         port = 0;
+    std::string url; // of the TCP listener, as the server logs it
     std::string sock;
     std::string build;
     std::vector<std::string> args; // the service was started with these, for a restart
@@ -81,13 +81,12 @@ struct server_service {
 
     bool start();
     void stop(); // from the shutdown handler
-    void write_lock(int port, int argc, char ** argv); // throws when the lock file cannot be written
+    void write_lock(const server_http_context & ctx_http, int argc, char ** argv); // throws when the lock file cannot be written
     void shutdown(); // join, remove the socket file and the lock
 
 private:
     common_params params_service; // the listener keeps a reference to it
     std::unique_ptr<common_file_lock> mutex; // held until the process exits
-    std::string host; // of the TCP listener, for the lock file
     std::string sock;
     std::optional<server_http_context> ctx;
 
