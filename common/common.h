@@ -363,6 +363,10 @@ struct common_params_speculative_draft {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
+    // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
+    // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
+    bool ctx_paired = false;
+
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)

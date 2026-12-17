@@ -347,7 +347,7 @@ static void common_params_fit_impl(
                 }
             }
             for (llama_device_memory_data & dmd : dmds_extra) {
-                dmd.compute_shareable = devs_extra == devs && measured.back().compute_shareable;
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
             }
 
             n_ctx_extra = cparams->n_ctx;

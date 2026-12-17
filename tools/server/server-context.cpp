@@ -1353,6 +1353,8 @@ private:
         }
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+        // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+        params_base.speculative.draft.ctx_paired = true;
 
         // attach a progress callback
         {

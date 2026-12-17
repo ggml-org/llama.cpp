@@ -1269,6 +1269,9 @@ void common_moe_cache_fit(common_params & params) {
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
     };
+    // a context size that is not given: --fit gives each sequence the context that the model was trained with, see common_fit_params
+    // without --fit the sequences have it together, which is what a context of size 0 is measured with
+    uint32_t n_ctx_fit = 0; // not known before the first measurement
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
         uint32_t n_skip       = 0;
@@ -1276,7 +1279,17 @@ void common_moe_cache_fit(common_params & params) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
+            const uint32_t n_streams  = cparams.kv_unified ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
+            const bool     n_ctx_auto = params.fit_params && cparams.n_ctx == 0 && n_streams > 1;
+            if (n_ctx_auto) {
+                cparams.n_ctx = n_ctx_fit;
+            }
             m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+            if (n_ctx_auto && n_ctx_fit == 0) {
+                n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
+                cparams.n_ctx = n_ctx_fit;
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+            }
             m.dft_own.assign(m.devs.size(), 0);
 
             // a draft model or an MTP context uses the same devices
@@ -1294,8 +1307,10 @@ void common_moe_cache_fit(common_params & params) {
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
                     n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
-                // it allocates its graphs in the compute buffers of the main context, unless the cache keeps experts in them
-                const bool shared = devs_dft == m.devs && m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
+                // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
+                // unless the cache keeps experts in them
+                const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
+                    m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
                 for (size_t j = 0; j < devs_dft.size(); j++) {
                     for (size_t i = 0; i < m.devs.size(); i++) {
                         if (devs_dft[j] == m.devs[i]) {
@@ -1328,8 +1343,12 @@ void common_moe_cache_fit(common_params & params) {
     auto host_weights = [](const measurement & m) {
         return (int64_t) m.mem.back().model - (int64_t) m.mem.back().model_lazy;
     };
-    // the memory that device i has for the cache: what the cache gets when it is created, after the model and the context
+    // the part of the cache that device i gets, as llama_moe_cache splits its size: by --tensor-split if it is given,
+    // else by the memory that the device has free when the cache is created, after the model and the context
     auto weight = [&](const measurement & m, size_t i) {
+        if (std::any_of(params.tensor_split, params.tensor_split + m.devs.size(), [](float x) { return x != 0.0f; })) {
+            return (double) std::max(params.tensor_split[i], 0.0f);
+        }
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
     };
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
@@ -1340,7 +1359,7 @@ void common_moe_cache_fit(common_params & params) {
         const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
         return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
     };
-    // the largest cache that leaves this on every device, the cache splits its size among the devices by their free memory
+    // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
     auto room = [&](const measurement & m, bool dft_own = false) {
         double sum = 0.0;
         for (size_t i = 0; i < m.devs.size(); i++) {
@@ -1352,9 +1371,22 @@ void common_moe_cache_fit(common_params & params) {
             if (r <= 0) {
                 return r;
             }
-            res = std::min(res, (int64_t) std::min((double) r*sum/weight(m, i), 1e18));
+            const double w = weight(m, i);
+            if (w > 0.0) {
+                res = std::min(res, (int64_t) std::min((double) r*sum/w, 1e18));
+            }
         }
-        return res;
+        return res == INT64_MAX ? (int64_t) 0 : res;
+    };
+    // whether a measurement with the cache in place leaves the margin on every device
+    // it has the cache of each device as llama_moe_cache splits it, and the compute buffers of a draft context that cannot share those of the cache
+    auto fits = [&](const measurement & mc) {
+        for (size_t i = 0; i < mc.devs.size(); i++) {
+            if (room_dev(mc, i) < 0) {
+                return false;
+            }
+        }
+        return true;
     };
 
     auto & tbo = params.tensor_buft_overrides;
@@ -1493,10 +1525,18 @@ void common_moe_cache_fit(common_params & params) {
             params.n_batch        = std::max(b_base, ub);
             params.moe_cache_size = 0;
             measurement m_ub;
-            const bool ok = measure(m_ub);
+            bool ok = measure(m_ub);
             params.moe_cache_size = size_user;
-            const int64_t room_ub = ok ? room(m_ub, n_lent > 0) : 0;
-            if (ok && (size_user > 0 ? room_ub >= (int64_t) size_user : room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4))) {
+            if (ok && size_user > 0) {
+                // a size that is given: the ubatch has to leave the margin on every device with that cache in place
+                measurement mc_ub;
+                ok = measure(mc_ub) && fits(mc_ub);
+            } else if (ok) {
+                // the size follows the ubatch, it is checked with the cache in place below
+                const int64_t room_ub = room(m_ub, n_lent > 0);
+                ok = room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4);
+            }
+            if (ok) {
                 m    = m_ub;
                 lent = -1;
             } else {
@@ -1678,10 +1718,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     cparams_dft.n_rs_seq = 0;
 
     const common_fit_extra_model extra = {
-        /*.paths_model  =*/ params_dft.model.get_paths(),
-        /*.mparams      =*/ &mparams_dft,
-        /*.cparams      =*/ &cparams_dft,
-        /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.paths_model    =*/ params_dft.model.get_paths(),
+        /*.mparams        =*/ &mparams_dft,
+        /*.cparams        =*/ &cparams_dft,
+        /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.shares_compute =*/ params.speculative.draft.ctx_paired,
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,

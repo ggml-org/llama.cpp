@@ -15,11 +15,14 @@ enum common_params_fit_status {
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
+//   - shares_compute tells the fit that its context is created with the context of the main model as its ctx_other: the two
+//     then use the same compute buffers if both can (see llama_get_compute_shareable), and only the larger ones are counted
 struct common_fit_extra_model {
     std::vector<std::string> paths_model;
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool shares_compute;
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
