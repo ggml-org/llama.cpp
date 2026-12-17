@@ -284,7 +284,9 @@ The flow for downloading a new model:
 
 ### Service socket (`llama service`)
 
-The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file inherits the permissions of the config directory.
+The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket serves the router routes without the API key or API prefix, plus `/service/*`. Only the socket serves `/service/*`. On Unix the server sets the socket mode to `0600` before accepting requests.
+
+With the agent enabled, `llama agent` calls `POST /service/agent` for the browser URL and a single-use token. `llama agent --reset` calls `DELETE /service/agent` to revoke all browser devices and pending tokens. Both handlers share the HTTP agent's authentication state. The CLI never needs the agent key for these requests.
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins

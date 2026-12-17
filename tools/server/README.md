@@ -399,7 +399,11 @@ Only one server per llama.cpp config directory can run the agent. At startup it 
 
 Paired clients share the server's tools and conversation history under `sessions` in the llama.cpp config directory. Agent authentication is required even on localhost. `--api-key` protects inference and the optional MCP proxy separately.
 
-Open the single-use pairing link in the terminal. It expires after 5 minutes. Until the first pairing, the server prints a new link every 4 minutes. To pair another browser, open Settings > General > Pair another device in a paired browser. Use the link, code or QR code. If all paired browsers are unavailable, restart `llama-server` for a new terminal link.
+Run `llama agent` to print a single-use pairing link. It starts the background service if needed and uses the same port as `llama serve` (default: `9931`). Open the link within 5 minutes. Run the command again for another browser. The service does not print pairing links in its log.
+
+Run `llama agent --reset` to disconnect all paired browsers and invalidate pending links. This keeps your conversations and the CLI agent key. Run `llama agent` again to pair.
+
+Standalone `llama-server` prints one link at startup. Restart it for a fresh link if the first expires. In either mode, a paired browser can share a link, code or QR code from Settings > General > Pair another device.
 
 Each paired browser gets a cookie valid for 366 days across server restarts. Use the [devices API](./README-dev.md#authentication) to list or revoke browser access. Changing the agent key only affects bearer authentication. To connect a remote CLI, set `LLAMA_ARG_AGENT_KEY` or `--agent-key` to the same secret on both sides. Use HTTPS for remote access.
 
