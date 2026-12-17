@@ -463,7 +463,8 @@ bool server_http_context::init_listener(const common_params & params) {
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
         }
-        const bool agent = agent_authorized && (req.path == path_prefix + "/agent/ws" || req.path == path_prefix + "/agent/token" ||
+        const bool devices = req.path == path_prefix + "/agent/devices" || string_starts_with(req.path, path_prefix + "/agent/devices/");
+        const bool agent = agent_authorized && (devices || req.path == path_prefix + "/agent/ws" || req.path == path_prefix + "/agent/token" ||
                                                req.path == path_prefix + "/agent/auth" || req.path == path_prefix + "/agent/status");
         const bool local_agent = agent && (!params.cors_origins_explicit || params.cors_origins == "*");
         if (!request_origin_is_allowed(local_agent ? "localhost" : params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
@@ -488,7 +489,7 @@ bool server_http_context::init_listener(const common_params & params) {
         }
         if (agent) {
             const auto route = req.path.substr(path_prefix.size());
-            if (route == "/agent/ws" || route == "/agent/token") {
+            if (devices || route == "/agent/ws" || route == "/agent/token") {
                 if (!agent_authorized(req.get_header_value("Authorization"), req.get_header_value("Cookie"))) {
                     res.status = 401;
                     res.set_content(R"({"error":{"message":"Agent pairing required"}})", "application/json");
