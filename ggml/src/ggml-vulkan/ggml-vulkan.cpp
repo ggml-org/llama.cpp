@@ -999,7 +999,9 @@ void ggml_pipeline_allocate_descriptor_sets(ggml_backend_vk_context * ctx) {
 
         pool_idx++;
     }
-    ctx->descriptor_set_bindings.resize(ctx->descriptor_sets.size());
+    if (!ctx->active_capture_graph) {
+        ctx->descriptor_set_bindings.resize(ctx->descriptor_sets.size());
+    }
 }
 
 static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_command_pool& p) {
@@ -16550,7 +16552,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
     if (do_transfer) {
-        compute_ctx = ctx->compute_ctx.lock();
+        compute_ctx = ggml_vk_get_compute_ctx(ctx);
         if (compute_ctx->s) {
             cmd_buf = compute_ctx->s->buffer;
         }
@@ -17472,7 +17474,7 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
     GGML_UNUSED(ctx);
     return false;
 #else
-    static const bool disabled = getenv("GGML_VK_DISABLE_GRAPHS") != nullptr;
+    static const bool disabled = getenv("GGML_VK_DISABLE_GRAPH_REPLAY") != nullptr;
     return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
            !ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed);
 #endif
@@ -17554,6 +17556,8 @@ static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx) {
     if (!cctx->out_memcpys.empty()) {
         return false;
     }
+    ggml_vk_submit_transfer_ctx(ctx);
+    cctx = ggml_vk_get_compute_ctx(ctx);
     ggml_vk_ctx_end(cctx);
     for (auto & cpy : cctx->in_memcpys) {
         memcpy(cpy.dst, cpy.src, cpy.n);
@@ -17735,8 +17739,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
         // zero the partial sums with a GPU command, so that a capture includes it
         compute_ctx->s->buffer->buf.fillBuffer(ctx->prealloc_add_rms_partials->buffer, 0, ctx->prealloc_size_add_rms_partials, 0);
-        ggml_vk_sync_buffers(ctx, compute_ctx);
     }
+    // Order each graph, including a replay, after the previous graph's buffer accesses.
+    compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    ggml_vk_sync_buffers(ctx, compute_ctx);
 
     // Submit after enough work has accumulated, to overlap CPU cmdbuffer generation with GPU execution.
     // Estimate the amount of compute work using flops, and submit every 200 GFLOP

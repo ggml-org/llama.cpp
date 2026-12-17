@@ -1433,6 +1433,9 @@ struct vk_graph_resources {
             dev.destroyDescriptorPool(pool);
         }
         descriptor_pools.clear();
+        descriptor_sets.clear();
+        cmd_buffers.clear();
+        almost_ready_count = 0;
     }
 };
 
