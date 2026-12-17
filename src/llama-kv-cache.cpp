@@ -170,7 +170,8 @@ llama_kv_cache::llama_kv_cache(
     const bool is_mla = hparams.is_mla();
 
     // keep the K/V of the QSA layers in a file in mmap_dir, mapped to host memory
-    const char * file_dir = (no_alloc || other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
+    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
     ggml_context_ptr ctx_file;
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -301,7 +302,10 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    if (ctx_file) {
+    if (ctx_file && no_alloc) {
+        // no file: a dummy host buffer, the breakdown counts the tensors as host memory
+        ctxs_bufs.emplace(std::move(ctx_file), ggml_backend_cpu_buffer_type(), "kv cache file");
+    } else if (ctx_file) {
 #ifdef _WIN32
         throw std::runtime_error("kv_mmap_dir is not supported on Windows");
 #else
