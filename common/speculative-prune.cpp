@@ -170,7 +170,7 @@ size_t common_speculative_pruner::keep(llama_seq_id seq_id, const std::vector<fl
 void common_speculative_pruner::accept(llama_seq_id seq_id, size_t n_accepted) {
     auto & seq = seqs[seq_id];
     if (seq.n_kept == 0) {
-        // no draft that ANS pruned waits for this result: learn nothing and do not time the cycle
+        // ANS did not prune this draft
         seq.verified = false;
         return;
     }

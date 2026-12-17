@@ -302,7 +302,7 @@ struct server_slot {
 
     llama_tokens spec_draft;
 
-    // probability of each token in spec_draft, filled only with ANS
+    // probability of each token in spec_draft
     std::vector<float> spec_draft_p;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
@@ -3873,7 +3873,6 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        const bool spec_ans    = common_speculative_has_ans(spec.get());
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
@@ -3883,7 +3882,7 @@ private:
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
-                            /* .result_p = */ spec_ans ? &slot.spec_draft_p : nullptr,
+                            /* .result_p = */ &slot.spec_draft_p,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
