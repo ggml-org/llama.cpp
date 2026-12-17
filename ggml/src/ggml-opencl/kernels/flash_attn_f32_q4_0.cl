@@ -287,13 +287,13 @@ __kernel void flash_attn_f32_q4_0_q1(
 #endif
         }
         score *= scale;
+        if (logit_softcap > 0.0f) {
+            score = logit_softcap * tanh(score / logit_softcap);
+        }
 
         if (mask_base != NULL) {
             const global MASK_DATA_TYPE* mask_ptr = (const global MASK_DATA_TYPE*)(mask_base);
             score += slope * (ACC_TYPE)mask_ptr[k_idx];
-        }
-        if (logit_softcap > 0.0f) {
-            score = logit_softcap * tanh(score / logit_softcap);
         }
 
         // Online softmax step.
@@ -554,25 +554,28 @@ __kernel void flash_attn_f32_q4_0_q1_vec(
         ACC_TYPE dot_partial = dot4.s0 + dot4.s1 + dot4.s2 + dot4.s3;
         ACC_TYPE score = sub_group_reduce_add(dot_partial) * scale;
 #endif
+        if (logit_softcap > 0.0f) {
+            score = logit_softcap * tanh(score / logit_softcap);
+        }
 
         if (mask_base != NULL) {
             const global MASK_DATA_TYPE * mask_ptr = (const global MASK_DATA_TYPE *) mask_base;
             score += slope * (ACC_TYPE) mask_ptr[k_idx];
-        }
-        if (logit_softcap > 0.0f) {
-            score = logit_softcap * tanh(score / logit_softcap);
         }
 
         const ACC_TYPE m_new      = max(m_i, score);
         const ACC_TYPE scale_prev = native_exp(m_i - m_new);
         const ACC_TYPE p          = native_exp(score - m_new);
 
-        int idx = 0;
-        for (int dv = tid_sg; dv < DV_VEC; dv += Q1_WG_SIZE, ++idx) {
-            const int block_idx = dv / 8;
-            const int lane      = dv % 8;
-            const float4 v_v = dequant_q4_0_lane(v_row + block_idx * Q4_0_BLOCK_SIZE, lane);
-            o_acc[idx] = mad(p, v_v, o_acc[idx] * scale_prev);
+        #pragma unroll
+        for (int idx = 0; idx < Q1V_DV_PER_THREAD; ++idx) {
+            const int dv = tid_sg + idx * Q1_WG_SIZE;
+            if (dv < DV_VEC) {
+                const int block_idx = dv / 8;
+                const int lane      = dv % 8;
+                const float4 v_v = dequant_q4_0_lane(v_row + block_idx * Q4_0_BLOCK_SIZE, lane);
+                o_acc[idx] = mad(p, v_v, o_acc[idx] * scale_prev);
+            }
         }
         l_i = l_i * scale_prev + p;
         m_i = m_new;
@@ -587,9 +590,12 @@ __kernel void flash_attn_f32_q4_0_q1_vec(
         sg_l[sgid] = l_i;
     }
     {
-        int idx = 0;
-        for (int dv = tid_sg; dv < DV_VEC; dv += Q1_WG_SIZE, ++idx) {
-            sg_o[sgid][dv] = o_acc[idx];
+        #pragma unroll
+        for (int idx = 0; idx < Q1V_DV_PER_THREAD; ++idx) {
+            const int dv = tid_sg + idx * Q1_WG_SIZE;
+            if (dv < DV_VEC) {
+                sg_o[sgid][dv] = o_acc[idx];
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -745,12 +751,12 @@ __kernel void flash_attn_f32_q4_0_q1_split(
 #endif
         }
         score *= scale;
+        if (logit_softcap > 0.0f) {
+            score = logit_softcap * tanh(score / logit_softcap);
+        }
         if (mask_base != NULL) {
             const global MASK_DATA_TYPE * mask_ptr = (const global MASK_DATA_TYPE *) (mask_base);
             score += slope * (ACC_TYPE) mask_ptr[k_idx];
-        }
-        if (logit_softcap > 0.0f) {
-            score = logit_softcap * tanh(score / logit_softcap);
         }
 
         // Online softmax step.
@@ -1037,12 +1043,12 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split(
         #pragma unroll
         for (int h = 0; h < MQ_GQA; ++h) {
             ACC_TYPE s = sub_group_reduce_add(lane_contrib[h]) * scale;
+            if (logit_softcap > 0.0f) {
+                s = logit_softcap * tanh(s / logit_softcap);
+            }
             if (mask_base[h] != NULL) {
                 const global MASK_DATA_TYPE * mask_ptr = (const global MASK_DATA_TYPE *) mask_base[h];
                 s += slope[h] * (ACC_TYPE) mask_ptr[k_idx];
-            }
-            if (logit_softcap > 0.0f) {
-                s = logit_softcap * tanh(s / logit_softcap);
             }
             score[h] = s;
         }
@@ -1067,12 +1073,12 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split(
         for (int h = 0; h < MQ_GQA; ++h) {
             const ACC_TYPE dot_partial = dot4[h].s0 + dot4[h].s1 + dot4[h].s2 + dot4[h].s3;
             ACC_TYPE s = sub_group_reduce_add(dot_partial) * scale;
+            if (logit_softcap > 0.0f) {
+                s = logit_softcap * tanh(s / logit_softcap);
+            }
             if (mask_base[h] != NULL) {
                 const global MASK_DATA_TYPE * mask_ptr = (const global MASK_DATA_TYPE *) mask_base[h];
                 s += slope[h] * (ACC_TYPE) mask_ptr[k_idx];
-            }
-            if (logit_softcap > 0.0f) {
-                s = logit_softcap * tanh(s / logit_softcap);
             }
             score[h] = s;
         }
@@ -1165,7 +1171,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split(
 // split, port of flash_attn_f32_f16_q1_vec_mq_split_c8
 // Requires dp4a + subgroup shuffles
 
-#if defined(FA_HAVE_INT_DOT) && defined(HAS_SUBGROUP_SHUFFLE)
+#if defined(FA_HAVE_INT_DOT) && defined(HAS_SUBGROUP_SHUFFLE) && !defined(FA_NO_C8)
 
 #ifndef FA_CL_C
 #define FA_CL_C 8
@@ -1385,12 +1391,12 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
                 s += sub_group_shuffle_xor(s, step);
             }
             s *= scale;
+            if (logit_softcap > 0.0f) {
+                s = logit_softcap * tanh(s / logit_softcap);
+            }
             if (mask_base[h] != NULL) {
                 const global MASK_DATA_TYPE * mask_ptr = (const global MASK_DATA_TYPE *) mask_base[h];
                 s += slope[h] * (ACC_TYPE) mask_ptr[k_safe];
-            }
-            if (logit_softcap > 0.0f) {
-                s = logit_softcap * tanh(s / logit_softcap);
             }
             score[h] = valid ? s : FA_M_INIT;
         }
@@ -1852,9 +1858,15 @@ __kernel void flash_attn_f32_q4_0(
                     s2 = sub_group_shuffle(s2, tri_base + 0) + sub_group_shuffle(s2, tri_base + 1) + sub_group_shuffle(s2, tri_base + 2);
                     s3 = sub_group_shuffle(s3, tri_base + 0) + sub_group_shuffle(s3, tri_base + 1) + sub_group_shuffle(s3, tri_base + 2);
                 #endif
-                if (!query_valid) { s0 = FA_M_INIT; s1 = FA_M_INIT; s2 = FA_M_INIT; s3 = FA_M_INIT; }
 #endif
                 s0 *= scale; s1 *= scale; s2 *= scale; s3 *= scale;
+                if (logit_softcap > 0.0f) {
+                    s0 = logit_softcap * tanh(s0 / logit_softcap);
+                    s1 = logit_softcap * tanh(s1 / logit_softcap);
+                    s2 = logit_softcap * tanh(s2 / logit_softcap);
+                    s3 = logit_softcap * tanh(s3 / logit_softcap);
+                }
+                if (!query_valid) { s0 = FA_M_INIT; s1 = FA_M_INIT; s2 = FA_M_INIT; s3 = FA_M_INIT; }
 
                 if (is_causal) {
                     const int causal_limit = n_kv - n_q + my_query_row;
@@ -1875,12 +1887,6 @@ __kernel void flash_attn_f32_q4_0(
                     if (k_row1 < n_kv) s1 += slope * (ACC_TYPE) mask_ptr[k_row1];
                     if (k_row2 < n_kv) s2 += slope * (ACC_TYPE) mask_ptr[k_row2];
                     if (k_row3 < n_kv) s3 += slope * (ACC_TYPE) mask_ptr[k_row3];
-                }
-                if (logit_softcap > 0.0f) {
-                    s0 = logit_softcap * tanh(s0 / logit_softcap);
-                    s1 = logit_softcap * tanh(s1 / logit_softcap);
-                    s2 = logit_softcap * tanh(s2 / logit_softcap);
-                    s3 = logit_softcap * tanh(s3 / logit_softcap);
                 }
 
                 const ACC_TYPE m_new      = max(m_i, max(max(s0, s1), max(s2, s3)));

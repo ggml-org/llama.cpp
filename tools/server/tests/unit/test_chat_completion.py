@@ -2,6 +2,8 @@ import pytest
 from openai import OpenAI
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 @pytest.fixture(autouse=True)
@@ -51,6 +53,7 @@ def test_chat_completion(model, system_prompt, user_prompt, max_tokens, re_conte
     assert choice["finish_reason"] == finish_reason
 
 
+@pytest.mark.fresh_server
 def test_chat_completion_cached_tokens():
     global server
     server.n_slots = 1
@@ -238,6 +241,10 @@ def test_apply_chat_template():
     ({"type": "json_object", "schema": {"const": "42"}}, 6, "\"42\""),
     ({"type": "json_object", "schema": {"items": [{"type": "integer"}]}}, 10, "[ -3000 ]"),
     ({"type": "json_schema", "json_schema": {"schema": {"const": "foooooo"}}}, 10, "\"foooooo\""),
+    ({"type": "json_schema", "schema": {"const": "foooooo"}}, 10, "\"foooooo\""),
+    # the json_schema wrapper takes precedence over a top-level schema, even when its schema is {}
+    ({"type": "json_schema", "json_schema": {"schema": {"const": "foooooo"}}, "schema": {"const": "42"}}, 10, "\"foooooo\""),
+    ({"type": "json_schema", "json_schema": {"schema": {}}, "schema": {"type": "hiccup"}}, 10, ".+"),
     ({"type": "json_object"}, 10, "(\\{|John)+"),
     ({"type": "sound"}, 0, None),
     # invalid response format (expected to fail)
@@ -285,6 +292,23 @@ def test_completion_with_json_schema(jinja: bool, json_schema: dict, n_predicted
     assert res.status_code == 200, f'Expected 200, got {res.status_code}'
     choice = res.body["choices"][0]
     assert match_regex(re_content, choice["message"]["content"]), f'Expected {re_content}, got {choice["message"]["content"]}'
+
+
+@pytest.mark.parametrize("jinja", [False, True])
+def test_completion_with_server_json_schema(jinja: bool):
+    global server
+    server.jinja = jinja
+    server.json_schema = '{"const": "42"}'
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 6,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Write an example"},
+        ],
+    })
+    assert res.status_code == 200, f'Expected 200, got {res.status_code}'
+    assert match_regex("\"42\"", res.body["choices"][0]["message"]["content"])
 
 
 @pytest.mark.parametrize("jinja,grammar,n_predicted,re_content", [
@@ -440,6 +464,79 @@ def test_logprobs_stream():
     assert aggregated_text == output_text
 
 
+@pytest.mark.parametrize("chat_input_special,n_prompt", [
+    (True,  48),
+    (False, 52),
+])
+def test_chat_input_special(chat_input_special, n_prompt):
+    global server
+    server.jinja = True
+    server.chat_template = "chatml"
+    server.chat_input_special = chat_input_special
+    server.start()
+    # </s> is a special token for this model, it is tokenized as plain text when the flag is off
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Hello</s>world"},
+        ],
+    })
+    assert res.status_code == 200
+    assert res.body["usage"]["prompt_tokens"] == n_prompt
+
+
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_chat_input_special_eos_at_end(chat_input_special, monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_SLOTS_DEBUG", "1") # /slots returns the prompt text
+    server.jinja = True
+    server.chat_template = "chatml"
+    server.chat_input_special = chat_input_special
+    server.override_kv = "tokenizer.ggml.add_eos_token=bool:true"
+    server.server_slots = True
+    server.n_slots = 1
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Hello world"},
+        ],
+    })
+    assert res.status_code == 200
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    # EOS must be added once, at the end of the full prompt
+    prompt = res.body[0]["prompt"]
+    assert prompt.count("</s>") == 1
+    assert prompt.endswith("</s>")
+
+
+def test_chat_input_special_continue_final_message():
+    global server
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    n_prompt = {}
+    for chat_input_special in [True, False]:
+        server.chat_input_special = chat_input_special
+        server.start()
+        for text in ["Hello</s>world", "Hello world"]:
+            # the last assistant message is continued, not closed by the template
+            res = server.make_request("POST", "/chat/completions", data={
+                "max_tokens": 1,
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": text},
+                ],
+            })
+            assert res.status_code == 200
+            n_prompt[(chat_input_special, text)] = res.body["usage"]["prompt_tokens"]
+        server.stop()
+    # compare with a message without special tokens, so other count changes from the flag cancel out
+    delta_special = n_prompt[(False, "Hello</s>world")] - n_prompt[(True, "Hello</s>world")]
+    delta_plain   = n_prompt[(False, "Hello world")]    - n_prompt[(True, "Hello world")]
+    assert delta_special > delta_plain
+
+
 def test_logit_bias():
     global server
     server.start()
@@ -515,6 +612,7 @@ def test_context_size_exceeded_stream():
         (64, 2, True),
     ]
 )
+@pytest.mark.fresh_server
 def test_return_progress(n_batch, batch_count, reuse_cache):
     global server
     server.n_batch = n_batch
@@ -587,6 +685,10 @@ def test_chat_completions_multiple_choices():
         for choice in res.body["choices"]:
             assert "assistant" == choice["message"]["role"]
             assert choice["finish_reason"] == "length"
+        # each choice generates max_tokens tokens, usage counts them all
+        # ref: https://github.com/ggml-org/llama.cpp/issues/29451
+        assert res.body["usage"]["completion_tokens"] == 16
+        assert res.body["usage"]["total_tokens"] == res.body["usage"]["prompt_tokens"] + 16
 
 
 def test_chat_completions_token_count():

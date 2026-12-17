@@ -116,6 +116,9 @@ static ggml_backend_buffer_i ggml_backend_amx_buffer_interface = {
     /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ ggml_backend_amx_buffer_clear,
     /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
 };
 
 static const char * ggml_backend_amx_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -183,7 +186,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (src0->ne[0] % alignment) {
             return false;
         }
-        if (src1->type != GGML_TYPE_F32) {
+        if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
             return false;
         }
         return true;

@@ -361,7 +361,7 @@ static void render_scenario(const common_chat_template & tmpl,
             inputs.tools = tools;
         }
 
-        std::string output = common_chat_template_direct_apply(tmpl, inputs);
+        std::string output = common_chat_template_direct_apply(tmpl, inputs).str();
 
         LOG_ERR("\n--- Rendered Output ---\n");
         LOG_ERR("%s\n", output.c_str());
@@ -2479,6 +2479,7 @@ static void test_role_markers_all_templates(testing & t) {
         // Apertus uses <|user_start|> / <|assistant_start|> but the user diff
         // carries the preceding <|assistant_end|> from the previous turn.
         { "Apertus-8B-Instruct.jinja",                       "<|user_start|>", "<|assistant_start|>" },
+        { "swiss-ai-Apertus-v1.5.jinja",                     "<|user_start|>", "<|assistant_start|>" },
 
         // Apriel 1.6 wraps the assistant body with <|begin_assistant|>, but
         // <|begin_assistant|> is also the detected reasoning start, so the

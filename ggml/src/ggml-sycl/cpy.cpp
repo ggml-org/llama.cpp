@@ -3,6 +3,7 @@
 #include <float.h>
 #include <vector>
 
+#include "convert.hpp"
 #include "dequantize.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
@@ -64,6 +65,41 @@ static void cpy_1_i32_f32(const char * cxi, char * cdsti) {
     *dsti = (float) *xi;
 }
 
+static void cpy_1_f8_e4m3_f8_e4m3(const char * cxi, char * cdsti) {
+    const ggml_fp8_e4m3_t * xi   = (const ggml_fp8_e4m3_t *) cxi;
+    ggml_fp8_e4m3_t *       dsti = (ggml_fp8_e4m3_t *) cdsti;
+
+    *dsti = *xi;
+}
+
+static void cpy_1_f8_e4m3_f32(const char * cxi, char * cdsti) {
+    const ggml_fp8_e4m3_t * xi   = (const ggml_fp8_e4m3_t *) cxi;
+    float *                 dsti = (float *) cdsti;
+
+    *dsti = ggml_sycl_cast<float>(*xi);
+}
+
+static void cpy_1_f32_f8_e4m3(const char * cxi, char * cdsti) {
+    const float *         xi   = (const float *) cxi;
+    ggml_fp8_e4m3_t *     dsti = (ggml_fp8_e4m3_t *) cdsti;
+
+    *dsti = ggml_sycl_cast<ggml_fp8_e4m3_t>(*xi);
+}
+
+static void cpy_1_f8_e4m3_f16(const char * cxi, char * cdsti) {
+    const ggml_fp8_e4m3_t * xi   = (const ggml_fp8_e4m3_t *) cxi;
+    sycl::half *            dsti = (sycl::half *) cdsti;
+
+    *dsti = ggml_sycl_cast<sycl::half>(*xi);
+}
+
+static void cpy_1_f16_f8_e4m3(const char * cxi, char * cdsti) {
+    const sycl::half *    xi   = (const sycl::half *) cxi;
+    ggml_fp8_e4m3_t *     dsti = (ggml_fp8_e4m3_t *) cdsti;
+
+    *dsti = ggml_sycl_cast<ggml_fp8_e4m3_t>(*xi);
+}
+
 #ifdef GGML_SYCL_HAS_BF16
 static void cpy_1_f32_bf16(const char * cxi, char * cdsti) {
     const float * xi   = (const float *) cxi;
@@ -98,6 +134,20 @@ static void cpy_1_bf16_f16(const char * cxi, char * cdsti) {
     sycl::half *            dsti = (sycl::half *) cdsti;
 
     *dsti = sycl::half(static_cast<float>(*xi));
+}
+
+static void cpy_1_f8_e4m3_bf16(const char * cxi, char * cdsti) {
+    const ggml_fp8_e4m3_t *         xi   = (const ggml_fp8_e4m3_t *) cxi;
+    sycl::ext::oneapi::bfloat16 *   dsti = (sycl::ext::oneapi::bfloat16 *) cdsti;
+
+    *dsti = ggml_sycl_cast<sycl::ext::oneapi::bfloat16>(*xi);
+}
+
+static void cpy_1_bf16_f8_e4m3(const char * cxi, char * cdsti) {
+    const sycl::ext::oneapi::bfloat16 * xi   = (const sycl::ext::oneapi::bfloat16 *) cxi;
+    ggml_fp8_e4m3_t *                   dsti = (ggml_fp8_e4m3_t *) cdsti;
+
+    *dsti = ggml_sycl_cast<ggml_fp8_e4m3_t>(*xi);
 }
 #endif
 
@@ -294,6 +344,42 @@ static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
+// Copy of transposed matrices to a contiguous dst, as CUDA cpy_scalar_transpose: each 32x32 tile goes through SLM, so reads and writes coalesce.
+// T sets only the element size: 4 bytes for f32 and i32, 2 bytes for f16, bf16 and i16.
+template <typename T>
+static void ggml_cpy_transpose_sycl(const char * cx, char * cdst, const int64_t ne00, const int64_t ne01,
+                                    const int64_t nmat, queue_ptr stream) {
+    constexpr int TILE = 32;
+    constexpr int ROWS = 8;
+    const T *     src  = (const T *) cx;
+    T *           dst  = (T *) cdst;
+    const int64_t n    = ne00 * ne01;
+    const sycl::range<3> grid(nmat, (ne00 + TILE - 1) / TILE * ROWS, (ne01 + TILE - 1) / TILE * TILE);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<T, 2> tile(sycl::range<2>(TILE, TILE + 1), cgh);
+        cgh.parallel_for(sycl::nd_range<3>(grid, sycl::range<3>(1, ROWS, TILE)), [=](sycl::nd_item<3> it) {
+            const int     lx = it.get_local_id(2);
+            const int     ly = it.get_local_id(1);
+            const int64_t r0 = it.get_group(1) * TILE;
+            const int64_t c0 = it.get_group(2) * TILE;
+            const T *     s  = src + it.get_group(0) * n;
+            T *           d  = dst + it.get_group(0) * n;
+            for (int j = 0; j < TILE; j += ROWS) {
+                if (r0 + ly + j < ne00 && c0 + lx < ne01) {
+                    tile[ly + j][lx] = s[(r0 + ly + j) * ne01 + c0 + lx];
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            for (int j = 0; j < TILE; j += ROWS) {
+                if (c0 + ly + j < ne01 && r0 + lx < ne00) {
+                    d[(c0 + ly + j) * ne00 + r0 + lx] = tile[lx][ly + j];
+                }
+            }
+        });
+    });
+}
+
 static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
@@ -340,6 +426,90 @@ static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int ne, co
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
                 cpy_f32_f16<cpy_1_i32_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
                                            nb10, nb11, nb12, nb13, item_ct1);
+            });
+    }
+}
+
+static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                          const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                          const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                          const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    {
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+                cpy_f32_f16<cpy_1_f8_e4m3_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                                   nb10, nb11, nb12, nb13, item_ct1);
+            });
+    }
+}
+
+static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                      const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    {
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+                cpy_f32_f16<cpy_1_f8_e4m3_f32>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                               nb10, nb11, nb12, nb13, item_ct1);
+            });
+    }
+}
+
+static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                      const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    {
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+                cpy_f32_f16<cpy_1_f32_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                               nb10, nb11, nb12, nb13, item_ct1);
+            });
+    }
+}
+
+static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                      const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    {
+        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+                cpy_f32_f16<cpy_1_f8_e4m3_f16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                               nb10, nb11, nb12, nb13, item_ct1);
+            });
+    }
+}
+
+static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                      const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    {
+        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+
+        stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+                cpy_f32_f16<cpy_1_f16_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                               nb10, nb11, nb12, nb13, item_ct1);
             });
     }
 }
@@ -1246,6 +1416,34 @@ static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, c
                                            nb10, nb11, nb12, nb13, item_ct1);
         });
 }
+
+static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                       const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+            cpy_f32_f16<cpy_1_f8_e4m3_bf16>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                             nb10, nb11, nb12, nb13, item_ct1);
+        });
+}
+
+static void ggml_cpy_bf16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
+                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+                                       const int nb12, const int nb13, queue_ptr stream) {
+    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
+                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
+            cpy_f32_f16<cpy_1_bf16_f8_e4m3>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12,
+                                             nb10, nb11, nb12, nb13, item_ct1);
+        });
+}
 #endif
 
 void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) try {
@@ -1255,6 +1453,8 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     scope_op_debug_print scope_dbg_print(__func__, src1, /*num_src=*/0, debug_get_tensor_str("\tsrc0", src0));
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
+    // the cpy kernels index in 32-bit
+    GGML_ASSERT(ne <= INT32_MAX);
 
     GGML_TENSOR_BINARY_OP_LOCALS01;
 
@@ -1282,6 +1482,17 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
                                                   nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11,
                                                   nb12, nb13, main_stream);
 #endif
+    } else if (src0->type == src1->type && ggml_blck_size(src0->type) == 1 &&
+               (ggml_type_size(src0->type) == 4 || ggml_type_size(src0->type) == 2) && ggml_is_contiguous(src1) &&
+               nb01 == ggml_type_size(src0->type) && nb00 == (size_t) ne01 * nb01 && nb02 == (size_t) ne00 * nb00 &&
+               (ne03 == 1 || nb03 == (size_t) ne02 * nb02) && ne00 >= 8 && ne01 >= 8 && ne00 * ne01 >= 256 &&
+               ne02 * ne03 * ((ne00 + 31) / 32) * ((ne01 + 31) / 32) * 256 <= INT32_MAX) {
+        // transposed matrices, e.g. ggml_cont(ggml_transpose(x)); small matrices fill too little of a tile, and the nd_range must fit in int
+        if (nb01 == 4) {
+            ggml_cpy_transpose_sycl<uint32_t>(src0_ddc, src1_ddc, ne00, ne01, ne02 * ne03, main_stream);
+        } else {
+            ggml_cpy_transpose_sycl<uint16_t>(src0_ddc, src1_ddc, ne00, ne01, ne02 * ne03, main_stream);
+        }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
         ggml_cpy_f32_f32_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
                               nb11, nb12, nb13, main_stream);
@@ -1416,6 +1627,29 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F16) {
         ggml_cpy_bf16_f16_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
                               nb11, nb12, nb13, main_stream);
+#endif
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
+        ggml_cpy_f8_e4m3_f8_e4m3_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                      nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32) {
+        ggml_cpy_f8_e4m3_f32_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                  nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F8_E4M3) {
+        ggml_cpy_f32_f8_e4m3_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                  nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F16) {
+        ggml_cpy_f8_e4m3_f16_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                  nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F8_E4M3) {
+        ggml_cpy_f16_f8_e4m3_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                  nb11, nb12, nb13, main_stream);
+#ifdef GGML_SYCL_HAS_BF16
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_BF16) {
+        ggml_cpy_f8_e4m3_bf16_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                   nb11, nb12, nb13, main_stream);
+    } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F8_E4M3) {
+        ggml_cpy_bf16_f8_e4m3_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                                   nb11, nb12, nb13, main_stream);
 #endif
     } else {
         GGML_LOG_ERROR("%s: unsupported type combination (%s to %s)\n", __func__, ggml_type_name(src0->type),

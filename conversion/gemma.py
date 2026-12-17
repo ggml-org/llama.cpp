@@ -49,6 +49,8 @@ class GemmaModel(TextModel):
         self.gguf_writer.add_key_length(hparams["head_dim"])
         self.gguf_writer.add_value_length(hparams["head_dim"])
         self.gguf_writer.add_file_type(self.ftype)
+        if (rope_theta := self.rope_parameters.get("rope_theta")) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
@@ -94,6 +96,8 @@ class Gemma2Model(TextModel):
         self.gguf_writer.add_key_length(hparams["head_dim"])
         self.gguf_writer.add_value_length(hparams["head_dim"])
         self.gguf_writer.add_file_type(self.ftype)
+        if (rope_theta := self.rope_parameters.get("rope_theta")) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
         self.gguf_writer.add_attn_logit_softcapping(
             self.hparams["attn_logit_softcapping"]
         )
@@ -999,6 +1003,8 @@ class Gemma4VisionAudioModel(MmprojModel):
         assert self.hparams_vision is not None
         self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.GEMMA4V)
         self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams_vision.get("layer_norm_eps", 1e-6))
+        assert self.hparams_vision.get("hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+        self.gguf_writer.add_vision_use_gelu(True)
 
         # audio params
         if self.has_audio_encoder:
