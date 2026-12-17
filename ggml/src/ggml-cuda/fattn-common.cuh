@@ -165,12 +165,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
 
                 int64_t i_KV;
                 if constexpr (use_sparse) {
-                    // padded slots gather row 0, the -inf mask removes their contribution
-                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : 0;
-                    i_KV = index >= 0 ? index : 0;
+                    i_KV = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                 } else if constexpr (KV_indirection) {
                     // K/V rows given per mask column, negative rows are padding
-                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                    i_KV = indices ? indices[k_VKQ_0 + i] : k_VKQ_0 + i;
                 } else {
                     i_KV = k_VKQ_0 + i;
                 }
@@ -183,7 +181,13 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
                         offset = ggml_cuda_mma::swizzle<stride_tile*sizeof(half2), char>(offset, i);
                     }
 
-                    cp_async_cg_16<preload>(tile_KV_32 + offset, KV + i_KV*stride_KV + k*cpy_ne);
+                    // The mask cannot suppress NaN or infinity from an unrelated cache row.
+                    if (KV_indirection && i_KV < 0) {
+                        const int4 zero = make_int4(0, 0, 0, 0);
+                        ggml_cuda_memcpy_1<cpy_nb>((char *) tile_KV + offset, &zero);
+                    } else {
+                        cp_async_cg_16<preload>(tile_KV_32 + offset, KV + i_KV*stride_KV + k*cpy_ne);
+                    }
                 }
             }
         };
@@ -240,8 +244,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
-                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
-                            src = KV + i_KV*stride_KV + k*cpy_ne;
+                            const int64_t i_KV = indices ? indices[k_VKQ_0 + i] : k_VKQ_0 + i;
+                            src = i_KV >= 0 ? KV + i_KV*stride_KV + k*cpy_ne : zero;
                         } else {
                             src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
                         }
@@ -316,8 +320,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             if (indices) {
-                                const int64_t i_KV = max(indices[k_VKQ_0 + i], 0);
-                                src = KV_0 + i_KV*stride_KV + k*h2_per_chunk;
+                                const int64_t i_KV = indices[k_VKQ_0 + i];
+                                src = i_KV >= 0 ? KV_0 + i_KV*stride_KV + k*h2_per_chunk : zero;
                             } else {
                                 src = KV_0 + i*stride_KV + k*h2_per_chunk;
                             }
@@ -470,7 +474,7 @@ struct flash_attn_load_tile_dequant {
                 int64_t i_KV = k_VKQ_0 + i;
                 if constexpr (KV_indirection) {
                     if ((!oob_check || i < i_sup) && indices) {
-                        i_KV = max(indices[k_VKQ_0 + i], 0);
+                        i_KV = indices[k_VKQ_0 + i];
                     }
                 }
 
@@ -479,7 +483,7 @@ struct flash_attn_load_tile_dequant {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     __align__(16) T_dst tmp[cpy_ne] = {};
-                    if (!oob_check || i < i_sup) {
+                    if ((!oob_check || i < i_sup) && (!KV_indirection || i_KV >= 0)) {
 #pragma unroll
                         for (int l = 0; l < cpy_nv; l += ne) {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
@@ -818,7 +822,7 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
-    // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
+    // the kernel reads only the rows listed by kv_rows or by the sparse indices
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 

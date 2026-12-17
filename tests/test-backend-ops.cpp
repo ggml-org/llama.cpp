@@ -11948,6 +11948,32 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// Only row 1 is visible. Reading row 0 for padding would multiply infinity by zero.
+struct test_flash_attn_ext_kv_rows_padding : public test_flash_attn_ext_kv_rows {
+    test_flash_attn_ext_kv_rows_padding(int64_t nb)
+        : test_flash_attn_ext_kv_rows(256, 2, 12, 2, 256, nb, 1, GGML_TYPE_Q8_0) {}
+
+    std::string vars() override { return test_flash_attn_ext_kv_rows::vars() + ",kv_padding=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_kv_rows::initialize_tensors(ctx);
+        rows.assign(kv, -1);
+        rows[0] = 1;
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), rows.data(), 0, rows.size()*sizeof(int32_t));
+
+        std::vector<ggml_fp16_t> mask(kv*nb, ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t j = 0; j < nb; ++j) {
+            mask[j*kv] = 0;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
+
+        std::vector<int8_t> block(ggml_type_size(type_KV), 1);
+        const ggml_fp16_t scale = ggml_fp32_to_fp16(INFINITY);
+        memcpy(block.data(), &scale, sizeof(scale));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v0"), block.data(), 0, block.size());
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -17144,6 +17170,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_padding(1));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_padding(8));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));

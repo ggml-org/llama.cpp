@@ -275,6 +275,10 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
+    // Select a zero row for padding without branching around the unrolled dot products.
+    // All supported K/V types fit in D halves and decode all-zero bytes as zero.
+    static __device__ __align__(16) const char zero_row[D*sizeof(half)] = {};
+
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows) {
@@ -298,7 +302,8 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const int64_t row = use_kv_rows ? rows[k_VKQ_0 + i_KQ] : i_KQ;
+            const char * K_row = use_kv_rows && row < 0 ? zero_row : K + row*s11;
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -362,7 +367,8 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const int64_t row = use_kv_rows ? rows[k_VKQ_0 + k] : k;
+            const char * V_row = use_kv_rows && row < 0 ? zero_row : V + row*s21;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
