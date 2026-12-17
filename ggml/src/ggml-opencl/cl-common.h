@@ -917,6 +917,11 @@ struct ggml_backend_opencl_context {
                 CL_CHECK(clReleaseKernel(kernel));
             }
         }
+        for (cl_kernel kernel : mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img) {
+            if (kernel != nullptr) {
+                CL_CHECK(clReleaseKernel(kernel));
+            }
+        }
         if (dsv4_hc.kernel_dsv4_hc_pre) {
             CL_CHECK(clReleaseKernel(dsv4_hc.kernel_dsv4_hc_pre));
         }
