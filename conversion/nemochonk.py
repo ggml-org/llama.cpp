@@ -90,6 +90,10 @@ class NemoChonkModel(TextModel):
         block_ids = [bid for bid, block in enumerate(self.blocks) for _ in block]
         tensors = {}
         for name, load in self.model_tensors.items():
+            if name.endswith(".qscale_weight"):
+                weight = self.model_tensors[name.removesuffix("qscale_weight") + "weight"]
+                if weight().dtype == torch.bfloat16:
+                    continue
             if name.startswith("layers."):
                 _, idx, rest = name.split(".", 2)
                 name = f"layers.{block_ids[int(idx)]}.{rest}"
