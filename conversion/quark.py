@@ -19,8 +19,9 @@ class QuarkModel(TextModel):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # rope_parameters holds the YaRN dict of the global layers, its rope_theta is not their base
-        # the YaRN frequencies are stored in rope_freqs, so no scaling type is written
+        # the 1M checkpoints have the YaRN dict of the global layers in rope_parameters: its rope_theta is the
+        # transformers default (10000), not their base, and the base class would keep it and the yarn type.
+        # The YaRN frequencies are written as rope_freqs, so only the two bases are kept and no scaling type is written.
         self.rope_parameters = {
             "rope_theta": self.hparams["rope_theta_global"],
             "sliding_attention": {"rope_theta": self.hparams["rope_theta_local"]},
@@ -59,6 +60,9 @@ class QuarkModel(TextModel):
 
         if hp.get("partial_rotary_factor", 1.0) != 1.0 or hp.get("partial_rotary_factor_local", 1.0) != 1.0:
             raise NotImplementedError("quark: partial RoPE is not supported")
+        # lm_head.weight is dropped in filter_tensors, the output reuses token_embd
+        if not hp.get("tie_word_embeddings", True):
+            raise NotImplementedError("quark: untied output embeddings are not supported")
 
         hp["num_key_value_heads"] = [
             hp["num_key_value_heads"] if self._is_global(il) else hp["num_local_key_value_heads"]
