@@ -1208,6 +1208,11 @@ struct llama_moe_cache::impl {
             this->cpu_share = 0.0f;
         }
 
+        // every miss goes to the CPU, so no miss refills the cache once it is full: the hits stop following the routing
+        if (this->cpu_share >= 1.0f) {
+            LLAMA_LOG_WARN("%s: the CPU share is 1, the cache never refills once it is full, the hits stop following the routing and the cache slows down: use a share below 1, 0.9 is a common choice\n", __func__);
+        }
+
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
         n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
