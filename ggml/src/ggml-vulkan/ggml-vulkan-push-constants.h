@@ -102,7 +102,6 @@ struct vk_mat_vec_p021_push_constants {
     uint32_t nchannels_y;
     uint32_t b_offset;
     uint32_t d_offset;
-    uint32_t fusion_flags;
 };
 
 struct vk_mat_vec_nc_push_constants {
@@ -118,7 +117,6 @@ struct vk_mat_vec_nc_push_constants {
     uint32_t nb03;
     uint32_t nb13;
     uint32_t nb23;
-    uint32_t fusion_flags;
 };
 
 struct vk_mat_mat_id_push_constants {
