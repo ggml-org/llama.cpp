@@ -34,9 +34,12 @@ struct fattn_bias_indexed {
         return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
     }
 
-    __device__ float add(float mask, int query, int key) const {
-        const int bin = bias_idxs[query*n_keys + key];
+    __device__ float add_bin(float mask, int query, int bin) const {
         return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
+    }
+
+    __device__ float add(float mask, int query, int key) const {
+        return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
 };
 
@@ -543,6 +546,10 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+// copies src into buf followed by ne_tail zeros, returns buf.ptr
+const float * ggml_cuda_flash_attn_ext_copy_zero_tail(
+        ggml_cuda_pool_alloc<float> & buf, const ggml_tensor * src, int64_t ne_tail, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -789,9 +796,23 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
+    // the padded bias and sinks are declared and allocated first, the VMM pool needs frees in reverse allocation order
+    ggml_cuda_pool_alloc<float>  bias_pad(pool);
+    ggml_cuda_pool_alloc<float>  sinks_pad(pool);
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+
+    // the padded Q heads of the last K/V head read past the end of the indexed bias and the sinks, copy them with a zero tail
+    const int64_t n_head_pad = bias_indexed ? GGML_PAD(Q->ne[2]/K->ne[2], ncols2) - Q->ne[2]/K->ne[2] : 0;
+    const float * bias_data  = bias_indexed ? (const float *) bias->data : nullptr;
+    const float * sinks_data = sinks ? (const float *) sinks->data : nullptr;
+    if (n_head_pad > 0) {
+        bias_data = ggml_cuda_flash_attn_ext_copy_zero_tail(bias_pad, bias, n_head_pad*bias->ne[0], main_stream);
+        if (sinks) {
+            sinks_data = ggml_cuda_flash_attn_ext_copy_zero_tail(sinks_pad, sinks, n_head_pad, main_stream);
+        }
+    }
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1062,7 +1083,7 @@ void launch_fattn(
         (const char *) K_data,
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
-        sinks ? ((const float *) sinks->data) : nullptr,
+        sinks_data,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
@@ -1076,7 +1097,7 @@ void launch_fattn(
         mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
-        fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
+        fattn_bias_indexed{bias_data,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
