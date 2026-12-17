@@ -1454,19 +1454,20 @@ struct llama_model_deepseek4 : public llama_model_base {
                 int il) const;
 
         ggml_tensor * build_hca_compressed_kv_from_state(
-                ggml_tensor * kv_state,
-                ggml_tensor * score_state,
-                ggml_tensor * state_read_idxs,
+                ggml_tensor * side,
+                ggml_tensor * read_idxs,
+                ggml_tensor * read_mask,
                 ggml_tensor * comp_pos,
                 ggml_tensor * norm,
+                int64_t ratio,
                 int64_t n_embd_head,
                 const char * name,
                 int il) const;
 
         ggml_tensor * build_overlap_compressed_kv_from_state(
-                ggml_tensor * kv_state,
-                ggml_tensor * score_state,
-                ggml_tensor * state_read_idxs,
+                ggml_tensor * side,
+                ggml_tensor * read_idxs,
+                ggml_tensor * read_mask,
                 ggml_tensor * comp_pos,
                 ggml_tensor * norm,
                 int64_t ratio,
