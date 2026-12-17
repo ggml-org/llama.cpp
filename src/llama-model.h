@@ -1044,7 +1044,12 @@ struct llama_model {
     bool no_alloc() const;
     bool no_host()  const;
 
-    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    struct memory_breakdown_data {
+        size_t model = 0;
+        size_t lazy  = 0;
+    };
+
+    std::map<ggml_backend_buffer_type_t, memory_breakdown_data> memory_breakdown() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

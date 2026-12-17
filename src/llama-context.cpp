@@ -4503,8 +4503,9 @@ void llama_context::perf_reset() {
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
-    for (const auto & [buft, size] : model.memory_breakdown()) {
-        ret[buft].model += size;
+    for (const auto & [buft, mb] : model.memory_breakdown()) {
+        ret[buft].model += mb.model;
+        ret[buft].lazy  += mb.lazy;
     }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {

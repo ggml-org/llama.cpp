@@ -58,6 +58,7 @@ struct common_memory_breakdown_row {
     size_t      model   = 0; // bytes held by this context, by kind of buffer
     size_t      context = 0;
     size_t      compute = 0;
+    size_t      lazy = 0;
 };
 
 // memory a model needs at the min and max context --fit may pick
@@ -93,6 +94,7 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
+    size_t  lazy;
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;

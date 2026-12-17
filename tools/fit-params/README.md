@@ -4,6 +4,8 @@ llama.cpp binaries can automatically fit the projected memory use of a model to 
 this is controlled using the CLI arguments starting with `-fit`/`--fit`.
 Internally the code is calling `llama_params_fit` to adjust the `llama_model_params` and `llama_context_params` structs.
 `llama-fit-params` is a simple utility that prints the CLI arguments corresponding to these adjustments to stdout.
+Use `--fit-print on` (`-fitp on`) to print the estimated memory instead, in MiB: one line per device followed by the host, with the values `model`, `context`, `compute` and `lazy`.
+`lazy` is the model data read on demand from the mapped file (`--lazy-mode`) and is not included in `model`.
 Example usage:
 
 ``` bash

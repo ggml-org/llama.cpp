@@ -67,7 +67,7 @@ int llama_fit_params(int argc, char ** argv) {
         }
         printf("%s\n", any_tbo ? "\"" : "");
     } else {
-        LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
+        LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute, lazy) ...\n", __func__);
         common_log_flush(common_log_main());
 
         common_fit_print(params.model.get_paths(), &mparams, &cparams);

@@ -92,6 +92,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
+            ret.back().mb.lazy += mb.lazy;
             continue;
         }
 
@@ -104,6 +105,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
+                ret[i].mb.lazy += mb.lazy;
                 break;
             }
         }
@@ -257,6 +259,7 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].lazy = impl[i].mb.lazy;
     }
     return ret;
 }
@@ -1030,6 +1033,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
             mb_host.model   += mb.model;
             mb_host.context += mb.context;
             mb_host.compute += mb.compute;
+            mb_host.lazy += mb.lazy;
             seen_buffer_types.insert(buft);
             continue;
         }
@@ -1046,6 +1050,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
                 mb_dev[i_dev].model   += mb.model;
                 mb_dev[i_dev].context += mb.context;
                 mb_dev[i_dev].compute += mb.compute;
+                mb_dev[i_dev].lazy += mb.lazy;
                 seen_buffer_types.insert(buft);
                 continue;
             }
@@ -1075,6 +1080,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
         row.model   = mb_dev[i].model;
         row.context = mb_dev[i].context;
         row.compute = mb_dev[i].compute;
+        row.lazy = mb_dev[i].lazy;
         rows.push_back(std::move(row));
     }
 
@@ -1085,6 +1091,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
         row.model   = mb_host.model;
         row.context = mb_host.context;
         row.compute = mb_host.compute;
+        row.lazy = mb_host.lazy;
         rows.push_back(std::move(row));
     }
 
@@ -1101,6 +1108,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
         row.model   = mb.model;
         row.context = mb.context;
         row.compute = mb.compute;
+        row.lazy = mb.lazy;
         rows.push_back(std::move(row));
 
         seen_buffer_types.insert(buft);
@@ -1217,6 +1225,7 @@ void common_fit_print(
         printf("%zu ", dmd[id].mb.model/1024/1024);
         printf("%zu ", dmd[id].mb.context/1024/1024);
         printf("%zu ", dmd[id].mb.compute/1024/1024);
+        printf("%zu ", dmd[id].mb.lazy/1024/1024);
         printf("\n");
     }
 
@@ -1224,5 +1233,6 @@ void common_fit_print(
     printf("%zu ", dmd.back().mb.model/1024/1024);
     printf("%zu ", dmd.back().mb.context/1024/1024);
     printf("%zu ", dmd.back().mb.compute/1024/1024);
+    printf("%zu ", dmd.back().mb.lazy/1024/1024);
     printf("\n");
 }

@@ -36,6 +36,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1494,6 +1495,8 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    std::set<ggml_context *> lazy_ctxs;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2156,6 +2159,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
+
+        if (ctx_key.lazy) {
+            pimpl->lazy_ctxs.insert(ctx);
+        }
     }
 
     if (llama_supports_gpu_offload()) {
@@ -2676,19 +2683,27 @@ bool llama_model::no_host() const {
     return params.no_host;
 }
 
-std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
-    std::map<ggml_backend_buffer_type_t, size_t> ret;
+std::map<ggml_backend_buffer_type_t, llama_model::memory_breakdown_data> llama_model::memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, memory_breakdown_data> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        const bool is_lazy = pimpl->lazy_ctxs.count(ctx.get()) > 0;
+        auto add = [&](ggml_backend_buffer_type_t buft, size_t size) {
+            if (is_lazy) {
+                ret[buft].lazy += size;
+            } else {
+                ret[buft].model += size;
+            }
+        };
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();
             GGML_ASSERT(ggml_backend_buffer_get_base(buf) == nullptr);
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            add(buft, ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft));
         } else {
             for (const auto & buf : bufs) {
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
-                ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+                add(ggml_backend_buffer_get_type(buf.get()), ggml_backend_buffer_get_size(buf.get()));
             }
         }
     }
