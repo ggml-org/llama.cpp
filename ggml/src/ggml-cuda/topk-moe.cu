@@ -1,4 +1,6 @@
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
 
@@ -502,6 +504,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     }
 
     if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(logits)) {
+        return false;
+    }
+
+    // the fused kernel reads and writes F32 only
+    if (weights->type != GGML_TYPE_F32 || logits->type != GGML_TYPE_F32) {
         return false;
     }
 

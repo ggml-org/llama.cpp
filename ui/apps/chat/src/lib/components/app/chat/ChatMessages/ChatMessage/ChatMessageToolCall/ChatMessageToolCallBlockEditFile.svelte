@@ -10,6 +10,7 @@
 	import { SyntaxHighlightedCode } from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK, RESULT_STAT_SEPARATOR } from '#lib/constants/index.ts';
 	import { AgenticSectionType, FileTypeText } from '#lib/enums/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import { toolsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import {
@@ -27,6 +28,8 @@
 	}
 
 	let { isStreaming, onToggle, open, section }: Props = $props();
+
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const editFileMeta = $derived(parseEditFileTitleMeta(section));
 	// body-only: the full meta parses the embedded edit strings, and these two
@@ -85,7 +88,10 @@
 						Edit {ei + 1}&nbsp;of&nbsp;{editFileBody.edits.length}
 					</div>
 
-					<div style:max-height={MAX_HEIGHT_CODE_BLOCK} class="diff-block">
+					<div
+						style:max-height={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
+						class="diff-block"
+					>
 						<div class="diff-pre">
 							{#each diffLines as line, li (li)}
 								<div class="diff-line diff-{line.kind}">
@@ -119,7 +125,7 @@
 			<SyntaxHighlightedCode
 				code={formatJsonPretty(section.toolArgs)}
 				language={FileTypeText.JSON}
-				maxHeight={MAX_HEIGHT_CODE_BLOCK}
+				maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 				streaming={ctx.isCodeStreaming}
 			/>
 		{:else if ctx.isStreaming}

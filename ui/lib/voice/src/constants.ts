@@ -187,6 +187,17 @@ export const VOICE_GAIN = {
  */
 export const VOICE_WARMUP_RELEASE_MS = 1500;
 
+/**
+ * WebKit (Safari, and every browser on iOS) asks again when a page opens the microphone
+ * without a press a while after it last let one go: after a minute on iOS. The
+ * Permissions API keeps saying granted meanwhile, so a microphone opened ahead of a press
+ * (MicrophoneWarmup) only opens this soon after the last one was let go.
+ */
+export const VOICE_WEBKIT_UNPROMPTED_REOPEN_MS = 45_000;
+
+/** navigator.vendor in WebKit browsers: Safari, and every browser on iOS. */
+export const VOICE_WEBKIT_VENDOR = 'Apple Computer, Inc.';
+
 /** Messages of the errors a recording, a transcription or a realtime session ends with. */
 export const VOICE_ERROR_MESSAGE = {
 	captureAlreadyStarted: 'Voice capture already started',

@@ -87,27 +87,24 @@ struct context; // forward declaration
 //   "eos_token": "</s>",
 // }
 //
-// to mark strings as user input, wrap them in a special object:
-// {
-//   "messages": [
-//     {
-//       "role": "user",
-//       "content": {"__input__": "Hello!"}  // this string is user input
-//     },
-//     ...
-//   ],
-// }
+// mark: bitfield set on all strings, 0 means not marked (see MARK_INPUT)
+// to set a custom mark on a sub-value, use value_mark_input() after the conversion, e.g.:
+//   value_mark_input(ctx.get_val("messages")->at(0)->at("content"), MARK_INPUT | MY_BIT);
+// note: the mark is never read from the JSON itself, as the JSON may come from the user
 //
 // marking input can be useful for tracking data provenance
 // and preventing template injection attacks
 //
 // Note: T_JSON can be common_json
 template<typename T_JSON>
-void global_from_json(context & ctx, const T_JSON & json_obj, bool mark_input);
+void global_from_json(context & ctx, const T_JSON & json_obj, uint32_t mark);
 
 // convert a single JSON value, same rules as global_from_json()
 template<typename T_JSON>
-value value_from_json(const T_JSON & json_val, bool mark_input);
+value value_from_json(const T_JSON & json_val, uint32_t mark);
+
+// set mark on all strings inside val (recursive), overwrite the old mark
+void value_mark_input(const value & val, uint32_t mark);
 
 //
 // base value type
@@ -299,12 +296,7 @@ struct value_float_t : public value_t {
     virtual std::string type() const override { return "Float"; }
     virtual double as_float() const override { return val_flt; }
     virtual int64_t as_int() const override { return val_int; }
-    virtual string as_string() const override {
-        std::string out = std::to_string(val_flt);
-        out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
-        if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
-        return out;
-    }
+    virtual string as_string() const override;
     virtual bool as_bool() const override {
         return val_flt != 0.0;
     }
@@ -343,7 +335,11 @@ struct value_string_t : public value_t {
     virtual std::string as_repr() const override {
         std::ostringstream ss;
         for (const auto & part : val_str.parts) {
-            ss << (part.is_input ? "INPUT: " : "TMPL:  ") << part.val << "\n";
+            if (part.is_input()) {
+                ss << "INPUT(" << part.mark << "): " << part.val << "\n";
+            } else {
+                ss << "TMPL:  " << part.val << "\n";
+            }
         }
         return ss.str();
     }
@@ -359,8 +355,8 @@ struct value_string_t : public value_t {
         val_str.hash_update(hash);
         return hash;
     }
-    void mark_input() {
-        val_str.mark_input();
+    void mark_input(uint32_t mark = MARK_INPUT) {
+        val_str.mark_input(mark);
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
@@ -770,7 +766,9 @@ struct value_func_t : public value_t {
         return val_func(new_args);
     }
     virtual std::string type() const override { return "Function"; }
+    virtual bool as_bool() const override { return true; } // like python, a function is truthy
     virtual std::string as_repr() const override { return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")"; }
+    virtual const func_builtins & get_builtins() const override;
     virtual bool is_hashable() const override { return false; }
     virtual hasher unique_hash() const noexcept override {
         // Note: this is unused for now, we don't support function as object keys
