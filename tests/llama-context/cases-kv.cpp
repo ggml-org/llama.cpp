@@ -580,6 +580,7 @@ struct case_state_rotation : ctx_test {
                 break;
             }
 
+            const uint64_t id = llama_state_seq_compat_id(src.get());
             llama_token token = 0;
             common_batch batch = common_batch_get_one(src.get(), &token, 1);
             if (llama_process(src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
@@ -598,7 +599,8 @@ struct case_state_rotation : ctx_test {
             }
 
             auto matching = make_context(types.first, types.second, false);
-            if (!matching || !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            if (!matching || llama_state_seq_compat_id(src.get()) != id || llama_state_seq_compat_id(matching.get()) != id ||
+                    !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
                 TLOG_ERR("%s: failed to restore a matching rotation\n", __func__);
                 success = false;
                 break;
@@ -611,7 +613,13 @@ struct case_state_rotation : ctx_test {
                 break;
             }
             // a model that does not use attention rotation accepts the mismatched restore
-            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            const bool compatible = llama_state_seq_compat_id(mismatched.get()) == id;
+            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state) != compatible) {
+                TLOG_ERR("%s: state compatibility id disagrees with restore\n", __func__);
+                success = false;
+                break;
+            }
+            if (compatible) {
                 TLOG_TRC("%s: state restored into rotation-disabled context, model does not use attention rotation\n", __func__);
             }
         }

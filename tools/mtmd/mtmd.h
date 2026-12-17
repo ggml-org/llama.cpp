@@ -482,6 +482,7 @@ enum mtmd_gen_audio_type {
     MTMD_GEN_AUDIO_TYPE_KOKORO,
     MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
+    MTMD_GEN_AUDIO_TYPE_REVERB,
 };
 
 struct mtmd_gen_audio_info {
@@ -538,6 +539,9 @@ struct mtmd_gen_inp {
     // moshi GEN_CODE: code0 is the sampled text token; with codes (all of the frame), only their backbone embedding is built
     // zonos3 GEN_WAV: -1 for a residual code not known yet, the frame is decoded without it
     // kokoro GEN_WAV takes both: codes are the phoneme tokens, feats is the voice row (256 values) then the backbone state of each token
+    // reverb GEN_CODE: codes (8 per frame, 1024 = mask) -> backbone rows in out feats,
+    //                  or feats (hidden states) -> head logits, 8 * 1025 per row
+    // reverb GEN_WAV: at most 96 frames of codes per call, the caller tiles a long take
     int32_t * codes;
     size_t    n_codes;
     const float * feats;

@@ -56,7 +56,6 @@ export const SETTINGS_SHEET_TEXT = {
 	DESCRIPTION: 'How the app looks, chats and talks to the server.',
 	MANAGE_MCP_SERVERS: 'Manage MCP servers',
 	MCP: 'MCP',
-	MODELS: 'Models',
 	NEEDS_NUMBER: (label: string) => `${label} needs a number`,
 	RELOAD_APP: 'Reload app',
 	RESET: 'Reset settings to default',

@@ -41,7 +41,11 @@ struct Params {
 var<uniform> params: Params;
 
 fn wrap_around(idx: i32, n: u32) -> u32 {
-    return u32(idx + i32(n)) % n;
+    if (idx >= 0) {
+        return u32(idx) % n;
+    }
+    let rem = u32(-idx) % n;
+    return select(n - rem, 0u, rem == 0u);
 }
 
 @compute @workgroup_size(WG_SIZE)

@@ -17,8 +17,8 @@
   vulkan-headers,
   vulkan-loader,
   openssl,
-  shaderc,
-  spirv-headers,
+  fetchurl,
+  python3,
   nodejs,
   importNpmLock,
   syclToolkit ? null,
@@ -119,9 +119,21 @@ let
   vulkanBuildInputs = [
     vulkan-headers
     vulkan-loader
-    shaderc
-    spirv-headers
   ];
+
+  shadercArchives = lib.mapAttrs (_: source: fetchurl source) (
+    lib.importJSON ../../ggml/src/ggml-vulkan/cmake/shaderc/sources.json
+  );
+  shadercSources = runCommand "ggml-vulkan-shaderc-sources" { } ''
+    unpack() {
+      mkdir -p "$2"
+      tar -xzf "$1" --strip-components=1 -C "$2"
+    }
+    unpack ${shadercArchives.shaderc} "$out"
+    unpack ${shadercArchives.glslang} "$out/third_party/glslang"
+    unpack ${shadercArchives.spirv-tools} "$out/third_party/spirv-tools"
+    unpack ${shadercArchives.spirv-headers} "$out/third_party/spirv-headers"
+  '';
 
   syclAot = useSycl && syclDeviceArch != null && syclDeviceArch != "";
 
@@ -218,6 +230,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
       pkg-config
       git
     ]
+    ++ optionals useVulkan [ python3 ]
     ++ optionals useCuda [
       cudaPackages.cuda_nvcc
 
@@ -258,6 +271,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     (cmakeBool "GGML_STATIC" enableStatic)
     (cmakeBool "GGML_RPC" useRpc)
   ]
+  ++ optionals useVulkan [ (cmakeFeature "GGML_VULKAN_SHADERC_SOURCE_DIR" "${shadercSources}") ]
   ++ optionals useCuda [
     (
       with cudaPackages.flags;
