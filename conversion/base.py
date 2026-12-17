@@ -2303,6 +2303,9 @@ class TextModel(ModelBase):
         if chkhsh == "df1bc34a6366466bcb36a9a1b1cc0afdb08cfe21c9250602c930f159085390a9":
             # ref: https://huggingface.co/Lernex/Metis-1.6-Logos
             res = "gpt-2"
+        if chkhsh == "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6":
+            # ref: https://huggingface.co/empero-ai/Quark-150M-32K-Base
+            res = "gpt-2"
         if chkhsh == "9e454714343b69b99b71795c1d27a68c2a1d15dab111f4d353109f966af29da7":
             # ref: https://huggingface.co/LiquidAI/LFM2.5-8B-A1B
             res = "lfm2"
@@ -2558,9 +2561,6 @@ class TextModel(ModelBase):
         if chkhsh == "ffdae2f611dc6903980be2fbb108467cb97376d7d03cd332bb7e2602f87fa1f1":
             # ref: https://huggingface.co/KRAFTON/Raon-1-mini-preview
             res = "raon"
-        if chkhsh == "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6":
-            # ref: https://huggingface.co/empero-ai/Quark-150M-32K-Base
-            res = "gpt-2"
         if chkhsh == "01afdd8ef5978ceb978175f65f846c9773537eeb4ae45ab9c5242bd8bf2224a6":
             # ref: https://huggingface.co/BILGEM-AI/Bilge-9B-base
             res = "bilge"
