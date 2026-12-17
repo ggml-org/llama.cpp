@@ -10,7 +10,7 @@
 
 // regex engine for pre-tokenizer patterns
 // - patterns are built in C++ with the functions in llama_vocab_regex_dsl
-// - works on codepoints, run time is linear in the text length, no recursion on the text
+// - works on codepoints, no backtracking and no recursion on the text
 // - leftmost-first matching, same as PCRE and Oniguruma
 
 namespace llama_vocab_regex_dsl {
@@ -23,12 +23,10 @@ enum cat : uint32_t {
     CAT_M     = 1u << 4,
     CAT_P     = 1u << 5,
     CAT_S     = 1u << 6,
-    CAT_Z     = 1u << 7,
-    CAT_C     = 1u << 8,  // also unassigned codepoints
-    CAT_SPACE = 1u << 9,  // White_Space property
-    CAT_DIGIT = 1u << 10, // ASCII digits only
-    CAT_WORD  = 1u << 11, // letter, mark, number or '_'
-    CAT_HAN   = 1u << 12,
+    CAT_SPACE = 1u << 7,  // White_Space property
+    CAT_DIGIT = 1u << 8,  // ASCII digits only
+    CAT_WORD  = 1u << 9,  // letter, mark, number or '_', for \b
+    CAT_HAN   = 1u << 10,
 };
 
 uint32_t cats_from_cpt(uint32_t cpt);
@@ -62,7 +60,7 @@ cset operator~(const cset & a);                 // complement
 cset any_of (std::initializer_list<cset> sets);
 cset none_of(std::initializer_list<cset> sets);
 
-// \p{..} classes and \s \d \w
+// \p{..} classes and \s \d
 extern const cset L;
 extern const cset Lu;
 extern const cset Ll;
@@ -73,11 +71,8 @@ extern const cset M;
 extern const cset N;
 extern const cset P;
 extern const cset S;
-extern const cset Z;
-extern const cset C;
 extern const cset space;
 extern const cset digit;
-extern const cset word;
 extern const cset han;
 
 struct node;
@@ -134,3 +129,6 @@ private:
     std::shared_ptr<const program> prog;
     llama_vocab_regex_fast_fn fast = nullptr;
 };
+
+// apply the regexes in order, each one splits the pieces of the previous one
+std::vector<std::string> llama_vocab_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode = true);

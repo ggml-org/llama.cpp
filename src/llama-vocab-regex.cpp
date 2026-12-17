@@ -22,8 +22,6 @@ uint32_t cats_from_cpt(uint32_t cpt) {
     if (flags.is_accent_mark) { res |= CAT_M; }
     if (flags.is_punctuation) { res |= CAT_P; }
     if (flags.is_symbol)      { res |= CAT_S; }
-    if (flags.is_separator)   { res |= CAT_Z; }
-    if (flags.is_control || flags.is_undefined) { res |= CAT_C; }
     if (flags.is_whitespace)  { res |= CAT_SPACE; }
     if ('0' <= cpt && cpt <= '9') { res |= CAT_DIGIT; }
     if ((res & (CAT_LU | CAT_LL | CAT_LO | CAT_M | CAT_N)) || cpt == '_') { res |= CAT_WORD; }
@@ -153,11 +151,8 @@ const cset M     = cats(CAT_M);
 const cset N     = cats(CAT_N);
 const cset P     = cats(CAT_P);
 const cset S     = cats(CAT_S);
-const cset Z     = cats(CAT_Z);
-const cset C     = cats(CAT_C);
 const cset space = cats(CAT_SPACE);
 const cset digit = cats(CAT_DIGIT);
-const cset word  = cats(CAT_WORD);
 const cset han   = cats(CAT_HAN);
 
 //
@@ -384,7 +379,7 @@ struct llama_vocab_regex_look {
 };
 
 struct llama_vocab_regex::program {
-    std::vector<cset>               sets;
+    std::vector<cset>                   sets;
     std::vector<llama_vocab_regex_inst> code;
     std::vector<llama_vocab_regex_look> looks;
 };
@@ -519,6 +514,8 @@ public:
     llama_vocab_regex_matcher(const llama_vocab_regex::program & prog, const uint32_t * cpts, const uint32_t * cats)
         : prog(prog), cpts(cpts), cats(cats) {
         mark.assign(prog.code.size(), 0);
+        dead.assign(prog.code.size(), {});
+        tried.assign(prog.code.size(), {});
     }
 
     // limit matching to the chunk [b, e)
@@ -526,6 +523,7 @@ public:
         this->b = b;
         this->e = e;
         memo.assign(prog.looks.size() * (e - b + 1), -1);
+        std::fill(dead.begin(), dead.end(), interval());
     }
 
     // find the leftmost-first match starting at or after `from`
@@ -554,8 +552,16 @@ public:
                     matched = true;
                     ms = t.start;
                     me = i;
+                    // the threads tried after the previous match can still lead here
+                    clear_tried();
                     // drop the threads with lower priority
                     break;
+                }
+                if (matched && i > me + DEAD_MIN_DIST) {
+                    if (dead[t.pc].has(i)) {
+                        continue;
+                    }
+                    add_tried(t.pc, i);
                 }
                 if (i < e && prog.sets[in.x].match(cpts[i], cats[i])) {
                     add_thread(nlist, t.pc + 1, t.start, i + 1);
@@ -566,6 +572,11 @@ public:
                 break;
             }
         }
+        // no match after `me`, so the threads tried there cannot match from a later start either
+        for (int32_t pc : tried_pcs) {
+            dead[pc].add(tried[pc]);
+        }
+        clear_tried();
         return matched;
     }
 
@@ -574,6 +585,28 @@ private:
         int32_t pc;
         size_t  start;
     };
+
+    struct interval {
+        size_t lo = 0;
+        size_t hi = 0; // not included
+
+        bool has(size_t i) const {
+            return lo <= i && i < hi;
+        }
+
+        // keep only one interval, forget the old one if there is a gap
+        void add(const interval & o) {
+            if (lo < hi && o.lo <= hi && lo <= o.hi) {
+                lo = std::min(lo, o.lo);
+                hi = std::max(hi, o.hi);
+            } else {
+                *this = o;
+            }
+        }
+    };
+
+    // the scan after a match is short most of the time, do not record it
+    static constexpr size_t DEAD_MIN_DIST = 16;
 
     const llama_vocab_regex::program & prog;
     const uint32_t * cpts;
@@ -588,6 +621,26 @@ private:
     uint32_t gen = 0;
 
     std::vector<int8_t> memo; // lookahead results, per lookahead and position
+
+    // per instruction, the positions where a thread is known to not match
+    // without this, a pattern like \s*[\r\n]+|\s{4} scans a long run of spaces again after each match
+    std::vector<interval> dead;
+    std::vector<interval> tried; // same, for the search in progress
+    std::vector<int32_t>  tried_pcs;
+
+    void add_tried(int32_t pc, size_t i) {
+        if (tried[pc].lo == tried[pc].hi) {
+            tried_pcs.push_back(pc);
+        }
+        tried[pc].add({i, i + 1});
+    }
+
+    void clear_tried() {
+        for (int32_t pc : tried_pcs) {
+            tried[pc] = {};
+        }
+        tried_pcs.clear();
+    }
 
     void next_gen() {
         if (++gen == 0) {
@@ -757,4 +810,48 @@ std::vector<size_t> llama_vocab_regex::split_slow(const std::vector<uint32_t> & 
     }
 
     return res;
+}
+
+static std::vector<std::string> byte_encode_words(const std::vector<std::string> & bpe_words) {
+    std::vector<std::string> bpe_encoded_words;
+    bpe_encoded_words.reserve(bpe_words.size());
+    for (const auto & word : bpe_words) {
+        auto & encoded_token = bpe_encoded_words.emplace_back();
+        encoded_token.reserve(word.size() * 2);
+        for (const char & c : word) {
+            encoded_token += unicode_byte_to_utf8(c);
+        }
+    }
+    return bpe_encoded_words;
+}
+
+std::vector<std::string> llama_vocab_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode) {
+    if (text.empty()) {
+        return {};
+    }
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    std::vector<size_t> bpe_offsets = { cpts.size() };
+    for (const auto & regex : regexes) {
+        bpe_offsets = regex.split(cpts, bpe_offsets);
+    }
+
+    std::vector<std::string> bpe_words;
+    bpe_words.reserve(bpe_offsets.size()); // reserve memory for the approximate size
+
+    size_t start = 0;
+    for (size_t & offset : bpe_offsets) {
+        auto & word = bpe_words.emplace_back();
+        for (size_t i = start; i < start + offset; ++i) {
+            unicode_cpt_to_utf8(cpts[i], word);
+        }
+        start += offset;
+    }
+
+    if (byte_encode) {
+        return byte_encode_words(bpe_words);
+    }
+
+    return bpe_words;
 }

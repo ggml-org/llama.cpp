@@ -1,6 +1,5 @@
 #include "unicode.h"
 #include "unicode-data.h"
-#include "llama-vocab-regex.h"
 
 #include <algorithm>
 #include <array>
@@ -204,19 +203,6 @@ static std::vector<int> unicode_cpt_to_byte_map() {
         map[cpt] = ch;
     }
     return map;
-}
-
-static std::vector<std::string> unicode_byte_encoding_process(const std::vector<std::string> & bpe_words) {
-    std::vector<std::string> bpe_encoded_words;
-    bpe_encoded_words.reserve(bpe_words.size());
-    for (const auto & word : bpe_words) {
-        auto & encoded_token = bpe_encoded_words.emplace_back();
-        encoded_token.reserve(word.size() * 2);
-        for (const char & c : word) {
-            encoded_token += unicode_byte_to_utf8(c);
-        }
-    }
-    return bpe_encoded_words;
 }
 
 // case folding for the letters of (?i:'s|'t|'re|'ve|'m|'ll|'d), U+017F (long s) folds to s
@@ -1812,7 +1798,7 @@ std::vector<size_t> unicode_split_raon(const std::vector<uint32_t> & cpts, const
 // interface
 //
 
-static void unicode_cpt_to_utf8(uint32_t cpt, std::string & out) {
+void unicode_cpt_to_utf8(uint32_t cpt, std::string & out) {
     if (/* 0x00 <= cpt && */ cpt <= 0x7f) {
         out.push_back(cpt);
     } else if (cpt <= 0x7ff) {
@@ -2029,35 +2015,4 @@ bool unicode_cpt_is_han(uint32_t cpt) {
     if (cpt >= 0x2F800 && cpt <= 0x2FA1F) return true;
 
     return false;
-}
-
-std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode) {
-    if (text.empty()) {
-        return {};
-    }
-
-    const auto cpts = unicode_cpts_from_utf8(text);
-
-    std::vector<size_t> bpe_offsets = { cpts.size() };
-    for (const auto & regex : regexes) {
-        bpe_offsets = regex.split(cpts, bpe_offsets);
-    }
-
-    std::vector<std::string> bpe_words;
-    bpe_words.reserve(bpe_offsets.size()); // reserve memory for the approximate size
-
-    size_t start = 0;
-    for (size_t & offset : bpe_offsets) {
-        auto & word = bpe_words.emplace_back();
-        for (size_t i = start; i < start + offset; ++i) {
-            unicode_cpt_to_utf8(cpts[i], word);
-        }
-        start += offset;
-    }
-
-    if (byte_encode) {
-        return unicode_byte_encoding_process(bpe_words);
-    }
-
-    return bpe_words;
 }

@@ -108,7 +108,7 @@ static bool test_pre_tokenizers(const std::filesystem::path & dir, bool list_onl
                 }
                 std::string actual;
                 try {
-                    for (const auto & piece : unicode_regex_split(texts[i], pre.regexes, false)) {
+                    for (const auto & piece : llama_vocab_regex_split(texts[i], pre.regexes, false)) {
                         actual += (actual.empty() ? "" : " ") + std::to_string(unicode_cpts_from_utf8(piece).size());
                     }
                 } catch (const std::exception & e) {
@@ -203,7 +203,7 @@ int main(int argc, char ** argv) {
     using namespace llama_vocab_regex_dsl;
 
     auto check = [&](const char * name, const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode, const std::vector<std::string> & expected) {
-        const auto actual = unicode_regex_split(text, regexes, byte_encode);
+        const auto actual = llama_vocab_regex_split(text, regexes, byte_encode);
         if (actual != expected) {
             fprintf(stderr, "%s: unexpected split:", name);
             for (const auto & piece : actual) {
@@ -301,6 +301,14 @@ int main(int argc, char ** argv) {
         check("long run", long_run, pre.regexes, false, { long_run });
     }
 
+    // the engine skips the part of the run that it already scanned for a newline
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_JAIS2);
+        auto spaces = [](size_t n) { return std::string(n, ' '); };
+        check("jais2 spaces", spaces(2000), pre.regexes, false, { spaces(512), spaces(512), spaces(512), spaces(256), spaces(128), spaces(64), spaces(16) });
+        check("jais2 spaces and newline", spaces(2000) + "\n" + spaces(600), pre.regexes, false, { spaces(2000) + "\n", spaces(512), spaces(64), spaces(16), spaces(8) });
+    }
+
     // flint pre-tokenizer, long runs must not overflow a small thread stack
     const auto flint_regexes = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_FLINT).regexes;
     const struct {
@@ -330,7 +338,7 @@ int main(int argc, char ** argv) {
     bool flint_success = true;
     std::thread flint_thread([&] {
         for (const auto & test : flint_tests) {
-            const auto actual = unicode_regex_split(test.text, flint_regexes, false);
+            const auto actual = llama_vocab_regex_split(test.text, flint_regexes, false);
             if (actual != test.expected) {
                 fprintf(stderr, "unexpected flint split:");
                 for (const auto & piece : actual) {
@@ -349,7 +357,7 @@ int main(int argc, char ** argv) {
             const std::vector<llama_vocab_regex> & regexes,
             const std::vector<std::pair<std::string, std::vector<std::string>>> & tests) {
         for (const auto & test : tests) {
-            const auto actual = unicode_regex_split(test.first, regexes, false);
+            const auto actual = llama_vocab_regex_split(test.first, regexes, false);
             if (actual != test.second) {
                 fprintf(stderr, "unexpected %s split:", name);
                 for (const auto & piece : actual) {
