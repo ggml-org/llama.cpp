@@ -53,6 +53,7 @@ size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 bool ggml_metal_op_top_k_use_radix(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
+size_t ggml_metal_op_top_k_rows_extra(const struct ggml_tensor * op);
 
 size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
 
@@ -69,6 +70,7 @@ int ggml_metal_op_set_rows          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_diag              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_lightning_indexer (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_top_k_rows        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
