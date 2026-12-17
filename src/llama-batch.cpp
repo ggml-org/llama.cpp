@@ -1527,6 +1527,15 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
     return true;
 }
 
+bool llama_batch_ext::set_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() ||
+            (idx == 0 ? parent != -1 : !has_parents() || parent < 0 || parent >= idx)) {
+        return false;
+    }
+    tokens[idx].parent = parent;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1584,6 +1593,10 @@ bool llama_batch_ext_add_seq(llama_batch_ext * batch, int32_t idx, llama_seq_id 
 
 bool llama_batch_ext_set_pos(llama_batch_ext * batch, int32_t idx, const llama_pos * pos) {
     return batch->set_token_pos(idx, pos);
+}
+
+bool llama_batch_ext_set_parent(llama_batch_ext * batch, int32_t idx, int32_t parent) {
+    return batch && batch->set_parent(idx, parent);
 }
 
 bool llama_batch_ext_set_embd_token(llama_batch_ext * batch, int32_t idx, llama_embd embd) {

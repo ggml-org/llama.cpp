@@ -76,6 +76,36 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         }
     }
 
+    // Take the second sibling, then its child. The next draw is a bonus, not another node.
+    {
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+        llama_token id = 0;
+        while (id < llama_vocab_n_tokens(vocab) && llama_vocab_is_eog(vocab, id)) {
+            ++id;
+        }
+        GGML_ASSERT(id < llama_vocab_n_tokens(vocab));
+        common_params_sampling greedy;
+        greedy.temp = 0.0f;
+        greedy.logit_bias.push_back({ id, 1e6f });
+        common_sampler_ptr verifier(common_sampler_init(model_tgt, greedy));
+
+        llama_tokens tokens;
+        std::vector<int32_t> parents;
+        common_draft_tree_builder builder{ tokens, parents };
+        builder.add(id == 0 ? 1 : 0, 0);
+        builder.add(id, 0);
+        builder.add(id, 2);
+
+        const std::vector<int32_t> rows(4, -1);
+        std::vector<int32_t> path;
+        common_sampler_accept_params options;
+        options.path = &path;
+        const auto accepted = common_sampler_sample_and_accept_n(verifier.get(), ctx_tgt,
+                common_draft_tree{ tokens, nullptr, &parents }, rows, options);
+        GGML_ASSERT(accepted == llama_tokens(3, id));
+        GGML_ASSERT(path == std::vector<int32_t>({ 0, 2, 3 }));
+    }
+
     // Sample once so the sampler chain runs and populates cur_p. We don't need
     // the returned token id itself so the return value is ignored.
     common_sampler_sample(smpl.get(), ctx_tgt, -1);

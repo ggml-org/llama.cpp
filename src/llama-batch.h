@@ -6,12 +6,26 @@
 #include "llama-cparams.h"
 
 #include <array>
+#include <limits>
 #include <vector>
 #include <set>
 #include <bitset>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+
+// Physical cache positions in a tree batch are root + node index. Model
+// positions and attention visibility follow the parent links instead.
+struct llama_tree_batch {
+    // TODO: use multiword ancestor masks to support arbitrary tree sizes.
+    static constexpr int max_nodes = std::numeric_limits<unsigned>::digits;
+    int n_nodes = 0;
+    llama_seq_id seq_id;
+    llama_pos root;
+    std::array<int32_t, max_nodes> parent;
+    std::array<int32_t, max_nodes> depth;
+    std::array<unsigned, max_nodes> ancestors;
+};
 
 // keep this struct lightweight
 struct llama_ubatch {
@@ -87,6 +101,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    std::shared_ptr<const llama_tree_batch> tree = nullptr;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -137,6 +152,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      parent = -2; // -2 implicit, -1 tree root, otherwise an earlier batch row
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
@@ -174,6 +190,8 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_parent(int32_t idx, int32_t parent);
+    bool has_parents() const { return !tokens.empty() && tokens.front().parent == -1; }
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch

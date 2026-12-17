@@ -75,11 +75,18 @@ struct common_sampler_accept_params {
     bool replay = false;
     const std::vector<double> * synth_probs = nullptr;
     std::mt19937 * synth_rng = nullptr;
+    bool hedge = false;
+    uint64_t sampling_pos = 0;
+    std::vector<int32_t> * path = nullptr; // optional output, one verifier node per draw
 };
 
 // Walk one proposal, advancing the sampler once per output token.
 llama_tokens common_sampler_sample_and_accept_n(common_sampler * gsmpl, llama_context * ctx,
         const common_draft_tree & draft, const std::vector<int32_t> & rows, const common_sampler_accept_params & params);
+
+// A position-keyed categorical draw lets a tree proposer reuse the verifier's random priorities.
+bool common_sampler_can_hedge_tree(const common_sampler * smpl);
+float common_tree_gumbel(uint32_t seed, uint64_t position, llama_token token);
 
 // generalized version of common_sampler_sample
 //

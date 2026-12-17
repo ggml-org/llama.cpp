@@ -96,6 +96,7 @@ struct server_batch {
         int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
+    const std::vector<int32_t> * parents = nullptr; // explicit proposal, valid until the next draft
     int32_t n_tokens_alloc = 0;
     int32_t n_embd = 0;
 
@@ -140,6 +141,7 @@ struct server_batch {
 
     void clear() {
         tokens.clear();
+        parents = nullptr;
         embd.clear();
         view.clear();
         slot_batched      = nullptr;
@@ -184,6 +186,10 @@ struct server_batch {
         GGML_ASSERT(off >= 0 && off < size());
         GGML_ASSERT(n_tokens > 0 && off + n_tokens <= size());
 
+        if (parents && (off != 0 || n_tokens != (int32_t) parents->size())) {
+            throw std::runtime_error("an explicit tree must fit in one batch");
+        }
+
         view.clear();
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
@@ -195,6 +201,9 @@ struct server_batch {
             view.tokens.back().span       = t.span;
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
+            if (parents && !view.set_parent(i, (*parents)[i])) {
+                throw std::runtime_error("invalid draft parent");
+            }
         }
     }
 };
@@ -612,18 +621,18 @@ struct server_slot {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
                     sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
 
+            const auto draft = common_speculative_get_draft_params(spec, id).get_tree();
             GGML_ASSERT(spec_i_batch.empty());
-
-            spec_i_batch.push_back(batch.size());
-            for (size_t i = 0; i < spec_draft.size(); i++) {
-                spec_i_batch.push_back(batch.size() + i + 1);
+            GGML_ASSERT(!draft.parents || batch.size() == 0);
+            if (draft.parents) {
+                batch.parents = draft.parents;
             }
-
             auto pos0 = prompt.tokens.pos_next();
-
+            spec_i_batch.push_back(batch.size());
             add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            for (auto token : draft.tokens) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(id, token, pos0++, true, false);
             }
         }
 
@@ -1537,7 +1546,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.has_tree()) {
                     return false;
                 }
             }
@@ -1550,6 +1559,10 @@ private:
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
+            if (params_base.speculative.has_tree()) {
+                SRV_ERR("%s", "could not initialize speculative tree decoding\n");
+                return false;
+            }
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
@@ -2228,6 +2241,7 @@ private:
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
+            use_backend_sampling &= !common_speculative_requires_host_sampling(spec.get());
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -4099,6 +4113,9 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .top_p    = */ slot.task->params.sampling.top_p,
+                            /* .smpl     = */ slot.smpl.get(),
+                            /* .sampling_pos = */ uint64_t(slot.task->tokens.pos_next()) + slot.stats.n_gen - 1,
                         };
 
                         drafting.push_back(&slot);
@@ -4901,7 +4918,7 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                if (ret == 1 && (batch.parents ? !try_clear_idle_slots() : n_batch == 1)) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -4938,11 +4955,11 @@ private:
             }
 
             // retry with half the batch size to try to find a free slot in the KV cache
-            if (!try_clear_idle_slots()) {
+            if (!batch.parents && !try_clear_idle_slots()) {
                 n_batch /= 2;
             }
 
-            SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+            SRV_WRN("failed to find free space in the KV cache, retrying, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
             return false; // retry with the updated n_batch
         } else {
@@ -5131,8 +5148,10 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
+            llama_tokens ids;
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                const bool verifying_tree = batch.view.has_parents();
+                common_sampler_ptr smpl_save(verifying_tree ? nullptr : common_sampler_clone(slot.smpl.get()));
 
                 auto accepted = common_speculative_verify(spec.get(), slot.id, slot.smpl.get(), slot.ctx_tgt,
                         spec_i_batch, slot.spec_is_replay, slot.spec_synth_rng);
@@ -5142,9 +5161,9 @@ private:
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = !verifying_tree &&
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5182,10 +5201,8 @@ private:
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
-                slot.spec_draft = std::move(accepted);
+                ids = std::move(accepted);
             }
-
-            const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
@@ -5214,7 +5231,11 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (!common_speculative_commit(spec.get(), slot.id, slot.mem, slot.prompt.tokens.pos_next(), spec_i_batch, slot.sampled)) {
+                slot.prompt_clear();
+                throw std::runtime_error("failed to commit the accepted draft path");
+            }
+            slot.spec_draft.clear();
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
