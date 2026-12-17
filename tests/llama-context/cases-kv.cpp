@@ -447,6 +447,14 @@ struct case_state_restore_failure : ctx_test {
 
                 return llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 0) == 0;
             }},
+            { "buffer-trunc", [&]() {
+                std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
+                GGML_ASSERT(llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) == state.size());
+                // keep seq 0 populated and truncate mid-stream to exercise partial/composite rollback
+                state.resize(state.size() / 2);
+
+                return llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 0) == 0;
+            }},
             { "file", [&]() {
                 GGML_ASSERT(llama_state_seq_save_file(ctx.get(), path.c_str(), 0, tokens_save.data(), tokens_save.size()) > 0);
                 llama_memory_seq_rm(mem, 0, -1, -1);
@@ -523,6 +531,43 @@ struct case_state_restore_failure : ctx_test {
                         std::to_string(diff.diff_max) + ", nan = " + std::to_string(diff.n_nan) + ")");
 
             TLOG_TRC("%s: %s: logits match (max diff = %g)\n", __func__, name, (double) diff.diff_max);
+        }
+
+        // a failed PARTIAL_ONLY restore must not erase non-SWA KV state already held by the target sequence
+        {
+            llama_memory_clear(mem, true);
+
+            if (!decode(tokens_save, 0, nullptr)) {
+                return case_result::fail();
+            }
+
+            const size_t full_sz = llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const size_t part_sz = llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (part_sz > 0 && part_sz < full_sz) {
+                std::vector<uint8_t> full_before(full_sz);
+                std::vector<uint8_t> part_valid(part_sz);
+                if (llama_state_seq_get_data_ext(ctx.get(), full_before.data(), full_before.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != full_sz ||
+                    llama_state_seq_get_data_ext(ctx.get(), part_valid.data(),  part_valid.size(),  0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != part_sz) {
+                    return case_result::fail();
+                }
+
+                // truncate the partial state so restoring it fails partway through the SWA/recurrent sub-cache
+                std::vector<uint8_t> part_trunc = part_valid;
+                part_trunc.pop_back();
+                CTX_REQUIRE(llama_state_seq_set_data_ext(ctx.get(), part_trunc.data(), part_trunc.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0,
+                        "partial-trunc: restoring a truncated partial state did not fail");
+
+                // re-applying the valid partial state must recover the exact original full state,
+                // checking that the failed PARTIAL_ONLY restore did not erase untouched non-SWA KV state
+                CTX_REQUIRE(llama_state_seq_set_data_ext(ctx.get(), part_valid.data(), part_valid.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == part_sz,
+                        "partial-trunc: re-applying valid partial state failed");
+
+                std::vector<uint8_t> full_after(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+                CTX_REQUIRE(full_after.size() == full_sz &&
+                        llama_state_seq_get_data_ext(ctx.get(), full_after.data(), full_after.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) == full_sz &&
+                        blobs_equal(full_before, full_after),
+                        "partial-trunc: failed PARTIAL_ONLY restore modified untouched non-SWA sequence state");
+            }
         }
 
         return case_result::pass();
