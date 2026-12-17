@@ -575,8 +575,6 @@ Finally, after finishing your build, you should be able to do something like thi
 
 #### Setup
 
-First, download and install the Termux app from its [GitHub releases page](https://github.com/termux/termux-app/releases/latest).
-
 > [!IMPORTANT]
 > Before proceeding to the next step, make sure you have switched the package sources to a mirror closest to you (e.g. via `termux-change-repo`). Otherwise, package downloads may be extremely slow or fail entirely. Additionally, before starting the build, run `termux-wake-lock` to acquire a wake lock on your device. Otherwise, Android may kill Termux or throttle it in the background, causing the build to fail unexpectedly. Note that the wake lock is only active for the current session; if you exit Termux or reboot your device, you must run this command again before performing another build.
 
@@ -591,7 +589,7 @@ Check your environment.
 vulkaninfo --summary
 ```
 
-You at least need Vulkan 1.2. If you don't meet this requirement, you can check out the blog below, though stable operation isn't guaranteed.
+You at least need Vulkan 1.2.
 
 #### How to build
 
@@ -606,10 +604,8 @@ ninja -C build
 
 #### How to run
 
-Remember to use the "-ngl" parameter
-
 ```bash
-./build/bin/llama-cli -m test.gguf -t 4 -c 4096 -ngl 99
+./build/bin/llama-cli -m test.gguf -t 4 -c 4096
 # You should see in the output, ggml_vulkan detected your GPU. For example:
 # ggml_vulkan: 0 = Mali-G77 MC9 (Mali-G77 MC9) | uma: 1 | fp16: 1 | bf16: 0 | warp size: 16 | shared memory: 32768 | int dot: 0 | matrix cores: none
 ```

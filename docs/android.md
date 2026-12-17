@@ -25,8 +25,6 @@ This project is made possible through a collaborative effort by Arm's **CT-ML**,
 
 [Termux](https://termux.dev/en/) is an Android terminal emulator and Linux environment app (no root required). As of writing, Termux is available experimentally in the Google Play Store; otherwise, it may be obtained directly from the project repo or on F-Droid.
 
-The Vulkan backend is now supported on Termux. Check [build.md](./build.md#vulkan) for target-specific build and run info.
-
 With Termux, you can install and run `llama.cpp` as if the environment were Linux. Once in the Termux shell:
 
 ```
@@ -49,6 +47,8 @@ $ ./build/bin/llama-cli -m ~/{model}.gguf -c {context-size} -p "{your-prompt}"
 ```
 
 Here, we show `llama-cli`, but any of the executables under `examples` should work, in theory. Be sure to set `context-size` to a reasonable number (say, 4096) to start with; otherwise, memory could spike and kill your terminal.
+
+The Vulkan backend is now supported on Termux. Check [build.md](./build.md#vulkan) for target-specific build and run info.
 
 To see what it might look like visually, here's an old demo of an interactive session running on a Pixel 5 phone:
 
