@@ -5761,9 +5761,7 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             supports_op = op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src0);
             break;
         case GGML_OP_TOP_K_MASK:
-            supports_op = !src2 && !op->src[3] && !op->src[4] &&
-                          (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && src0->type == op->type &&
-                          src1->type == GGML_TYPE_I32 && !ggml_is_empty(src1) && ggml_is_contiguous(op);
+            supports_op = !src2 && !op->src[3] && !op->src[4] && !ggml_is_empty(src1);
             break;
         case GGML_OP_CUMSUM:
             supports_op = op->type == GGML_TYPE_F32 && src0->type == op->type && ggml_is_contiguous_rows(src0);
