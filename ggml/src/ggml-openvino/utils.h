@@ -52,6 +52,7 @@ struct graph_key {
         std::sort(graph_nodes.begin(), graph_nodes.end());
 
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
+        std::unordered_set<const ggml_tensor *> recorded_inp_raw;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
@@ -66,6 +67,14 @@ struct graph_key {
                     continue;
                 }
                 const auto * root = src->view_src ? src->view_src : src;
+                if (!dynamic_vision && (root->flags & GGML_TENSOR_FLAG_INPUT) &&
+                    std::strcmp(root->name, "inp_raw") == 0 && recorded_inp_raw.insert(root).second) {
+                    std::string shape = "inp_raw:";
+                    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                        shape += ":" + std::to_string(root->ne[dim]);
+                    }
+                    input_srcs.push_back(std::move(shape));
+                }
                 const auto buffer = root->buffer;
                 if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     weight_buffers.insert(buffer).second) {

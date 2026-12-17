@@ -866,6 +866,18 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         return input_tensor;
     }
 
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_activation_input(ggml_tensor, op) || GgmlOvDecoder::is_inp_emb(ggml_tensor, op) ||
+         ggml_decoder->has_inp_embd_leaf_use(ggml_tensor))) {
+        const size_t n_embd = ggml_tensor->ne[0];
+        const size_t element_size = ggml_type_size(ggml_tensor->type);
+        ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), ov::Shape{1, 1, 1, n_embd});
+        std::memcpy(input_tensor.data(),
+                    static_cast<const char *>(ggml_tensor->data) + row * n_embd * element_size,
+                    n_embd * element_size);
+        return input_tensor;
+    }
+
     if (GgmlOvDecoder::is_inp_mask(ggml_tensor, op)) {
         const size_t context_size = get_static_attention_size(ggml_decoder, param_name);
         const size_t cols = ggml_tensor->ne[0];
@@ -1054,6 +1066,22 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         const auto * src = static_cast<const float *>(ggml_tensor->data) + chunk_index * chunk_size;
         std::copy(src, src + chunk_valid_size, dst);
         std::fill(dst + chunk_valid_size, dst + chunk_size, 1.0f);
+        return input_tensor;
+    }
+
+    if (!ggml_decoder->get_model_params().is_cacheless_attn &&
+        (GgmlOvDecoder::is_activation_input(ggml_tensor, op) || GgmlOvDecoder::is_inp_emb(ggml_tensor, op) ||
+         ggml_decoder->has_inp_embd_leaf_use(ggml_tensor))) {
+        const size_t n_embd = ggml_tensor->ne[0];
+        const size_t element_size = ggml_type_size(ggml_tensor->type);
+        ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), ov::Shape{1, 1, chunk_size, n_embd});
+        auto * dst = static_cast<char *>(input_tensor.data());
+        const auto * src = static_cast<const char *>(ggml_tensor->data) + chunk_index * chunk_size * n_embd * element_size;
+        const size_t valid_bytes = chunk_valid_size * n_embd * element_size;
+        std::memcpy(dst, src, valid_bytes);
+        if (chunk_pad_size > 0) {
+            std::memset(dst + valid_bytes, 0, chunk_pad_size * n_embd * element_size);
+        }
         return input_tensor;
     }
 
@@ -2748,7 +2776,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         if (ggml_openvino_npu_release_weights_enabled() && reads_openvino_weights(cgraph)) {
             ggml_openvino_keep_weight_buffers();
         }
-        return naive_compute(cgraph, core, device, config, *r_ctx->compiled_cache);
+        const ov::AnyMap naive_config =
+            ggml_openvino_is_npu() ? ggml_openvino_npu_without_npuw(config) : config;
+        return naive_compute(cgraph, core, device, naive_config, *r_ctx->compiled_cache);
     }
 
     auto start_time = ggml_time_us();
@@ -2764,7 +2794,11 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     // is the query length of its attention.
     const auto * inp_pos = no_kv_cache ? find_inp_pos_tensor(cgraph) : get_inp_pos_tensor(cgraph);
     const auto is_prefill = no_kv_cache ? true : get_is_prefill(cgraph, inp_pos);
-    const int64_t input_tokens = inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : c_params.input_len;
+    const int64_t input_tokens =
+        inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : (c_params.input_len > 0 ? c_params.input_len : 1);
+    if (no_kv_cache && c_params.input_len <= 0) {
+        c_params.input_len = static_cast<int>(input_tokens);
+    }
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
         fprintf(stderr, "GGML OpenVINO profiling: static graph kind=%s, input_tokens=%lld, chunk_size=%d\n",
                 is_prefill ? "prefill" : "decode", static_cast<long long>(input_tokens), prefill_chunk_size);
@@ -2781,7 +2815,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                                  !ggml_openvino_npu_hfa_prefill_enabled() && c_params.output_len <= 1 &&
                                  has_kv_shared_attention(cgraph) && !has_recurrent_state(cgraph);
     if (m_params.n_heads_kv == -1) {
-        prefill_chunk_size = inp_pos ? inp_pos->ne[0] : c_params.input_len;
+        prefill_chunk_size = static_cast<int>(input_tokens);
     }
     graph_key key(cgraph);
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");

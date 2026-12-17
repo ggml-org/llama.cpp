@@ -1760,6 +1760,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             compute_params.token_len_per_seq = compute_params.input_len;
             break;
         }
+        if (!model_params.is_cacheless_attn && model_params.state_size < 0) {
+            model_params.is_cacheless_attn = true;
+            model_params.n_seq = 1;
+        }
     }
 
     auto * output_tensor = cgraph->nodes[cgraph->n_nodes - 1];
@@ -1841,8 +1845,8 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         // output index
         input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
 
-    } else if (!m_is_static && is_activation_input(input, op)) {
-        input_shape = ov::PartialShape{1, 1, -1, input->ne[0]};
+    } else if (is_activation_input(input, op) && (!m_is_static || !m_model_params.is_cacheless_attn)) {
+        input_shape = ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, input->ne[0]};
 
     } else if (is_inp_mean(input, op)) {
         input_shape = m_is_static ? ov::PartialShape{1, 1, input->ne[1], m_prefill_chunk_size} :
@@ -1940,6 +1944,8 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         input_shape = ov::PartialShape{get_shape(input)};
         if (!m_is_static) {
             input_shape[2] = -1;
+        } else if (!m_model_params.is_cacheless_attn) {
+            input_shape[2] = m_is_prefill ? m_prefill_chunk_size : 1;
         }
     }
     else {
@@ -3635,7 +3641,10 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 GGML_LOG_WARN("ggml-openvino: different dynamic dims for CONCAT node '%s', src[0]: '%s', src[1]: '%s'\n",
                               node->name, node->src[0]->name, node->src[1]->name);
             }
-            m_node_dynamic_dims[node] = axis;
+            m_node_dynamic_dims[node] = -1;
+            if (src0_dynamic_dim == axis || src1_dynamic_dim == axis) {
+                m_node_dynamic_dims[node] = axis;
+            }
             for (int i = 0; i < 2; ++i) {
                 const int dynamic_axis = m_node_dynamic_dims[node->src[i]];
                 if (dynamic_axis != -1 && dynamic_axis != axis) {
@@ -3646,6 +3655,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         }
         case GGML_OP_SSM_CONV:
+            m_node_dynamic_dims[node] = (m_node_dynamic_dims[node->src[0]] != -1) ? 1 : -1;
+            break;
         case GGML_OP_GATED_DELTA_NET:
             m_node_dynamic_dims[node] = 1;
             break;
@@ -3734,7 +3745,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                         m_node_dynamic_dims[node] = 2;  // N  -> N  (1D: b->ne[2] is the batch/channel dim)
                     }
                 }
-                if (m_node_dynamic_dims[node] != -1) {
+                if (m_node_dynamic_dims[node] != -1 && ((is_2D && src_dyn == 3) || (!is_2D && src_dyn == 2))) {
                     OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
                                     "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
                                         " and its src[1]: " + std::string(node->src[1]->name));
@@ -3753,7 +3764,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 } else if (src_dyn == 3) {
                     m_node_dynamic_dims[node] = 3;  // N  -> N
                 }
-                if (m_node_dynamic_dims[node] != -1) {
+                if (m_node_dynamic_dims[node] != -1 && src_dyn == 3) {
                     OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
                                     "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
                                         " and its src[1]: " + std::string(node->src[1]->name));

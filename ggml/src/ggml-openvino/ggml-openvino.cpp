@@ -2400,6 +2400,51 @@ static bool has_strides_on_element_grid(const ggml_tensor * t) {
     return true;
 }
 
+// A 1D sliding-window VIEW (e.g. gemma4a chunked K/V blocks): expands one contiguous source axis into
+// [window_size, n_windows] with step < window_size. process_view_input_new translates it as Gather + Squeeze.
+static bool is_sliding_window_view(const ggml_tensor * t) {
+    if (is_stateful_enabled()) {
+        return false;
+    }
+    const ggml_tensor * src = t->op == GGML_OP_VIEW ? t->src[0] : nullptr;
+    if (src == nullptr || src->op == GGML_OP_VIEW || !ggml_is_contiguous(src) ||
+        t->type != src->type || ggml_is_quantized(t->type)) {
+        return false;
+    }
+    for (int w = 0; w < GGML_MAX_DIMS - 1; ++w) {
+        if (t->ne[w + 1] <= 1 || src->ne[w + 1] != 1 || t->ne[w] <= 0 || src->nb[w] == 0) {
+            continue;
+        }
+        if (t->nb[w] != src->nb[w] || t->nb[w + 1] == 0 || t->nb[w + 1] % src->nb[w] != 0) {
+            continue;
+        }
+        const size_t step = t->nb[w + 1] / src->nb[w];
+        if (step >= static_cast<size_t>(t->ne[w])) {
+            continue;
+        }
+        bool dims_ok = true;
+        for (int d = 0; d < w && dims_ok; ++d) {
+            dims_ok = (t->ne[d] == src->ne[d] && t->nb[d] == src->nb[d]);
+        }
+        for (int d = w + 2; d < GGML_MAX_DIMS && dims_ok; ++d) {
+            dims_ok = (t->ne[d] == 1 && src->ne[d] == 1);
+        }
+        if (!dims_ok || t->view_offs < src->view_offs) {
+            continue;
+        }
+        const size_t rel_offs = t->view_offs - src->view_offs;
+        if (rel_offs % src->nb[w] != 0) {
+            continue;
+        }
+        const size_t start = rel_offs / src->nb[w];
+        if (start + static_cast<size_t>(t->ne[w + 1] - 1) * step + static_cast<size_t>(t->ne[w]) <=
+            static_cast<size_t>(src->ne[w])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A window VIEW, whose rows overlap (e.g. the audio frames of the mtmd log-mel graph: 400 samples every 160), reads
 // some source elements more than once. A Slice and a Reshape cannot express that.
 static bool has_overlapping_rows(const ggml_tensor * t) {
@@ -3422,7 +3467,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
             !(i == 2 && GgmlOvDecoder::is_conv_state_snapshot_writeback(op))) {
             return {false, "src[" + std::to_string(i) + "] strides are not multiples of each other"};
         }
-        if (has_overlapping_rows(src)) {
+        if (has_overlapping_rows(src) && !is_sliding_window_view(src)) {
             return {false, "src[" + std::to_string(i) + "] is a view with overlapping rows"};
         }
         if (is_view_of_permuted_memory(src)) {
