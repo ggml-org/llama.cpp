@@ -219,6 +219,13 @@ llama_litetree_scorer * llama_litetree_scorer_init(llama_context * draft) {
     if (!state->sched) {
         return nullptr;
     }
+    // Upload the proposal inputs directly to the scorer's device.
+    const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.wh->buffer));
+    if (auto * backend = draft->backend_from_dev(device)) {
+        for (auto * input : {state->hidden, state->candidates, state->parents, state->features, state->historical}) {
+            ggml_backend_sched_set_tensor_backend(state->sched.get(), input, backend);
+        }
+    }
     if (!ggml_backend_sched_alloc_graph(state->sched.get(), state->graph)) {
         return nullptr;
     }
