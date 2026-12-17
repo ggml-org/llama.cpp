@@ -43,6 +43,11 @@ struct gdn_chunk_params {
 
 #define GDN_CHUNK_PARAM_WORDS 6
 
+// Fixed chunk shape and host tiling slots shared with the host.
+#define GDN_CHUNK_C 64u
+#define GDN_CHUNK_D 128u
+#define GDN_CHUNK_TILING_SLOT 256u
+
 #if defined(__cplusplus)
 static_assert(sizeof(gdn_chunk_params) == GDN_CHUNK_PARAM_WORDS * sizeof(uint64_t),
               "gdn_chunk_params must be a multiple of 8 bytes");
@@ -51,6 +56,6 @@ static_assert(sizeof(gdn_chunk_params) == GDN_CHUNK_PARAM_WORDS * sizeof(uint64_
 // GM byte size the kernel needs per (sequence, head) pair.
 #define GDN_CHUNK_WS_HEAD_BYTES 442368u
 // GM bytes in front of the per-pair workspace that hold the three TCubeTilings.
-#define GDN_CHUNK_TILING_BYTES 1024u
+#define GDN_CHUNK_TILING_BYTES (4u * GDN_CHUNK_TILING_SLOT)
 
 #endif // GGML_CANN_GDN_CHUNK_KERNEL_310P_H

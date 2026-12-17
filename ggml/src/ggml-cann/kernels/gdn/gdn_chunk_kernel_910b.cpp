@@ -50,8 +50,10 @@
 
 #include "gdn_chunk_kernel_910b.h"
 
+#include "../../cann_arch.h"
+
 // kernels/CMakeLists.txt only adds this file for dav-2201 (910B). The AscendC compiler runs a host pass without __NPU_ARCH__ (which emits the launch stub) and a device pass with it, so both have to see the kernel.
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ == 2201)
+#if CANN_ARCH_910B
 
 using namespace AscendC;
 

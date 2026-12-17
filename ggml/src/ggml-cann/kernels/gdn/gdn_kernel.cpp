@@ -25,8 +25,10 @@
 #include "kernel_operator.h"
 #include "pad/broadcast.h"
 
+#include "../../cann_arch.h"
+
 // The high level row reduction has no implementation for dav-m200 (310P).
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+#if !CANN_ARCH_310P
 #include "reduce/reduce.h"
 #endif
 
@@ -37,7 +39,7 @@ using namespace AscendC;
 namespace {
 
 // Tile rows per vector pass. 128 rows halve the instruction count on 910B; dav-m200 keeps 64 and drops to 32 for wide rows.
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
 constexpr uint32_t MAX_CHUNK_ROWS = 64;
 #else
 constexpr uint32_t MAX_CHUNK_ROWS = 128;
@@ -78,7 +80,7 @@ public:
         row_split   = params.row_split > 0 ? params.row_split : 1;
         rows_per    = s / row_split;
         chunk_rows  = rows_per < MAX_CHUNK_ROWS ? rows_per : MAX_CHUNK_ROWS;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
         // The v200 repeat-mul address arithmetic wraps once repeat times repeat stride reaches 1024 blocks, so wide rows use smaller chunks.
         if (s > 64) {
             chunk_rows = rows_per < 32 ? rows_per : 32;
@@ -90,7 +92,7 @@ public:
         pipe.InitBuffer(state_buf, rows_per * s * sizeof(float));
         pipe.InitBuffer(prod_buf, chunk_rows * s * sizeof(float));
         pipe.InitBuffer(expg_buf, s * sizeof(float));
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
         pipe.InitBuffer(g8_buf, 8 * sizeof(float));
         pipe.InitBuffer(expg8_buf, 8 * sizeof(float));
 #endif
@@ -98,10 +100,10 @@ public:
         pipe.InitBuffer(part_buf, chunk_rows * sizeof(float));
         // one 32B block per delta value for the strided outer product below
         pipe.InitBuffer(delta8_buf, chunk_rows * 8 * sizeof(float));
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+#if !CANN_ARCH_310P
         pipe.InitBuffer(bcast_tmp_buf, BCAST_TMP_BYTES);
 #endif
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+#if !CANN_ARCH_310P
         pipe.InitBuffer(reduce_tmp_buf, chunk_rows * (s < 64 ? s : 64) * sizeof(float));
 #endif
 
@@ -126,7 +128,7 @@ public:
 private:
     __aicore__ inline void CopyInto(const LocalTensor<float> & dst, const GlobalTensor<float> & src,
             uint32_t offset, uint32_t count) {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
         // DataCopyPad returns garbage for fp32 on dav-m200, but the plain copy accepts unaligned global offsets there.
         DataCopy(dst, src[offset], count);
 #else
@@ -153,7 +155,7 @@ private:
     __aicore__ inline void RowSum(const LocalTensor<float> & dst, const LocalTensor<float> & src,
             const LocalTensor<float> & part, uint32_t rows, uint32_t cols) {
         const int32_t row_stride_blocks = (int32_t) (cols / 8);
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
         // The dav-m200 repeat-reduce costs about seven cycles per repeat regardless of the mask width, while an add costs one, so fold the upper half of each wide row onto the lower half first (in place: both callers pass the throwaway product tile).
         uint32_t reduce_cols = cols;
         if (cols == 128) {
@@ -295,7 +297,7 @@ private:
 
         // Both gate forms materialize exp(g) as an s-wide row on the vector unit and use it as a broadcast operand. 310P measures faster with the original 8-lane exp and scalar Muls.
         LocalTensor<float> expg = expg_buf.Get<float>();
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
         float g_scale = 0.0f;
 #endif
         if (kda) {
@@ -304,7 +306,7 @@ private:
             que_g.FreeTensor(g_loc);
         } else {
             const float g_val = gate_src.GetValue(g_off);
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
             LocalTensor<float> g8 = g8_buf.Get<float>();
             LocalTensor<float> e8 = expg8_buf.Get<float>();
             Duplicate(g8, g_val, 8);
@@ -329,21 +331,21 @@ private:
         LocalTensor<float> sums  = sums_buf.Get<float>();
         LocalTensor<float> part  = part_buf.Get<float>();
         LocalTensor<float> delta8 = delta8_buf.Get<float>();
-#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
+#if !CANN_ARCH_310P
         LocalTensor<uint8_t> reduce_tmp = reduce_tmp_buf.Get<uint8_t>();
 #endif
 
         for (uint32_t jl = 0; jl < rows_per; jl += chunk_rows) {
             const uint32_t cr = (rows_per - jl) < chunk_rows ? (rows_per - jl) : chunk_rows;
             uint32_t dst_shape[2] = { cr, s };
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
             (void) dst_shape;
 #endif
 
             LocalTensor<float> m = state_buf.Get<float>()[jl * s];
 
             // state decay
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
             if (kda) {
                 RowMul(m, m, expg, cr, s);
             } else {
@@ -355,7 +357,7 @@ private:
 
             // delta = (v - M k) * beta
             RowMul(prod, m, k_loc, cr, s);
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
             RowSum(sums, prod, part, cr, s);
 #else
             if (pend) {
@@ -369,7 +371,7 @@ private:
             Muls(sums, sums, beta_val, cr);
 
             // M += delta k^T
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
             // The dav-m200 Brcb is software (a transpose per 8 values) but still several times cheaper than materializing the column broadcast, and it needs no scalar read per row.
             Brcb(delta8, sums, (uint8_t) (cr / 8), BrcbRepeatParams(1, 8));
             const BinaryRepeatParams mla_rp(1, 1, 0, s / 8, 0, 1);
@@ -394,7 +396,7 @@ private:
             if (write_out) {
                 RowMul(prod, m, q_loc, cr, s);
                 LocalTensor<float> out = que_out.AllocTensor<float>();
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
                 RowSum(out, prod, part, cr, s);
 #else
                 ReduceSum<float, Pattern::Reduce::AR, true>(out, prod, reduce_tmp, dst_shape, false);
@@ -423,7 +425,7 @@ private:
     TBuf<TPosition::VECCALC> state_buf;
     TBuf<TPosition::VECCALC> prod_buf;
     TBuf<TPosition::VECCALC> expg_buf;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
     TBuf<TPosition::VECCALC> g8_buf;
     TBuf<TPosition::VECCALC> expg8_buf;
 #endif
@@ -469,7 +471,7 @@ extern "C" __global__ __aicore__ void gdn_kernel(
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18) {
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#if CANN_ARCH_310P
     // 310P only accepts the combined AI Core task type
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
 #else

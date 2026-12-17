@@ -22,6 +22,8 @@
 
 #include "common.h"
 
+#include "cann_arch.h"
+
 #include "gdn.h"
 
 #if defined(GGML_CANN_CUSTOM_KERNELS) && (defined(ASCEND_910B) || defined(ASCEND_310P))
@@ -33,7 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(ASCEND_310P)
+#if CANN_ARCH_310P
 #include "kernels/gdn/gdn_chunk_kernel_310p.h"
 
 #include "tiling/matrix/matmul_tiling.h"
@@ -42,7 +44,7 @@
 #include <mutex>
 #endif
 
-#if defined(ASCEND_910B)
+#if CANN_ARCH_910B
 #include "kernels/gdn/gdn_chunk_kernel_910b.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/tiling_api.h"
@@ -57,7 +59,7 @@ extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStrea
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18);
 
-#if defined(ASCEND_310P)
+#if CANN_ARCH_310P
 // Launch stub of the 310P chunked prefill kernel (kernels/gdn/gdn_chunk_kernel_310p.cpp).
 extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state_in,
@@ -239,14 +241,10 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst, void *
 } // namespace
 #endif // ASCEND_310P
 
-#if defined(ASCEND_910B)
+#if CANN_ARCH_910B
 namespace {
 
-// Chunked prefill kernel (kernels/gdn/gdn_chunk_kernel_910b.cpp): one block per (head, sequence), 64-token chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles the kernel, and every other shape keeps the value kernel below.
-constexpr uint32_t GDN_CHUNK_C         = 64;
-constexpr uint32_t GDN_CHUNK_D         = 128;
-constexpr uint32_t GDN_CHUNK_WS_END    = 770048;  // per-block workspace bytes, must match the kernel
-constexpr uint32_t GDN_CHUNK_TILING_SLOT = 1024;
+// Chunked prefill kernel (kernels/gdn/gdn_chunk_kernel_910b.cpp): one block per (head, sequence), 64-token chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles the kernel, and every other shape keeps the value kernel below. The shape and budget constants come from the kernel header.
 
 // AscendC launch stub of the chunk kernel, same convention as gdn_kernel above.
 extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
@@ -438,7 +436,7 @@ void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tenso
     GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-#if defined(ASCEND_310P)
+#if CANN_ARCH_310P
     // Prefill with a full chunk count and the scalar gate runs 2.7x faster on the chunked kernel; the sequential vector kernel keeps everything else (decode, replay, snapshots, kda=1, short/tail shapes and views).
     if (gdn_chunk_supported(dst)) {
         if (gdn_chunk_launch(ctx, dst, state_out)) {
@@ -459,7 +457,7 @@ void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tenso
     p.g0       = (uint32_t) g->ne[0];
     p.k_snap   = (uint32_t) ggml_get_op_params_i32(dst, 0);
 
-#if defined(ASCEND_910B)
+#if CANN_ARCH_910B
     // Prefill on the chunked Cube kernel; every other shape keeps the value kernel below.
     if (gdn_chunk_enabled() && gdn_chunk_supported(q, k, v, g, beta, state, dst, pend_k, p.k_snap)) {
         ggml_cann_gdn_chunk(ctx, dst, q, k, v, g, beta, state, state_out);

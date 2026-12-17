@@ -18,3 +18,6 @@ if (CMAKE_ASC_ARCHITECTURES STREQUAL "dav-2201")
 endif()
 
 ascendc_library(ggml_cann_kernels STATIC ${GGML_CANN_KERNEL_SOURCES})
+
+# the ASC host/stub pass needs the SOC macro too: it does not define __NPU_ARCH__
+target_compile_definitions(ggml_cann_kernels PRIVATE ${SOC_TYPE_COMPILE_OPTION})

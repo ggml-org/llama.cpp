@@ -58,6 +58,14 @@ struct gdn_chunk_params {
 
 #define GDN_CHUNK_PARAM_WORDS 12
 
+// Fixed chunk shape and per-block budgets shared with the host.
+#define GDN_CHUNK_C 64u
+#define GDN_CHUNK_D 128u
+// Per-block GM workspace bytes. The kernel's layout static_asserts against this value.
+#define GDN_CHUNK_WS_END 770048u
+// Host tiling slots: one TCubeTiling per Matmul object.
+#define GDN_CHUNK_TILING_SLOT 1024u
+
 #if defined(__cplusplus)
 static_assert(sizeof(gdn_chunk_params) == GDN_CHUNK_PARAM_WORDS * sizeof(uint64_t),
               "gdn_chunk_params must be a multiple of 8 bytes");
