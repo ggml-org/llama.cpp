@@ -2916,6 +2916,15 @@ static void test_object_methods(testing & t) {
         "a=3 m=1 z=2 "
     );
 
+    // Python Jinja returns a list of pairs instead of an object.
+    if (!g_python_mode) {
+        test_template(t, "dictsort lookup by key",
+            "{% set d = obj|dictsort %}{{ d.a }} {{ d.b }}",
+            {{"obj", {{"b", 2}, {"a", 1}}}},
+            "1 2"
+        );
+    }
+
     test_template(t, "dictsort descending by key",
         "{% for k, v in obj|dictsort(reverse=true) %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"b", 2}, {"c", 3}}}},

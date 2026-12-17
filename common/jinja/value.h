@@ -537,8 +537,10 @@ struct value_object_t : public value_t {
     std::unordered_map<value, size_t, value_hasher, value_equivalence> key_index; // key -> index in val_obj
     bool has_builtins = true; // context and loop objects do not have builtins
     value_object_t() : value_t(kind_id) {}
-    value_object_t(value & v) : value_t(kind_id) {
-        val_obj = v->as_ordered_object();
+    value_object_t(const value & v, bool by_value, value_compare_op op) : value_t(kind_id), val_obj(v->as_ordered_object()) {
+        std::sort(val_obj.begin(), val_obj.end(), [&](const auto & a, const auto & b) {
+            return by_value ? value_compare(a.second, b.second, op) : value_compare(a.first, b.first, op);
+        });
         for (size_t i = 0; i < val_obj.size(); i++) {
             key_index[val_obj[i].first] = i;
         }
