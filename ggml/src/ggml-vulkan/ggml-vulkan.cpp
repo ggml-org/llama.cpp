@@ -4626,7 +4626,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     // the internal ops of the MoE expert cache read their tensors through buffer device addresses
-    if (device->shader_int64 && device->buffer_device_address) {
+    // not with llvmpipe: it reads through an address that all the invocations share also where none of them is active,
+    // as in the pass after the last one of a loop, and the address is then not a valid one
+    if (device->shader_int64 && device->buffer_device_address && device->driver_id != vk::DriverId::eMesaLlvmpipe) {
         ggml_vk_create_pipeline(device, device->pipeline_cache_assign,   "cache_assign",   cache_assign_len,   cache_assign_data,   "main", 1, sizeof(vk_op_cache_assign_push_constants), {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_book_push_constants),   {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
