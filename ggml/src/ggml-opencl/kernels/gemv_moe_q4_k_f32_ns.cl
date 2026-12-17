@@ -47,26 +47,27 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
     ulong                   offsetd,
     int                     ne00,
     int                     ne01,
-    int                     ne11
+    int                     ne11,
+    int                     ne20,
+    int                     ids_stride
 ) {
     uint i01  = get_global_id(0);
     uint i20  = get_global_id(2);
     uint sgid = get_local_id(1);
     uint slid = get_sub_group_local_id();
 
-    if (i01 >= ne01) {
-        return;
-    }
+    const bool row_valid = i01 < (uint)ne01;
 
-    uint i11 = i20 % ne11;
+    // i20 runs over n_tokens x n_expert_used; src1 has ne11 = 1 (shared) or ne20 rows per token
+    uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 
-    uint expert_id = src2[i20];
+    uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
     if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
 
     int num_superblocks = ne00 / QK_K;
-    int num_subblocks = ne00 / 32;
+    const uint num_subblocks = row_valid ? ne00 / 32 : 0;
     int scales_per_row = num_superblocks * K_SCALE_SIZE;
 
     // Expert offsets in the transposed noshuffle layout
@@ -151,7 +152,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
     if (sgid == 0) sum += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
 
     // 1 output per thread in subgroup 0
-    if (sgid == 0) {
+    if (sgid == 0 && row_valid) {
         dst = dst + (offsetd >> 2);
         dst[i01 + i20 * ne01] = sum;
     }
@@ -169,26 +170,27 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
     ulong                   offsetd,
     int                     ne00,
     int                     ne01,
-    int                     ne11
+    int                     ne11,
+    int                     ne20,
+    int                     ids_stride
 ) {
     uint i01  = get_global_id(0);
     uint i20  = get_global_id(2);
     uint sgid = get_local_id(1);
     uint slid = get_sub_group_local_id();
 
-    if (i01 >= ne01) {
-        return;
-    }
+    const bool row_valid = i01 < (uint)ne01;
 
-    uint i11 = i20 % ne11;
+    // i20 runs over n_tokens x n_expert_used; src1 has ne11 = 1 (shared) or ne20 rows per token
+    uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 
-    uint expert_id = src2[i20];
+    uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
     if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
 
     int num_superblocks = ne00 / QK_K;
-    int num_subblocks = ne00 / 32;
+    const uint num_subblocks = row_valid ? ne00 / 32 : 0;
     int scales_per_row = num_superblocks * K_SCALE_SIZE;
 
     uint expert_q_offset = expert_id * (ne00 / 8) * ne01;
@@ -265,7 +267,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
     if (sgid == 0) sum += reduceLM[SIMDGROUP_WIDTH * 1 + slid];
     if (sgid == 0) sum += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
 
-    if (sgid == 0) {
+    if (sgid == 0 && row_valid) {
         dst = dst + (offsetd >> 2);
         dst[i01 + i20 * ne01] = sum;
     }

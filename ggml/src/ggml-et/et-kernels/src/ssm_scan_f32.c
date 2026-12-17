@@ -235,7 +235,7 @@ int entry_point(struct ggml_et_ssm_scan_params * params, void * env) {
                                 : [prev] "m"(*(const float (*)[8]) & prev_row[state_idx]),
                                   [bv] "m"(*(const float (*)[8]) & B_row[state_idx]),
                                   [cv] "m"(*(const float (*)[8]) & C_row[state_idx])
-                                : "f25", "f26", "f27");
+                                : "f23", "f25", "f26", "f27");
                         }
 
                         // Horizontal reduce f23 (8 lanes) -> scalar sumf.

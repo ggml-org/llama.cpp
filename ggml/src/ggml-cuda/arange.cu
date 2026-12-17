@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "arange.cuh"
 
 static __global__ void arange_f32(float * dst, const int ne0, const float start, const float step) {

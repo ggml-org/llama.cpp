@@ -27,6 +27,8 @@ void main() {
 
 #if defined(DATA_A_BF16)
             TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));
+#elif defined(DATA_A_F8_E4M3)
+            TEMP_TYPE v = TEMP_TYPE(e4m3_to_fp32(data_a[a_offset + i00]));
 #else
             TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
 #endif

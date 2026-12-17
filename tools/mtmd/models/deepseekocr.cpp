@@ -105,7 +105,7 @@ static ggml_tensor * conv_2d_f32(ggml_context * ctx0, ggml_tensor * a, ggml_tens
 }
 
 
-ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
+ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
     // Building SAM
     const int n_embd  = hparams.sam_n_embd;
     const int n_layer = hparams.sam_n_layer;
@@ -122,15 +122,15 @@ ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
     inpL = ggml_add(ctx0, inpL, ggml_reshape_3d(ctx0, model.patch_embed_proj_b, 1, 1, n_embd));
     inpL = ggml_cont(ctx0, ggml_permute(ctx0, inpL, 1, 2, 0, 3));
 
-    ggml_tensor * rel_pos_indices_local;
-    ggml_tensor * rel_pos_indices_global;
-
-    rel_pos_indices_local  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, window, window);
-    rel_pos_indices_global = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inpL->ne[1], inpL->ne[2]);
-    ggml_set_name(rel_pos_indices_local, "rel_pos_indices_local");
-    ggml_set_name(rel_pos_indices_global, "rel_pos_indices_global");
-    ggml_set_input(rel_pos_indices_local);
-    ggml_set_input(rel_pos_indices_global);
+    // shared by all calls in the same graph
+    if (!rel_pos_indices_local) {
+        rel_pos_indices_local  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, window, window);
+        rel_pos_indices_global = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inpL->ne[1], inpL->ne[2]);
+        ggml_set_name(rel_pos_indices_local, "rel_pos_indices_local");
+        ggml_set_name(rel_pos_indices_global, "rel_pos_indices_global");
+        ggml_set_input(rel_pos_indices_local);
+        ggml_set_input(rel_pos_indices_global);
+    }
 
     ggml_tensor * cur;
     const auto    tgt_size = inpL->ne[1];
@@ -211,7 +211,7 @@ ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
             mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
             mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
             // casting mask to F16 only required when flash-attn is enabled
-            if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+            if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
                 mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
             }
 
@@ -264,7 +264,7 @@ ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
     return cur;
 }
 
-ggml_cgraph * clip_graph_deepseekocr::build() {
+ggml_cgraph * mtmd_graph_deepseekocr::build() {
     // patch embedding
     ggml_tensor * inp_raw = build_inp_raw();
 
@@ -300,10 +300,23 @@ ggml_cgraph * clip_graph_deepseekocr::build() {
         inp_raw = ggml_reshape_4d(ctx0, inp_raw, img.nx(), img.nx(), 3, n_tiles_per_row * n_rows_batch);
     }
 
-    ggml_tensor * sam_out = build_sam(inp_raw);
+    ggml_tensor * sam_out = nullptr;
 
-    if (!is_overview) {
+    if (is_overview) {
+        sam_out = build_sam(inp_raw);
+    } else {
         n_batch = n_tiles_per_row * n_rows_batch;
+
+        // the SAM global attention mask has (side/patch_size)^4 elements per tile
+        // run a few tiles at a time, so that a long row does not need more memory than the global view
+        const double ratio       = (double) hparams.image_size / img.nx();
+        const int    n_tiles_max = std::max(1, (int) std::pow(ratio, 4));
+        for (int i = 0; i < n_batch; i += n_tiles_max) {
+            ggml_tensor * tiles = ggml_view_4d(ctx0, inp_raw, inp_raw->ne[0], inp_raw->ne[1], inp_raw->ne[2], std::min(n_tiles_max, n_batch - i),
+                                               inp_raw->nb[1], inp_raw->nb[2], inp_raw->nb[3], i * inp_raw->nb[3]);
+            ggml_tensor * cur = build_sam(tiles);
+            sam_out = sam_out ? ggml_concat(ctx0, sam_out, cur, 3) : cur;
+        }
     }
 
     const int clip_n_patches = sam_out->ne[0] * sam_out->ne[1];

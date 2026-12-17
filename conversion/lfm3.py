@@ -148,7 +148,9 @@ class LFM3D1Model(LFM3Model):
     model_arch = gguf.MODEL_ARCH.LFM3
 
     # how the checkpoint serves, hard-coded in the server: assert the checkpoint records the same
-    _served = {"d1_codes": 2, "d1_attention": "set"}
+    _served = {"d1_codes": 2, "d1_attention": "set", "d1_numbers": True, "d1_set_size": 16}
+    # same, with the value of a checkpoint that does not record it
+    _served_default = {"d1_box_edges": "median", "d1_prompt": 1}
 
     def set_vocab(self):
         # the vocab without the speech task templates of LFM3-Audio/Omni, d1 only decides
@@ -162,6 +164,9 @@ class LFM3D1Model(LFM3Model):
         for key, value in self._served.items():
             if self.hparams.get(key) != value:
                 raise ValueError(f"unsupported d1 checkpoint: {key} = {self.hparams.get(key)!r}, expected {value!r}")
+        for key, value in self._served_default.items():
+            if self.hparams.get(key, value) != value:
+                raise ValueError(f"unsupported d1 checkpoint: {key} = {self.hparams.get(key)!r}, expected {value!r}")
 
         # a lone question reads the whole prompt both ways on the full attention layers
         self.gguf_writer.add_causal_attention(False)
@@ -174,6 +179,11 @@ class LFM3D1Model(LFM3Model):
             raise ValueError("unsupported d1 calibration: per-bucket temperatures")
         for name in ("noul", "choice", "score"):
             self.gguf_writer.add_decision_temperature(name, calibration["default"])
+        # the typed answers go through their own table
+        for name, knots in calibration.get("tables", {}).items():
+            if any(len(knot) != 2 for knot in knots) or any(a[0] >= b[0] or a[1] > b[1] for a, b in zip(knots, knots[1:])):
+                raise ValueError(f"unsupported d1 calibration table {name!r}: knots must be increasing (raw, calibrated) pairs")
+            self.gguf_writer.add_decision_calibration(name, knots)
 
 
 class LFM3VLVisionMixin(MmprojModel):
@@ -181,11 +191,11 @@ class LFM3VLVisionMixin(MmprojModel):
 
     def _set_lfm3vl_gguf_parameters(self):
         assert self.hparams_vision is not None
-        # clip.cpp hardcodes the GELU projector and its input norm eps
+        # mtmd hardcodes the GELU projector and its input norm eps
         if (self.global_config["projector_hidden_act"] != "gelu" or not self.global_config["projector_bias"]
                 or self.global_config["projector_layer_norm_eps"] != 1e-6):
             raise ValueError("unsupported projector_hidden_act / projector_bias / projector_layer_norm_eps")
-        # clip.cpp hardcodes the vision rope base, the RGB patchifier and the 3x3 spatial conv
+        # mtmd hardcodes the vision rope base, the RGB patchifier and the 3x3 spatial conv
         if (self.hparams_vision["rope_parameters"]["rope_theta"] != 1e6 or self.hparams_vision["in_channels"] != 3
                 or self.hparams_vision["conv_kernel_size"] != 3):
             raise ValueError("unsupported vision rope_theta / in_channels / conv_kernel_size")
@@ -197,6 +207,9 @@ class LFM3VLVisionMixin(MmprojModel):
         size = self.preprocessor_config["size"]
         self.gguf_writer.add_vision_min_pixels(size["shortest_edge"])
         self.gguf_writer.add_vision_max_pixels(size["longest_edge"])
+        # d1 bounds the pictures before the processor, bicubic (d1 media.py cap_pixels)
+        if (d1_max_pixels := self.global_config.get("d1_vision_max_pixels")) is not None:
+            self.gguf_writer.add_vision_image_input_max_pixels(d1_max_pixels)
         # PIL resample enum, the torchvision backend has no lanczos
         resample = self.preprocessor_config["resample"]
         resize_algo = {2: "bilinear", 3: "bicubic"}.get(resample)
@@ -347,7 +360,7 @@ class LFM3AudioMmprojModel(MmprojModel):
         "feed_forward.w3":       gguf.MODEL_TENSOR.A_GEN_WAV_TFM_FFN_UP,
         "feed_forward.w2":       gguf.MODEL_TENSOR.A_GEN_WAV_TFM_FFN_DOWN,
     }
-    # the codec graph in clip.cpp hardcodes the liquid-codec FSQ front end and decoder shape, conversion fails on a mismatch
+    # the codec graph in mtmd hardcodes the liquid-codec FSQ front end and decoder shape, conversion fails on a mismatch
     _codec = {
         "model_type": "liquid_codec", "fsq_levels": [8, 7, 6, 6], "n_q": 12, "quantizer_dim": 256,
         "encoder_dim": 512, "stft_n_fft": 1280, "stft_hop_length": 320, "stft_win_length": 1280, "stft_frame_stack": 6,
@@ -405,7 +418,7 @@ class LFM3AudioMmprojModel(MmprojModel):
             if fe[k] != v:
                 raise ValueError(f"unsupported feature_extractor.{k}={fe[k]!r}, expected {v!r}")
 
-        # clip.cpp hardcodes the encoder rope base
+        # mtmd hardcodes the encoder rope base
         if self.hparams_audio["rope_parameters"]["rope_theta"] != 1e6:
             raise ValueError("unsupported audio encoder rope_theta")
 
@@ -420,7 +433,7 @@ class LFM3AudioMmprojModel(MmprojModel):
         if not self._audio_output:
             return
 
-        # audio generation: depthformer hparams, the codec ones are constant and live in clip.cpp
+        # audio generation: depthformer hparams, the codec ones are constant and live in mtmd
         gen = self.get_generation_config()
         for k, v in self._generation.items():
             if gen[k] != v:

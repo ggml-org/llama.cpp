@@ -43,6 +43,9 @@ int main(int argc, char ** argv) {
 
     llama_context * ctx_tgt = NULL;
 
+    // the draft context is created with the target context as its ctx_other below, --fit counts their compute buffers once
+    params.speculative.draft.ctx_paired = true;
+
     // load the target model
     auto llama_init_tgt = common_init_from_params(params);
 
@@ -116,7 +119,12 @@ int main(int argc, char ** argv) {
     // init the speculator
     const auto & params_spec = params.speculative;
 
-    struct common_speculative * spec = common_speculative_init(params.speculative, 1);
+    struct common_speculative * spec = nullptr;
+    try {
+        spec = common_speculative_init(params.speculative, 1);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+    }
 
     if (spec == nullptr) {
         LOG_ERR("%s", "failed to initialize speculative decoding\n");
