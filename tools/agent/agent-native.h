@@ -38,6 +38,8 @@ struct agent_native {
     void set_history(int32_t sess, std::string messages);
     void restore_message(int32_t sess, const nlohmann::json & message);
     const std::string & last_message(int32_t sess) const;
+    const std::string & last_request(int32_t sess) const;
+    void copy_system(int32_t from, int32_t to);
 
     // agent_push, then wake up run(); can be called from any thread
     int32_t push(const agent_ev_inp & inp);

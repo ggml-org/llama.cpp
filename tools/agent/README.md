@@ -49,6 +49,21 @@ The same applies to compaction. The core decides when to compact, how many recen
 
 **What if the user sends another message while a tool is running?** The core runs tool calls one at a time. A steering message goes into the current run, after the tool results and before the next inference. A queued message starts a new run once the current one finishes.
 
+### Subagents
+
+The model can call `subagent` to delegate a task. For example:
+
+```json
+{"type": "explore", "description": "Check the build requirements", "prompt": "Read CMakeLists.txt and report the minimum CMake version."}
+```
+
+The host starts another session with the same model and system instructions, but only the delegated prompt as input. The parent waits for the child's final answer. Child tool calls show up as progress, not as messages in the parent's history.
+
+- `explore` can use enabled read-only built-ins. In the browser these are `get_datetime` and `search_chat`. Native agents can also read files, search paths and file contents, and inspect the runtime.
+- `general` can use the tools enabled for the parent request, with the same permission checks. Both modes exclude `subagent` itself.
+
+The child gets at most 12 turns. Cancelling the parent stops the child. The host discards the child history when the task ends.
+
 ## Browser mode
 
 ```mermaid

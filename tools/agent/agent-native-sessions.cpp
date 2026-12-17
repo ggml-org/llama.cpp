@@ -264,15 +264,24 @@ struct live_session {
     int permission_request = 0;
     std::map<int, json> inbox;
     json tools;
+    int child = 0;
+    int delegation = 0;
+    std::string answer;
+
+    int new_session(const json & meta, const json & selected, json cfg = json::object()) {
+        cfg["model"] = meta.at("model");
+        cfg["ask_permission"] = true;
+        cfg["tools"] = selected;
+        cfg["context"] = meta.value("context", 0);
+        cfg["compaction"] = {{"enabled", meta.value("auto_compact", true)}, {"prompt", meta.value("compaction_prompt", "")}};
+        cfg["permissions"] = meta.value("permissions", json::object());
+        auto body = json{{"config", std::move(cfg)}}.dump();
+        return host.push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
+    }
 
     live_session(const agent_native_params & params, const conversation & conv) : host(ctx.get(), params) {
         tools = json::parse(host.tools_json());
-        json cfg = {{"model", conv.meta.at("model")}, {"ask_permission", true}, {"tools", tools},
-                    {"context", conv.meta.value("context", 0)},
-                    {"compaction", {{"enabled", conv.meta.value("auto_compact", true)}, {"prompt", conv.meta.value("compaction_prompt", "")}}},
-                    {"permissions", conv.meta.value("permissions", json::object())}};
-        auto body = json{{"config", cfg}}.dump();
-        id = host.push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
+        id = new_session(conv.meta, tools);
         std::vector<std::string> pending;
         conv.history(conv.meta.at("head"), pending, &host, id);
         if (!pending.empty()) {
@@ -284,6 +293,79 @@ struct live_session {
         auto text = body.dump();
         wake = true;
         return host.push({type, id, re, body.is_null() ? nullptr : text.c_str(), nullptr, 0});
+    }
+
+    void finish_delegation(const std::string & result, bool error) {
+        host.push({AGENT_EV_INP_TYPE_TOOL_END, id, delegation, error ? R"({"is_error":true})" : nullptr,
+                   result.data(), result.size()});
+        delegation = 0;
+    }
+
+    void delegate(const json & args, const json & meta) {
+        const auto type = args.value("type", json());
+        const auto prompt = args.value("prompt", json());
+        if ((type != "explore" && type != "general") || !prompt.is_string() ||
+                prompt.get_ref<const std::string &>().find_first_not_of(" \t\r\n") == std::string::npos) {
+            finish_delegation("Expected a non-empty prompt and type explore or general", true);
+            return;
+        }
+        auto params = json::parse(host.last_request(id));
+        std::set<std::string> enabled;
+        for (const auto & def : params.at("tools")) {
+            enabled.insert(def.at("function").at("name"));
+        }
+        params.erase("tools");
+        json selected = json::array();
+        for (const auto & tool : tools) {
+            const auto name = tool.at("tool").get<std::string>();
+            if (name == "subagent" || !enabled.count(name)) {
+                continue;
+            }
+            static const std::set<std::string> read_only = {
+                "read_file", "file_glob_search", "grep_search", "get_info", "get_datetime", "search_chat"
+            };
+            if (type == "explore" && (tool.at("type") != "server" || !read_only.count(name))) {
+                continue;
+            }
+            selected.push_back(tool);
+        }
+        child = new_session(meta, selected, {{"params", std::move(params)}, {"max_turns", 12}});
+        answer.clear();
+        host.copy_system(id, child);
+        host.restore_message(child, {{"role", "user"}, {"content", prompt}});
+        host.push({AGENT_EV_INP_TYPE_SESS_RUN, child, 0, nullptr, nullptr, 0});
+    }
+
+    void free_child() {
+        host.push({AGENT_EV_INP_TYPE_SESS_FREE, child, 0, nullptr, nullptr, 0});
+        child = 0;
+        delegation = 0;
+        answer.clear();
+    }
+
+    void child_output(const agent_ev_out & out) {
+        if (out.sess != child || !child) {
+            return;
+        }
+        if (out.type == AGENT_EV_OUT_TYPE_TOOL_CALL) {
+            auto name = json::parse(out.json).at("tool_call").at("function").at("name").get<std::string>() + "\n";
+            host.push({AGENT_EV_INP_TYPE_TOOL_CHUNK, id, delegation, nullptr, name.data(), name.size()});
+        } else if (out.type == AGENT_EV_OUT_TYPE_MESSAGE) {
+            auto msg = json::parse(out.json);
+            if (msg.at("final")) {
+                answer = msg.at("content").get<std::string>();
+            }
+        } else if (out.type == AGENT_EV_OUT_TYPE_DONE || out.type == AGENT_EV_OUT_TYPE_ERROR) {
+            auto data = json::parse(out.json);
+            if (out.type == AGENT_EV_OUT_TYPE_ERROR) {
+                finish_delegation(data.at("message"), true);
+            } else if (data.at("reason") != "complete" || answer.empty()) {
+                finish_delegation("Subagent returned no complete answer: " + data.at("reason").get<std::string>(), true);
+            } else {
+                finish_delegation(answer, false);
+            }
+            free_child();
+        }
     }
 };
 
@@ -433,6 +515,10 @@ struct agent_native_sessions::impl {
 
     void output(session & s, const agent_ev_out & out) {
         auto & live = *s.live;
+        if (out.sess && out.sess != live.id && (out.type != AGENT_EV_OUT_TYPE_UI_REQ || out.sess != live.child)) {
+            live.child_output(out);
+            return;
+        }
         auto id = s.meta.at("id").get<std::string>();
         json data = json::object();
         if (out.json && out.type != AGENT_EV_OUT_TYPE_INBOX_DELIVERED &&
@@ -502,13 +588,30 @@ struct agent_native_sessions::impl {
                 live.partial["tool"] = data;
                 send("tool_update");
                 break;
-            case AGENT_EV_OUT_TYPE_UI_REQ:
+            case AGENT_EV_OUT_TYPE_TOOL_REQ:
+                if (data.at("name") != "subagent") {
+                    throw std::invalid_argument("unsupported session tool");
+                }
+                live.delegation = out.id;
+                live.delegate(data.at("args"), s.meta);
+                break;
+            case AGENT_EV_OUT_TYPE_UI_REQ: {
+                const auto name = data.at("tool_call").at("function").at("name").get<std::string>();
+                if (s.meta.contains("permissions") && s.meta.at("permissions").contains(name)) {
+                    live.push(AGENT_EV_INP_TYPE_UI_ANSWER, out.id, {{"outcome", "selected"},
+                              {"option_id", s.meta.at("permissions").at(name) ? "allow_once" : "reject_once"}});
+                    break;
+                }
                 live.permission_request = out.id;
                 data["id"] = make_id();
                 live.permission = data;
                 send("permission");
                 break;
+            }
             case AGENT_EV_OUT_TYPE_CLOSE:
+                if (live.child && live.delegation == out.id) {
+                    live.free_child();
+                }
                 live.permission = nullptr;
                 break;
             case AGENT_EV_OUT_TYPE_INP_ERROR:
@@ -728,6 +831,9 @@ json agent_native_sessions::request(client & peer, const std::string & method, c
         s.save();
         if (s.live) {
             s.live->push(AGENT_EV_INP_TYPE_PERMISSIONS_RESET);
+            if (s.live->child) {
+                s.live->host.push({AGENT_EV_INP_TYPE_PERMISSIONS_RESET, s.live->child, 0, nullptr, nullptr, 0});
+            }
             p->cv.notify_all();
         }
         p->changed(s);

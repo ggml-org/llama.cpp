@@ -2929,12 +2929,28 @@ struct tool_environment {
     std::unique_ptr<native_tools_runtime> runtime;
     agent_mcp mcp;
     tools_tasks jobs;
+    bool subagent = false;
     std::vector<std::unique_ptr<native_tool>> tools;
 
     json definitions() const {
         json list = json::array();
         for (const auto & t : tools) {
             list.push_back(t->to_json());
+        }
+        if (subagent) {
+            json properties = {
+                {"description", {{"type", "string"}, {"description", "Short task title"}}},
+                {"prompt", {{"type", "string"}, {"description", "Self-contained task and relevant context"}}},
+                {"type", {{"type", "string"}, {"enum", json::array({"explore", "general"})}}},
+            };
+            json fn = {
+                {"name", "subagent"},
+                {"description", "Delegate a task with fresh history and wait for its answer. Use explore for read-only work or general for other tasks."},
+                {"parameters", {{"type", "object"}, {"properties", properties}, {"required", json::array({"prompt", "type"})}}},
+            };
+            list.push_back({{"tool", "subagent"}, {"display_name", "Subagent"}, {"type", "server"},
+                            {"permissions", {{"write", false}}}, {"uses_cwd", false},
+                            {"definition", {{"type", "function"}, {"function", fn}}}});
         }
         return list;
     }
@@ -2977,8 +2993,9 @@ struct tool_environment {
             }
 
             // collect all known tool names for validation
-            std::vector<std::string> known_names;
-            known_names.reserve(all_tools.size());
+            subagent = enabled_set.count("all") || enabled_set.count("subagent");
+            std::vector<std::string> known_names = {"subagent"};
+            known_names.reserve(all_tools.size() + 1);
             for (const auto & t : all_tools) {
                 known_names.push_back(t->name);
             }
@@ -3048,6 +3065,7 @@ struct agent_native::impl {
     using history = std::vector<std::shared_ptr<const std::string>>;
     struct context {
         history messages;
+        std::string request;
         std::vector<size_t> starts;
         size_t prefix = 0;
         size_t measured = 0;
@@ -3426,6 +3444,17 @@ const std::string & agent_native::last_message(int32_t sess) const {
     return *messages.at(messages.size() - 1);
 }
 
+const std::string & agent_native::last_request(int32_t sess) const {
+    return p->histories.at(sess).request;
+}
+
+void agent_native::copy_system(int32_t from, int32_t to) {
+    const auto & src = p->histories.at(from);
+    auto & dst = p->histories[to];
+    dst.prefix = src.prefix;
+    dst.messages.assign(src.messages.begin(), src.messages.begin() + src.prefix);
+}
+
 int32_t agent_native::push(const agent_ev_inp & inp) {
     return p->push(inp);
 }
@@ -3457,6 +3486,8 @@ void agent_native::run(const std::function<void(const agent_ev_out &)> & on_outp
                         json instruction = {{"role", "user"}, {"content", plan.at("prompt")}};
                         messages.push_back(std::make_shared<const std::string>(instruction.dump_safe()));
                         body = json{{"model", plan.at("model")}, {"stream", true}}.dump_safe();
+                    } else {
+                        history.request = body;
                     }
                     p->start(o->id, [this, id = o->id, body = std::move(body), messages = std::move(messages)](const std::atomic<bool> & stop) mutable {
                         p->inference(id, std::move(body), messages, stop);

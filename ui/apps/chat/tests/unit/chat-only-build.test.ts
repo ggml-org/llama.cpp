@@ -73,7 +73,7 @@ describe('chat-only build', { timeout: 30_000 }, () => {
 });
 
 describe('agent mode', { timeout: 30_000 }, () => {
-	it('offers the three browser tools independently of MCP and none in server mode', async () => {
+	it('offers browser tools independently of MCP and none in server mode', async () => {
 		vi.resetModules();
 
 		const { agentMode } = await import('#lib/stores/agent-mode.svelte.ts');
@@ -86,7 +86,7 @@ describe('agent mode', { timeout: 30_000 }, () => {
 				.getEnabledToolsForLLM()
 				.map((tool) => tool.function.name)
 				.sort();
-		const defaults = ['get_datetime', 'run_javascript', 'search_chat'];
+		const defaults = ['get_datetime', 'run_javascript', 'search_chat', 'subagent'];
 
 		await activateBuiltInTools();
 
