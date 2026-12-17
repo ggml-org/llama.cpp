@@ -986,8 +986,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_BF16,
     };
 
-    static constexpr double EPS = 1e-12;
-    static constexpr double INF = std::numeric_limits<double>::infinity();
+    static constexpr double TBT_EPSILON = 1e-12;
+    static constexpr double TBT_INFINITY = std::numeric_limits<double>::infinity();
     static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
     static constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
     static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
@@ -1512,7 +1512,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     double cos_sim;
                     const double norm_prod = nx * ny;
 
-                    if (norm_prod <= EPS) { cos_sim = nx <= EPS && ny <= EPS ? 1.0 : 0.0; }
+                    if (norm_prod <= TBT_EPSILON) { cos_sim = nx <= TBT_EPSILON && ny <= TBT_EPSILON ? 1.0 : 0.0; }
                     else { cos_sim = dot / std::sqrt(norm_prod); }
 
                     if (cos_sim > 1.0) { cos_sim = 1.0; }
@@ -1578,8 +1578,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 }
 
                 const double rsn = (* ptr_row_sq_norm)[row_idx];
-                const double m_norm = rsn > EPS ? w_err / rsn : 0.0;
-                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : INF);
+                const double m_norm = rsn > TBT_EPSILON ? w_err / rsn : 0.0;
+                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : TBT_INFINITY);
 
                 off += (size_t)n_per_row;
             }
@@ -1724,7 +1724,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const float concentration = 1.0f - h_norm / 100.0f;
             const float energy = std::isfinite(ts[stat_pos[ENERGY]]) ? std::max(0.0f, ts[stat_pos[ENERGY]]) : 0.0f;
             const float l2_dist = std::isfinite(ts[stat_pos[L2_DIST]]) ? std::max(0.0f, ts[stat_pos[L2_DIST]]) : 0.0f;
-            const float rel_l2 = l2_dist / (std::sqrt(energy) + EPS);
+            const float rel_l2 = l2_dist / (std::sqrt(energy) + TBT_EPSILON);
             const float density = rel_l2 / (1.0f + rel_l2);
             const float fragility = 0.5f * (corr_error(ts[stat_pos[COSSIM]]) + corr_error(ts[stat_pos[PCC]]));
 
@@ -1783,9 +1783,9 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         constexpr int64_t target_rank = 25;
         constexpr int64_t k = 20;   // 20th singular value for condition number estimation
         constexpr float eps_norm = 1e-8f;
-        constexpr float eps_eig = EPS;
+        constexpr float eps_eig = TBT_EPSILON;
         constexpr int jacobi_sweeps = 20;
-        if (total_rows_sampled < 1 || n_per_row < 1) { return INF; }
+        if (total_rows_sampled < 1 || n_per_row < 1) { return TBT_INFINITY; }
 
         const int64_t m = total_rows_sampled;
         const int64_t n = n_per_row;
@@ -1936,7 +1936,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         const int64_t valid_m = (int64_t)norm_matrix.size() / n;
-        if (valid_m < 2) { return INF; }
+        if (valid_m < 2) { return TBT_INFINITY; }
         const bool hmt_direct = valid_m >= target_rank;
         const bool hmt_transpose = !hmt_direct && n >= target_rank;
 
@@ -1946,10 +1946,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         // Estimate the condition number (kappa)
         auto condition_number = [&](const std::vector<float> & eigenvalues) -> float {
-            if ((int64_t)eigenvalues.size() < k) { return INF; }
+            if ((int64_t)eigenvalues.size() < k) { return TBT_INFINITY; }
             const float sigma_max = std::sqrt(std::max(0.0f, eigenvalues[0]));
             const float sigma_min = std::sqrt(std::max(0.0f, eigenvalues[k - 1]));
-            if (sigma_min <= eps_eig) { return INF; }
+            if (sigma_min <= eps_eig) { return TBT_INFINITY; }
 
             return sigma_max / sigma_min;
         };
@@ -2111,7 +2111,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             [](const auto & a, const auto &b) { return a.bytes == b.bytes; }), candidates.end());
 
         std::vector<type_scores> hull;
-        double min_err = INF;
+        double min_err = TBT_INFINITY;
         for(const auto & c : candidates) {
             if (c.error < min_err) {
                 min_err = c.error;
@@ -2127,7 +2127,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         };
 
         for (const auto & c : candidates) {
-            while (convex.size() >= 2 && cross(convex[convex.size()-2], convex.back(), c) <= EPS) { convex.pop_back(); }
+            while (convex.size() >= 2 && cross(convex[convex.size()-2], convex.back(), c) <= TBT_EPSILON) { convex.pop_back(); }
             convex.push_back(c);
         }
 
@@ -2921,7 +2921,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             int best = 0;
             for(int j = 1; j < (int)tn.candidates.size(); ++j) {
                 double lr = (tn.candidates[j].error - tn.candidates[best].error) + eff_mu * ((double)tn.candidates[j].bytes - (double)tn.candidates[best].bytes) * 8.0;
-                if (lr < -EPS || (std::abs(lr) <= EPS && tn.candidates[j].bytes < tn.candidates[best].bytes)) { best = j; }
+                if (lr < -TBT_EPSILON || (std::abs(lr) <= TBT_EPSILON && tn.candidates[j].bytes < tn.candidates[best].bytes)) { best = j; }
             }
 
             choices[i] = best;
@@ -2970,8 +2970,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             mu_hi *= 2.0;
         } while(++safety < 60);
 
-        double gap_under = INF;
-        double gap_over = INF;
+        double gap_under = TBT_INFINITY;
+        double gap_over = TBT_INFINITY;
 
         for(int i = 0; i < 40; ++i) {
             double mu = 0.5 * (mu_lo + mu_hi);
@@ -3034,7 +3034,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 if (next < (int)tn.candidates.size()) {
                     const double err = std::max(0.0, tn.candidates[tn.choice].error - tn.candidates[next].error);
                     auto bytes = (double)(tn.candidates[next].bytes - tn.candidates[tn.choice].bytes);
-                    if (bytes > EPS) {
+                    if (bytes > TBT_EPSILON) {
                         double ratio = err / bytes;
                         ratio *= tn.boost; // boosted tensors get a higher priority
                         queue.push({i, next, ratio});
@@ -3082,7 +3082,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         size_t cb = current_bytes();
         while (cb > budget) {
             int best = -1;
-            double best_score = INF;
+            double best_score = TBT_INFINITY;
             for (size_t i = 0; i < all_tensors.size(); ++i) {
                 const auto & tn = all_tensors[i];
                 if (tn.choice == 0) { continue; }
@@ -3148,7 +3148,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 };
 
                 ggml_type fill = GGML_TYPE_Q8_0;
-                double fill_bpw = INF;
+                double fill_bpw = TBT_INFINITY;
                 int fill_rank = 3;
                 for (const ggml_type t : quant_types) {
                     if (!ggml_is_quantized(t)) { continue; }
@@ -3163,7 +3163,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     }
                 }
 
-                if (fill_bpw == INF && qs.ignored_types[fill]) {
+                if (fill_bpw == TBT_INFINITY && qs.ignored_types[fill]) {
                     LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n",
                         func, ggml_type_name(fill));
                 } else {
