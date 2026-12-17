@@ -506,6 +506,13 @@ void process_shaders() {
     }
     fa_fp8_flip_dict["FA_FP8"] = "1";
     string_to_spv("flash_attn_f32_f16_f8_flip", "flash_attn_cm1_flip.comp", fa_fp8_flip_dict, true, true);
+    // cm2: fp8 QK, fp8 PV unless the Flags spec constant selects QK only
+    std::map<std::string, std::string> fa_fp8_cm2_dict = fa_fp8_dict;
+    for (const char * key : {"COOPMAT", "FA_FP8_QK", "FA_FP8_PV"}) {
+        fa_fp8_cm2_dict.erase(key);
+    }
+    fa_fp8_cm2_dict["FA_FP8"] = "1";
+    string_to_spv("flash_attn_f32_f16_f8", "flash_attn_cm2.comp", fa_fp8_cm2_dict, true, false, true);
 
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm2.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}),

@@ -11,6 +11,9 @@
 #if defined(BFLOAT16)
 #extension GL_EXT_bfloat16 : enable
 #endif
+#if defined(FA_FP8)
+#extension GL_EXT_float_e4m3 : require
+#endif
 
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
@@ -130,6 +133,12 @@ layout (binding = 3) readonly buffer MF16 {float16_t data_mf16[];};
 #ifdef GL_NV_cooperative_matrix_decode_vector
 layout (binding = 1) readonly buffer K16V4 {FLOAT_TYPEV4 data_k16v4[];};
 layout (binding = 2) readonly buffer V16V4 {FLOAT_TYPEV4 data_v16v4[];};
+#endif
+#if defined(FA_FP8)
+// e4m3 K/V feed the MMAs directly, 16-byte units
+layout (binding = 1) readonly buffer K8 {uvec4 data_k8[];};
+layout (binding = 2) readonly buffer V8 {uvec4 data_v8[];};
+const bool FP8_PV = (Flags & 4096) != 0;
 #endif
 
 // K/V/mask offsets in 16-bit elements for the current head/batch, set in main().
@@ -258,6 +267,21 @@ ACC_TYPE smearReduce(const in ACC_TYPE x, const in ACC_TYPE y) {
     return x;
 }
 
+#if defined(FA_FP8)
+ACC_TYPE addReduce(const in ACC_TYPE x, const in ACC_TYPE y) {
+    return x + y;
+}
+
+ACC_TYPE faAbs(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem) {
+    return abs(elem);
+}
+
+// scale each Q row so that its amax maps to the e4m3 maximum
+ACC_TYPE faQScale(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem) {
+    return elem > ACC_TYPE(0) ? ACC_TYPE(448.0) / elem : ACC_TYPE(0);
+}
+#endif
+
 // Replace matrix elements >= numRows or numCols with 'replace'
 ACC_TYPE replacePadding(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem, const in ACC_TYPE replace, const in uint32_t numRows, const in uint32_t numCols) {
     if (row >= numRows || col >= numCols) {
@@ -370,6 +394,22 @@ void main() {
     tensorLayoutK = setTensorLayoutStrideNV(tensorLayoutK, k_stride, 1);
     tensorLayoutV = setTensorLayoutStrideNV(tensorLayoutV, v_stride, 1);
 
+#if defined(FA_FP8)
+    // the host passes e4m3 strides in 4-byte units
+    uint32_t k8_stride = k_stride * 4;
+    uint32_t v8_stride = v_stride * 4;
+    if (Clamp != gl_CooperativeMatrixClampModeConstantNV) {
+        k8_stride &= ~15;
+        v8_stride &= ~15;
+    }
+    tensorLayoutNV<2, Clamp> tensorLayoutK8 = createTensorLayoutNV(2, Clamp);
+    tensorLayoutNV<2, Clamp> tensorLayoutV8 = createTensorLayoutNV(2, Clamp);
+    tensorLayoutK8 = setTensorLayoutDimensionNV(tensorLayoutK8, KV, HSK);
+    tensorLayoutV8 = setTensorLayoutDimensionNV(tensorLayoutV8, KV, HSV);
+    tensorLayoutK8 = setTensorLayoutStrideNV(tensorLayoutK8, k8_stride, 1);
+    tensorLayoutV8 = setTensorLayoutStrideNV(tensorLayoutV8, v8_stride, 1);
+#endif
+
     coopmat<Q_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseAccumulator> Q;
     coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Qf16;
 
@@ -382,7 +422,20 @@ void main() {
     }
 
     Q *= Q_TYPE(p.scale);
+#if defined(FA_FP8)
+    // Q8 * K_T * Qdq gives the unquantized scores
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseAccumulator> Qabs, Qscale;
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> Qdq;
+    coopMatPerElementNV(Qabs, Q, faAbs);
+    coopMatReduceNV(Qscale, Qabs, gl_CooperativeMatrixReduceRowNV, maxReduce);
+    coopMatReduceNV(Qdq, Qabs, gl_CooperativeMatrixReduceRowNV, maxReduce);
+    Qdq *= ACC_TYPE(1.0 / 448.0);
+    coopMatPerElementNV(Qscale, Qscale, faQScale);
+    Q = Q * Qscale;
+    coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Q8 = coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Q);
+#else
     Qf16 = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Q);
+#endif
 
     coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> O = coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
 
@@ -500,9 +553,15 @@ void main() {
 
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> S = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
 
+        uint32_t k_offset = ik2*p.nb12 + ik3*p.nb13;
+#if defined(FA_FP8)
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, HSK_pad, Bc, gl_MatrixUseB> K_T8;
+        coopMatLoadTensorNV(K_T8, data_k8, k_offset / 16, sliceTensorLayoutNV(tensorLayoutK8, j * Bc, Bc, 0, HSK_pad), tensorViewTranspose);
+        S = coopMatMulAdd(Q8, K_T8, S);
+        S = S * Qdq;
+#else
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, HSK_pad, Bc, gl_MatrixUseB> K_T;
 
-        uint32_t k_offset = ik2*p.nb12 + ik3*p.nb13;
         // F16: bs_k==1 (direct load). F32: bs_k==4 (vec4 / dequantFuncF32). Quantized types: bs_k==32.
         if (GATHER_KV) {
             coopMatLoadTensorNV(K_T, data_k, k_offset, sliceTensorLayoutNV(tensorLayoutK, j * Bc, Bc, 0, HSK_pad), tensorViewTranspose FAGATHERK);
@@ -514,6 +573,7 @@ void main() {
             coopMatLoadTensorNV(K_T, data_k, k_offset, sliceTensorLayoutNV(tensorLayoutK, j * Bc, Bc, 0, HSK_pad), tensorViewTranspose);
         }
         S = coopMatMulAdd(Qf16, K_T, S);
+#endif
 
         if (LOGIT_SOFTCAP) {
             [[unroll]]
@@ -553,7 +613,11 @@ void main() {
 
         coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
 
+#if defined(FA_FP8)
+        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FP8_PV ? FATTN_KQ_MAX_OFFSET - ACC_TYPE(7.6246189861593985) : FATTN_KQ_MAX_OFFSET);
+#else
         rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
+#endif
 
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> Mold = M;
 
@@ -575,6 +639,24 @@ void main() {
             coopMatPerElementNV(P, P, replacePadding, ACC_TYPE(0.0), R, C);
         }
 
+#if defined(FA_FP8)
+        coopMatReduceNV(rowsum, P, gl_CooperativeMatrixReduceRowNV, addReduce);
+
+        uint32_t v_offset = iv2*p.nb22 + iv3*p.nb23;
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P8;
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V8;
+        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A;
+        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V;
+        if (FP8_PV) {
+            // M is lowered by log(2048), so P <= 0.125 * 2048 = 256 stays below the e4m3 maximum of 448
+            coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> P16 = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(P);
+            P8 = coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P16);
+            coopMatLoadTensorNV(V8, data_v8, v_offset / 16, sliceTensorLayoutNV(tensorLayoutV8, j * Bc, Bc, 0, HSV_pad));
+        } else {
+            P_A = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
+            coopMatLoadTensorNV(V, data_v, v_offset, sliceTensorLayoutNV(tensorLayoutV, j * Bc, Bc, 0, HSV_pad) FADECODEV);
+        }
+#else
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
 
         // compute rowsum by multiplying by matrix of all ones.
@@ -594,6 +676,7 @@ void main() {
         } else {
             coopMatLoadTensorNV(V, data_v, v_offset, sliceTensorLayoutNV(tensorLayoutV, j * Bc, Bc, 0, HSV_pad));
         }
+#endif
 
         L = eM*L + rowsum;
 
@@ -606,8 +689,24 @@ void main() {
         coopMatReduceNV(eMdiag, eM, gl_CooperativeMatrixReduceRowNV, smearReduce);
 
         O *= coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(eMdiag);
+#if defined(FA_FP8)
+        if (FP8_PV) {
+            O = coopMatMulAdd(P8, V8, O);
+        } else {
+            O = coopMatMulAdd(P_A, V, O);
+        }
+#else
         O = coopMatMulAdd(P_A, V, O);
+#endif
     }
+
+#if defined(FA_FP8)
+    if (FP8_PV) {
+        O *= O_TYPE(1.0 / 2048.0);
+        L *= ACC_TYPE(1.0 / 2048.0);
+        M += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(ACC_TYPE(7.6246189861593985));
+    }
+#endif
 
     // If there is split_k, then the split_k resolve shader does the final
     // division by L. Store the intermediate O value and per-row m and L values.

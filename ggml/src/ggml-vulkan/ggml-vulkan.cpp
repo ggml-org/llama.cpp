@@ -1625,9 +1625,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 // cm1 and cm2: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
-// cm1 only: native fp8 QK MMA, K read straight from the e4m3 cache
+// cm1 and cm2: native fp8 QK MMA, K read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8_QK = 4096;
-// cm1 only: native fp8 PV MMA, V read straight from the e4m3 cache
+// cm1 and cm2: native fp8 PV MMA, V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8_PV = 8192;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
@@ -2971,7 +2971,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const char * shader_data;
             size_t shader_size;
             const char * name;
-            if (bf16_kv) {
+            if (fa.first.flags & FA_FLAG_FP8_QK) {
+                shader_data = flash_attn_f32_f16_f8_cm2_data;
+                shader_size = flash_attn_f32_f16_f8_cm2_len;
+                name = aligned ? "flash_attn_f32_f16_f8_aligned_f32acc_cm2" : "flash_attn_f32_f16_f8_f32acc_cm2";
+            } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16)
                 if (!device->coopmat2_bf16_support) continue;
                 shader_data = bias_stage ? flash_attn_f32_f16_bf16_cm2_bias_data : kv_rows ? flash_attn_f32_f16_bf16_cm2_rows_data : flash_attn_f32_f16_bf16_cm2_data;
@@ -6151,6 +6155,8 @@ vk_device ggml_vk_get_device(size_t idx) {
                 bool found_bf16_128 = false,
                      found_bf16_256 = false;
                 bool found_fp8_128 = false;
+                const bool fa_fp8 = shader_float8_extension && shader_float8_features.shaderFloat8 &&
+                                    shader_float8_features.shaderFloat8CooperativeMatrix && vk12_features.storageBuffer8BitAccess;
                 // need to support fp16*fp16 with fp16/fp32 accumulator, for workgroupsize 128
                 // with 32x16x16 and 256 with 32x32x16.
                 for (auto &prop : flexible_dimensions) {
@@ -6170,6 +6176,17 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 (device->coopmat2_fp8_k == 0 || prop.KGranularity < device->coopmat2_fp8_k)) {
                                 device->coopmat2_fp8_k = prop.KGranularity;
                             }
+                        }
+                        if (fa_fp8 && prop.workgroupInvocations == 128 &&
+                            prop.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT && prop.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                            prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                            prop.MGranularity != 0 && prop.NGranularity != 0 && prop.KGranularity != 0 &&
+                            (device->coopmat2_fa_fp8_m == 0 ||
+                             prop.MGranularity * prop.NGranularity * prop.KGranularity <
+                             device->coopmat2_fa_fp8_m * device->coopmat2_fa_fp8_n * device->coopmat2_fa_fp8_k)) {
+                            device->coopmat2_fa_fp8_m = prop.MGranularity;
+                            device->coopmat2_fa_fp8_n = prop.NGranularity;
+                            device->coopmat2_fa_fp8_k = prop.KGranularity;
                         }
                         if (prop.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                             prop.BType == VK_COMPONENT_TYPE_FLOAT16_KHR) {
@@ -6264,6 +6281,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat2_bf16_support = found_bf16_128 && found_bf16_256;
                     device->coopmat2_decode_vector = coopmat2_decode_vector_support && coopmat2_decode_vector_features.cooperativeMatrixDecodeVector;
                     device->coopmat2_reserved_shmem = coopmat2_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+                }
+                if (!device->coopmat2) {
+                    device->coopmat2_fa_fp8_m = device->coopmat2_fa_fp8_n = device->coopmat2_fa_fp8_k = 0;
                 }
                 device->coopmat2_fp8_support = device->coopmat2_fp8_k != 0 && found_fp8_128 && device->coopmat2 &&
                     coopmat2_props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize >= GGML_VK_FP8_CM2_WG_SIZE &&
@@ -11269,6 +11289,48 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
         }
     }
+    // Native fp8 coopmat2 FA: e4m3 QK and PV in flash_attn_cm2 with workgroup size 128.
+    // The driver accepts shapes off the matrix granularity and computes wrong values, so check them here.
+    bool fa_fp8_cm2 = false;
+    auto fa_fp8_cm2_tile = [&](vk_fa_tuning_params & tp, bool no_gqa) {
+        tp.workgroup_size = 128;
+        // faster for head sizes 256 to 511 on GB10
+        if (no_gqa && tp.block_rows == 64 && tp.block_cols == 32 && std::max(HSK, HSV) < 512) {
+            tp.block_rows = 32;
+            tp.block_cols = 64;
+        }
+    };
+    const uint32_t fp8_cm2_m = ctx->device->coopmat2_fa_fp8_m;
+    const uint32_t fp8_cm2_n = ctx->device->coopmat2_fa_fp8_n;
+    const uint32_t fp8_cm2_k = ctx->device->coopmat2_fa_fp8_k;
+    if (k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3 &&
+        ctx->device->coopmat2 && fp8_cm2_m != 0 &&
+        f32acc && neq1 >= 2 && (!kv_rows || rows_compact) &&
+        (mask == nullptr || ggml_get_op_params_i32(dst, 4) == 0) &&
+        is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+        (HSK % fp8_cm2_k) == 0 && (HSV % fp8_cm2_n) == 0 &&
+        // 16-byte loads
+        (nbk1 % 16) == 0 && (nbv1 % 16) == 0 &&
+        (nbk2 % 16) == 0 && (nbk3 % 16) == 0 &&
+        (nbv2 % 16) == 0 && (nbv3 % 16) == 0 &&
+        ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 &&
+        ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0 &&
+        ((nbq1 / ggml_type_size(q->type)) % 8) == 0 && ((nbq2 / ggml_type_size(q->type)) % 8) == 0 &&
+        (!fp8_fa_env || (strcmp(fp8_fa_env, "0") != 0 && strcmp(fp8_fa_env, "off") != 0))) {
+        // GQA (N <= 8) and the token fold only change Br, to 32 or 64; Bc stays
+        vk_fa_tuning_params fp8_params = get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2,
+                                                              GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3,
+                                                              f32acc, qk_ratio, false);
+        fa_fp8_cm2_tile(fp8_params, neq1 > 8);
+        const uint32_t fp8_bc = fp8_params.block_cols;
+        if (fp8_params.path == FA_COOPMAT2 && (KV % fp8_bc) == 0 &&
+            (32 % fp8_cm2_m) == 0 && (fp8_params.block_rows % fp8_cm2_m) == 0 &&
+            (fp8_bc % fp8_cm2_n) == 0 && (fp8_bc % fp8_cm2_k) == 0) {
+            fa_fp8_qk = true;
+            fa_fp8_pv = fp8_fa_env == nullptr || strcmp(fp8_fa_env, "qk") != 0;
+            fa_fp8_cm2 = true;
+        }
+    }
     // gated to AMD, except RDNA4, which regressed in benchmarks
     const bool kv_raw_strided = (rows_compact && (kv_raw || fa_fp8_qk) && (HSK % 8) == 0 && (HSV % 8) == 0) ||
                                 (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
@@ -11315,6 +11377,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (kv_rows && !use_dequant_kv) {
         fa_fp8_qk = false;
         fa_fp8_pv = false;
+        fa_fp8_cm2 = false;
     }
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
     const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
@@ -11393,7 +11456,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
-    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && !fa_fp8_qk) {
+    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && (!fa_fp8_qk || fa_fp8_cm2)) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
         if (tuning_params.path == FA_SCALAR) {
@@ -11446,10 +11509,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     } else if (use_dequant_kv) {
         k_stride = HSK;
         v_stride = HSV;
-        nbk2_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * sizeof(ggml_fp16_t));
-        nbk3_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * nek2 * sizeof(ggml_fp16_t));
-        nbv2_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * sizeof(ggml_fp16_t));
-        nbv3_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * nev2 * sizeof(ggml_fp16_t));
+        nbk2_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * kv_scratch_ts);
+        nbk3_eff = (uint32_t)((uint64_t)HSK * kv_scratch_rows * nek2 * kv_scratch_ts);
+        nbv2_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * kv_scratch_ts);
+        nbv3_eff = (uint32_t)((uint64_t)HSV * kv_scratch_rows * nev2 * kv_scratch_ts);
     }
     // For F32 and F8_E4M3, the shader treats a row as blocks of 4 elements (vec4 / u8vec4 loads)
     if (k_type_eff == GGML_TYPE_F32 || k_type_eff == GGML_TYPE_F8_E4M3) {
@@ -11458,11 +11521,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (v_type_eff == GGML_TYPE_F32 || v_type_eff == GGML_TYPE_F8_E4M3) {
         v_stride /= 4;
     }
-    if (fa_fp8_qk) {
+    if (fa_fp8_qk && !fa_fp8_cm2) {
         // The fp8 variants read K/V straight from the cache with direct coopmat
         // loads: no q_in_regs, no shmem staging.
         tuning_params = fp8_tuning;
     }
+    if (fa_fp8_cm2) {
+        fa_fp8_cm2_tile(tuning_params, gqa_ratio == 1);
+    }
+
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
         // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
         const bool cm2_decode_k = tp.path == FA_COOPMAT2 &&
@@ -11475,11 +11542,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
 
-    if (fa_fp8_qk && (!aligned || tuning_params.path != FA_COOPMAT1)) {
+    if (fa_fp8_qk && (!aligned || tuning_params.path != (fa_fp8_cm2 ? FA_COOPMAT2 : FA_COOPMAT1) ||
+                      (fa_fp8_cm2 && (tuning_params.block_rows % fp8_cm2_m) != 0))) {
         // Defensive only: eligibility was finalized (dry run) before use_dequant_kv,
         // so this must never fire. Keep the storage-only path as the safety net.
         fa_fp8_qk = false;
         fa_fp8_pv = false;
+        fa_fp8_cm2 = false;
     }
 
     if (tuning_params.flip) {
@@ -11532,7 +11601,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fa_fp8_qk, fa_fp8_pv);
     // GQA rows share one index row, the per-element bias is cheaper there
-    if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
+    if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 && !fa_fp8_cm2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_STAGE;
     }
