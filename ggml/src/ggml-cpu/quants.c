@@ -371,6 +371,105 @@ void ggml_vec_dot_nvfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
+// the E2M1 codes of weights 8*l .. 8*l + 7 of a PRQ block with bits seed bits per weight
+static inline uint32_t prq_word(const uint8_t * GGML_RESTRICT qs, int l, int bits) {
+    if (bits == 1) {
+        const uint32_t s = qs[2*(l/2)] | (qs[2*(l/2) + 1] << 8);
+        return l % 2 ? PRQ1_LCG_A*s + PRQ1_LCG_C : PRQ_LCG_A*s + PRQ_LCG_C;
+    }
+    if (bits == 3) {
+        const uint32_t s = qs[3*l] | (qs[3*l + 1] << 8) | (qs[3*l + 2] << 16);
+        return ((PRQ_LCG_A*(s & 0xFFF) + PRQ_LCG_C) & 0xFFFF) | ((PRQ_LCG_A*(s >> 12) + PRQ_LCG_C) << 16);
+    }
+    return PRQ_LCG_A*(qs[2*l] | (qs[2*l + 1] << 8)) + PRQ_LCG_C;
+}
+
+// PRQ: block of 128 elements = ns scales and the seeds of bits per weight = 4 q8_0 blocks
+static void ggml_vec_dot_prq_q8_0_impl(int n, float * GGML_RESTRICT s, const uint8_t * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, int bits, int ns) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const int nb = n / QK_PRQ;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * GGML_RESTRICT d  = x + ib*(ns + bits*QK_PRQ/8);
+        const uint8_t * GGML_RESTRICT qs = d + ns;
+
+        for (int k = 0; k < QK_PRQ/QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = y + 4*ib + k;
+
+            // the scales cover 16 weights or more
+            for (int h = 0; h < 2; ++h) {
+                int sumi = 0;
+                for (int l = 0; l < 2; ++l) {
+                    const uint32_t w = prq_word(qs, 4*k + 2*h + l, bits);
+                    for (int j = 0; j < 8; ++j) {
+                        sumi += yb->qs[16*h + 8*l + j] * kvalues_fp4[(w >> 4*j) & 0xF];
+                    }
+                }
+                sumf += ggml_table_f32_f8_e4m3[d[(2*k + h)*ns/8]] * GGML_CPU_FP16_TO_FP32(yb->d) * sumi;
+            }
+        }
+    }
+    *s = 0.5f * sumf;
+}
+
+void ggml_vec_dot_prq2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, 1);
+}
+
+void ggml_vec_dot_prq2_g32_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/32);
+}
+
+void ggml_vec_dot_prq2_g16_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/16);
+}
+
+void ggml_vec_dot_prq1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 1, 1);
+}
+
+void ggml_vec_dot_prq3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, 1);
+}
+
+void ggml_vec_dot_prq3_g16_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, QK_PRQ/16);
+}
+
 void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

@@ -17,6 +17,12 @@
 #define ggml_vec_dot_q8_0_q8_0_generic ggml_vec_dot_q8_0_q8_0
 #define ggml_vec_dot_mxfp4_q8_0_generic ggml_vec_dot_mxfp4_q8_0
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
@@ -79,6 +85,12 @@
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
 #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC)
 // quants.c
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // repack.cpp
@@ -91,6 +103,12 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
 #elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // repack.cpp
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
@@ -127,6 +145,12 @@
 // quants.c
 #define quantize_row_q8_K_generic quantize_row_q8_K
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
@@ -183,6 +207,12 @@
 #define ggml_vec_dot_iq1_m_q8_K_generic ggml_vec_dot_iq1_m_q8_K
 #define ggml_vec_dot_mxfp4_q8_0_generic ggml_vec_dot_mxfp4_q8_0
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
@@ -231,6 +261,12 @@
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // quants.c
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
 // repack.cpp
 #define ggml_quantize_mat_q8_0_4x1_generic ggml_quantize_mat_q8_0_4x1
@@ -277,6 +313,12 @@
 // quants.c
 #define quantize_row_q8_K_generic quantize_row_q8_K
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
 #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
@@ -343,6 +385,12 @@
 #define ggml_vec_dot_iq4_xs_q8_K_generic ggml_vec_dot_iq4_xs_q8_K
 #define ggml_vec_dot_mxfp4_q8_0_generic ggml_vec_dot_mxfp4_q8_0
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
+#define ggml_vec_dot_prq2_q8_0_generic ggml_vec_dot_prq2_q8_0
+#define ggml_vec_dot_prq2_g32_q8_0_generic ggml_vec_dot_prq2_g32_q8_0
+#define ggml_vec_dot_prq2_g16_q8_0_generic ggml_vec_dot_prq2_g16_q8_0
+#define ggml_vec_dot_prq1_q8_0_generic ggml_vec_dot_prq1_q8_0
+#define ggml_vec_dot_prq3_q8_0_generic ggml_vec_dot_prq3_q8_0
+#define ggml_vec_dot_prq3_g16_q8_0_generic ggml_vec_dot_prq3_g16_q8_0
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
