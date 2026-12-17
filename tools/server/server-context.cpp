@@ -1656,6 +1656,10 @@ private:
                 reason = "not supported by the memory of this model";
             } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
                 reason = "not supported by the memory of the draft model";
+            } else if (!llama_uses_kv_rows(ctx_tgt)) {
+                reason = "the model does not use KV rows";
+            } else if (ctx_dft && !llama_uses_kv_rows(ctx_dft)) {
+                reason = "the draft model does not use KV rows";
             }
 
             can_share_prompt = reason == nullptr;
@@ -2022,13 +2026,12 @@ private:
 
             server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
 
-            // the donor is still the one to wait for if it is on the same task and has not finished the prompt
-            const bool is_pending = donor.is_processing()
-                && donor.task->id == slot.id_task_donor
-                && (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
+            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
+            const bool is_pending = same_task &&
+                (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
-            // even if the donor was stopped or took another task, what it has may still be of use
-            const int32_t n_donor = are_lora_equal(donor.lora, slot.lora) ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+                ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
             if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {

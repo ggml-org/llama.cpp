@@ -28,6 +28,7 @@ class LogReader:
 def create_server():
     global server
     server = ServerPreset.tinyllama2()
+    server.n_gpu_layer = 0
     server.n_slots = 3
     server.n_ctx = 2048
     server.n_predict = 8
@@ -155,6 +156,22 @@ def test_no_share():
     assert TAG_COPY not in content
 
 
+def test_donor_released_before_copy():
+    server.n_batch = 512
+    server.n_ubatch = 512
+    server.start()
+    log = LogReader(server.log_path)
+    prompts = [make_prompt(3), make_prompt(5)]
+    res = completions(prompts, n_predict=1, return_tokens=True)
+
+    content = log.drain()
+    assert TAG_WAIT in content
+    assert TAG_COPY not in content
+    assert res[1]["timings"]["cache_n"] == 0
+    ref = completion(prompts[1], n_predict=1, return_tokens=True, cache_prompt=False)
+    assert res[1]["tokens"] == ref["tokens"]
+
+
 def test_cache_reuse_after_copy():
     global server
     server.no_cache_idle_slots = True  # the idle slots keep their cells
@@ -179,12 +196,16 @@ def test_cache_reuse_after_copy():
     assert res_a["content"] == res[0]["content"]
 
 
-@pytest.mark.parametrize("kv_unified,ctx_shift,reason", [
-    (False, False, "it needs --kv-unified"),
-    (True,  True,  "not compatible with --context-shift"),
+@pytest.mark.parametrize("kv_unified,ctx_shift,env,reason", [
+    (False, False, {}, "it needs --kv-unified"),
+    (True,  True,  {}, "not compatible with --context-shift"),
+    (True,  False, {"LLAMA_KV_ROWS_DISABLE": "1"}, "the model does not use KV rows"),
+    (True,  False, {"LLAMA_ARG_FLASH_ATTN": "off"}, "the model does not use KV rows"),
 ])
-def test_disabled(kv_unified: bool, ctx_shift: bool, reason: str):
+def test_disabled(kv_unified: bool, ctx_shift: bool, env: dict, reason: str, monkeypatch):
     global server
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     server.kv_unified = kv_unified
     server.enable_ctx_shift = ctx_shift
     server.start()
