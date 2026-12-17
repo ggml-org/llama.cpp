@@ -103,6 +103,22 @@ static bool has_model_args(const std::vector<std::string> & args, bool with_hf) 
     return false;
 }
 
+// the options that print something and exit
+static bool has_print_args(const std::vector<std::string> & args) {
+    auto preset = parse_server_args(args);
+    if (!preset.has_value()) {
+        return false;
+    }
+    for (const auto & [opt, value] : preset->options) {
+        for (const std::string arg : opt.args) {
+            if (arg == "--help" || arg == "--version" || arg == "--cache-list" || arg == "--completion-bash" || arg == "--list-devices") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // a model given only by env (LLAMA_ARG_HF_REPO=... llama serve) takes the same path as on the command line
 static std::vector<std::string> with_env_model(std::vector<std::string> args) {
     auto preset = parse_server_args(args);
@@ -563,7 +579,7 @@ int llama_serve(int argc, char ** argv) {
         args.push_back(argv[i]);
     }
     args = with_env_model(args);
-    if (!has_model_args(args, /* with_hf */ true) || is_preset_repo(args)) {
+    if (has_print_args(args) || !has_model_args(args, /* with_hf */ true) || is_preset_repo(args)) {
         // a router: its children must not go through the service
         set_env("LLAMA_APP_CMD", "serve-child");
         std::vector<std::string> argv_s = { argv[0] };
