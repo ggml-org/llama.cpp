@@ -4,6 +4,7 @@
 	// instead, with its tool calls grouped into rows.
 
 	import ChatMessageReasoningBlock from '../../ChatMessageReasoningBlock.svelte';
+	import ChatMessageSkipReasoningButton from '../../ChatMessageSkipReasoningButton.svelte';
 	import ChatMessageAssistantProcessingInfo from './ChatMessageAssistantProcessingInfo.svelte';
 	import { MarkdownContent } from '#lib/components/app/index.ts';
 	import { REPLY_STATUS_FALLBACK } from '#lib/constants/index.ts';
@@ -59,6 +60,13 @@
 	}
 
 	const showStatus = $derived(showsReplyStatus(statusText, sections.at(-1), isStreaming));
+
+	// the skip-reasoning control sits under the block it ends: while the last
+	// section is reasoning still streaming, the reply is live and the button
+	// offers to end the reasoning now
+	const showSkipReasoning = $derived(
+		isStreaming && sections.at(-1)?.type === AgenticSectionType.REASONING_PENDING
+	);
 </script>
 
 <div class="assistant-response">
@@ -76,6 +84,10 @@
 				open={isExpanded(index, section)}
 				{section}
 			/>
+
+			{#if showSkipReasoning && index === sections.length - 1}
+				<ChatMessageSkipReasoningButton {message} />
+			{/if}
 		{/if}
 	{/each}
 
