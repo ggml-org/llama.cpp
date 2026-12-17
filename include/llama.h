@@ -161,6 +161,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ2_NL        = 43, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ3_NL        = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -451,6 +452,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -477,6 +484,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

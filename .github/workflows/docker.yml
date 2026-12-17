@@ -35,7 +35,7 @@ concurrency:
 jobs:
   create_tag:
     name: Create and push git tag
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:

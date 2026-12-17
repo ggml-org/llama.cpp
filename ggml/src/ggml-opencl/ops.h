@@ -536,6 +536,16 @@ struct ggml_opencl_repack_kernels {
 #endif
 };
 
+struct ggml_cl_a7_dp4a_gemm {
+    cl_kernel gemm       = nullptr;
+    cl_mem    cm         = nullptr;
+    int       tile_words = 0;
+    bool      tn_first   = false;
+    int       k_align    = 256;
+    int       order      = 0;
+    int       bias       = 0;
+};
+
 struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mat_f32_f32;
     cl_kernel kernel_mul_mv_f32_f32_r2 = nullptr;
@@ -760,6 +770,13 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4;
     cl_kernel kernel_quant_a_q8_1;
+    cl_kernel kernel_quant_b_q8_1_dp4a_a7 = nullptr;
+    ggml_cl_a7_dp4a_gemm a7_dp4a_q4_0;
+    ggml_cl_a7_dp4a_gemm a7_dp4a_q4_K;
+    ggml_cl_a7_dp4a_gemm a7_dp4a_q6_K;
+    ggml_cl_a7_dp4a_gemm a7_dp4a_q5_K;
+    ggml_cl_a7_dp4a_gemm a7_dp4a_q8_0;
+
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_r1;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_kimg;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok;
