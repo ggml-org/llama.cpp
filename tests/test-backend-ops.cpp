@@ -7064,7 +7064,7 @@ struct test_mul_mat : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -7499,7 +7499,7 @@ struct test_mul_mat_id : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT_ID) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -10864,7 +10864,7 @@ struct test_mul_mat_fusion : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // 4-bit activations on Blackwell, see test_mul_mat
-        if (type == GGML_TYPE_NVFP4 && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
+        if ((type == GGML_TYPE_NVFP4 || prq_n_scales(type) > 0) && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
         }
@@ -15367,6 +15367,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+    for (ggml_type type_a : {GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16, GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16}) {
+        test_cases.emplace_back(new test_mul_mat_w4a8(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_w4a4(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a8(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a4(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+    }
 
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

@@ -166,7 +166,7 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
 #endif // GGML_USE_HIP
     if (blackwell_mma_available(cc)) {
         // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-        if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+        if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4 || ggml_cuda_is_prq(type))) {
             return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
         }
         return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
@@ -200,7 +200,7 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
 #else
 #ifdef BLACKWELL_MMA_AVAILABLE
     // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-    if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+    if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4 || ggml_cuda_is_prq(type))) {
         return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
     }
     return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
@@ -315,6 +315,12 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q8_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_MXFP4:   return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_NVFP4:   return MMQ_DP4A_TXS_Q8_0_16;
+        case GGML_TYPE_PRQ2:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_PRQ2_G32: return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_PRQ2_G16: return MMQ_DP4A_TXS_Q8_0_16;
+        case GGML_TYPE_PRQ1:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_PRQ3:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_PRQ3_G16: return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_Q2_K:    return MMQ_DP4A_TXS_Q2_K;
         case GGML_TYPE_Q3_K:    return MMQ_DP4A_TXS_Q3_K;
         case GGML_TYPE_Q4_K:    return MMQ_DP4A_TXS_Q4_K;
@@ -396,3 +402,16 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+// -----------------------------------------
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2_G32);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2_G16);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ1);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ3);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ3_G16);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2_G32);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2_G16);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ1);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ3);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ3_G16);

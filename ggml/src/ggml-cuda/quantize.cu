@@ -30,6 +30,13 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
             return MMQ_Q8_1_DS_LAYOUT_D2S6;
         case GGML_TYPE_Q3_K:

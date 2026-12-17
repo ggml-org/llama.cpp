@@ -369,6 +369,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 }
 
 #define VDR_PRQ_Q8_1_MMVQ 2
+#define VDR_PRQ_Q8_1_MMQ  4
 
 // the int8 values of the 8 E2M1 codes in w, the first 4 in x
 static __device__ __forceinline__ int2 get_int2_prq(const uint32_t w) {
