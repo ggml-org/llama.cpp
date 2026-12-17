@@ -1014,7 +1014,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             llama_synchronize(lctx);
 
             // Split into dependency-safe waves so chained copies (dst -> src)
-            // never read an uninitialized destination within the same graph.
+            // and overwrites of the same destination (dst -> dst) never collide
+            // within the same batched get_rows/set_rows graph.
             constexpr size_t k_max_copy_batch = 512;
             const auto & copies = cc_info.copies;
 
@@ -1027,10 +1028,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 while (end < copies.size() && (end - start) < k_max_copy_batch) {
                     const auto & cp = copies[end];
                     const uint64_t src_key = ((uint64_t) cp.strm << 32) | cp.src;
-                    if (batch_dsts.count(src_key)) {
+                    const uint64_t dst_key = ((uint64_t) cp.strm << 32) | cp.dst;
+                    if (batch_dsts.count(src_key) || batch_dsts.count(dst_key)) {
                         break;
                     }
-                    batch_dsts.insert(((uint64_t) cp.strm << 32) | cp.dst);
+                    batch_dsts.insert(dst_key);
                     ++end;
                 }
 
