@@ -400,15 +400,6 @@ void server_model_meta::update_caps(const common_params & base) {
         return;
     }
 
-    // read the output modalities and the trained context from the GGUF metadata
-    std::vector<std::string> output_modalities = {"text"};
-    if (!params.model.path.empty()) {
-        const common_gguf_info info = common_get_gguf_info(params.model.path);
-        output_modalities = server_model_output_modalities(info.decision_type);
-        n_ctx_train       = info.n_ctx_train;
-        chat_caps         = server_model_chat_caps(info, params.chat_template);
-    }
-
     bool inp_image = false;
     bool inp_audio = false;
     bool gen_audio = false;
@@ -432,6 +423,7 @@ void server_model_meta::update_caps(const common_params & base) {
         const bool can_chat = !gen_audio || info.has_chat_tmpl;
         output_modalities = server_model_output_modalities(info.decision_type, can_chat, gen_audio);
         n_ctx_train       = info.n_ctx_train;
+        chat_caps         = server_model_chat_caps(info, params.chat_template);
     }
 
     // offline discovery cannot see video; a loaded model reports it

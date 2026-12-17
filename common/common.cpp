@@ -1237,7 +1237,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     if (info.has_chat_tmpl && gguf_get_kv_type(gguf_ctx.get(), tmpl_id) == GGUF_TYPE_STRING) {
         info.chat_template = gguf_get_val_str(gguf_ctx.get(), tmpl_id);
     }
- 
+
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
     return info;
