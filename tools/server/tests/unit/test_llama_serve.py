@@ -3,6 +3,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import pytest
 from utils import ServerPreset
@@ -31,6 +32,17 @@ def router(monkeypatch):
             yield server
         finally:
             _service("stop")
+            if os.name == "nt":
+                log = Path(config) / "llama.cpp" / "service.log"
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        log.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
 
 
 def test_llama_serve_through_service(router, tmp_path):
