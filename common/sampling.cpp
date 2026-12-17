@@ -696,6 +696,47 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+bool common_sampler_can_hedge_tree(const common_sampler * smpl) {
+    const int n = llama_sampler_chain_n(smpl->chain);
+    // Grammar rejection can rerun the sampling chain with a different candidate set.
+    return !smpl->grmr && smpl->params.temp == 1.0f && n > 0 &&
+            std::string(llama_sampler_name(llama_sampler_chain_get(smpl->chain, n - 1))) == "dist";
+}
+
+static uint64_t tree_mix64(uint64_t x) {
+    x += UINT64_C(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+float common_tree_gumbel(uint32_t seed, uint64_t position, llama_token token) {
+    const uint64_t counter = (position << 32) | uint32_t(token);
+    const uint64_t key = (position & UINT64_C(0xffffffff00000000)) | seed;
+    const uint64_t bits = tree_mix64(counter ^ tree_mix64(key));
+    const double u = (double(bits >> 12) + 0.5) / 4503599627370496.0;
+    return static_cast<float>(-std::log(-std::log(u)));
+}
+
+static llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, uint64_t position) {
+    if (!common_sampler_can_hedge_tree(smpl)) {
+        return common_sampler_sample(smpl, ctx, row);
+    }
+    common_sampler_sample(smpl, ctx, row);
+    auto & candidates = smpl->cur_p;
+    const uint32_t seed = common_sampler_get_seed(smpl);
+    double best = -std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < candidates.size; ++i) {
+        const auto & c = candidates.data[i];
+        const double score = std::log(double(c.p)) + common_tree_gumbel(seed, position, c.id);
+        if (score > best) {
+            best = score;
+            candidates.selected = static_cast<int64_t>(i);
+        }
+    }
+    return candidates.data[candidates.selected].id;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {
@@ -787,6 +828,8 @@ struct draft_rejection {
 llama_tokens common_sampler_sample_and_accept_n(common_sampler * gsmpl, llama_context * ctx,
         const common_draft_tree & draft, const std::vector<int32_t> & rows, const common_sampler_accept_params & params) {
     GGML_ASSERT(rows.size() == draft.tokens.size() + 1);
+    GGML_ASSERT(!draft.parents || draft.parents->size() == rows.size());
+    GGML_ASSERT(!draft.parents || (params.policy == COMMON_SAMPLER_ACCEPT_MATCH && !draft.probs));
     GGML_ASSERT(!draft.probs || draft.probs->size() == draft.tokens.size());
     GGML_ASSERT(params.policy != COMMON_SAMPLER_ACCEPT_REJECTION || draft.probs);
     GGML_ASSERT(params.policy != COMMON_SAMPLER_ACCEPT_SYNTHETIC ||
@@ -801,15 +844,21 @@ llama_tokens common_sampler_sample_and_accept_n(common_sampler * gsmpl, llama_co
     while (node >= 0) {
         // Replay still samples to advance the RNG before restoring the previous decision.
         const size_t step = result.size();
-        llama_token id = common_sampler_sample(gsmpl, ctx, rows[node], params.grammar_first);
+        llama_token id = params.hedge
+                ? common_sampler_sample_tree(gsmpl, ctx, rows[node], params.sampling_pos + step)
+                : common_sampler_sample(gsmpl, ctx, rows[node], params.grammar_first);
         bool generated = true;
         bool stop = false;
+
+        if (params.path) {
+            params.path->push_back(node);
+        }
 
         if (step < draft.tokens.size()) {
             switch (params.policy) {
                 case COMMON_SAMPLER_ACCEPT_MATCH:
                     // Allow a trailing EOG on a chain for compatibility with saved decisions.
-                    stop = llama_vocab_is_eog(vocab, id) && step + 1 < draft.tokens.size();
+                    stop = llama_vocab_is_eog(vocab, id) && (draft.parents || step + 1 < draft.tokens.size());
                     break;
                 case COMMON_SAMPLER_ACCEPT_REJECTION:
                     stop = !rejection.apply(gsmpl, draft.tokens[step], (*draft.probs)[step], params.grammar_first, id);

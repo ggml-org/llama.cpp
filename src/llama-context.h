@@ -66,6 +66,7 @@ struct llama_context {
     bool uses_kv_rows() const { return kv_rows_active; }
 
     ggml_backend_sched_t get_sched() const;
+    ggml_backend_sched_ptr create_scheduler(size_t max_nodes, bool parallel, bool op_offload);
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
@@ -125,6 +126,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_draft_shortlist(int32_t top_k);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
@@ -166,6 +168,8 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, const std::shared_ptr<const llama_tree_batch> & tree);
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -252,6 +256,7 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    std::shared_ptr<const llama_tree_batch> pending_tree;
     //
     // output
     //
