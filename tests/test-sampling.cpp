@@ -1,4 +1,6 @@
 #include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
 #ifdef NDEBUG
@@ -89,6 +91,56 @@ static void test_dist_singleton_rng() {
 
     llama_sampler_free(singleton);
     llama_sampler_free(control);
+}
+
+static void test_temp_ext_backend() {
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+
+    auto check_init = [&](float temp, float delta, float exponent, bool expected) {
+        llama_sampler * smpl = llama_sampler_init_temp_ext(temp, delta, exponent);
+        GGML_ASSERT(smpl->iface->backend_init != nullptr);
+        GGML_ASSERT(smpl->iface->backend_init(smpl, cpu_buft, 1) == expected);
+        llama_sampler_free(smpl);
+    };
+
+    check_init(0.5f, 0.5f,  1.0f, false);
+    check_init(0.2f, 0.5f,  1.0f, false);
+    check_init(0.0f, 0.5f,  1.0f, false);
+    check_init(1.0f, 0.5f,  0.0f, false);
+    check_init(1.0f, 0.5f, -1.0f, false);
+    check_init(1.0f, 0.5f,  1.0f, true);
+    check_init(0.0f, 0.0f,  1.0f, true);
+
+    const int64_t n_vocab = 1 << 18;
+    ggml_init_params params = {
+        /*.mem_size   =*/ 32 * 1024 * 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ false,
+    };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * logits = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_vocab);
+    float * logits_data = (float *) logits->data;
+    logits_data[0] = 10.0f;
+    for (int64_t i = 1; i < n_vocab; ++i) {
+        logits_data[i] = -INFINITY;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    llama_sampler * smpl = llama_sampler_init_temp_ext(1.0f, 0.5f, 1.0f);
+    GGML_ASSERT(smpl->iface->backend_init(smpl, cpu_buft, 1));
+
+    llama_sampler_data data = { logits, nullptr, nullptr, nullptr };
+    smpl->iface->backend_apply(smpl, ctx, gf, &data);
+    ggml_build_forward_expand(gf, data.logits);
+    GGML_ASSERT(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS);
+
+    const float scaled0 = ggml_get_f32_1d(data.logits, 0);
+    GGML_ASSERT(fabsf(scaled0 - 20.0f) < 1e-4f);
+
+    llama_sampler_free(smpl);
+    ggml_free(ctx);
 }
 
 static void test_temp(const std::vector<float> & probs, const std::vector<float> & probs_expected, float temp) {
@@ -339,6 +391,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_temp_ext_backend();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
