@@ -2701,6 +2701,7 @@ The service is a router that also listens on a UNIX socket, `service.sock` in th
 
 - `GET /service/status`: pid, address, build and the running models
 - `POST /service/spawn`: start a model with its own arguments, as `llama serve` would. Body: `{"args": ["-hf", "...", "-c", "8192"], "cwd": "...", "env": {...}, "name": "...", "replace": false}`. The arguments win over the ones the service was started with; the router-controlled ones (host, port, API key, SSL, `--models-*`) are dropped. Relative model paths are resolved against `cwd`, and only these environment variables are forwarded: the ones known to the argument table (`LLAMA_ARG_*`, `HF_TOKEN`, `LLAMA_CACHE`) and the backend and device selection ones (`GGML_*`, `CUDA_*`, `HIP_*`, `ROCR_*`, `HSA_*`, `MUSA_*`, `SYCL_*`, `ONEAPI_*`, `ZE_*`, for ex. `CUDA_VISIBLE_DEVICES`). The others are ignored with a warning in the service log. A running model of the same name is an error unless `replace` is set.
+  Set `"check_router_options": true` to reject a spawn if any explicit router option differs from the running service. `llama serve` uses this check.
 - `POST /service/stop`: shut the service down
 - `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs. With `lease=1`, the stream also holds the model: it is unloaded when the last stream holding it ends, as when a `llama serve` terminal closes
 

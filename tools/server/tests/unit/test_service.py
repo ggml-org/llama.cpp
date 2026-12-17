@@ -172,6 +172,27 @@ def test_service_spawn_reserved_args_are_stripped():
     assert "--models-max" not in args
 
 
+def test_service_spawn_router_options(monkeypatch, tmp_path):
+    global server
+    monkeypatch.setenv("LLAMA_ARG_TIMEOUT", "71")
+    server.api_key = "test-router-key"
+    server.start()
+
+    res = _spawn(["-hf", MODEL, "--models-max", "2", "--timeout", "3600", "--api-key", "wrong-key"],
+                 check_router_options=True)
+    assert res.status_code == 400
+    message = res.body["error"]["message"]
+    for arg in ("--models-max", "--timeout", "--api-key"):
+        assert arg in message
+    assert "test-router-key" not in message and "wrong-key" not in message
+
+    (tmp_path / "key.txt").write_text("test-router-key\n")
+    res = _spawn(["-hf", MODEL, "--models-max", "04", "--models-memory-margin", "0", "--models-autoload",
+                  "--timeout", "71", "--no-agent", "--api-key-file", "key.txt"],
+                 cwd=str(tmp_path), check_router_options=True)
+    assert res.status_code == 200
+
+
 def test_service_spawn_bad_args():
     global server
     server.start()
@@ -359,6 +380,11 @@ def test_llama_serve_through_service():
         server.service_sock = os.path.join(config_dir, "llama.cpp", "service.sock")
         assert _wait_for_status(MODEL, {"loaded"}) == "loaded"
         assert _model(MODEL)["source"] == "spawned"
+
+        conflict = subprocess.run([llama, "serve", "-hf", MODEL, "--port", str(server.server_port + 1)],
+                                  env=env, capture_output=True, text=True, timeout=15)
+        assert conflict.returncode == 1
+        assert "--port" in conflict.stderr
 
         # Ctrl+C releases the model, the service keeps running
         proc.send_signal(signal.SIGINT)

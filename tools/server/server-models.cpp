@@ -303,44 +303,98 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_SERVICE_SOCK",
 };
 
-// the options of the router listener: a child gets them but does not use them, the router serves these features
-static const char * ROUTER_LISTENER_ARGS[] = {
-    "LLAMA_ARG_HOST",
-    "LLAMA_ARG_PORT",
-    "LLAMA_ARG_API_PREFIX",
-    "LLAMA_ARG_THREADS_HTTP",
-    "LLAMA_ARG_TIMEOUT",
-    "LLAMA_ARG_AGENT",
-    "LLAMA_ARG_TOOLS",
-    "LLAMA_ARG_TOOLS_RUNTIME",
-    "LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",
-    "LLAMA_ARG_CORS_ORIGINS",
-    "LLAMA_ARG_CORS_HEADERS",
-    "LLAMA_ARG_CORS_METHODS",
-    "LLAMA_ARG_CORS_CREDENTIALS",
-    "LLAMA_ARG_UI",
-    "LLAMA_ARG_UI_AGENT",
-    "LLAMA_ARG_UI_CONFIG",
-    "LLAMA_ARG_UI_CONFIG_FILE",
-    "LLAMA_ARG_UI_MCP_PROXY",
-    "LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS",
+template<auto... fields>
+static bool same_option(const common_params & a, const common_params & b) {
+    return ((a.*fields == b.*fields) && ...);
+}
+
+template<std::string common_params::* field>
+static bool same_path(const common_params & a, const common_params & b) {
+    if (a.*field == b.*field) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::equivalent(std::filesystem::u8path(a.*field), std::filesystem::u8path(b.*field), ec);
+}
+
+struct router_option {
+    using compare_fn = bool (*)(const common_params &, const common_params &);
+    compare_fn matches;
+    bool is_path;
+
+    router_option(compare_fn matches, bool is_path = false) : matches(matches), is_path(is_path) {}
 };
 
-bool server_models_is_router_option(const std::string & env) {
-    if (env == "LLAMA_ARG_SERVICE_SOCK") {
-        return false; // picked by the service itself
-    }
-    for (const char * key : ROUTER_RESERVED_ARGS) {
-        if (env == key) {
-            return true;
+static const std::map<std::string, router_option> ROUTER_OPTIONS = {
+    {"LLAMA_ARG_SSL_KEY_FILE",                    {same_path<&common_params::ssl_file_key>, true}},
+    {"LLAMA_ARG_SSL_CERT_FILE",                   {same_path<&common_params::ssl_file_cert>, true}},
+    {"LLAMA_API_KEY",                             same_option<&common_params::api_keys>},
+    {"LLAMA_ARG_API_KEY_FILE",                    {same_option<&common_params::api_keys>, true}},
+    {"LLAMA_ARG_MODELS_DIR",                      {same_path<&common_params::models_dir>, true}},
+    {"LLAMA_ARG_MODELS_MAX",                      same_option<&common_params::models_max>},
+    {"LLAMA_ARG_MODELS_MEMORY_MARGIN",            same_option<&common_params::models_memory_margin>},
+    {"LLAMA_ARG_MODELS_PRESET",                   {same_path<&common_params::models_preset>, true}},
+    {"LLAMA_ARG_MODELS_AUTOLOAD",                 same_option<&common_params::models_autoload>},
+    {"LLAMA_ARG_CONNECT",                         same_option<&common_params::server_connect>},
+    {"LLAMA_ARG_CONNECT_CODE",                    same_option<&common_params::server_connect_code>},
+    {"LLAMA_ARG_MCP_SERVERS_CONFIG",              {same_path<&common_params::mcp_servers_config>, true}},
+    {"LLAMA_ARG_MCP_SERVERS_JSON",                same_option<&common_params::mcp_servers_json>},
+    {"LLAMA_ARG_HOST",                            same_option<&common_params::hostnames>},
+    {"LLAMA_ARG_PORT",                            same_option<&common_params::port>},
+    {"LLAMA_ARG_API_PREFIX",                      same_option<&common_params::api_prefix>},
+    {"LLAMA_ARG_THREADS_HTTP",                    same_option<&common_params::n_threads_http>},
+    {"LLAMA_ARG_TIMEOUT",                         same_option<&common_params::timeout_read>},
+    {"LLAMA_ARG_AGENT",                           same_option<&common_params::server_tools, &common_params::ui_mcp_proxy>},
+    {"LLAMA_ARG_TOOLS",                           same_option<&common_params::server_tools>},
+    {"LLAMA_ARG_TOOLS_RUNTIME",                   same_option<&common_params::server_tools_runtime>},
+    {"LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",     same_option<&common_params::server_tools_allow_unauth>},
+    {"LLAMA_ARG_CORS_ORIGINS",                    same_option<&common_params::cors_origins>},
+    {"LLAMA_ARG_CORS_HEADERS",                    same_option<&common_params::cors_headers>},
+    {"LLAMA_ARG_CORS_METHODS",                    same_option<&common_params::cors_methods>},
+    {"LLAMA_ARG_CORS_CREDENTIALS",                same_option<&common_params::cors_credentials>},
+    {"LLAMA_ARG_UI",                              same_option<&common_params::ui>},
+    {"LLAMA_ARG_UI_CONFIG",                       same_option<&common_params::ui_config_json>},
+    {"LLAMA_ARG_UI_CONFIG_FILE",                  {same_option<&common_params::ui_config_json>, true}},
+    {"LLAMA_ARG_UI_MCP_PROXY",                    same_option<&common_params::ui_mcp_proxy>},
+    {"LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS", same_option<&common_params::ui_mcp_proxy_allow_private_urls>},
+};
+
+common_preset server_models_router_options(const common_preset & preset) {
+    common_preset router;
+    for (const auto & [opt, value] : preset.options) {
+        if (opt.env && ROUTER_OPTIONS.count(opt.env)) {
+            router.options[opt] = value;
         }
     }
-    for (const char * key : ROUTER_LISTENER_ARGS) {
-        if (env == key) {
-            return true;
+    return router;
+}
+
+static void check_router_options(const common_preset & preset, const common_params & current, const std::string & cwd) {
+    auto router = server_models_router_options(preset);
+    if (router.options.empty()) {
+        return;
+    }
+    common_params wanted;
+    for (auto & [opt, value] : router.options) {
+        if (!cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
+            value = (std::filesystem::u8path(cwd) / std::filesystem::u8path(value)).string();
         }
     }
-    return false;
+    try {
+        router.apply_to_params(wanted);
+    } catch (const std::exception &) {
+        throw std::invalid_argument("invalid router options");
+    }
+    std::vector<std::string> differ;
+    for (const auto & [opt, value] : router.options) {
+        if (!ROUTER_OPTIONS.at(opt.env).matches(current, wanted)) {
+            differ.push_back(!opt.args_neg.empty() && value == "0" ? opt.args_neg.back() : opt.args.back());
+        }
+    }
+    if (!differ.empty()) {
+        throw std::invalid_argument("the running llama service uses other values for " + string_join(differ, ", ") +
+                                    "; restart it with 'llama service restart' and these options");
+    }
 }
 
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
@@ -1509,6 +1563,9 @@ std::string server_models::spawn(const spawn_options & opts) {
         preset = ctx_preset.load_from_args((int) argv.size(), argv.data());
     } catch (const std::exception & e) {
         throw std::invalid_argument(e.what());
+    }
+    if (opts.check_router_options) {
+        check_router_options(preset, base_params, opts.cwd);
     }
     unset_reserved_args(preset, false);
 

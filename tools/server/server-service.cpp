@@ -272,6 +272,7 @@ bool server_service::init(const common_params & params,
             {"sock",    models_routes.params.service_sock},
             {"build",   std::string(llama_build_info())},
             {"running", running},
+            {"check_router_options", true},
         });
         return res;
     };
@@ -285,6 +286,7 @@ bool server_service::init(const common_params & params,
         opts.cwd     = json_value(body, "cwd",     std::string());
         opts.name    = json_value(body, "name",    std::string());
         opts.replace = json_value(body, "replace", false);
+        opts.check_router_options = json_value(body, "check_router_options", false);
         if (body.contains("env")) {
             for (const auto & [key, value] : body.at("env").items()) {
                 if (!value.is_string()) {

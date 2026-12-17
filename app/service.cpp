@@ -69,20 +69,6 @@ static std::optional<common_preset> parse_server_args(const std::vector<std::str
     }
 }
 
-// the options of args that configure the router (address, auth, tools, UI, models list) rather than a model
-static common_preset router_options(const std::vector<std::string> & args) {
-    common_preset out;
-    auto preset = parse_server_args(args);
-    if (preset.has_value()) {
-        for (const auto & [opt, value] : preset->options) {
-            if (opt.env != nullptr && server_models_is_router_option(opt.env)) {
-                out.options[opt] = value;
-            }
-        }
-    }
-    return out;
-}
-
 // with_hf = false leaves -hf to the server, as a preset repo makes a router
 static bool has_model_args(const std::vector<std::string> & args, bool with_hf) {
     auto parsed = parse_server_args(args);
@@ -218,14 +204,18 @@ static bool check_no_model_args(const std::vector<std::string> & args) {
 }
 
 // the lock of the service once it answers, nullopt when it does not in time or alive() turns false
-static std::optional<server_service_lock> wait_service(const std::function<bool()> & alive) {
+static std::optional<server_service_lock> wait_service(const std::function<bool()> & alive, bool * checks_options = nullptr) {
     for (int i = 0; i < 300; i++) {
         auto lock = server_service_lock::read();
         if (lock.has_value()) {
             try {
                 auto res = server_service_request(lock->sock, "GET", "/service/status");
                 // a crashed service leaves its lock, and the next one answers before it writes its own
-                if (res.status == 200 && json_value(json::parse(res.body), "pid", 0) == lock->pid) {
+                const json status = json::parse(res.body);
+                if (res.status == 200 && json_value(status, "pid", 0) == lock->pid) {
+                    if (checks_options) {
+                        *checks_options = json_value(status, "check_router_options", false);
+                    }
                     return lock;
                 }
             } catch (const std::exception &) {
@@ -403,46 +393,26 @@ static void serve_signal_handler(int) {
 
 static int serve_through_service(const std::vector<std::string> & args) {
     // the router options go to the service, they apply to every model it runs
-    const common_preset wanted = router_options(args);
+    const auto preset = parse_server_args(args);
+    if (!preset) {
+        fprintf(stderr, "error: cannot parse server options\n");
+        return 1;
+    }
+    const common_preset wanted = server_models_router_options(*preset);
     if (!server_service_running()) {
         printf("no llama service is running, starting one\n");
         if (service_start(wanted.to_args()) != 0) {
             return 1;
         }
     }
-    auto lock = wait_service(server_service_running);
+    bool checks_options = false;
+    auto lock = wait_service(server_service_running, &checks_options);
     if (!lock.has_value()) {
         fprintf(stderr, "error: the llama service does not answer, see %s\n", server_service_log_path().string().c_str());
         return 1;
     }
-
-    // a running service keeps its router options: refuse rather than serve somewhere else than asked
-    common_preset current = router_options(lock->args);
-    try {
-        // the args do not tell an address that comes from the defaults or from the env of the service
-        const json status = json::parse(server_service_request(lock->sock, "GET", "/service/status").body);
-        const common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
-        std::string val;
-        if (!current.get_option("LLAMA_ARG_HOST", val)) {
-            current.set_option(ctx, "LLAMA_ARG_HOST", status.at("host").get<std::string>());
-        }
-        if (!current.get_option("LLAMA_ARG_PORT", val)) {
-            current.set_option(ctx, "LLAMA_ARG_PORT", std::to_string(status.at("port").get<int>()));
-        }
-    } catch (const std::exception & e) {
-        fprintf(stderr, "error: %s\n", e.what());
-        return 1;
-    }
-    std::vector<std::string> differ;
-    for (const auto & [opt, value] : wanted.options) {
-        auto it = current.options.find(opt);
-        if (it == current.options.end() || it->second != value) {
-            differ.push_back(opt.args.back());
-        }
-    }
-    if (!differ.empty()) {
-        fprintf(stderr, "error: the running llama service uses other values for %s, they apply to every model it runs; restart it with 'llama service restart' and these options\n",
-            string_join(differ, ", ").c_str());
+    if (!wanted.options.empty() && !checks_options) {
+        fprintf(stderr, "error: the running service cannot check router options, run 'llama service restart'\n");
         return 1;
     }
 
@@ -451,6 +421,7 @@ static int serve_through_service(const std::vector<std::string> & args) {
         {"args", args},
         {"cwd",  std::filesystem::current_path(ec).string()},
         {"env",  server_models_spawn_env()},
+        {"check_router_options", true},
     };
     std::string name;
     try {

@@ -429,6 +429,7 @@ public:
         std::map<std::string, std::string> env; // only the variables of the arg table are forwarded
         std::string                        name;  // defaults to the model name derived from the args
         bool                               replace = false; // unload a running model of the same name first
+        bool                               check_router_options = false;
     };
 
     // register the model and start it; returns its name
@@ -574,8 +575,7 @@ private:
     };
 };
 
-// true for an option that configures the router rather than a model (address, auth, tools, UI, models list), by its env name
-bool server_models_is_router_option(const std::string & env);
+common_preset server_models_router_options(const common_preset & preset);
 
 // the variables of this process environment that a spawn request forwards, see server_models::spawn()
 std::map<std::string, std::string> server_models_spawn_env();
