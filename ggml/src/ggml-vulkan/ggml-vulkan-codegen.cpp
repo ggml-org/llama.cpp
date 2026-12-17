@@ -1371,7 +1371,17 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
             }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            switch (ggml_vk_mul_mat_path(ctx, node)) {
+                case VK_MUL_MAT_VEC:
+                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                // These two don't fold a weight scale.
+                case VK_MUL_MAT_VEC_P021:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 5 };
+                case VK_MUL_MAT_VEC_NC:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 5 };
+                default:
+                    return { 0, 0 };
+            }
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
@@ -1598,7 +1608,12 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+    const vk_mul_mat_path path = node->op == GGML_OP_MUL_MAT ? ggml_vk_mul_mat_path(ctx, node) : VK_MUL_MAT_VEC;
+    if (path == VK_MUL_MAT_VEC_P021) {
+        anchor = ggml_vk_mat_vec_p021_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_VEC_NC) {
+        anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
+    } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {
