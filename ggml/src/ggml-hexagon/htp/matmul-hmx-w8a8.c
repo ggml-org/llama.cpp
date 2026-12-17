@@ -38,6 +38,98 @@ static void hmx_w8a8_rescale_weight_worker(const htp_thread_t * th, unsigned int
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
 }
 
+static void hmx_w8a8_rescale_weight_split_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    int_weight_rescale_state_t * state = (int_weight_rescale_state_t *) data;
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+
+    const uint32_t tiles_base = state->n_units_base;
+    const uint32_t tiles_rem  = state->n_units_rem;
+    const uint32_t t_start    = i * tiles_base + (i < tiles_rem ? i : tiles_rem);
+    const uint32_t t_end      = t_start + tiles_base + (i < tiles_rem ? 1u : 0u);
+
+    uint32_t p_cnt = 0u;
+    if (t_start < t_end) {
+        const uint32_t                    n_col_tiles       = state->n_col_tiles;
+        const uint32_t                    n_col_paired      = n_col_tiles & ~1u;
+        const uint32_t                    n_k_tiles         = state->n_k_tiles;
+        const uint32_t                    n_groups          = state->n_groups;
+        const uint32_t                    tail_tiles        = state->tail_tiles;
+        const uint32_t                    aligned_tile_size = state->aligned_tile_size;
+        const uint32_t                    raw_shift         = state->raw_shift;
+        const int_rescale_superblock_fn_t rescale_2k_fn     = state->rescale_2k_fn;
+        const int_rescale_superblock_fn_t tail_fn           = (tail_tiles == HTP_MM_HMX_W8A8_KGROUP_TILES)
+                                                            ? rescale_2k_fn
+                                                            : state->rescale_tail_fn;
+        const int_rescale_subblock_fn_t   range_fn          = state->rescale_range_fn;
+
+        uint32_t u = 0u;
+        for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+            const uint32_t ct_base = ct * n_k_tiles;
+            if (ct_base + n_k_tiles <= t_start) {
+                u += n_groups;
+                continue;
+            }
+            if (ct_base >= t_end) {
+                break;
+            }
+            for (uint32_t g = 0u; g < n_groups; ++g, ++u) {
+                const bool     is_full_group  = (g + 1u < n_groups);
+                const uint32_t tiles_in_group = is_full_group ? HTP_MM_HMX_W8A8_KGROUP_TILES : tail_tiles;
+                const uint32_t kt_group_base  = g * HTP_MM_HMX_W8A8_KGROUP_TILES;
+                const uint32_t u_lo           = ct_base + kt_group_base;
+                const uint32_t u_hi           = u_lo + tiles_in_group;
+                if (u_hi <= t_start) {
+                    continue;
+                }
+                if (u_lo >= t_end) {
+                    break;
+                }
+
+                const uint32_t  kt_lo    = (t_start > u_lo) ? (t_start - u_lo) : 0u;
+                const uint32_t  kt_hi    = (t_end < u_hi) ? (t_end - u_lo) : tiles_in_group;
+                const uint8_t * src_base = state->src_raw + ((size_t) u_lo >> raw_shift) * aligned_tile_size;
+                uint8_t *       dst_wt;
+                size_t          dst_tile_stride;
+                if (ct < n_col_paired) {
+                    dst_wt          = state->dst_wt_base
+                                    + ((size_t) (ct & ~1u) * n_k_tiles + (size_t) kt_group_base * 2u + (ct & 1u)) * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                    dst_tile_stride = 2u * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                } else {
+                    dst_wt          = state->dst_wt_base + (size_t) u_lo * HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                    dst_tile_stride = HTP_MM_HMX_WEIGHT_B_TILE_SIZE;
+                }
+                float *      dst_scales = state->dst_scales_base + (size_t) u * 32u;
+                HVX_Vector * bias_out   = (HVX_Vector *) (state->dst_bias_base + (size_t) u * (2u * HTP_MM_HMX_BIAS_BANK_SIZE));
+
+                if (kt_lo == 0u && kt_hi == tiles_in_group) {
+                    const int_rescale_superblock_fn_t fn = is_full_group ? rescale_2k_fn : tail_fn;
+                    fn(src_base, dst_wt, dst_scales, bias_out, tiles_in_group, dst_tile_stride);
+                    if (state->w_scale) {
+                        HVX_Vector v_ws = hvx_vmem(state->w_scale + (size_t) ct * state->w_scale_ct_stride);
+                        *(HVX_Vector *) dst_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) dst_scales, v_ws);
+                    }
+                } else {
+                    // Contiguous range [t_start, t_end) splits at most 2 units (start and end boundaries).
+                    assert(p_cnt < 2u);
+                    int_weight_rescale_worker_partials_t * wp = &state->partials[i];
+                    range_fn(src_base, dst_wt, dst_tile_stride, tiles_in_group, kt_lo, kt_hi,
+                             &wp->max_sf[p_cnt], &wp->sum_w[p_cnt], &wp->l1_w[p_cnt]);
+                    wp->dst_scales[p_cnt] = dst_scales;
+                    wp->bias_out[p_cnt]   = bias_out;
+                    wp->unit_idx[p_cnt]   = u;
+                    wp->ct[p_cnt]         = ct;
+                    p_cnt++;
+                }
+            }
+        }
+    }
+    state->partials[i].count = p_cnt;
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+}
+
 typedef struct {
     void *                        vtcm_weight_buf;
     size_t                        weight_bias_offset;
@@ -72,7 +164,9 @@ static void hmx_w8a8_rescale_weight_chunk(
 
     const bool use_fwht = (((const struct htp_mm_kernel_params *) octx->kernel_params)->flags & HTP_MM_FLAG_FWHT) != 0;
     int_weight_rescale_state_t state;
-    resolve_int_weight_rescale_fns(p->weight_type, use_fwht, &state.rescale_2k_fn, &state.rescale_tail_fn);
+    resolve_int_weight_rescale_fns(p->weight_type, use_fwht,
+                                   &state.rescale_2k_fn, &state.rescale_tail_fn,
+                                   &state.rescale_range_fn, &state.scale_mul);
     state.dst_wt_base       = (uint8_t *) p->vtcm_weight_buf;
     state.dst_bias_base     = (uint8_t *) p->vtcm_weight_buf + p->weight_bias_offset;
     state.dst_scales_base   = p->dst_scales;
@@ -91,8 +185,75 @@ static void hmx_w8a8_rescale_weight_chunk(
     state.n_units_rem       = n_units_rem;
     state.n_tasks           = n_tasks;
     state.n_groups_div      = *p->n_groups_div;
-    state.n_groups_m1_div   = (p->n_groups > 1u) ? init_fastdiv_values(p->n_groups - 1u) : (struct fastdiv_values){0, 0};
 
+    // Split across K tiles when whole-superblock assignment leaves HVX workers idle or imbalanced.
+    const uint32_t total_tiles = n_col_tiles * n_k_tiles;
+    const bool     imbalanced  = (n_tot_units < n_hvx) ||
+                                 (n_units_rem != 0u) ||
+                                 (p->n_groups > 1u && tail_tiles < HTP_MM_HMX_W8A8_KGROUP_TILES &&
+                                  (n_col_tiles != fastdiv(n_col_tiles, &octx->n_hvx_div) * n_hvx));
+    if (state.rescale_range_fn != NULL && n_hvx > 1u && imbalanced && n_k_tiles >= 16u && total_tiles > 1u) {
+        const uint32_t n_split_tasks = hex_smin(total_tiles, n_hvx);
+        const size_t   spad_mark     = octx->ddr_spad_used;
+        int_weight_rescale_worker_partials_t * partials = (int_weight_rescale_worker_partials_t *)
+            htp_ddr_spad_alloc(octx, n_split_tasks * sizeof(int_weight_rescale_worker_partials_t));
+        if (partials != NULL) {
+            const uint32_t tiles_base = (n_split_tasks == n_hvx) ? fastdiv(total_tiles, &octx->n_hvx_div) : 1u;
+            const uint32_t tiles_rem  = total_tiles - tiles_base * n_split_tasks;
+            state.n_units_base = tiles_base;
+            state.n_units_rem  = tiles_rem;
+            state.n_tasks      = n_split_tasks;
+            state.partials     = partials;
+            work_queue_run(octx->ctx->hvx_queue, hmx_w8a8_rescale_weight_split_worker, &state, (int) n_split_tasks);
+
+            // Merge boundary partials (adjacent by unit_idx because worker tile ranges are contiguous).
+            uint32_t     cur_u      = UINT32_MAX;
+            uint32_t     cur_ct     = 0u;
+            HVX_Vector   acc_max    = Q6_V_vzero();
+            HVX_Vector   acc_sum    = Q6_V_vzero();
+            HVX_Vector   acc_l1     = Q6_V_vzero();
+            float *      cur_scales = NULL;
+            HVX_Vector * cur_bias   = NULL;
+            for (uint32_t wi = 0u; wi < n_split_tasks; ++wi) {
+                const int_weight_rescale_worker_partials_t * wp  = &partials[wi];
+                const uint32_t                               cnt = wp->count;
+                for (uint32_t s = 0u; s < cnt; ++s) {
+                    if (wp->unit_idx[s] != cur_u) {
+                        if (cur_u != UINT32_MAX) {
+                            hmx_w8a8_emit_scales_and_bias(acc_max, state.scale_mul, acc_sum, acc_l1, cur_scales, cur_bias);
+                            if (state.w_scale) {
+                                HVX_Vector v_ws = hvx_vmem(state.w_scale + (size_t) cur_ct * state.w_scale_ct_stride);
+                                *(HVX_Vector *) cur_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) cur_scales, v_ws);
+                            }
+                        }
+                        cur_u      = wp->unit_idx[s];
+                        cur_ct     = wp->ct[s];
+                        acc_max    = wp->max_sf[s];
+                        acc_sum    = wp->sum_w[s];
+                        acc_l1     = wp->l1_w[s];
+                        cur_scales = wp->dst_scales[s];
+                        cur_bias   = wp->bias_out[s];
+                    } else {
+                        acc_sum = Q6_Vw_vadd_VwVw(acc_sum, wp->sum_w[s]);
+                        acc_l1  = Q6_Vw_vadd_VwVw(acc_l1,  wp->l1_w[s]);
+                    }
+                }
+            }
+            if (cur_u != UINT32_MAX) {
+                hmx_w8a8_emit_scales_and_bias(acc_max, state.scale_mul, acc_sum, acc_l1, cur_scales, cur_bias);
+                if (state.w_scale) {
+                    HVX_Vector v_ws = hvx_vmem(state.w_scale + (size_t) cur_ct * state.w_scale_ct_stride);
+                    *(HVX_Vector *) cur_scales = hvx_vec_mul_f32_f32(*(const HVX_Vector *) cur_scales, v_ws);
+                }
+            }
+            htp_ddr_spad_restore(octx, spad_mark);
+            return;
+        }
+    }
+
+    state.n_groups_m1_div = (p->n_groups > 1u && tail_tiles < HTP_MM_HMX_W8A8_KGROUP_TILES && n_tot_units > n_tasks)
+                          ? init_fastdiv_values(p->n_groups - 1u)
+                          : (struct fastdiv_values){0, 0};
     work_queue_run(octx->ctx->hvx_queue, hmx_w8a8_rescale_weight_worker, &state, (int) state.n_tasks);
 }
 

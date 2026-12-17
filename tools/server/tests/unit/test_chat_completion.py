@@ -2,6 +2,8 @@ import pytest
 from openai import OpenAI
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 @pytest.fixture(autouse=True)
@@ -51,6 +53,7 @@ def test_chat_completion(model, system_prompt, user_prompt, max_tokens, re_conte
     assert choice["finish_reason"] == finish_reason
 
 
+@pytest.mark.fresh_server
 def test_chat_completion_cached_tokens():
     global server
     server.n_slots = 1
@@ -609,6 +612,7 @@ def test_context_size_exceeded_stream():
         (64, 2, True),
     ]
 )
+@pytest.mark.fresh_server
 def test_return_progress(n_batch, batch_count, reuse_cache):
     global server
     server.n_batch = n_batch
