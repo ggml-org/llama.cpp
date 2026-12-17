@@ -41,6 +41,8 @@ add_library(mtmd
             models/chatterbox-gen.cpp
             models/chatterbox-spkenc.cpp
             models/cogvlm.cpp
+            models/apertus-vision.cpp
+            models/apertus-audio.cpp
             models/conformer.cpp
             models/deepseek4v.cpp
             models/dots3note.cpp
