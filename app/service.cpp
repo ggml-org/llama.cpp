@@ -401,7 +401,22 @@ static int serve_through_service(const std::vector<std::string> & args) {
     }
 
     // a running service keeps its router options: refuse rather than serve somewhere else than asked
-    const common_preset current = router_options(lock->args);
+    common_preset current = router_options(lock->args);
+    try {
+        // the args do not tell an address that comes from the defaults or from the env of the service
+        const json status = json::parse(server_service_request(lock->sock, "GET", "/service/status").body);
+        const common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        std::string val;
+        if (!current.get_option("LLAMA_ARG_HOST", val)) {
+            current.set_option(ctx, "LLAMA_ARG_HOST", status.at("host").get<std::string>());
+        }
+        if (!current.get_option("LLAMA_ARG_PORT", val)) {
+            current.set_option(ctx, "LLAMA_ARG_PORT", std::to_string(status.at("port").get<int>()));
+        }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
     std::vector<std::string> differ;
     for (const auto & [opt, value] : wanted.options) {
         auto it = current.options.find(opt);
