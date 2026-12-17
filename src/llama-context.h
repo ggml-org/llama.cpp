@@ -67,6 +67,7 @@ struct llama_context {
 
     ggml_backend_sched_t get_sched() const;
     ggml_backend_sched_ptr create_scheduler(size_t max_nodes, bool parallel, bool op_offload);
+    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
@@ -171,6 +172,9 @@ struct llama_context {
     int decode(const llama_batch_ext & batch_inp, const std::shared_ptr<const llama_tree_batch> & tree);
     bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf);
 
+    void set_tree_history(bool enabled) { tree_history_enabled = enabled; }
+    const llama_tree_history_row * get_tree_history();
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -257,6 +261,9 @@ struct llama_context {
 
 private:
     std::shared_ptr<const llama_tree_batch> pending_tree;
+    bool tree_history_enabled = false;
+    bool tree_history_ready = false;
+    std::array<llama_tree_history_row, llama_tree_batch::max_nodes> tree_history_rows;
     //
     // output
     //
@@ -282,8 +289,6 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
-
-    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
     //
     // graph

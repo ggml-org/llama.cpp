@@ -48,6 +48,20 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Unordered candidates per verification row, including one extra to detect ties at the top-eight cutoff.
+constexpr int32_t LLAMA_TREE_HISTORY_WIDTH = 9;
+
+struct llama_tree_history_row {
+    float ids[LLAMA_TREE_HISTORY_WIDTH];
+    float logits[LLAMA_TREE_HISTORY_WIDTH];
+    float probabilities[LLAMA_TREE_HISTORY_WIDTH]; // normalized over the entire vocabulary
+};
+
+LLAMA_API void llama_set_tree_history(llama_context * ctx, bool enabled);
+
+// Rows are in batch order, valid through commit and until the next decode or encode.
+LLAMA_API const llama_tree_history_row * llama_get_tree_history(llama_context * ctx);
+
 // LiteTree returns candidate IDs and log probabilities in NextN row 0 and the draft hidden states in subsequent rows.
 // This replaces full logit readback on single-sequence draft blocks. Zero disables the shortlist.
 LLAMA_API bool llama_litetree_set_shortlist(llama_context * draft, int32_t top_k);
