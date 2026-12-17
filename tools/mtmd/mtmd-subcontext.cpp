@@ -785,15 +785,60 @@ bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, st
     return encode_batch(n_threads, &imgs, out_vec);
 }
 
-bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd) {
+bool mtmd_output::store(ggml_tensor * src) {
+    auto * buft = ggml_backend_buffer_get_type(src->buffer);
+    if (buft == ggml_backend_cpu_buffer_type() || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) {
+        return false;
+    }
+
+    // the next graph can reuse the compute buffer before the caller reads the last chunk
+    ctx.reset(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+    auto * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, src->ne[0], ggml_nrows(src));
+    const size_t size = ggml_backend_buft_get_alloc_size(buft, dst);
+    if (!buf || ggml_backend_buffer_get_type(buf.get()) != buft || ggml_backend_buffer_get_size(buf.get()) < size) {
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+        if (!buf) {
+            return false;
+        }
+    } else {
+        ggml_backend_buffer_reset(buf.get());
+    }
+    if (ggml_backend_tensor_alloc(buf.get(), dst, ggml_backend_buffer_get_base(buf.get())) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    if (!ggml_is_matrix(src)) {
+        src = ggml_reshape_2d(ctx.get(), src, dst->ne[0], dst->ne[1]);
+        if (ggml_backend_view_init(src) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+    ggml_backend_tensor_copy(src, dst);
+    tensor = dst;
+    host.clear();
+    return true;
+}
+
+float * mtmd_output::data() {
+    if (tensor && host.empty()) {
+        host.resize(ggml_nelements(tensor));
+        ggml_backend_tensor_get(tensor, host.data(), 0, ggml_nbytes(tensor));
+    }
+    return host.data();
+}
+
+bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd, mtmd_output * output) {
     mtmd_subctx_encode_params params;
     params.imgs = imgs_c_ptr;
     params.n_threads = n_threads;
     params.out_embd = &out_batch_embd;
 
     if (model.proj_type == PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE) {
+        if (output) {
+            out_batch_embd.resize(output->n_elements);
+        }
         return mtmd_graph_nemotron_transcribe::encode_windows(this, model, &params);
     }
+    params.output = output;
     return encode(&params);
 }
 
@@ -877,6 +922,9 @@ bool mtmd_subcontext::encode_audio_pieces(mtmd_subctx_encode_params * params, in
     GGML_ASSERT((int64_t) buf.size() == n_frames * n_mel);
 
     auto & out = *params->out_embd;
+    if (params->output) {
+        out.resize(params->output->n_elements);
+    }
     GGML_ASSERT(out.size() == (size_t) n_embd * model.n_output_tokens(&clip));
 
     // without a stream, a zero state encodes the clip from its start
@@ -908,6 +956,7 @@ bool mtmd_subcontext::encode_audio_pieces(mtmd_subctx_encode_params * params, in
         mtmd_subctx_encode_params pp = *params;
         pp.imgs      = &batch;
         pp.out_embd  = &embd;
+        pp.output    = nullptr;
         pp.enc_state = st;
         if (!encode(&pp)) {
             return false;
@@ -3222,12 +3271,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         // copy output to user buffer if provided
         // if output is empty, skip the copy
         auto & out_batch_embd = *params->out_embd;
-        if (!out_batch_embd.empty()) {
-            if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
-                LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
+        const size_t n_elements = params->output ? params->output->n_elements : out_batch_embd.size();
+        if (n_elements > 0) {
+            if (n_elements != (size_t)ggml_nelements(embeddings)) {
+                LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, n_elements, (size_t)ggml_nelements(embeddings));
                 GGML_ABORT("Output buffer size mismatch");
             }
-            ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
+            if (!params->output || !params->output->store(embeddings)) {
+                out_batch_embd.resize(n_elements);
+                ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
+            }
         } else {
             LOG_WRN("%s: output buffer is empty, skipping copy\n", __func__);
         }
