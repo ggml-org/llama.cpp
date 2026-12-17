@@ -149,15 +149,12 @@ static __global__ void flash_attn_combine_results(
     }
 #else
 #ifdef GGML_USE_HIP
-    using index_t = int64_t;
 #pragma unroll 8
-#else
-    using index_t = int;
 #endif // GGML_USE_HIP
     for (int l = 0; l < parallel_blocks; ++l) {
         const float KQ_max_scale = expf(meta[l].x - kqmax);
 
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[(index_t) l*D + tid];
+        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 #endif // defined(GCN) || defined(CDNA)
