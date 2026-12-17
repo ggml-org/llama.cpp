@@ -49,9 +49,15 @@ int server_service_current_pid() {
 #endif
 }
 
+// server_service_running() holds the mutex for an instant, only a service still holds it after the retries
+static bool acquire_service_mutex(common_file_lock & mutex) {
+    int n_retries = 2;
+    return mutex.acquire([&]() { return n_retries-- > 0; });
+}
+
 bool server_service_running() {
     common_file_lock probe(server_service_mutex_path().string());
-    return !probe.acquire([]() { return false; });
+    return !acquire_service_mutex(probe);
 }
 
 void server_service_pid_kill(int pid) {
@@ -229,7 +235,7 @@ bool server_service::init(const common_params & params,
 
     // the mutex makes this process the only service of the config directory before anything binds
     mutex = std::make_unique<common_file_lock>(server_service_mutex_path().string());
-    if (!mutex->acquire([]() { return false; })) {
+    if (!acquire_service_mutex(*mutex)) {
         auto lock = server_service_lock::read();
         SRV_ERR("a service is already running with pid %d\n", lock.has_value() ? lock->pid : 0);
         return false;

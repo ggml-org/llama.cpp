@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -199,15 +201,39 @@ static bool check_no_model_args(const std::vector<std::string> & args) {
     return true;
 }
 
+// the lock of the service once it answers, nullopt when it does not in time or alive() turns false
+static std::optional<server_service_lock> wait_service(const std::function<bool()> & alive) {
+    for (int i = 0; i < 300; i++) {
+        auto lock = server_service_lock::read();
+        if (lock.has_value()) {
+            try {
+                auto res = server_service_request(lock->sock, "GET", "/service/status");
+                // a crashed service leaves its lock, and the next one answers before it writes its own
+                if (res.status == 200 && json_value(json::parse(res.body), "pid", 0) == lock->pid) {
+                    return lock;
+                }
+            } catch (const std::exception &) {
+                // not listening yet
+            }
+        }
+        if (!alive()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return std::nullopt;
+}
+
 static int service_start(const std::vector<std::string> & args) {
     if (!check_no_model_args(args)) {
         return 1;
     }
 
-    auto lock = server_service_lock::read();
-    if (lock.has_value() && server_service_running()) {
-        printf("service is already running (pid %d) at %s\n", lock->pid, lock->url.c_str());
-        return 0;
+    if (server_service_running()) {
+        if (auto lock = wait_service(server_service_running)) {
+            printf("service is already running (pid %d) at %s\n", lock->pid, lock->url.c_str());
+            return 0;
+        }
     }
 
     std::string exe;
@@ -231,24 +257,10 @@ static int service_start(const std::vector<std::string> & args) {
         return 1;
     }
 
-    // wait until the service answers on its socket
-    for (int i = 0; i < 300; i++) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        lock = server_service_lock::read();
-        if (lock.has_value() && server_service_running()) {
-            try {
-                auto res = server_service_request(lock->sock, "GET", "/service/status");
-                if (res.status == 200) {
-                    printf("service started (pid %d), listening on %s\n", lock->pid, lock->url.c_str());
-                    return 0;
-                }
-            } catch (const std::exception &) {
-                // not listening yet
-            }
-        }
-        if (!proc.alive()) {
-            break;
-        }
+    // when another start wins the race, this process exits and the other service is the one to wait for
+    if (auto lock = wait_service([&]() { return proc.alive() || server_service_running(); })) {
+        printf("service started (pid %d), listening on %s\n", lock->pid, lock->url.c_str());
+        return 0;
     }
     std::ifstream log(server_service_log_path(), std::ios::binary);
     log.seekg(ec ? 0 : (std::streamoff) log_offset);
@@ -382,9 +394,9 @@ static int serve_through_service(const std::vector<std::string> & args) {
             return 1;
         }
     }
-    auto lock = server_service_lock::read();
+    auto lock = wait_service(server_service_running);
     if (!lock.has_value()) {
-        fprintf(stderr, "error: cannot read %s\n", server_service_lock_path().string().c_str());
+        fprintf(stderr, "error: the llama service does not answer, see %s\n", server_service_log_path().string().c_str());
         return 1;
     }
 
