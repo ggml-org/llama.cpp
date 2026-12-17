@@ -13648,6 +13648,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
+    // f32 GELU rows that end in a partial vector and a partial unrolled group
+    for (int64_t ne0 : { 33, 97, 161, 4103 }) {
+        test_cases.emplace_back(new test_unary(GGML_UNARY_OP_GELU, GGML_TYPE_F32, { ne0, 3, 1, 1 }));
+    }
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -17996,6 +18000,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // GELU at the size of a vision encoder FFN
+    test_cases.emplace_back(new test_unary(GGML_UNARY_OP_GELU, GGML_TYPE_F32, { 4096, 512, 1, 1 }));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
