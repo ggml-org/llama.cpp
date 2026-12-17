@@ -3594,7 +3594,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
                 }
-            } else if (graph->n_replays >= 3) {
+            } else if (graph->n_replays >= 3 && ggml_cuda_info().devices[cuda_ctx->device].vmm) {
                 // Properties changed after 3+ replays (e.g. the KV cache view grew) - skip warmup, capture at once
                 use_cuda_graph = true;
                 cuda_graph_update_required = true;
