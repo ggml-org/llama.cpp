@@ -167,3 +167,25 @@ def test_kv_preempt_does_not_starve_a_request():
     assert max(latencies) < 3.0
 
 
+# the tokens that are recomputed after a pause are not prompt tokens: they must not show in the timings and the metrics
+def test_kv_preempt_timings():
+    server.start()
+    tasks = [
+        (server.make_request, ("POST", "/completion", {
+            "prompt": f"{i} Once upon a time, there was a", "n_predict": 110, "cache_prompt": False,
+        }))
+        for i in range(4)
+    ]
+    results = parallel_function_calls(tasks)
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    for res in results:
+        assert res.status_code == 200
+        assert res.body["timings"]["prompt_n"] == res.body["tokens_evaluated"]
+        assert res.body["timings"]["predicted_n"] == 110
+        assert res.body["timings"]["predicted_per_second"] > 0
+    n_prompt = sum(res.body["tokens_evaluated"] for res in results)
+    for line in server.make_request("GET", "/metrics").body.splitlines():
+        if line.startswith("llamacpp:prompt_tokens_total "):
+            assert float(line.split(" ", 1)[1]) == n_prompt
+
+
