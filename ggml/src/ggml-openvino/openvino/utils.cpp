@@ -856,6 +856,7 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
     // leading expected dims we skip to be 1. Without this the rank test below never matches on
     // the stateful path and every already-resolved MoE expert-plane view is re-sliced.
     auto expected_ov_shape = context.get_view_input_ov_shape(input_index, 0);
+    auto expected_ggml_shape = context.get_view_input_ggml_shape(input_index, 0);
     auto actual_shape = input.get_partial_shape();
     if (expected_ov_shape.rank().is_static() && actual_shape.rank().is_static() &&
         expected_ov_shape.rank().get_length() >= actual_shape.rank().get_length()) {
@@ -874,8 +875,13 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             const bool both_static_equal =
                 exp.is_static() && actual_shape[i].is_static() && exp == actual_shape[i];
             // expected dynamic, actual static: the resolved view already carries the
-            // concrete size for this fragment; reuse it rather than re-materializing.
-            const bool expected_dyn_actual_static = exp.is_dynamic() && actual_shape[i].is_static();
+            // concrete size for this fragment; reuse it rather than re-materializing,
+            // but only when the concrete size matches the view's captured size (not an
+            // unsliced source of a different length, e.g. Qwen3-ASR dropping pad tokens).
+            const bool expected_dyn_actual_static =
+                exp.is_dynamic() && actual_shape[i].is_static() &&
+                expected_ggml_shape.size() == static_cast<size_t>(expected_ov_shape.rank().get_length()) &&
+                actual_shape[i].get_length() == static_cast<int64_t>(expected_ggml_shape[i + shift]);
             if (!both_dynamic && !both_static_equal && !expected_dyn_actual_static) {
                 shapes_match = false;
                 break;
@@ -1405,6 +1411,65 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             bool same_num_elements = same_rank && view_elems == src_elems;
 
             if (same_rank && relative_offset == 0 && same_num_elements) {
+                // Check if the view's non-1 dimensions are transposed relative to contiguous row-major
+                // memory order (e.g. Qwen3-ASR's ggml_view_4d chunking [n_frames, n_mel] -> [100, n_mel, 1, n_chunks]
+                // where nb[3] < nb[1]). If sorting non-1 dims by descending stride yields a contiguous layout,
+                // reshape into that stride-sorted order first and then Transpose to the view's axis order.
+                const size_t ndims = view_ggml_shape.size();
+                bool non_monotonic_strides = false;
+                size_t prev_stride = SIZE_MAX;
+                for (size_t i = 0; i < ndims; ++i) {
+                    if (view_ggml_shape[i] > 1) {
+                        if (view_stride[i] > prev_stride) {
+                            non_monotonic_strides = true;
+                            break;
+                        }
+                        prev_stride = view_stride[i];
+                    }
+                }
+                if (non_monotonic_strides && view_src_stride[ndims - 1] > 0) {
+                    std::vector<size_t> order(ndims);
+                    for (size_t i = 0; i < ndims; ++i) {
+                        order[i] = i;
+                    }
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        const bool a1 = view_ggml_shape[a] == 1;
+                        const bool b1 = view_ggml_shape[b] == 1;
+                        if (a1 != b1) {
+                            return a1;  // place size-1 dims first
+                        }
+                        return view_stride[a] > view_stride[b];
+                    });
+                    size_t expected_stride = view_src_stride[ndims - 1];
+                    bool contiguous_when_sorted = true;
+                    for (size_t k = ndims; k-- > 0;) {
+                        const size_t d = order[k];
+                        if (view_ggml_shape[d] > 1) {
+                            if (view_stride[d] != expected_stride) {
+                                contiguous_when_sorted = false;
+                                break;
+                            }
+                            expected_stride *= view_ggml_shape[d];
+                        }
+                    }
+                    if (contiguous_when_sorted) {
+                        auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
+                        std::vector<int64_t> sorted_pattern(ndims);
+                        std::vector<int64_t> inv_order(ndims);
+                        for (size_t k = 0; k < ndims; ++k) {
+                            sorted_pattern[k] =
+                                is_static ? static_cast<int64_t>(view_ggml_shape[order[k]]) : base_pattern[order[k]];
+                            inv_order[order[k]] = static_cast<int64_t>(k);
+                        }
+                        auto reshaped = std::make_shared<ov::op::v1::Reshape>(
+                            current, ov::op::v0::Constant::create(ov::element::i64, {ndims}, sorted_pattern), false);
+                        auto transposed = std::make_shared<ov::op::v1::Transpose>(
+                            reshaped, ov::op::v0::Constant::create(ov::element::i64, {ndims}, inv_order));
+                        transposed->set_friendly_name(view_name);
+                        return transposed;
+                    }
+                }
+
                 auto reshape_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
 
                 auto reshaped = std::make_shared<ov::op::v1::Reshape>(

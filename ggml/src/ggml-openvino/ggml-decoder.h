@@ -573,7 +573,7 @@ public:
         if (op->op == GGML_OP_MUL_MAT) {
             return op->src[1] == tensor && op->src[0] != nullptr && op->src[0]->op == GGML_OP_NONE;
         }
-        return op->op == GGML_OP_RMS_NORM && op->src[0] == tensor;
+        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM) && op->src[0] == tensor;
     }
 
     // true if any node of the current graph uses tensor as a raw embd input (see is_inp_embd_leaf)
@@ -587,8 +587,8 @@ public:
         // Gemma applies per-token scaling to supplied image embeddings.
         const bool scaled_input = op->op == GGML_OP_MUL && (tensor->flags & GGML_TENSOR_FLAG_INPUT) &&
                                   is_inp_scale_rows(op->src[1], op);
-        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_L2_NORM || scaled_input) && op->src[0] == tensor &&
-               (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
+        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM || op->op == GGML_OP_L2_NORM || scaled_input) &&
+               op->src[0] == tensor && (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
     }
 
     // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the

@@ -2566,6 +2566,10 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
             if (i == 2 && src->src[0]->op == GGML_OP_RMS_NORM && src->src[0]->view_src == nullptr) {
                 continue;
             }
+            // Cacheless vision/audio K/V cast to f16 via CPY before PERMUTE (e.g. Qwen2.5-VL, Qwen3-VL, Qwen3-ASR)
+            if (src->src[0]->op == GGML_OP_CPY && src->src[0]->src[0] != nullptr) {
+                continue;
+            }
             // MLA: Q = PERMUTE -> CONCAT(q_nope_absorbed, q_pe); V = PERMUTE -> VIEW -> VIEW -> K cache
             // (V is the first kv_lora_rank values of each K cache row)
             if (i == 0 && src->src[0]->op == GGML_OP_CONCAT) {

@@ -1834,12 +1834,16 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
 
     if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
         // tokens or positions
-        int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
-        if (m_is_static && is_inp_pos(input, op)) {
-            // IMROPE stacks n_planes (t/h/w/e) position planes back to back
-            len *= get_inp_pos_n_planes(op);
+        if (m_is_static && m_model_params.is_cacheless_attn) {
+            input_shape = ov::PartialShape{get_shape(input)};
+        } else {
+            int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
+            if (m_is_static && is_inp_pos(input, op)) {
+                // IMROPE stacks n_planes (t/h/w/e) position planes back to back
+                len *= get_inp_pos_n_planes(op);
+            }
+            input_shape = ov::PartialShape{1, 1, 1, len};
         }
-        input_shape = ov::PartialShape{1, 1, 1, len};
 
     } else if (is_output_idx(input, op)) {
         // output index
@@ -2419,7 +2423,27 @@ void GgmlOvDecoder::compute_model_outputs() {
     for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
         auto * cur_node = m_cgraph->nodes[node_n];
         // if the node op is NONE means this node is not used at all, we can skip it directly without adding to model outputs.
-        if (cur_node->op == GGML_OP_NONE || cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+        if (cur_node->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+            // A terminal VIEW/RESHAPE (e.g. Qwen2.5-VL's final ggml_reshape_3d after window_idx GET_ROWS) shares its
+            // backing buffer with its computed view_src, which was skipped below because this node consumes it.
+            auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
+            if (cur_node_use_count == 0 || (cur_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                ggml_tensor * root = cur_node;
+                while (root != nullptr && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE)) {
+                    root = root->src[0];
+                }
+                if (root != nullptr && ::is_inplace_op(root) && root->view_src != nullptr && ggml_nbytes(root) > 0) {
+                    root = root->view_src;
+                }
+                if (root != nullptr && root->op != GGML_OP_NONE) {
+                    const auto name = get_tensor_ov_name(m_cgraph, root);
+                    m_model_outputs[name] = root;
+                    m_model_output_names.insert(name);
+                }
+            }
             continue;
         }
         const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(cur_node->view_src) &&
