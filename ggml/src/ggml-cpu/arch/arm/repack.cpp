@@ -172,8 +172,8 @@ static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
 // Widening operation
-static inline svfloat32_t load_f16_as_f32_sve(const __fp16 * p, svbool_t pg32) {
-    const svuint32_t bits = svld1uh_u32(pg32, (const uint16_t *) p);
+static inline svfloat32_t load_f16_as_f32_sve(const uint16_t * p, svbool_t pg32) {
+    const svuint32_t bits = svld1uh_u32(pg32, p);
     return svcvt_f32_f16_x(pg32, svreinterpret_f16_u32(bits));
 }
 
@@ -987,9 +987,9 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
     {
         const block_q8_K * GGML_RESTRICT q8_ptr = (const block_q8_K *) vy;
-        const int vl_words = ggml_cpu_get_sve_cnt();
+        const int vl_bytes = ggml_cpu_get_sve_cnt();
 
-        if (vl_words == 16) {  // 128-bit SVE
+        if (vl_bytes == 16) {  // 128-bit SVE
             const svbool_t  pg8  = svptrue_b8();
             const svbool_t  pg16 = svptrue_b16();
             const svbool_t  pg32 = svptrue_b32();
@@ -1002,10 +1002,10 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                 svfloat32_t acc_f32_1 = svdup_n_f32(0.0f);
 
                 for (int b = 0; b < nb; b++) {
-                    const svfloat32_t q4_d_0    = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].d, pg32);
-                    const svfloat32_t q4_d_1    = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].d + 4, pg32);
-                    const svfloat32_t q4_dmin_0 = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].dmin, pg32);
-                    const svfloat32_t q4_dmin_1 = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].dmin + 4, pg32);
+                    const svfloat32_t q4_d_0    = load_f16_as_f32_sve(q4_ptr[b].d, pg32);
+                    const svfloat32_t q4_d_1    = load_f16_as_f32_sve(q4_ptr[b].d + 4, pg32);
+                    const svfloat32_t q4_dmin_0 = load_f16_as_f32_sve(q4_ptr[b].dmin, pg32);
+                    const svfloat32_t q4_dmin_1 = load_f16_as_f32_sve(q4_ptr[b].dmin + 4, pg32);
                     const svfloat32_t q8_d      = svdup_n_f32(q8_ptr[b].d);
 
                     const svfloat32_t sb_scale_0 = svmul_f32_x(pg32, q4_d_0, q8_d);
@@ -1028,13 +1028,11 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                     }
 
                     for (int sb = 0; sb < QK_K / 64; sb++) {
-                        int16x8_t q4sb_mins_v[2];
-                        int8_t    q4sb_scale_0[8], q4sb_scale_1[8];
-                        decode_q_Kx8_6bit_scales(q4_ptr[b].scales + sb * 24,      &q4sb_mins_v[0], q4sb_scale_0);
-                        decode_q_Kx8_6bit_scales(q4_ptr[b].scales + sb * 24 + 12, &q4sb_mins_v[1], q4sb_scale_1);
-                        int16_t q4sb_min_0[8], q4sb_min_1[8];
-                        vst1q_s16(q4sb_min_0, q4sb_mins_v[0]);
-                        vst1q_s16(q4sb_min_1, q4sb_mins_v[1]);
+                        // Q4_K scales and mins are 6-bit [0, 63], so int8 storage is exact
+                        int8_t q4sb_scale_0[8], q4sb_scale_1[8];
+                        int8_t q4sb_min_0[8],   q4sb_min_1[8];
+                        decode_q_Kx8_6bit_scales_sve(q4_ptr[b].scales + sb * 24, q4sb_min_0, q4sb_scale_0);
+                        decode_q_Kx8_6bit_scales_sve(q4_ptr[b].scales + sb * 24 + 12, q4sb_min_1, q4sb_scale_1);
 
                         const int8_t * q8_base = q8_ptr[b].qs + sb * 64;
                         const svint8_t q8_0 = load_dup_q8x8_sve(q8_base + 0 * 8);
@@ -1074,10 +1072,10 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                         // Bias: bsums * mins
                         const svint32_t bsums_lo = svdup_n_s32(bsums_arr[2 * sb + 0]);
                         const svint32_t bsums_hi = svdup_n_s32(bsums_arr[2 * sb + 1]);
-                        bias_acc_0 = svmla_s32_x(pg32, bias_acc_0, bsums_lo, svld1sh_s32(pg32, q4sb_min_0));
-                        bias_acc_0 = svmla_s32_x(pg32, bias_acc_0, bsums_hi, svld1sh_s32(pg32, q4sb_min_1));
-                        bias_acc_1 = svmla_s32_x(pg32, bias_acc_1, bsums_lo, svld1sh_s32(pg32, q4sb_min_0 + 4));
-                        bias_acc_1 = svmla_s32_x(pg32, bias_acc_1, bsums_hi, svld1sh_s32(pg32, q4sb_min_1 + 4));
+                        bias_acc_0 = svmla_s32_x(pg32, bias_acc_0, bsums_lo, svld1sb_s32(pg32, q4sb_min_0));
+                        bias_acc_0 = svmla_s32_x(pg32, bias_acc_0, bsums_hi, svld1sb_s32(pg32, q4sb_min_1));
+                        bias_acc_1 = svmla_s32_x(pg32, bias_acc_1, bsums_lo, svld1sb_s32(pg32, q4sb_min_0 + 4));
+                        bias_acc_1 = svmla_s32_x(pg32, bias_acc_1, bsums_hi, svld1sb_s32(pg32, q4sb_min_1 + 4));
                     }  // for sb
 
                     acc_f32_0 = svmla_f32_x(pg32, acc_f32_0, svcvt_f32_s32_x(pg32, acc_i_0), sb_scale_0);
@@ -1093,7 +1091,7 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
             return;
         }
 
-        if (vl_words == 32) {  // 256-bit SVE: one 8-wide f32 vector covers the whole tile
+        if (vl_bytes == 32) {  // 256-bit SVE: one 8-wide f32 vector covers the whole tile
             const svbool_t  pg8    = svptrue_b8();
             const svbool_t  pg16   = svptrue_b16();
             const svbool_t  pg16_8 = svptrue_pat_b16(SV_VL8);
@@ -1106,8 +1104,8 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                 svfloat32_t acc_f32 = svdup_n_f32(0.0f);
 
                 for (int b = 0; b < nb; b++) {
-                    const svfloat32_t q4_d    = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].d, pg32);
-                    const svfloat32_t q4_dmin = load_f16_as_f32_sve((const __fp16 *) q4_ptr[b].dmin, pg32);
+                    const svfloat32_t q4_d    = load_f16_as_f32_sve(q4_ptr[b].d, pg32);
+                    const svfloat32_t q4_dmin = load_f16_as_f32_sve(q4_ptr[b].dmin, pg32);
                     const svfloat32_t q8_d    = svdup_n_f32(q8_ptr[b].d);
                     const svfloat32_t sb_scale = svmul_f32_x(pg32, q4_d, q8_d);
                     const svfloat32_t sb_min   = svmul_f32_x(pg32, q4_dmin, q8_d);
@@ -1123,13 +1121,11 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                     }
 
                     for (int sb = 0; sb < QK_K / 64; sb++) {
-                        int16x8_t q4sb_mins_v[2];
-                        int8_t    q4sb_scale_0[8], q4sb_scale_1[8];
-                        decode_q_Kx8_6bit_scales(q4_ptr[b].scales + sb * 24,      &q4sb_mins_v[0], q4sb_scale_0);
-                        decode_q_Kx8_6bit_scales(q4_ptr[b].scales + sb * 24 + 12, &q4sb_mins_v[1], q4sb_scale_1);
-                        int16_t q4sb_min_0[8], q4sb_min_1[8];
-                        vst1q_s16(q4sb_min_0, q4sb_mins_v[0]);
-                        vst1q_s16(q4sb_min_1, q4sb_mins_v[1]);
+                        // Q4_K scales and mins are 6-bit [0, 63], so int8 storage is exact
+                        int8_t q4sb_scale_0[8], q4sb_scale_1[8];
+                        int8_t q4sb_min_0[8],   q4sb_min_1[8];
+                        decode_q_Kx8_6bit_scales_sve(q4_ptr[b].scales + sb * 24, q4sb_min_0, q4sb_scale_0);
+                        decode_q_Kx8_6bit_scales_sve(q4_ptr[b].scales + sb * 24 + 12, q4sb_min_1, q4sb_scale_1);
 
                         const int8_t * q8_base = q8_ptr[b].qs + sb * 64;
                         const svint8_t q8_0 = load_dup_q8x8_sve(q8_base + 0 * 8);
@@ -1154,8 +1150,8 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
                         acc_i = svmla_s32_x(pg32, acc_i, svld1sb_s32(pg32, q4sb_scale_0), fold_lo);
                         acc_i = svmla_s32_x(pg32, acc_i, svld1sb_s32(pg32, q4sb_scale_1), fold_hi);
 
-                        bias_acc = svmla_s32_x(pg32, bias_acc, svdup_n_s32(bsums_arr[2 * sb + 0]), svld1sh_s32(pg32, q4sb_min_0));
-                        bias_acc = svmla_s32_x(pg32, bias_acc, svdup_n_s32(bsums_arr[2 * sb + 1]), svld1sh_s32(pg32, q4sb_min_1));
+                        bias_acc = svmla_s32_x(pg32, bias_acc, svdup_n_s32(bsums_arr[2 * sb + 0]), svld1sb_s32(pg32, q4sb_min_0));
+                        bias_acc = svmla_s32_x(pg32, bias_acc, svdup_n_s32(bsums_arr[2 * sb + 1]), svld1sb_s32(pg32, q4sb_min_1));
                     }  // for sb
 
                     acc_f32 = svmla_f32_x(pg32, acc_f32, svcvt_f32_s32_x(pg32, acc_i), sb_scale);
