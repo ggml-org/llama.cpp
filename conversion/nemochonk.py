@@ -37,46 +37,16 @@ class NemoChonkModel(TextModel):
         self.hparams["n_kv_heads"] = [0 if m == "M" else self.hparams["n_kv_heads"] for m in self.mixers]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if f == "-" else 0 for f in self.ffns]
 
-    _names = {
-        "wide_residual_readout.read_logit": T.HC_HEAD_READ,
-        "attention_connection.reader.read_logit": T.HC_ATTN_READ,
-        "attention_connection.writer.write_logit": T.HC_ATTN_WRITE,
-        "attention_connection.writer.discount.retention_logit": T.HC_ATTN_MIX,
-        "ffn_connection.reader.read_logit": T.HC_FFN_READ,
-        "ffn_connection.writer.write_logit": T.HC_FFN_WRITE,
-        "ffn_connection.writer.discount.retention_logit": T.HC_FFN_MIX,
-        "shortcut_moe_reader.read_logit": T.HC_MOE_READ,
-        "shortcut_moe_pre_norm": T.FFN_PRE_EXP_NORM,
-        "attention.wo_gate": T.ATTN_GATE,
-        "attention.w_decay": T.SSM_ALPHA,
-        "attention.w_beta": T.SSM_BETA,
-        "attention.decay.A_log": T.SSM_A,
-        "attention.decay.dt_bias": T.SSM_DT,
-        "attention.o_norm": T.SSM_NORM,
-        "attention.q_conv1d": T.SSM_CONV1D_Q,
-        "attention.k_conv1d": T.SSM_CONV1D_K,
-        "attention.v_conv1d": T.SSM_CONV1D_V,
-        "attention.indexer.wq_b": T.INDEXER_ATTN_Q_B,
-        "attention.indexer.wk": T.INDEXER_ATTN_K,
-        "attention.indexer.weights_proj": T.INDEXER_PROJ,
-        "attention.indexer.k_norm": T.INDEXER_K_NORM,
-        "attention.indexer.q_input_norm": T.INDEXER_Q_NORM,
-        "ffn.ffn.w1": T.FFN_UP,
-        "ffn.ffn.w2": T.FFN_DOWN,
-        "shared_experts.w1": T.FFN_UP_SHEXP,
-        "shared_experts.w2": T.FFN_DOWN_SHEXP,
-        "routed_expert_down_proj": T.MOE_LATENT_DOWN,
-        "routed_expert_up_proj": T.MOE_LATENT_UP,
-        "routed_expert_norm": T.FFN_ROUTED_NORM,
-        "gate": T.FFN_GATE_INP,
-        "router_biases": T.FFN_EXP_PROBS_B,
-    }
-
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        if item[0].startswith("mtp_"):
+        name, gen = item
+        if name.startswith("mtp_"):
             return None
-        return super().filter_tensors(item)
+        if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
+            name += ".weight"
+        elif name.endswith((".dt_bias", ".router_biases")):
+            name += ".bias"
+        return super().filter_tensors((name, gen))
 
     def set_vocab(self):
         self.disable_mistral_community_chat_template = True
@@ -93,7 +63,10 @@ class NemoChonkModel(TextModel):
         w.add_expert_shared_count(moe["num_shared_experts"])
         w.add_expert_feed_forward_length([moe["expert_hidden_dim"] if f == "E" else 0 for f in self.ffns])
         w.add_expert_weights_scale(moe["routed_scale"])
-        w.add_expert_weights_norm(True)
+        strategy = moe["renorm_strategy"]
+        if strategy not in ("SIGMOID", "NORMALIZED_SIGMOID"):
+            raise ValueError(f"Unsupported NemoChonk routing strategy: {strategy}")
+        w.add_expert_weights_norm(strategy == "NORMALIZED_SIGMOID")
         w.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
         w.add_moe_latent_size(moe["expert_latent_dim"])
         w.add_indexer_head_count(dsa["n_heads"])
@@ -139,23 +112,20 @@ class NemoChonkModel(TextModel):
         super().prepare_tensors()
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
-        key = name.removeprefix(f"layers.{bid}.").removesuffix(".weight").removesuffix(".bias")
-        if key.endswith(".read_logit"):
+        # the stream weights are constant, so apply sigmoid once during conversion
+        if name.endswith(".read_logit.weight"):
             data_torch = torch.sigmoid(data_torch)
-        elif key.endswith(".write_logit"):
+        elif name.endswith(".write_logit.weight"):
             data_torch = 2 * torch.sigmoid(data_torch)
-        elif key.endswith(".retention_logit"):
+        elif name.endswith(".retention_logit.weight"):
+            # each stream keeps its own residual, so the mixing matrix is diagonal
             max_forget = self.hparams["residual"]["wide_residual"]["retention"]["max_forget"]
             data_torch = torch.diag(1 - max_forget * torch.sigmoid(-data_torch))
-        elif key == "attention.decay.A_log":
+        elif name.endswith(".attention.decay.A_log.weight"):
             data_torch = -torch.exp(data_torch)
-        if key in self._names:
-            suffix = ".bias" if name.endswith((".bias", ".dt_bias", ".router_biases")) else ".weight"
-            yield self.format_tensor_name(self._names[key], bid, suffix), data_torch
-        else:
-            yield self.map_tensor_name(name), data_torch
+        yield self.map_tensor_name(name), data_torch
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
-        if name.endswith(".retention_logit"):
+        if name.endswith(".retention_logit.weight"):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
