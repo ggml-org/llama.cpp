@@ -322,10 +322,37 @@ static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_ty
     return HTP_MM_HVX_ACT_Q8_0;
 }
 
+static inline bool htp_mm_hvx_is_packed_tile_type(int wtype) {
+    return wtype == HTP_TYPE_Q4_0   ||
+           wtype == HTP_TYPE_IQ4_NL ||
+           wtype == HTP_TYPE_IQ4_XS ||
+           wtype == HTP_TYPE_Q8_0;
+}
+
+static inline bool htp_mm_hvx_use_packed_tiles(int wtype, uint32_t k) {
+    if (!htp_mm_hvx_is_packed_tile_type(wtype)) {
+        return false;
+    }
+    const uint32_t tk = htp_tensor_get_tile_k(wtype);
+    return (k & (2u * tk - 1u)) == 0u;
+}
+
+static inline uint32_t htp_mm_hvx_aligned_tile_size(int wtype, uint32_t k) {
+    return htp_mm_hvx_use_packed_tiles(wtype, k)
+        ? htp_tensor_get_tile_size(wtype)
+        : htp_tensor_get_tile_padded_size(wtype);
+}
+
 static inline size_t htp_mm_tiled_raw_bytes_per_col_tile(int wtype, uint32_t k) {
     wtype = htp_mm_tiled_weight_type(wtype);
     const uint32_t tk = htp_tensor_get_tile_k(wtype);
     return tk ? ((size_t) ((k + tk - 1u) / tk) * htp_tensor_get_tile_padded_size(wtype)) : 0;
+}
+
+static inline size_t htp_mm_hvx_tiled_raw_bytes_per_col_tile(int wtype, uint32_t k) {
+    wtype = htp_mm_tiled_weight_type(wtype);
+    const uint32_t tk = htp_tensor_get_tile_k(wtype);
+    return tk ? ((size_t) ((k + tk - 1u) / tk) * htp_mm_hvx_aligned_tile_size(wtype, k)) : 0;
 }
 
 // --- Activation/Row Size Helpers ---
@@ -811,7 +838,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
 
     if (is_fused_nx) {
-        uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
         uint32_t n_k_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
         uint32_t tile_row_size = n_k_tiles * aligned_tile_size;
         size_t weight_sz_per_hvx = hex_round_up(n_prefetch * tile_row_size, 128);
@@ -831,7 +858,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
         act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
     } else if (is_matmul_id) {
         const size_t act_row_size_tiled = htp_mm_tiled_act_row_size(wtype, ne10);
-        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        const uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
         const uint32_t n_k_tiles         = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
         const uint32_t tile_row_size     = n_k_tiles * aligned_tile_size;
         size_t src0_sz_per_hvx           = htp_mm_round_up(n_prefetch * tile_row_size, 256);
@@ -873,7 +900,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
             case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
             case HTP_MM_KERNEL_HVX_QUANT_ROW: {
                 size_t q_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
-                uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+                uint32_t aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, ne10);
                 uint32_t n_weight_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
                 uint32_t tile_row_size = n_weight_tiles * aligned_tile_size;
                 size_t tiled_vtcm_size = htp_mm_round_up(n_prefetch * tile_row_size, 256);

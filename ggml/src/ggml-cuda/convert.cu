@@ -1,3 +1,8 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
 
@@ -55,7 +60,7 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
     }
 
     const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*ipart;
-    const int * x0 = ((int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
+    const int * x0 = ((const int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
     half2 * y2 = (half2 *) (y + i01*k + i0);
 
     __shared__ int vals[nint];

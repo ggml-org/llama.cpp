@@ -33,6 +33,7 @@ import { DatabaseService } from '#lib/services/database.service.ts';
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
+import { draftMessagesStore } from '#lib/stores/chat/drafts.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
 import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
@@ -81,6 +82,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		{ response: string; messageId: string; model?: string | null }
 	>();
 	errorDialogState = $state<ErrorDialogState | null>(null);
+	// true while any conversation has a local pipe, not only the active one
+	isAnyLoading = $derived(this.activity.hasLocal);
 	// true while the active conversation has a local pipe (send, attach or resume-wait)
 	isLoading = $derived(this.activity.isLocal(conversationsStore.activeConversation?.id ?? ''));
 	// true while the active conversation streams reasoning content but no visible content yet
@@ -740,6 +743,28 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * Saves the system message written in the chat form or its dialog. A new chat keeps it
 	 * pending until the first message is sent, so no empty conversation is created.
 	 */
+	/**
+	 * Hand the message queued while `convId` is busy back to its input box as
+	 * a draft: when the user cancels it, or the run ends without it (stopped or
+	 * failed). It is not sent on its own, but stays with the user to edit or
+	 * send again; a reply still streaming carries on.
+	 */
+	returnQueuedMessages(convId: string): void {
+		const queued = [
+			agenticStore.consumePendingSteeringMessage(convId),
+			this.consumePendingMessage(convId)
+		].filter((msg) => msg !== null);
+
+		if (queued.length === 0) return;
+
+		draftMessagesStore.returnQueuedMessage(
+			convId,
+			queued.map((msg) => msg.content).join('\n\n'),
+			queued.flatMap((msg) => msg.extras ?? []),
+			conversationsStore.activeConversation?.id === convId
+		);
+	}
+
 	async saveSystemPrompt(content: string): Promise<void> {
 		if (!conversationsStore.activeConversation) {
 			this.pendingSystemMessage = content;
@@ -947,6 +972,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	async stopGenerationForChat(convId: string): Promise<void> {
+		// before the first await: the flow winding down must find no queued message to send
+		this.returnQueuedMessages(convId);
 		await this.savePartialResponseIfNeeded(convId);
 		// tell the server to stop the generation, not just drop the HTTP socket. without this the
 		// detached drain keeps producing tokens until eos or max_tokens. use the frozen identity
@@ -962,7 +989,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.setChatLoading(convId, false);
 		this.clearChatStreaming(convId);
 		this.processing.setState(convId, null);
-		this.clearPendingMessage(convId);
 	}
 
 	async streamChatCompletion(
@@ -1198,7 +1224,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// keep whatever was streamed so far, the message stays in memory and in DB
 				await this.savePartialResponseIfNeeded(convId);
 				cleanupStreamingState();
-				this.clearPendingMessage(convId);
+				this.returnQueuedMessages(convId);
 
 				const contextInfo = (
 					error as Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }
