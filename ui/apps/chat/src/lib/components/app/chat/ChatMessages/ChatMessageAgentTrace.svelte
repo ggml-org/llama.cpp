@@ -4,9 +4,8 @@
 	import { parseExecShellCommandMeta } from './ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
 	import { setToolCallElapsedContext } from './ChatMessage/ChatMessageToolCall/tool-call-elapsed';
 	import ChatMessageReasoningBlock from './ChatMessageReasoningBlock.svelte';
+	import ChatMessageSkipReasoningButton from './ChatMessageSkipReasoningButton.svelte';
 	import { groupToolCallRuns, isToolCallStep } from '@ggml-org/llama-harness';
-	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { SkipForward } from '@lucide/svelte';
 	import {
 		ChatMessageActionCardContinueRequest,
 		ChatMessageActionCardPermissionRequest,
@@ -20,7 +19,6 @@
 		ChatMessageStatsView,
 		ToolPermissionDecision
 	} from '#lib/enums/index.ts';
-	import { ChatService } from '#lib/services/index.ts';
 	import { agenticStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
 	import type {
 		AgenticSection,
@@ -116,16 +114,10 @@
 
 	// The skip-reasoning control sits under the block it ends: while the last
 	// section is reasoning still streaming, the reply is live and the button
-	// offers to end the reasoning now. The streaming message carries both the
-	// completion id and the model that produced it, so the control request
-	// targets exactly the completion being skipped.
+	// offers to end the reasoning now.
 	const showSkipReasoning = $derived(
 		isStreaming && sections.at(-1)?.type === AgenticSectionType.REASONING_PENDING
 	);
-
-	function skipReasoning() {
-		void ChatService.stopReasoning(message.completionId ?? '', message.model);
-	}
 
 	// The command the pending call would run, for the permission card: the gate
 	// names the call it is asking about, so an earlier call of the same tool
@@ -330,19 +322,7 @@
 		/>
 
 		{#if showSkipReasoning && index === sections.length - 1}
-			<div class="skip-reasoning-row -mt-1 flex justify-end pr-1">
-				<Button
-					class="group size-7 rounded-full p-0"
-					onclick={skipReasoning}
-					title="Skip reasoning"
-					type="button"
-					variant="secondary"
-				>
-					<span class="sr-only">Skip reasoning</span>
-
-					<SkipForward class="size-icon-xs stroke-muted-foreground group-hover:stroke-foreground" />
-				</Button>
-			</div>
+			<ChatMessageSkipReasoningButton {message} />
 		{/if}
 	{:else if section.type === AgenticSectionType.TOOL_CALL || section.type === AgenticSectionType.TOOL_CALL_PENDING || section.type === AgenticSectionType.TOOL_CALL_STREAMING}
 		<ChatMessageToolCallBlock
@@ -465,9 +445,5 @@
 
 	.turn-stats {
 		border-top: 1px solid hsl(var(--surface-muted) / 0.5);
-	}
-
-	.skip-reasoning-row {
-		width: 100%;
 	}
 </style>
