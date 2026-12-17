@@ -424,8 +424,11 @@ struct server_signal_handlers {
 // once the HTTP server listens: log the addresses and spawn llama-connect if asked, so the port is
 // bound and the child startup health check reaches us. the destructor of connect_proc stops it
 static bool server_on_listening(server_http_context & ctx_http, const common_params & params, server_connect & connect_proc) {
-    for (const auto & address : ctx_http.listening_addresses) {
-        SRV_INF("listening on %s\n", address.c_str());
+    const auto & addresses = ctx_http.listening_addresses;
+    for (auto it = addresses.begin(); it != addresses.end(); ++it) {
+        if (std::find(addresses.begin(), it, *it) == it) {
+            SRV_INF("listening on %s\n", it->c_str());
+        }
     }
 
     if (params.server_connect && !connect_proc.start(params, ctx_http.port)) {
