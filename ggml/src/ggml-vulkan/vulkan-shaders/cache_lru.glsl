@@ -15,13 +15,14 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer I64 { int64_
 
 layout(push_constant) uniform parameter {
     I32 ids;      // [n_ids], only for cache_assign
-    I32 dst;      // [n_ids, 4], only for cache_assign
+    I32 dst;      // [n_ids, 4], [n_ids, 5] with a share, only for cache_assign
     I32 map;      // only for cache_assign
     I32 lru;
     F32 crf;
     I64 last_use;
     I64 clock;
     F32 decay;
+    I32 carry;    // [n_layer], only for cache_assign with a share, else 0
     int layer;
     int n_slots;
     int n_expert;
@@ -30,6 +31,8 @@ layout(push_constant) uniform parameter {
     int n_decay;
     int n_ids;    // only for cache_assign
     int n_tokens; // only for cache_assign
+    int share_q;  // only for cache_assign with a share
+    int n_zero;   // only for cache_assign with a share
 } p;
 
 // lru: key, prev, next and class of each slot, head and tail of each class list, the slots in use,

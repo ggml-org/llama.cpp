@@ -7,6 +7,7 @@
 
 #define MAX_EXPERT 1024
 #define MAX_CLASS  32
+#define MAX_SHARE_TOKENS 8 // tokens of an assign with a share
 #define INT64_MAX  0x7fffffffffffffffL
 
 shared int s_slot [MAX_EXPERT]; // slot of each selected expert, -1 if a miss without a slot yet
@@ -17,6 +18,7 @@ shared int s_pos  [MAX_IDS];    // index in ids of the first use
 shared int s_class[MAX_IDS];    // class of each miss
 shared int s_copy [MAX_IDS];    // 1 if the expert got a slot in this lookup
 shared int s_miss [MAX_IDS];    // misses, as indices in s_uniq
+shared float s_crf[MAX_IDS];    // CRF of each miss
 shared int s_n_uniq;
 
 // the victim candidate of each class list
@@ -79,7 +81,8 @@ void main() {
         const int s = p.map.v[map_off + e];
         s_slot[e] = s;
         if (s < 0) {
-            s_class[k] = cache_class(cache_use(map_off + e));
+            s_crf[k]   = cache_use(map_off + e);
+            s_class[k] = cache_class(s_crf[k]);
         }
     }
     if (tid < p.n_class) {
@@ -106,7 +109,68 @@ void main() {
             s_miss[j] = k;
         }
 
-        for (int i = 0; i < n_miss; ++i) {
+        // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
+        int n_host = 0;
+        if (uint64_t(p.carry) != 0ul) {
+            const uint64_t acc = uint64_t(n_miss)*uint64_t(NFILL == p.n_slots ? p.share_q : 0) + uint64_t(uint(p.carry.v[p.layer]));
+            p.carry.v[p.layer] = int(acc & 0xfffful);
+            n_host             = int(min(acc >> 16, uint64_t(n_miss)));
+        }
+        if (n_host > 0) {
+            // the misses with the lowest CRF first, the lower expert on ties, all the misses are used at the same clock
+            for (int i = 1; i < n_miss; ++i) {
+                const int k = s_miss[i];
+                int j = i;
+                for (; j > 0 && s_crf[s_miss[j - 1]] > s_crf[k]; --j) {
+                    s_miss[j] = s_miss[j - 1];
+                }
+                s_miss[j] = k;
+            }
+            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
+            const int n_used = p.n_ids/p.n_tokens;
+            uint64_t token_zero[MAX_SHARE_TOKENS];
+            for (int t = 0; t < MAX_SHARE_TOKENS; ++t) {
+                token_zero[t] = 0ul;
+            }
+            for (int i = 0; i < n_host; ) {
+                const int e = s_uniq[s_miss[i]];
+                uint64_t used = 0ul;
+                for (int k = 0; k < p.n_ids; ++k) {
+                    if (s_ids[k] == e) {
+                        used |= token_zero[k/n_used];
+                    }
+                }
+                int z = 0;
+                for (; z < 64 && ((used >> z) & 1ul) != 0ul; ++z) {
+                }
+                if (z >= p.n_zero) {
+                    n_host--;
+                    const int t = s_miss[i];
+                    s_miss[i]      = s_miss[n_host];
+                    s_miss[n_host] = t;
+                    continue;
+                }
+                for (int k = 0; k < p.n_ids; ++k) {
+                    if (s_ids[k] == e) {
+                        token_zero[k/n_used] |= 1ul << z;
+                    }
+                }
+                s_slot[e] = p.n_slots + z;
+                i++;
+            }
+            // the copied misses in expert order again
+            for (int i = n_host + 1; i < n_miss; ++i) {
+                const int k = s_miss[i];
+                int j = i;
+                for (; j > n_host && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                    s_miss[j] = s_miss[j - 1];
+                }
+                s_miss[j] = k;
+            }
+        }
+
+        // the misses left to the host are the first ones of s_miss
+        for (int i = n_host; i < n_miss; ++i) {
             // the max score, the lower class on ties
             int c = 0;
             for (int j = 1; j < p.n_class; ++j) {
@@ -132,15 +196,15 @@ void main() {
             s_slot[e]            = v;
             s_copy[k]            = 1;
             cache_move(v, s_class[k]);
-            LOG_EXPERT(n_hit + i) = e;
-            LOG_SLOT(n_hit + i)   = v;
+            LOG_EXPERT(n_hit + i - n_host) = e;
+            LOG_SLOT(n_hit + i - n_host)   = v;
 
             // the slots before v are selected by this layer, the candidates of the other lists stay
             cache_find_victim(c, next);
         }
 
         LOG(0) = n_hit;
-        LOG(1) = n_miss;
+        LOG(1) = n_miss - n_host;
         LOG(2) = p.n_tokens;
     }
     barrier();
@@ -150,9 +214,13 @@ void main() {
         const int  s      = s_slot[e];
         const int  k      = s_first[e] - 1;
         const bool copied = s_copy[k] != 0;
+        const bool host   = s >= p.n_slots;
         p.dst.v[i]             = s;
         p.dst.v[p.n_ids + i]   = copied && s_pos[k] == i ? e : -1;
-        p.dst.v[2*p.n_ids + i] = copied ? -1 : s;
+        p.dst.v[2*p.n_ids + i] = copied || host ? -1 : s;
         p.dst.v[3*p.n_ids + i] = copied ? s : -1;
+        if (uint64_t(p.carry) != 0ul) {
+            p.dst.v[4*p.n_ids + i] = host ? e : -1;
+        }
     }
 }
