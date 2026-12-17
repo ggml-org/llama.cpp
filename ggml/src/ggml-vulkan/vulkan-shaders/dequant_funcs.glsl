@@ -15,10 +15,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const vec2 a = data_a_packed64[(a_offset + ib)/2];
-    const vec2 b = data_a_packed64[(a_offset + ib)/2 + 1];
-    return vec4(a, b);
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return data_a_v4[(a_offset + ib) / 4];
 }
 
 #endif
@@ -34,10 +32,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const vec2 a = data_a_packed32[(a_offset + ib)/2];
-    const vec2 b = data_a_packed32[(a_offset + ib)/2 + 1];
-    return vec4(a, b);
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return vec4(data_a_v4[(a_offset + ib) / 4]);
 }
 #endif
 
@@ -52,13 +48,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(bf16_to_fp32(data_a[a_offset + ib    ]), bf16_to_fp32(data_a[a_offset + ib + 1]),
                 bf16_to_fp32(data_a[a_offset + ib + 2]), bf16_to_fp32(data_a[a_offset + ib + 3]));
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const uint a = data_a_packed32[(a_offset + ib)/2];
-    const uint b = data_a_packed32[(a_offset + ib)/2 + 1];
-    return vec4(uintBitsToFloat((a & 0x0000ffff) << 16),
-                uintBitsToFloat( a & 0xffff0000),
-                uintBitsToFloat((b & 0x0000ffff) << 16),
-                uintBitsToFloat( b & 0xffff0000));
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return bf16_to_fp32(uvec4(data_a_v4[(a_offset + ib) / 4]));
 }
 #endif
 
@@ -554,13 +545,12 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint idx = a_offset + ib + iqs;
-    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
-                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+    return e4m3_to_fp32(u8vec4(data_a[idx    ], data_a[idx + 1],
+                               data_a[idx + 2], data_a[idx + 3]));
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
     const uint idx = a_offset + ib + iqs;
-    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
-                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+    return e4m3_to_fp32(data_a_packed32[idx / 4]);
 }
 #endif
 

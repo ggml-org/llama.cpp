@@ -167,6 +167,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
+| `-cdisk, --cache-disk PATH` | experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_DISK) |
+| `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
+| `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
@@ -249,6 +252,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--chat-template-file JINJA_TEMPLATE_FILE` | set custom jinja chat template file (default: template taken from model's metadata)<br/>if suffix/prefix are specified, template will be disabled<br/>only commonly used templates are accepted (unless --jinja is set before this flag):<br/>list of built-in templates:<br/>bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_FILE) |
 | `--skip-chat-parsing, --no-skip-chat-parsing` | force a pure content parser, even if a Jinja template is specified; model will output everything in the content section, including any reasoning and/or tool calls (default: disabled)<br/>(env: LLAMA_ARG_SKIP_CHAT_PARSING) |
 | `--prefill-assistant, --no-prefill-assistant` | whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)<br/>when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled<br/><br/>(env: LLAMA_ARG_PREFILL_ASSISTANT) |
+| `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
 | `--sleep-idle-seconds SECONDS` | number of seconds of idleness after which the server will sleep (default: -1; -1 = disabled) |
@@ -348,6 +352,32 @@ services:
       LLAMA_ARG_PORT: 8080
 ```
 
+### Prompt cache on disk
+
+This feature is experimental: its behavior, options and file format can change.
+
+With `--cache-disk PATH`, the prompts that no longer fit in the RAM cache (`--cache-ram`) are kept in a directory, and they are still there after a restart. The directory must exist, and the RAM cache must be enabled.
+
+```sh
+llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 32768
+```
+
+- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM.
+- **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
+- **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
+- **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
+- **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
+- **Not saved:** prompts shorter than `--cache-disk-min-tokens` tokens, and prompts processed with a LoRA configuration other than the one given at startup.
+
+Notes:
+
+- The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
+- While a large state is written or read, the other requests wait.
+- A new file needs enough free space for the whole state. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
+- Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
+- In router mode, a model that is unloaded has `stop-timeout` seconds to save its prompts.
+- With `--metrics`, see the `llamacpp:prompt_cache_disk_*` metrics in [`/metrics`](#get-metrics-prometheus-compatible-metrics-exporter).
+
 ### Multimodal support
 
 Multimodal support was added in [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) and is currently an experimental feature.
@@ -364,7 +394,7 @@ The server includes a set of server tools that enable the LLM to access the loca
 
 To use this feature, start the server with `--tools all`. You can also enable only specific tools by passing a comma-separated list: `--tools name1,name2,...`. Run `--help` for the full list of available tool names.
 
-Llama Chat needs none of this for the tools that run in the browser (current time, JavaScript sandbox, ...): the LLM always gets those, with no access to the machine the server runs on.
+Llama Chat offers its tools that run in the browser (current time, JavaScript sandbox, ...) when the server runs with `--agent` or `--tools`, or when the user turns on **Enable MCP and browser tools** in Settings. They have no access to the machine the server runs on. To turn that setting on for new users, start the server with `--ui-config '{"enableMcp": true}'`.
 
 ### MCP servers
 
@@ -1268,6 +1298,16 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:spec_decode_num_draft_tokens_total` | Counter | Total draft tokens generated (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_accepted_tokens_total` | Counter | Total draft tokens accepted by the target model (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |
+| `llamacpp:prompt_cache_disk_saves_total` | Counter | Number of prompts saved to the disk prompt cache (the disk cache metrics are 0 without `--cache-disk`). |
+| `llamacpp:prompt_cache_disk_save_bytes_total` | Counter | Number of bytes written to the disk prompt cache. |
+| `llamacpp:prompt_cache_disk_save_seconds_total` | Counter | Time spent saving prompts to the disk prompt cache in seconds. |
+| `llamacpp:prompt_cache_disk_loads_total` | Counter | Number of prompts loaded from the disk prompt cache. |
+| `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
+| `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `--cache-disk-max-size`. |
+| `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), or `quota` (file larger than the disk cache limit). |
+| `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
+| `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
@@ -1482,7 +1522,7 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 For multimodal input (typed content, `messages[i].content[j]`):
 - If `type == "image_url"`:
     - `image_url.url` can be a remote URL, base64 (raw or URI-encoded via `data:image/...;base64`) or path to local file
-    - Accepts jpeg, png, gif and bmp (decoded by `Wuffs`); webp needs ffmpeg in PATH
+    - Accepts jpeg, png, gif, bmp, tga and pnm (decoded by `Wuffs`); webp needs ffmpeg in PATH
 - If `type == "input_audio"`:
     - Either `input_audio.data` or `input_audio.url` can be specified, can be a remote URL, raw base64 or path to local file
     - Accepts formats supported by `miniaudio` (mp3, wav, flac)
@@ -1712,6 +1752,17 @@ See [OpenAI Responses API documentation](https://platform.openai.com/docs/api-re
 
 `extra_params`: llama.cpp parameters that the Responses API has no field for, such as `seed`, `min_p` or `repeat_penalty`, as an object (e.g. `{"seed": 42, "min_p": 0.05}`). Its keys are merged into the converted request and behave as on `/v1/chat/completions`.
 
+When generation hits a limit, the response has `status: "incomplete"` with `incomplete_details.reason` set to one of:
+
+| `incomplete_details.reason` | Return Conditions | Interoperability |
+| --- | --- | --- |
+| `max_output_tokens` | The output token budget was exhausted | OpenAI-defined |
+| `context_limit` | The context window reached limit (when context shifting disabled) | llama.cpp extension |
+| `indentation_limit` | A generated line fell below `n_indent` | llama.cpp extension |
+| `time_limit` | Generation reached a newline after exceeding `t_max_predict_ms` | llama.cpp extension |
+
+The llama.cpp-specific extensions are not part of OpenAI's `incomplete_details.reason` enum. Clients that strictly validate that enum must allow these values when using this endpoint.
+
 *Examples:*
 
 You can use either Python `openai` library with appropriate checkpoints:
@@ -1929,7 +1980,7 @@ Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not suppo
 
 `state`: The content to evaluate. Can be a string, an object or an array. A value that is not a string is given to the model as JSON text. For lfm2-d1 and lfm2-d1-omni, it can be `null`, for example to ask about images only.
 
-`files`: Optional. An array of input files, the maximum number may be limited depending on the model. Each one is a data URL (`data:image/...;base64,...`). For audio-capable models, it can be audio clips (`data:audio/...;base64,...`). See the image input section below.
+`files`: Optional. An array of input files, at most 8 (16 for lfm3-d1 and lfm3-d1-omni, whose prompt must also fit in `--ubatch-size`). Each one is a data URL (`data:image/...;base64,...`). For audio-capable models, it can be audio clips (`data:audio/...;base64,...`). See the image input section below.
 
 `images`: Optional. An alias of `files`.
 
@@ -1937,14 +1988,25 @@ Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not suppo
 
 `questions`: An object that maps a question id to a question. Each question has these fields:
 
-- `type`: One of `choice`, `score`, `noul`.
-- `instructions`: The question. Can be a string, an object or an array.
+- `type`: One of `choice`, `score`, `noul`. lfm3-d1 and lfm3-d1-omni also have `number`, `box` and `boxes`.
+- `instructions`: The question. Can be a string, an object or an array. For lfm3-d1 and lfm3-d1-omni, the instructions and descriptions that are not strings are written as Python's `str()` writes them, as the models were trained.
 - `criteria`: The possible answers, the shape depends on `type`:
   - `choice`: An object that maps each option to its description. The description can be `null`.
   - `score`: An array of 2 to 10 level descriptions, lowest level first.
   - `noul`: Optional. An object with the descriptions of `true` and `false`.
+- `multiple`: Optional, lfm3-d1 and lfm3-d1-omni. For a `choice`, `true` answers yes or no for each option.
+- `range`, `step`, `unit`: lfm3-d1 and lfm3-d1-omni, for a `number`: the estimate is read on the values from `range[0]` to `range[1]`, `step` apart (at most 128 values, 128 values if there is no `step`). `unit` is optional text.
+- `max`: Optional, lfm3-d1 and lfm3-d1-omni, for `boxes`: the number of instances that are read, 1 to 16 (16 by default). If the question does not fit in `--ubatch-size`, use a smaller value or increase `--ubatch-size`.
 
-The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained (requests with a spoken question read one question per pass).
+A `box` or `boxes` question needs exactly one image in the request.
+
+lfm3-d1 and lfm3-d1-omni also take these optional fields:
+
+- `score_readout`: How a `score` answer is read from its probabilities: `median` (default, the first level whose cumulative probability reaches one half), `mean` (the expected level, not rounded) or `argmax` (the most probable level).
+- `abstain_below`: A share in (0, 1]. A `choice` with an "I don't know" option (its description, or its key if there is none, is "I don't know" or "I do not know", optionally followed by "the answer") picks it when the best other option has less than this share of the probability of the other options. Off by default.
+- `set_size`: The number of questions read in one pass after the state, from 1 (each question alone). By default 16, as the models were trained, or less if the questions of a set need more than 256 positions or do not fit in `--ubatch-size`; the answers are then the ones of the reference with that set size.
+
+The questions of a request are answered independently, an answer does not depend on the other questions. The exceptions are clef and cloudflare-clef-omni, which read all the questions in one prompt and decide them jointly, and lfm3-d1 and lfm3-d1-omni, which read up to 16 questions after the state in one pass, as the models were trained. An lfm3-d1 pass reads its answers at 256 positions at most: a `multiple` choice uses one position per option, a `box` 5 and `boxes` 5 per instance, see `set_size` below.
 
 The number of options of a `choice` question is limited by the model, for example: 52 for openjev, 255 for granite-switch, laya, clef, cloudflare-clef-omni, pplx-decider, vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni and h2o-lightning, 2 for openbmb-minicpm-ocr-jev. For laya, long questions and options are truncated to the token budget the model was trained with.
 
@@ -1984,10 +2046,26 @@ For clef and cloudflare-clef-omni, the files are grouped by kind, as the models 
   - `confidence`: A value from 0 to 1.
 - `noul`:
   - `noul`: The probability that the answer is true.
+- `choice` with `multiple`:
+  - `choices`: The options with a probability of 0.5 or more.
+  - `probabilities`: The probability that each option applies.
+- `number`:
+  - `number`: The median estimate.
+  - `interval`: The estimates at the 10th and the 90th percentile.
+  - `unit`: The `unit` of the question.
+- `box`:
+  - `box`: `top`, `bottom`, `left` and `right`, in fractions of the image size from its top left corner, `null` if `found` is below 0.5.
+  - `found`: The probability that the thing is in the image.
+  - `confidence`: The probability that the box is right.
+- `boxes`:
+  - `boxes`: One `box` with its `found` and `confidence` for each instance found, from left to right.
+  - `count`: The number of boxes.
+  - `at_least`: `true` if all the instances read were found, there can be more.
+  - `presence`: For each k, the probability that there are at least k instances.
 
 `usage`: `input_tokens` is the number of prompt tokens of all questions. `output_tokens` is always 0.
 
-The probabilities are scaled with the temperatures stored in the model file. They are not guaranteed to be calibrated for your data.
+The probabilities are scaled with the temperatures stored in the model file. For lfm3-d1 and lfm3-d1-omni, the answers of `multiple`, `number`, `box` and `boxes` go through calibration tables stored in the model file instead. They are not guaranteed to be calibrated for your data.
 
 For h2o-lightning, `score` questions can have 1 to 255 levels, and the `instructions` and `type` of a question can be left out (`choice` by default; `"instructions": null` is written as `null`).
 

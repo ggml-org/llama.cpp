@@ -20,11 +20,7 @@
 	interface Props {
 		/** Draw the actions as a phone's inset list, for the settings sheet. */
 		inset?: boolean;
-		/**
-		 * Which parts to draw. The sheet draws all of them; the settings dialog lists the import
-		 * and the export under General's Data, and the delete under the advanced Developer, so the
-		 * action that cannot be undone waits behind the advanced switch.
-		 */
+		/** Which parts to draw: all of them unless set. */
 		parts?: Array<'delete' | 'export' | 'import'>;
 	}
 

@@ -12,7 +12,7 @@
 		Pin,
 		X
 	} from '@lucide/svelte';
-	import { ActionIcon, KeyboardShortcutInfo, ModelOrgAvatar } from '#lib/components/app/index.ts';
+	import { ActionIcon, ModelOrgAvatar } from '#lib/components/app/index.ts';
 	import { ModelsDiscoverDetailsContainer } from '#lib/components/app/models/discover/index.ts';
 	import type { SettingsAdvancedSection } from '#lib/constants/index.ts';
 	import {
@@ -27,13 +27,13 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
+		SETTINGS_DIALOG_MAX_WIDTH,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
-		settingsSearchSections,
-		SIDEBAR_ACTIONS_ITEMS
+		settingsSearchSections
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
+	import { KeyboardKey, ToolSource } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -66,13 +66,11 @@
 
 	interface Props {
 		open: boolean;
-		/** Runs a sidebar action picked from the actions section. */
-		onAction?: (action: SidebarAction) => void;
 		/** Opens the settings on a setting picked from the settings section. */
 		onOpenSetting?: (target: SettingsTarget) => void;
 	}
 
-	let { onAction, onOpenSetting, open = $bindable() }: Props = $props();
+	let { onOpenSetting, open = $bindable() }: Props = $props();
 
 	/** A setting the search found, the section it sits in and where it opens. */
 	interface SettingHit {
@@ -84,7 +82,6 @@
 	interface SearchEntry {
 		icon: Component;
 		id: string;
-		keys?: string[];
 		label: string;
 		meta?: string;
 		/** Org whose avatar stands in for the icon, e.g. a Hub model's base org. */
@@ -352,26 +349,6 @@
 			.map((model) => modelEntry(model, 'hub'));
 	});
 
-	const actionEntries = $derived.by((): SearchEntry[] =>
-		// every sidebar action the sidebar shows but Search itself, which is what opened this
-		// dialog, and the models manager on a phone, which picks its models in the selector
-		SIDEBAR_ACTIONS_ITEMS.filter(
-			(item) =>
-				item.action &&
-				item.action !== SidebarAction.SEARCH &&
-				uiStore.isSidebarActionShown(item.action) &&
-				(item.action !== SidebarAction.MANAGE_MODELS || !deviceStore.isMobile)
-		)
-			.map((item) => ({
-				icon: item.icon,
-				id: `action-${item.action}`,
-				keys: item.keys,
-				label: item.tooltip,
-				run: () => close(() => onAction?.(item.action!))
-			}))
-			.filter((entry) => matches(entry.label))
-	);
-
 	// the settings a query finds, as the settings show them for this server: those named by it
 	// first, then those it finds in their help or their section
 	const settingEntries = $derived.by((): SearchEntry[] => {
@@ -414,6 +391,8 @@
 	});
 
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
+	// a chat title that has the query comes first, then the models it names, then the chats
+	// that only mention it in their messages
 	const sections = $derived<SearchSection[]>(
 		[
 			{
@@ -425,21 +404,20 @@
 			...(archivedEntries.length > 0
 				? [{ entries: archivedEntries, id: 'archived', title: 'Archived' }]
 				: []),
+			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
+			{
+				entries: hubEntries,
+				id: 'hub',
+				loading: hubSearch.isSearching && !!needle,
+				title: 'On Hugging Face'
+			},
 			{
 				entries: contentEntries,
 				id: 'messages',
 				loading: contentSearch.isSearching && !!needle,
 				title: 'In messages'
 			},
-			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
-			{ entries: actionEntries, id: 'actions', title: 'Actions' },
-			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION },
-			{
-				entries: hubEntries,
-				id: 'hub',
-				loading: hubSearch.isSearching && !!needle,
-				title: 'On Hugging Face'
-			}
+			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION }
 			// the Chats section stays for its archive toggle even with no chat of its own to show
 		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
@@ -580,10 +558,6 @@
 			<span class="max-w-2/5 shrink-0 truncate text-caption text-muted-foreground">
 				{entry.meta}
 			</span>
-		{/if}
-
-		{#if entry.keys && !deviceStore.isMobile}
-			<KeyboardShortcutInfo class="opacity-100" keys={entry.keys} />
 		{/if}
 
 		{#if index !== null}
@@ -738,7 +712,9 @@
 <!-- like every dialog, a phone shows it full screen -->
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full max-w-3xl! md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
+		class="top-[12%] flex {selectedModel
+			? 'h-[min(36rem,76dvh)]!'
+			: 'max-h-[min(36rem,76dvh)]!'} w-full {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU} md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
 		onEscapeKeydown={(event) => {
 			// Esc steps back from a picked repo, then from a single category, before it closes
 			if (!selectedModel && !expandedSection) return;

@@ -7,3 +7,9 @@ export enum HealthCheckStatus {
 	IDLE = 'idle',
 	SUCCESS = 'success'
 }
+
+/** How the add form signs a server in: an OAuth sign-in, or a bearer token once one is typed. */
+export enum McpAuthMode {
+	BEARER = 'bearer',
+	OAUTH = 'oauth'
+}
