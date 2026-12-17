@@ -226,6 +226,11 @@ uint32_t llama_hparams::n_embd_r() const {
         return 2 * (ssm_d_conv - 1) * n_cca_qk;
     }
 
+    if (ssm_mimo_rank != 0) {
+        // for Mamba-3 MIMO layers: the cumulative rotary angles, then the B and x of the previous token
+        return ssm_dt_rank * n_rot() / 2 + ssm_mimo_rank * ssm_dt_rank * ssm_d_state + ssm_d_inner;
+    }
+
     if (n_embd_head_kda != 0) {
         // for Kimi KDA layers
         // Conv state for Q, K, V: 3 * (d_conv - 1) * n_head * head_dim
