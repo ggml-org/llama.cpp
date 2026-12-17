@@ -2068,21 +2068,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                      v->type == GGML_TYPE_Q4_0 && op->type == GGML_TYPE_F32 &&
                                      dk % 32 == 0 && dv % 32 == 0;
 
-            // A7X (Adreno 740, compiler E031.41) SIGSEGVs inside clBuildProgram
-            // building the flash_attn programs whose KV path is mixed-type or
-            // dequantized - f32_f16, q8_0, q4_0 (reproduced at DK=40 and DK=64; it
-            // is DK-independent). It is a driver crash, not codegen-wrong-output, so
-            // it cannot be caught in-process (fatal=false only handles clean compile
-            // errors). The uniform f16_f16 / f32_f32 programs compile fine on this
-            // compiler, so decline only the KV-convert variants; ggml then runs
-            // those (f16-KV / quant-KV) attention layers on the CPU backend.
-            // Negative compiler carve-out, same idiom as the Intel DK=512 decline
-            // below and the X1E driver-quirk guards.
-            if (backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
-                return false;
-            }
-
             // Asymmetric KV: host-dequants both sides to F32, uses f32 kernel.
             auto is_kv_type_ok = [](ggml_type t) {
                 return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
@@ -2098,14 +2083,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 
-            // Some compilers for A7x (Adreno 740, compiler E031.41) crashes when
-            // building FA kernels with mixed or quant types (f32_f16, f32_q8_0, f32_q4_0)
-            // Here we skip all A7x for these kernels to avoid crash
-            if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
-                return false;
-            }
-
             if (dk == 512) {
                 if (backend_ctx->gpu_family == INTEL) {
                     return false;
@@ -2116,9 +2093,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (q->ne[1] == 1) {
                     const char * decode_env = getenv("GGML_OPENCL_FA_DK512_DECODE");
                     const int64_t gqa = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
-                    // GQA 2 and 16 decode on the X2E MQ kernels (see mq_decode_x2e in ggml_cl_flash_attn)
+                    // GQA 2 and 16 decode on the X2E/A8X MQ kernels (see mq_decode_x2e in ggml_cl_flash_attn)
                     const bool gqa_ok = gqa == 4 || gqa == 8 ||
-                                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && (gqa == 2 || gqa == 16));
+                                        ((backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                          backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) && (gqa == 2 || gqa == 16));
                     if ((decode_env && decode_env[0] == '0') ||
                         backend_ctx->gpu_family != ADRENO || k->ne[2] <= 0 ||
                         !gqa_ok || q->ne[2] % k->ne[2] != 0 ||

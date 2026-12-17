@@ -37,8 +37,10 @@ static void llama_verify_hadamard_graph(
     // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
-        if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
-            forward.emplace(cached, t);
+        if (moe_cache != nullptr) {
+            for (const ggml_tensor * cached : moe_cache->get_experts_all(w)) {
+                forward.emplace(cached, t);
+            }
         }
     }
 
@@ -218,9 +220,10 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    cparams.embeddings_layer_inp_dev = false;
-    cparams.embeddings_nextn_dev     = false;
-    cparams.ctx_state_src            = nullptr;
+    cparams.embeddings_layer_inp_dev  = false;
+    cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_nextn_dev      = false;
+    cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -1654,6 +1657,23 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
     }
+}
+
+bool llama_context::set_embeddings_layer_inp_attn(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // only the hyper-connection graphs have an attention input that differs from the layer input
+    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+
+    if (cparams.embeddings_layer_inp_attn != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_attn = value;
+
+    return true;
 }
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
@@ -3533,6 +3553,69 @@ llm_graph_cb llama_context::graph_get_cb() const {
 // state save/load
 //
 
+class llama_io_write_layout : public llama_io_write_i {
+public:
+    bool layout_only() const override { return true; }
+
+    void write(const void * src, size_t size) override {
+        const auto * bytes = static_cast<const uint8_t *>(src);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor *, size_t, size_t) override {}
+
+    size_t n_bytes() override { return size_written; }
+
+    uint64_t hash = 14695981039346656037ULL; // FNV-1a
+    size_t size_written = 0;
+};
+
+uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+    const auto & model   = ctx->get_model();
+    const auto & cparams = ctx->get_cparams();
+
+    llama_io_write_layout io;
+    const auto add = [&io](const auto & value) {
+        io.write(&value, sizeof(value));
+    };
+
+    add((uint32_t) LLAMA_STATE_SEQ_VERSION);
+    add(model.arch);
+    add(cparams.ctx_type);
+    add(cparams.n_rs_seq);
+    add(cparams.causal_attn);
+    add(cparams.rope_freq_base);
+    add(cparams.rope_freq_scale);
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        const auto rp = model.get_rope_params(cparams, il);
+        add(il);
+        add(rp.n_rot);
+        add(rp.n_offs);
+        add(rp.type);
+        add(rp.n_ctx_orig);
+        add(rp.freq_base);
+        add(rp.freq_scale);
+        add(rp.ext_factor);
+        add(rp.attn_factor);
+        add(rp.beta_fast);
+        add(rp.beta_slow);
+        io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    }
+
+    if (const auto * memory = ctx->get_memory()) {
+        memory->state_write(io, 0);
+    }
+    return io.hash;
+}
+
 class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
@@ -5017,6 +5100,10 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_layer_inp_attn(value);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

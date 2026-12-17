@@ -791,8 +791,10 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 };
 
 struct vk_op_pool1d_push_constants {

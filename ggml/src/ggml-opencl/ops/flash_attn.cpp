@@ -358,8 +358,14 @@ static bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_cont
 
 // Whether to build the cluster-parallel (c8) decode kernels. On the affected E17
 // compilers they are compiled out and dispatch uses q1_vec_mq_split.
+// A7X with E031 older than E031.41 (seen on E031.38.11.14) gives wrong results with c8.
 static bool ggml_opencl_fa_use_c8(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
+    const auto & ver = backend_ctx->adreno_cl_compiler_version;
+    const bool a7x_old_e031 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+                              ver.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+                              !ver.newer_than_or_same(ADRENO_CL_COMPILER_TYPE::E031, 41, 0, 0);
+    return backend_ctx->has_subgroup_shuffle && !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx) &&
+           !a7x_old_e031;
 }
 
 // Whether to build the quantized-KV (q8_0/q4_0) split prefill programs. On the
@@ -3742,9 +3748,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const std::pair<int, int> dk_dv = {d_head_q, d_head_v};
     const int mq_gqa = n_head_kv > 0 ? n_head / n_head_kv : 0;
     const std::tuple<int, int, int> mq_decode_key = {d_head_q, d_head_v, mq_gqa};
-    // X2E also takes GQA 2 and 6 at head size 256 (gemma-4 SWA layers, Qwen3.5-27B),
+    // X2E and A8X also take GQA 2 and 6 at head size 256 (gemma-4 SWA layers, Qwen3.5-27B),
     // GQA 16 at 512 and 128 (gemma-4-12b global layers, muse-glimmer) and GQA 2 at 512 (gemma-4-E4B MTP drafter)
-    const bool mq_decode_x2e = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E &&
+    const bool mq_decode_x2e = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) &&
                                ((d_head_q == 256 && (mq_gqa == 2 || mq_gqa == 6)) ||
                                 (d_head_q == 512 && (mq_gqa == 2 || mq_gqa == 16)) ||
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
@@ -4268,7 +4275,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             fd_mq_wg   = 64;
         }
     }
-    if (fd_k_split == NULL &&
+    // A7X: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
+    const bool fd_keep_q1_vec = use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+    if (fd_k_split == NULL && !fd_keep_q1_vec &&
         n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
         d_head_q <= FD_MAX_DK &&
         backend_ctx->fa.f32_merge.count(dk_dv) > 0) {

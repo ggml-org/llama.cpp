@@ -4,6 +4,13 @@
 #include <climits>
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// Default for the dense dp4a prefill GEMMs (q4_0, iq4_nl, q8_0, q4_K, q5_K): X2E and A8X.
+// A8X includes the Adreno 850 (E17 compiler): MUL_MAT passes with every dense dp4a GEMM
+// forced on there with driver 0891.17.1 / E17.52.10.18, so no compiler exception is made.
+static bool ggml_cl_dense_dp4a_default_on(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+}
+
 static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backend_ctx) {
     static const char * const env = getenv("GGML_OPENCL_COOPK_DP4A");
     if (env && *env && atoi(env) == 0) {
@@ -16,9 +23,6 @@ static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backe
         if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN ||
             backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X ||
             backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
-            return false;
-        }
-        if (backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E17) {
             return false;
         }
     }
@@ -5140,11 +5144,11 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
         static const char * q4_0_act_vload4_env = getenv("GGML_OPENCL_Q4_0_DP4A_ACT_VLOAD4");
         const bool q4_0_act_vload4_on = q4_0_act_vload4_env == nullptr || atoi(q4_0_act_vload4_env) != 0;
-        // Enable dense prefill by default on X2E when the uint4 activation tile is enabled.
+        // Enable dense prefill by default on X2E/A8X when the uint4 activation tile is enabled.
         static const char * q4_0_dense_dp4a_env = getenv("GGML_OPENCL_Q4_0_DENSE_DP4A");
         bool q4_0_dense_dp4a_on = q4_0_dense_dp4a_env
             ? (atoi(q4_0_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && q4_0_act_vload4_on);
+            : (ggml_cl_dense_dp4a_default_on(backend_ctx) && q4_0_act_vload4_on);
         // dot prod has to be available
         q4_0_dense_dp4a_on = backend_ctx->has_integer_dot && q4_0_dense_dp4a_on;
 
@@ -6005,7 +6009,7 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
         static const char * iq4nl_dense_dp4a_env = getenv("GGML_OPENCL_IQ4NL_DENSE_DP4A");
         bool iq4nl_dense_dp4a_on = iq4nl_dense_dp4a_env
             ? (atoi(iq4nl_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         iq4nl_dense_dp4a_on = backend_ctx->has_integer_dot && iq4nl_dense_dp4a_on;
 
@@ -6423,7 +6427,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             ? true
             : q8_dense_dp4a_env
             ? (atoi(q8_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && !q8_bin_loaded);
+            : (ggml_cl_dense_dp4a_default_on(backend_ctx) && !q8_bin_loaded);
         // dot prod has to be available
         q8_dense_dp4a_on = backend_ctx->has_integer_dot && q8_dense_dp4a_on;
 
@@ -7714,7 +7718,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             ? true
             : q4k_dense_dp4a_env
             ? (atoi(q4k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
 
         // dp4 has to be available
         q4k_dense_dp4a_on = backend_ctx->has_integer_dot && q4k_dense_dp4a_on;
@@ -8388,7 +8392,7 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         static const char * q5k_dense_dp4a_env = getenv("GGML_OPENCL_Q5K_DENSE_DP4A");
                      bool   q5k_dense_dp4a_on  = q5k_dense_dp4a_env
             ? (atoi(q5k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         q5k_dense_dp4a_on = backend_ctx->has_integer_dot && q5k_dense_dp4a_on;
 
@@ -9135,7 +9139,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         static const char * q6k_dense_dp4a_env = getenv("GGML_OPENCL_Q6K_DENSE_DP4A");
                      bool   q6k_dense_dp4a_on  = (q6k_dense_dp4a_env != nullptr)
                                                    ? (atoi(q6k_dense_dp4a_env) != 0)
-                                                   : (backend_ctx->adreno_gen != ADRENO_GPU_GEN::X1E);
+                                                   : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         q6k_dense_dp4a_on = backend_ctx->has_integer_dot && q6k_dense_dp4a_on;
 

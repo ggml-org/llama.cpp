@@ -53,7 +53,7 @@
 	/* around a section's rows, inside its surface, which starts that much before them */
 	--sidebar-section-padding: 0.125rem;
 	/* between two sections' surfaces, and between the sidebar's actions and the first one */
-	--sidebar-section-gap: 0.5rem;
+	--sidebar-section-gap: 1rem;
 	/* from a row's edge to its text; a section's heading starts as far in, on the same column */
 	--sidebar-row-padding: 0.5rem;
 	/* where a round key (the logo, a key of the collapsed rail) starts, so that its icon stands in

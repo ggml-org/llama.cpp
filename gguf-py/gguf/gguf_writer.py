@@ -1127,6 +1127,9 @@ class GGUFWriter:
     def add_target_layers(self, value: Sequence[int]) -> None:
         self.add_array(Keys.LLM.TARGET_LAYERS.format(arch=self.arch), value)
 
+    def add_target_feature_tap(self, value: str) -> None:
+        self.add_string(Keys.LLM.TARGET_FEATURE_TAP.format(arch=self.arch), value)
+
     def add_target_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.TARGET_HIDDEN_SIZE.format(arch=self.arch), value)
 
@@ -1557,6 +1560,9 @@ class GGUFWriter:
     def add_decision_score_bias(self, values: Sequence[float]) -> None:
         for i, value in enumerate(values):
             self.add_float32(Keys.Decision.SCORE_BIAS.format(arch=self.arch, n=len(values), i=i), value)
+
+    def add_decision_calibration(self, name: str, knots: Sequence[Sequence[float]]) -> None:
+        self.add_array(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), [float(v) for knot in knots for v in knot])
 
     # for vision models
 
