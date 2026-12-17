@@ -171,6 +171,14 @@ static void test_tuple(testing & t) {
         as<common_chat_schema_number>(t, tup.items[1].get(), "items[1]");
     });
 
+    t.test("prefixItems with items false", [](testing & t) {
+        auto doc = parse(R"({"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}], "items": false})");
+        const auto & tup = root<common_chat_schema_tuple>(t, doc);
+        t.assert_equal("size", (size_t) 2, tup.items.size());
+        as<common_chat_schema_string>(t, tup.items[0].get(), "items[0]");
+        as<common_chat_schema_number>(t, tup.items[1].get(), "items[1]");
+    });
+
     t.test("items as an array", [](testing & t) {
         auto doc = parse(R"({"type": "array", "items": [{"type": "boolean"}]})");
         const auto & tup = root<common_chat_schema_tuple>(t, doc);
