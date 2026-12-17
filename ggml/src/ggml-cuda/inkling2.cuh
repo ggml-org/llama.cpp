@@ -1,8 +1,22 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // fused op chains of the Inkling 2 graph
+int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+struct ggml_cuda_depth_mix_match {
+    const ggml_tensor * stack    = nullptr;
+    const ggml_tensor * cur      = nullptr;
+    const ggml_tensor * query    = nullptr;
+    ggml_tensor *       dst      = nullptr;
+    bool                norm_cur = false;
+    float               eps      = 0.0f;
+    float               scale    = 0.0f;
+};
+
+// node count of the depth mix at node i that the fused kernel can run, or 0; the caller does the memory range check
+int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_match & match);
 
 // largest conv width and stack depth the fused kernels handle
 #define GGML_CUDA_SHORT_CONV_MAX_K   8

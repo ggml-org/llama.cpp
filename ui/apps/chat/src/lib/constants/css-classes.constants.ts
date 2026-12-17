@@ -72,11 +72,38 @@ export const ICON_CLASS_SM = 'size-icon-sm';
 /** Extra-small Tailwind size class for inline icons. */
 export const ICON_CLASS_XS = 'size-icon-xs';
 
+/** The hover fill of a bare key, the sidebar's logo and rail keys: the card colour, by day and night. */
+export const KEY_HOVER_FILL_CLASS = 'hover:bg-card! dark:hover:bg-muted-foreground/15!';
+
+/** Lets a sidebar key answer the pointer over half the gap above and below it too, so keys stacked with that gap leave no dead strip between them. */
+export const KEY_GAP_REACH_CLASS =
+	'relative md:after:absolute md:after:inset-x-0 md:after:-inset-y-0.5';
+
 /**
  * The model selector's trigger, a ghost button under the chat form: no fill and no blur at rest,
- * so it shows exactly the colour behind it.
+ * so it shows exactly the colour behind it. Its own layer from the start, so the blur on hover
+ * does not move its text by a fraction of a pixel.
  */
-export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none';
+export const MODEL_TRIGGER_CLEAR_CLASS = 'bg-transparent backdrop-blur-none transform-gpu';
+
+/**
+ * A new attachment in the chat form fades in once the form has grown for it: the delay is the form's height
+ * transition, CHAT_FORM_HEIGHT_TRANSITION_MS.
+ */
+export const CHAT_FORM_ATTACHMENT_ENTER_CLASS =
+	'motion-safe:[&_[data-attachment]>*]:animate-in motion-safe:[&_[data-attachment]>*]:fade-in-0 motion-safe:[&_[data-attachment]>*]:[animation-duration:200ms] motion-safe:[&_[data-attachment]>*]:[animation-delay:200ms] motion-safe:[&_[data-attachment]>*]:fill-mode-backwards';
+
+/** The mic while it records: a see-through red, a little warmer than danger, with a brighter rim. */
+export const RECORDING_MIC_CLASS =
+	'[--recording:color-mix(in_oklab,var(--fill-danger)_85%,var(--fill-warning))] border border-[color-mix(in_oklab,var(--recording)_45%,transparent)]! bg-[color-mix(in_oklab,var(--recording)_16%,transparent)]! text-(--recording)! hover:bg-[color-mix(in_oklab,var(--recording)_22%,transparent)]!';
+
+/** The dot inside the recording mic, fading in and out. */
+export const RECORDING_DOT_CLASS =
+	'size-3.5 fill-current stroke-none motion-safe:animate-pulse group-hover:hidden group-focus-visible:hidden';
+
+/** The stop square that takes the dot's place while the pointer or the focus is on the mic. */
+export const RECORDING_STOP_CLASS =
+	'hidden size-3 fill-current stroke-none group-hover:block group-focus-visible:block';
 
 /**
  * The small controls around the chat form (the model, folder, system message and background tasks
@@ -93,12 +120,12 @@ export const CHAT_FORM_KEY_SURFACE_CLASS =
 	'bg-background shadow-(--elevation-key) dark:bg-muted-foreground/15';
 
 /**
- * The content of any model selector's trigger button, pulled in by 4px where a model id ends with
- * its chips (params, quantization, a draft): those are 16px tall in a 24px button, which already
- * leaves them 4px above and below, and the button's own 8px of padding makes that edge look wrong.
- * Where the id is a name alone nothing sticks out at the edge, so nothing is pulled in — the pull
- * follows the badges the id actually renders, on the badge group's own slot. Every trigger takes
- * it — the desktop dropdown under the chat form and beside an assistant message, the phone's
- * button, and the lone model's own button — so the rule holds wherever a model is named.
+ * Every model selector's trigger: chips at the end of a model id (params, quantization, a draft)
+ * are 16px tall in a 24px button, so their edge sits 4px from the button's, not 8px. On desktop
+ * the button's own padding does it, as a pull on the content would put the text between pixels
+ * and make it jump when hover first blurs the button.
  */
-export const MODEL_TRIGGER_CONTENT_CLASS = 'has-[[data-slot=model-id-badges]]:-mr-1';
+export const MODEL_TRIGGER_PADDING_CLASS = 'md:pl-1.5 md:has-[[data-slot=model-id-badges]]:pr-1';
+
+/** The same 4px edge on a phone's trigger, whose padding the key surface sets. */
+export const MODEL_TRIGGER_CONTENT_CLASS = 'max-md:has-[[data-slot=model-id-badges]]:-mr-1';
