@@ -603,9 +603,12 @@ void launch_mul_mat_vec_f_cuda(
     int64_t block_size_best = warp_size;
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
     int64_t max_block_size  = 256;
-    if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
     }
+
     for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
         const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
         if (niter < niter_best) {
@@ -637,6 +640,12 @@ void launch_mul_mat_vec_f_cuda(
         }
     }
 #endif // !defined(GGML_USE_HIP)
+
+    // Use one warp per row for additional cases the above kernel doesn't catch
+    if (!std::is_same_v<T, float> && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            ncols <= 1536 && ncols_dst == 1 && !is_multi_token_id && !ids) {
+        block_size_best = warp_size;
+    }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
