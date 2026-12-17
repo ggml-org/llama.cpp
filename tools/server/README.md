@@ -395,6 +395,8 @@ For more details, please refer to [multimodal documentation](../../docs/multimod
 
 See [the agent architecture](../agent/README.md) for the differences between browser and server mode.
 
+Only one server per llama.cpp config directory can run the agent. At startup it takes `agent.lock` until the process exits. If the lock is unavailable, the server warns and continues without the agent, unless you explicitly requested `--agent`, in which case startup fails. Restart the second server after the first exits to enable the agent, or use a separate config directory.
+
 Paired clients share the server's tools and conversation history under `sessions` in the llama.cpp config directory. Agent authentication is required even on localhost. `--api-key` protects inference and the optional MCP proxy separately.
 
 Open the single-use pairing link in the terminal. It expires after 5 minutes. Until the first pairing, the server prints a new link every 4 minutes. To pair another browser, open Settings > General > Pair another device in a paired browser. Use the link, code or QR code. If all paired browsers are unavailable, restart `llama-server` for a new terminal link.

@@ -1,5 +1,4 @@
 #include "agent-native-sessions.h"
-#include "file-lock.h"
 
 #include <algorithm>
 #include <cctype>
@@ -404,7 +403,6 @@ struct agent_native_sessions::client {
 struct agent_native_sessions::impl {
     agent_native_params params;
     fs::path root;
-    common_file_lock lock;
     seconds idle;
     std::mutex mu;
     std::condition_variable cv;
@@ -413,11 +411,8 @@ struct agent_native_sessions::impl {
     std::vector<std::weak_ptr<client>> clients;
 
     impl(agent_native_params params, const std::string & path, int timeout)
-        : params(std::move(params)), root(path), lock((root / ".lock").string()), idle(timeout) {
+        : params(std::move(params)), root(path), idle(timeout) {
         fs::create_directories(root);
-        if (!lock.acquire([] { return false; })) {
-            throw std::runtime_error("cannot lock sessions directory: " + path);
-        }
         for (const auto & entry : fs::directory_iterator(root)) {
             auto dir = entry.path();
             if (entry.is_symlink() || !entry.is_directory() || !fs::exists(dir / "metadata.json")) {

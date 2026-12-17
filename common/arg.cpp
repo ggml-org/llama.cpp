@@ -3553,6 +3553,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                                  "enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)",
         [](common_params & params, bool value) {
             params.server_agent = value;
+            params.server_agent_explicit = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(

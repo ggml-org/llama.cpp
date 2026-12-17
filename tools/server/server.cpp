@@ -10,6 +10,7 @@
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
+#include "file-lock.h"
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
@@ -941,6 +942,24 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     if (role.is_managed_by_router()) {
         params.server_agent = false;
         params.agent_key.clear();
+    }
+    std::unique_ptr<common_file_lock> agent_lock;
+    if (params.server_agent && (role_type == SERVER_ROLE_ROUTER || role_type == SERVER_ROLE_INSTANCE)) {
+        try {
+            const auto path = (fs_get_config_directory() / "agent.lock").string();
+            agent_lock = std::make_unique<common_file_lock>(path);
+            if (!agent_lock->acquire([] { return false; })) {
+                throw std::runtime_error("cannot acquire " + path + " (another agent may be running)");
+            }
+        } catch (const std::exception & e) {
+            if (params.server_agent_explicit || !params.agent_resume.empty()) {
+                SRV_ERR("agent requested but %s\n", e.what());
+                return 1;
+            }
+            SRV_WRN("disabling agent mode: %s\n", e.what());
+            agent_lock.reset();
+            params.server_agent = false;
+        }
     }
     if (!server_agent_prepare(params)) {
         return 1;

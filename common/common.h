@@ -727,6 +727,7 @@ struct common_params {
     // UI configs
     bool ui = true;
     bool server_agent = true;
+    bool server_agent_explicit = false;
     std::string agent_key;
     std::string agent_resume;
     bool ui_mcp_proxy = false;
