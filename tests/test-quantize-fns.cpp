@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string>
+#include <cstring>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -37,7 +38,7 @@ static const char* RESULT_STR[] = {"ok", "FAILED"};
 // Generate synthetic data
 static void generate_data(float offset, size_t n, float * dst, float amplitude = 2.0f) {
     for (size_t i = 0; i < n; i++) {
-        dst[i] = 0.1 + amplitude*cosf(i + offset);
+        dst[i] = 0.1 + amplitude*std::cos(i + offset);
     }
 }
 
@@ -48,7 +49,7 @@ static float array_rmse(const float * a1, const float * a2, size_t n) {
         double diff = a1[i] - a2[i];
         sum += diff * diff;
     }
-    return sqrtf(sum) / n;
+    return std::sqrt(sum) / n;
 }
 
 // Total quantization error on test data
@@ -106,7 +107,7 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
         qfns_cpu->vec_dot(test_size, &result, 0, tmp_q1.data(), 0, tmp_q2.data(), 0, 1);
 
         const float dot_ref = dot_product(test_data1, test_data2, test_size);
-        return fabsf(result - dot_ref) / test_size;
+        return std::fabs(result - dot_ref) / test_size;
     }
 
     // nrc == 2: kernel computes a 2x2 dot product matrix
@@ -125,7 +126,7 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     const float ref11 = dot_product(test_data3, test_data4, test_size);
 
     const auto err = [test_size](float val, float ref) {
-        const float e = fabsf(val - ref) / test_size;
+        const float e = std::fabs(val - ref) / test_size;
         return std::isfinite(e) ? e : INFINITY;
     };
 
@@ -144,7 +145,7 @@ static int test_vec_dot_f32(bool verbose) {
         float result = 0.0f;
         f32->vec_dot(n, &result, 0, a.data(), 0, b.data(), 0, 1);
         const float ref = dot_product(a.data(), b.data(), n);
-        const float error = fabsf(result - ref) / n;
+        const float error = std::fabs(result - ref) / n;
 
         const bool failed = !(error < MAX_QUANTIZATION_REFERENCE_ERROR);
         num_failed += failed;
@@ -177,18 +178,18 @@ static const float F8_E4M3_VALUES[] = {
 };
 
 static uint8_t fp32_to_f8_e4m3_ref(float value) {
-    if (isnan(value)) {
+    if (std::isnan(value)) {
         return 0x7F;
     }
-    const uint8_t sign = signbit(value) ? 0x80 : 0;
-    const double magnitude = fabs((double) value);
+    const uint8_t sign = std::signbit(value) ? 0x80 : 0;
+    const double magnitude = std::fabs((double) value);
     if (magnitude >= F8_E4M3_VALUES[126]) {
         return sign | 126;
     }
     int nearest = 0;
     double distance = magnitude;
     for (int i = 1; i < 127; ++i) {
-        const double candidate = fabs(magnitude - F8_E4M3_VALUES[i]);
+        const double candidate = std::fabs(magnitude - F8_E4M3_VALUES[i]);
         if (candidate < distance || (candidate == distance && (i & 1) == 0)) {
             nearest = i;
             distance = candidate;
@@ -221,9 +222,9 @@ static int test_f8_e4m3(bool verbose) {
 
     for (int i = 0; i < 256; ++i) {
         const bool is_nan = (i & 0x7F) == 0x7F;
-        const float expected = is_nan ? NAN : copysignf(F8_E4M3_VALUES[i & 0x7F], i & 0x80 ? -1.0f : 1.0f);
-        const bool decode_failed = is_nan ? !isnan(decoded[i])
-            : decoded[i] != expected || (expected == 0.0f && signbit(decoded[i]) != signbit(expected));
+        const float expected = is_nan ? NAN : std::copysign(F8_E4M3_VALUES[i & 0x7F], i & 0x80 ? -1.0f : 1.0f);
+        const bool decode_failed = is_nan ? !std::isnan(decoded[i])
+            : decoded[i] != expected || (expected == 0.0f && std::signbit(decoded[i]) != std::signbit(expected));
         const bool encode_failed = !is_nan && roundtrip[i] != encoded[i];
         if (decode_failed || encode_failed) {
             num_failed++;
@@ -241,14 +242,14 @@ static int test_f8_e4m3(bool verbose) {
     }
     for (int i = 0; i < 126; ++i) {
         const float midpoint = (F8_E4M3_VALUES[i] + F8_E4M3_VALUES[i + 1]) / 2.0f;
-        for (float value : {nextafterf(midpoint, -INFINITY), midpoint, nextafterf(midpoint, INFINITY)}) {
+        for (float value : {std::nextafter(midpoint, -INFINITY), midpoint, std::nextafter(midpoint, INFINITY)}) {
             inputs.push_back(value);
             inputs.push_back(-value);
         }
     }
     for (float value : {std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::max(),
-                       nextafterf(448.0f, INFINITY), nextafterf(464.0f, -INFINITY), 464.0f,
-                       nextafterf(464.0f, INFINITY), INFINITY, NAN}) {
+                       std::nextafter(448.0f, INFINITY), std::nextafter(464.0f, -INFINITY), 464.0f,
+                       std::nextafter(464.0f, INFINITY), INFINITY, NAN}) {
         inputs.push_back(value);
         inputs.push_back(-value);
     }
@@ -276,11 +277,11 @@ static int test_f8_e4m3(bool verbose) {
             const uint8_t code = (uint8_t) (i % 254 + (i % 254 >= 127));
             x[i + 1] = code;
             y[i + 1] = (i % 7 - 3) * 0.125f;
-            expected += copysignf(F8_E4M3_VALUES[code & 0x7F], code & 0x80 ? -1.0f : 1.0f) * y[i + 1];
+            expected += std::copysign(F8_E4M3_VALUES[code & 0x7F], code & 0x80 ? -1.0f : 1.0f) * y[i + 1];
         }
         float actual;
         traits_cpu->vec_dot(n, &actual, 0, x.data() + 1, 0, y.data() + 1, 0, 1);
-        const bool failed = fabs(actual - expected) > 1e-5 * std::max(1.0, fabs(expected));
+        const bool failed = std::fabs(actual - expected) > 1e-5 * std::max(1.0, std::fabs(expected));
         num_failed += failed;
         if (verbose || failed) {
             printf("f8_e4m3 dot n=%d:                  %s (ref=%f got=%f)\n", n, RESULT_STR[failed], expected, actual);
@@ -293,7 +294,7 @@ static int test_f8_e4m3(bool verbose) {
         x[0] = x.back() = code;
         float actual;
         traits_cpu->vec_dot(x.size(), &actual, 0, x.data(), 0, y.data(), 0, 1);
-        num_failed += !isnan(actual);
+        num_failed += !std::isnan(actual);
     }
 
     if (verbose || num_failed) {
@@ -339,6 +340,7 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -364,7 +366,7 @@ static int test_vec_dot_q(bool verbose) {
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -426,6 +428,67 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+// Weights that are already ternary with one scale per 128 elements must survive a
+// PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
+static int test_ptq1_0_roundtrip(bool verbose) {
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_PTQ1_0);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PTQ1_0);
+    static_assert(GGML_TYPE_PTQ1_0 == 143, "published PTQ1_0 tensor type");
+    if (qfns->blck_size != 128 || qfns->type_size != 28 || ggml_blck_size(GGML_TYPE_TQ1_0) != 256) {
+        return 1;
+    }
+
+    int byte_failures = 0;
+    for (int value : {0, 1, -1}) {
+        std::vector<float> block(128, (float) value);
+        std::vector<uint8_t> encoded(28);
+        qfns->from_float_ref(block.data(), encoded.data(), 128);
+        // the scale is a ggml_half in host byte order, so compare against the host encoding of 0 or 1
+        const ggml_fp16_t d = ggml_fp32_to_fp16(value == 0 ? 0.0f : 1.0f);
+        uint8_t d_bytes[2];
+        memcpy(d_bytes, &d, sizeof(d_bytes));
+        for (size_t i = 0; i < encoded.size(); ++i) {
+            const uint8_t expected = i < 24 ? (value == 0 ? 128 : value == 1 ? 255 : 0) :
+                                     i < 26 ? (value == 0 ? 127 : value == 1 ? 253 : 0) :
+                                     d_bytes[i - 26];
+            byte_failures += encoded[i] != expected;
+        }
+    }
+    if (byte_failures || verbose) {
+        printf("ptq1_0 published block bytes:        %s (%d differing bytes)\n", RESULT_STR[byte_failures != 0], byte_failures);
+    }
+
+    const int n_blocks = 64;
+    const int n        = n_blocks * 128;
+
+    std::vector<float>   x(n), y(n);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_0, n));
+
+    uint32_t seed = 1;
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = 0.25f * (1 + b % 8);
+        for (int i = 0; i < 128; i++) {
+            seed = seed * 1103515245u + 12345u;
+            x[b*128 + i] = scale * (float) ((int) ((seed >> 16) % 3) - 1);
+        }
+        x[b*128 + b % 128] = scale; // keep the block maximum at the scale
+    }
+
+    qfns_cpu->from_float(x.data(), q.data(), n);
+    qfns->to_float(q.data(), y.data(), n);
+
+    int n_diff = 0;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+    }
+
+    const bool failed = n_diff != 0;
+    if (failed || verbose) {
+        printf("%5s ternary round trip:            %s (%d of %d values differ)\n", ggml_type_name(GGML_TYPE_PTQ1_0), RESULT_STR[failed], n_diff, n);
+    }
+    return failed || byte_failures != 0;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -449,6 +512,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_ptq1_0_roundtrip(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

@@ -15,10 +15,11 @@
 struct server_queue {
 private:
     int id = 0;
-    bool running  = false;
+    bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
+    int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
     // queues
     std::deque<server_task> queue_tasks;
@@ -67,7 +68,11 @@ public:
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
+    // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
+
+    // let the server sleep again once the caller no longer uses the server state
+    void release_inflight();
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -177,6 +182,7 @@ public:
     void remove_waiting_task_ids(const std::unordered_set<int> & id_tasks);
 
     // This function blocks the thread until there is a response for one of the id_tasks
+    // after terminate(), return the pending results first, then an ERROR_TYPE_UNAVAILABLE error
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
 
     // same as recv(), but have timeout in seconds
@@ -193,7 +199,7 @@ public:
     // (used by router mode)
     void broadcast(server_task_result_ptr && result);
 
-    // terminate the waiting loop
+    // wake up all readers, used when no more results will be sent
     void terminate();
 };
 

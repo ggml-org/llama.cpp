@@ -31,6 +31,8 @@ struct common_remote_params {
     common_header_list headers;
     long timeout  = 0;           // in seconds, 0 means no timeout
     long max_size = 0;           // unlimited if 0
+    // if set: called per hop (redirects too), returns the address to connect to, throws to refuse
+    std::function<std::string(const std::string & host)> resolve_host;
 };
 
 // get remote file content, returns <http_code, raw_response_body>
@@ -133,6 +135,9 @@ struct common_download_hf_plan {
     hf_cache::hf_file preset; // if set, only this file is downloaded
 };
 common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts);
+
+// the tag of a GGUF file, as the cached model list names it, for ex. "model-Q4_K_M-00001-of-00002.gguf" -> "Q4_K_M"
+std::string common_download_get_tag(const std::string & path);
 
 // a sidecar kind a download can pull next to its model: mmproj, and the draft heads
 // of --spec-type draft-<name>

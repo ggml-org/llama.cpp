@@ -187,9 +187,12 @@ private:
     void on_line(child_t & c, server_subproc_stream stream, const std::string & line) {
         if (stream == SERVER_SUBPROC_STDERR) {
             LOG("[%5d] %s", c.port, line.c_str()); // forward log
+            if (c.role != SERVER_ROLE_MEASURE) {
+                models.on_child_log(c.name, line);
+            }
         } else if (string_starts_with(line, CMD_CHILD_TO_ROUTER_STATE)) {
             LOG_DBG("[%5d] %s", c.port, line.c_str()); // prevent spamming the log
-            models.handle_child_state(c.name, line);
+            models.handle_child_state(c.name, c.role, line);
         } else {
             SRV_WRN("[%5d] unexpected output on the command pipe: %s", c.port, line.c_str());
         }
@@ -265,20 +268,48 @@ private:
 // delete). distinct from params.timeout_read/write which only applies to the generation proxy
 static constexpr int STREAM_LOOKUP_TIMEOUT_MS = 250;
 
+// router already checked the origin; child sees a loopback Host, so do not forward origin headers
+static bool is_browser_origin_header(const std::string & key) {
+    std::string lower = key;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    return lower == "origin" || lower.compare(0, 10, "sec-fetch-") == 0;
+}
+
+static std::map<std::string, std::string> child_request_headers(const std::map<std::string, std::string> & headers) {
+    std::map<std::string, std::string> out;
+    for (const auto & [key, value] : headers) {
+        if (!is_browser_origin_header(key)) {
+            out.emplace(key, value);
+        }
+    }
+    return out;
+}
+
+// the options the router owns, a child never gets them from a preset or a spawn request
+static const char * ROUTER_RESERVED_ARGS[] = {
+    "LLAMA_ARG_SSL_KEY_FILE",
+    "LLAMA_ARG_SSL_CERT_FILE",
+    "LLAMA_API_KEY",
+    "LLAMA_ARG_API_KEY_FILE",
+    "LLAMA_ARG_MODELS_DIR",
+    "LLAMA_ARG_MODELS_MAX",
+    "LLAMA_ARG_MODELS_MEMORY_MARGIN",
+    "LLAMA_ARG_MODELS_PRESET",
+    "LLAMA_ARG_MODELS_AUTOLOAD",
+    "LLAMA_ARG_CONNECT",
+    "LLAMA_ARG_CONNECT_CODE",
+    "LLAMA_ARG_MCP_SERVERS_CONFIG",
+    "LLAMA_ARG_MCP_SERVERS_JSON",
+    "LLAMA_ARG_SERVICE_SOCK",
+};
+
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
-    preset.unset_option("LLAMA_ARG_SSL_KEY_FILE");
-    preset.unset_option("LLAMA_ARG_SSL_CERT_FILE");
-    preset.unset_option("LLAMA_API_KEY");
-    preset.unset_option("LLAMA_ARG_API_KEY_FILE");
-    preset.unset_option("LLAMA_ARG_MODELS_DIR");
-    preset.unset_option("LLAMA_ARG_MODELS_MAX");
-    preset.unset_option("LLAMA_ARG_MODELS_MEMORY_MARGIN");
-    preset.unset_option("LLAMA_ARG_MODELS_PRESET");
-    preset.unset_option("LLAMA_ARG_MODELS_AUTOLOAD");
-    preset.unset_option("LLAMA_ARG_CONNECT");
-    preset.unset_option("LLAMA_ARG_CONNECT_CODE");
+    for (const char * key : ROUTER_RESERVED_ARGS) {
+        preset.unset_option(key);
+    }
     if (unset_model_args) {
         preset.unset_option("LLAMA_ARG_MODEL");
+        preset.unset_option("LLAMA_ARG_SHARD");
         preset.unset_option("LLAMA_ARG_MMPROJ");
         preset.unset_option("LLAMA_ARG_ALIAS");
         preset.unset_option("LLAMA_ARG_HF_REPO");
@@ -426,6 +457,28 @@ void server_models::instance_t::request_exit() const {
     request_child_exit(*subproc);
 }
 
+// aliases and tags from the --alias and --tags options of the preset (comma-separated)
+static void parse_aliases_tags(server_model_meta & meta) {
+    std::string alias_str;
+    if (meta.preset.get_option("LLAMA_ARG_ALIAS", alias_str) && !alias_str.empty()) {
+        for (auto & alias : string_split<std::string>(alias_str, ',')) {
+            alias = string_strip(alias);
+            if (!alias.empty()) {
+                meta.aliases.insert(alias);
+            }
+        }
+    }
+    std::string tags_str;
+    if (meta.preset.get_option("LLAMA_ARG_TAGS", tags_str) && !tags_str.empty()) {
+        for (auto & tag : string_split<std::string>(tags_str, ',')) {
+            tag = string_strip(tag);
+            if (!tag.empty()) {
+                meta.tags.insert(tag);
+            }
+        }
+    }
+}
+
 void server_models::add_model(server_model_meta && meta) {
     if (mapping.find(meta.name) != mapping.end()) {
         throw std::runtime_error(string_format("model '%s' appears multiple times", meta.name.c_str()));
@@ -439,27 +492,7 @@ void server_models::add_model(server_model_meta && meta) {
         }
     }
 
-    // parse aliases from preset's --alias option (comma-separated)
-    std::string alias_str;
-    if (meta.preset.get_option("LLAMA_ARG_ALIAS", alias_str) && !alias_str.empty()) {
-        for (auto & alias : string_split<std::string>(alias_str, ',')) {
-            alias = string_strip(alias);
-            if (!alias.empty()) {
-                meta.aliases.insert(alias);
-            }
-        }
-    }
-
-    // parse tags from preset's --tags option (comma-separated)
-    std::string tags_str;
-    if (meta.preset.get_option("LLAMA_ARG_TAGS", tags_str) && !tags_str.empty()) {
-        for (auto & tag : string_split<std::string>(tags_str, ',')) {
-            tag = string_strip(tag);
-            if (!tag.empty()) {
-                meta.tags.insert(tag);
-            }
-        }
-    }
+    parse_aliases_tags(meta);
 
     // validate aliases do not conflict with existing names or aliases
     for (const auto & alias : meta.aliases) {
@@ -597,7 +630,7 @@ void server_unfinished_downloads::save() {
         data["downloads"].push_back({ {"model", d.model}, {"sidecars", d.sidecars}, {"partials", partials} });
     }
     try {
-        fs_write_atomic(std::filesystem::u8path(unfinished_downloads_path()), data.dump());
+        fs_write_atomic(unfinished_downloads_path(), data.dump());
     } catch (const std::exception & e) {
         LOG_WRN("failed to record unfinished downloads: %s\n", e.what());
     }
@@ -614,7 +647,7 @@ void server_unfinished_downloads::delete_partials(const std::vector<common_downl
             continue;
         }
         std::error_code ec;
-        std::filesystem::remove(std::filesystem::u8path(p.path), ec);
+        std::filesystem::remove(p.path, ec);
     }
 }
 
@@ -696,6 +729,8 @@ void server_models::unfinished_downloads_remove(const std::string & name) {
     }
     bool ok = common_download_remove(name);
     SRV_INF("removing unfinished download name=%s (%s)\n", name.c_str(), ok ? "succeeded" : "nothing cached");
+    // other clients still list it as a paused download
+    notify_sse("model_remove", name, {});
 }
 
 bool server_models::remove_sidecar(const std::string & name, const std::string & kind) {
@@ -712,16 +747,7 @@ bool server_models::remove_sidecar(const std::string & name, const std::string &
 }
 
 void server_models::notify_sse(const std::string & event, const std::string & model_id, const json & data) {
-    std::unique_ptr<server_task_result_router> result = std::make_unique<server_task_result_router>();
-    result->data = {
-        {"model", model_id},
-        {"event", event},
-    };
-    if (!data.is_null()) {
-        result->data["data"] = data;
-    }
-    SRV_DBG("notifying SSE clients about event '%s' for model '%s': %s\n", event.c_str(), model_id.c_str(), safe_json_to_str(result->data).c_str());
-    sse.broadcast(std::move(result));
+    sse.notify(event, model_id, data);
 }
 
 void server_models::load_models() {
@@ -929,7 +955,7 @@ void server_models::load_models() {
         // find running models whose source was removed or whose preset changed
         std::vector<std::string> to_unload;
         for (const auto & [name, inst] : mapping) {
-            if (!inst.meta.is_running()) continue;
+            if (!inst.meta.is_running() || inst.meta.is_spawned()) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) {
                 to_unload.push_back(name); // removed from source
@@ -962,6 +988,8 @@ void server_models::load_models() {
             } else if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADED) {
                 // download finished, safe to erase
                 it = mapping.erase(it);
+            } else if (it->second.meta.is_spawned() && (it->second.meta.is_running() || it->second.meta.evicted)) {
+                ++it; // started by a spawn request, not from a source
             } else if (final_presets.find(it->first) == final_presets.end()) {
                 SRV_INF("(reload) removing model name=%s (no longer in source)\n", it->first.c_str());
                 it = mapping.erase(it);
@@ -972,7 +1000,7 @@ void server_models::load_models() {
 
         // update presets for non-running models still in source
         for (auto & [name, inst] : mapping) {
-            if (inst.meta.is_running()) continue;
+            if (inst.meta.is_running() || inst.meta.evicted) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) continue; // erased above
 
@@ -981,6 +1009,13 @@ void server_models::load_models() {
                 inst.meta.memory = {};
             }
             inst.meta.preset = it->second;
+            if (inst.meta.is_spawned()) {
+                // a spawned model that exited and is in a source now, for ex. the -hf it downloaded
+                inst.meta.source = get_source(name);
+                inst.meta.spawn_cwd.clear();
+                inst.meta.spawn_env.clear();
+                inst.shadow.reset();
+            }
 
             // re-parse aliases, then validate against other models
             std::set<std::string> new_aliases;
@@ -1219,6 +1254,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
     inst.meta.last_used   = ggml_time_ms();
+    inst.meta.evicted     = false;
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -1232,6 +1268,10 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
+        for (const auto & kv : inst.meta.spawn_env) {
+            const size_t eq = kv.find('=');
+            set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
+        }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
@@ -1265,9 +1305,16 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         // the child writes its commands to stdout and its logs to stderr
         int options = subprocess_option_no_window;
-        if (!inst.subproc->sproc.create(child_args, options, child_env)) {
+        const char * cwd = inst.meta.spawn_cwd.empty() ? nullptr : inst.meta.spawn_cwd.c_str();
+        if (!inst.subproc->sproc.create(child_args, options, child_env, cwd)) {
             throw std::runtime_error("failed to spawn server instance");
         }
+    }
+
+    inst.log = std::make_shared<server_log_ring>();
+    {
+        std::lock_guard<std::mutex> lk_logs(logs_mutex);
+        log_rings[name] = inst.log;
     }
 
     // remember the download: the partial files carry a content hash, not the name
@@ -1278,9 +1325,12 @@ void server_models::load(const std::string & name, const load_options & opts) {
     // old process should have exited already, but just in case, we clean it up here
     {
         auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.subproc && it->second.subproc->is_alive()) {
-            SRV_WRN("old process for model name=%s is still alive, this is unexpected\n", name.c_str());
-            it->second.subproc->terminate(); // force kill
+        if (it != mapping.end()) {
+            if (it->second.subproc && it->second.subproc->is_alive()) {
+                SRV_WRN("old process for model name=%s is still alive, this is unexpected\n", name.c_str());
+                it->second.subproc->terminate(); // force kill
+            }
+            inst.shadow = std::move(it->second.shadow);
         }
     }
 
@@ -1323,6 +1373,19 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             stopping_models.erase(name);
             return; // entry erased, or a newer instance took the name
         }
+        auto & inst = it->second;
+        if (inst.log) {
+            inst.log->close();
+        }
+        // the name goes back to the entry the spawned model shadowed, before the status is broadcast
+        if (inst.meta.evicted) {
+            SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
+        } else if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
+            SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
+                name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
+            inst.meta = std::move(*inst.shadow);
+            inst.shadow.reset();
+        }
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
         // instance will be cleaned up on next load_models() call
@@ -1337,12 +1400,207 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
     }
 }
 
+//
+// service API: spawn
+//
+
+// backend and device selection, for ex. CUDA_VISIBLE_DEVICES or GGML_VK_VISIBLE_DEVICES
+static const char * SPAWN_ENV_PREFIXES[] = {
+    "GGML_",
+    "CUDA_",
+    "HIP_",
+    "ROCR_",
+    "HSA_",
+    "MUSA_",
+    "SYCL_",
+    "ONEAPI_",
+    "ZE_",
+};
+
+// the environment a spawn request may set: the variables of the arg table and the backend ones, except the ones the router owns
+static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::string & key) {
+    for (const char * reserved : ROUTER_RESERVED_ARGS) {
+        if (key == reserved) {
+            return false;
+        }
+    }
+    if (key == "LLAMA_CACHE") {
+        return true;
+    }
+    for (const char * prefix : SPAWN_ENV_PREFIXES) {
+        if (string_starts_with(key, prefix)) {
+            return true;
+        }
+    }
+    for (const auto & opt : ctx.ctx_params.options) {
+        if (opt.env != nullptr && key == opt.env) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string server_models::spawn(const spawn_options & opts) {
+    // parse the args the way the child will
+    std::vector<std::string> args = { "llama-server" };
+    args.insert(args.end(), opts.args.begin(), opts.args.end());
+    std::vector<char *> argv;
+    for (auto & a : args) {
+        argv.push_back(a.data());
+    }
+    common_preset preset;
+    try {
+        preset = ctx_preset.load_from_args((int) argv.size(), argv.data());
+    } catch (const std::exception & e) {
+        throw std::invalid_argument(e.what());
+    }
+    unset_reserved_args(preset, false);
+
+    // a relative model path is relative to the cwd of the request
+    if (!opts.cwd.empty()) {
+        for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MMPROJ", "LLAMA_ARG_SPEC_DRAFT_MODEL" }) {
+            std::string val;
+            if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
+                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+            }
+        }
+    }
+
+    std::string name = opts.name;
+    if (name.empty()) {
+        common_params p;
+        preset.apply_to_params(p, { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO" });
+        if (!p.model.hf_repo.empty() && common_download_split_repo_tag(p.model.hf_repo).second.empty()) {
+            // -hf without a tag: add the tag of the file the child will load, so the name matches the cache entry
+            common_download_opts dl_opts;
+            dl_opts.bearer_token = base_params.hf_token;
+            if (auto it = opts.env.find("HF_TOKEN"); it != opts.env.end()) {
+                dl_opts.bearer_token = it->second;
+            }
+            try {
+                const auto plan = common_download_get_hf_plan(p.model, dl_opts);
+                const std::string tag = plan.primary.path.empty() ? "" : common_download_get_tag(plan.primary.path);
+                if (!tag.empty()) {
+                    p.model.hf_repo += ":" + tag;
+                    preset.set_option(ctx_preset, "LLAMA_ARG_HF_REPO", p.model.hf_repo);
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("spawn: cannot resolve the tag of %s: %s\n", p.model.hf_repo.c_str(), e.what());
+            }
+        }
+        name = p.model.get_name();
+        if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
+            name = std::filesystem::u8path(p.model.path).stem().string();
+        }
+        if (name.empty()) {
+            throw std::invalid_argument("no model specified, use -m or -hf");
+        }
+    }
+
+    // the request args win over the router args
+    common_preset full = base_preset;
+    full.merge(preset);
+    full.name = name;
+
+    std::vector<std::string> env;
+    for (const auto & [key, value] : opts.env) {
+        if (is_spawn_env_allowed(ctx_preset, key)) {
+            env.push_back(key + "=" + value);
+        } else {
+            SRV_WRN("spawn of model name=%s: ignoring environment variable %s\n", name.c_str(), key.c_str());
+        }
+    }
+
+    std::unique_lock<std::mutex> lk(mutex);
+    cv.wait(lk, [this]() { return !is_reloading; });
+
+    auto busy = [](const server_model_meta & m) {
+        return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
+    };
+    auto it = mapping.find(name);
+    if (it != mapping.end() && busy(it->second.meta)) {
+        if (!opts.replace) {
+            throw std::invalid_argument("model '" + name + "' is already running");
+        }
+        SRV_INF("spawn of model name=%s replaces the running instance\n", name.c_str());
+        lk.unlock();
+        unload(name);
+        lk.lock();
+        wait(lk, name, [&](const server_model_meta & m) { return !busy(m); });
+        it = mapping.find(name);
+    }
+
+    // a spawned model that took the name of a listed one gives it back when it exits
+    std::optional<server_model_meta> shadow;
+    if (it != mapping.end()) {
+        shadow = it->second.meta.is_spawned() ? it->second.shadow : std::optional<server_model_meta>(it->second.meta);
+    }
+
+    server_model_meta meta;
+    meta.source       = SERVER_MODEL_SOURCE_SPAWNED;
+    meta.preset       = full;
+    meta.name         = name;
+    meta.status       = SERVER_MODEL_STATUS_UNLOADED;
+    meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
+    meta.spawn_cwd    = opts.cwd;
+    meta.spawn_env    = env;
+    parse_aliases_tags(meta);
+    for (const auto & alias : meta.aliases) {
+        for (const auto & [key, inst] : mapping) {
+            if (key != name && (key == alias || inst.meta.aliases.count(alias))) {
+                throw std::invalid_argument("alias '" + alias + "' conflicts with model '" + key + "'");
+            }
+        }
+    }
+    meta.update_args(ctx_preset, bin_path);
+    meta.update_caps(base_params);
+
+    instance_t inst;
+    inst.subproc = std::make_shared<server_subproc>();
+    inst.meta    = std::move(meta);
+    inst.shadow  = std::move(shadow);
+    mapping[name] = std::move(inst);
+    lk.unlock();
+
+    notify_sse("models_reload", "*");
+    try {
+        load(name);
+    } catch (...) {
+        // nothing started: give the name back
+        std::lock_guard<std::mutex> lk_err(mutex);
+        auto it_err = mapping.find(name);
+        if (it_err != mapping.end() && it_err->second.meta.is_spawned() && !it_err->second.meta.is_running()) {
+            if (it_err->second.shadow.has_value()) {
+                it_err->second.meta = std::move(*it_err->second.shadow);
+                it_err->second.shadow.reset();
+            } else {
+                mapping.erase(it_err);
+            }
+        }
+        throw;
+    }
+    return name;
+}
+
+std::shared_ptr<server_log_ring> server_models::get_log_ring(const std::string & name) {
+    std::lock_guard<std::mutex> lk(logs_mutex);
+    auto it = log_rings.find(name);
+    return it == log_rings.end() ? nullptr : it->second;
+}
+
+void server_models::on_child_log(const std::string & name, const std::string & line) {
+    if (auto ring = get_log_ring(name)) {
+        ring->push(line);
+    }
+}
+
 void server_models::unload(const std::string & name) {
     std::unique_lock<std::mutex> lk(mutex);
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
             SRV_INF("cancelling download for model name=%s\n", name.c_str());
+            it->second.download_stop_requested = true;
             it->second.request_exit();
             // for convenience, we wait the status change here
             wait(lk, name, [](const server_model_meta & new_meta) {
@@ -1370,6 +1628,7 @@ void server_models::unload_all() {
     for (auto & [name, inst] : mapping) {
         if (inst.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
             SRV_INF("cancelling download for model name=%s\n", name.c_str());
+            inst.download_stop_requested = true;
             inst.request_exit();
         } else if (inst.meta.is_running()) {
             SRV_INF("stopping model instance name=%s\n", name.c_str());
@@ -1403,6 +1662,10 @@ void server_models::update_status(const std::string & name, const update_status_
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             stopping_models.erase(name);
+            // the instance may exit in the middle of a download, drop its stale progress
+            if (meta.loaded_info.is_object()) {
+                meta.loaded_info.erase("progress");
+            }
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -1465,6 +1728,7 @@ void server_models::update_status(const std::string & name, const update_status_
 
 void server_models::update_download_progress(const std::string & name, const common_download_progress & progress, bool done, bool ok) {
     json curr;
+    bool stopped = false;
     {
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
@@ -1473,6 +1737,7 @@ void server_models::update_download_progress(const std::string & name, const com
                 // mark the instance to be erased on next load_models() call
                 it->second.meta.status = SERVER_MODEL_STATUS_DOWNLOADED;
                 need_reload = true;
+                stopped = it->second.download_stop_requested;
 
                 // a download that failed keeps its tag: its partial files are still
                 // there and re-posting the tag resumes them
@@ -1494,9 +1759,36 @@ void server_models::update_download_progress(const std::string & name, const com
     }
     if (done) {
         cv.notify_all(); // notify in case unload() is waiting for download to be cancelled
-        notify_sse(ok ? "download_finished" : "download_failed", name, {});
+        // a stop a client asked for (pause or cancel) is no error: say so, so that every
+        // client, not only the one that asked, can tell it from a failed download
+        if (ok) {
+            notify_sse("download_finished", name, {});
+        } else {
+            notify_sse("download_failed", name, stopped ? json{{"stopped", true}} : json{});
+        }
     } else {
         notify_sse("download_progress", name, curr);
+    }
+}
+
+// an instance that pulls files while loading keeps running, so unlike update_download_progress()
+// this only ends the download feed: no status change, no exit
+void server_models::finish_instance_download(const std::string & name, bool ok) {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            return;
+        }
+        json & info = it->second.meta.loaded_info;
+        if (info.contains("progress")) {
+            info.erase("progress");
+        }
+    }
+    if (ok) {
+        notify_sse("download_finished", name, {});
+    } else {
+        notify_sse("download_failed", name, {});
     }
 }
 
@@ -1517,6 +1809,7 @@ bool server_models::remove(const std::string & name) {
     if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
         // cancel in-flight download
         SRV_INF("cancelling download for model name=%s\n", name.c_str());
+        it->second.download_stop_requested = true;
         it->second.request_exit();
     } else if (it->second.meta.is_running()) {
         // stop running instance
@@ -1702,7 +1995,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
-    SRV_INF("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta->port);
     std::string proxy_path = req.path;
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
@@ -1713,7 +2006,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             CHILD_ADDR,
             meta->port,
             proxy_path,
-            req.headers,
+            child_request_headers(req.headers),
             req.body,
             req.files,
             // a detached request belongs to a replay session
@@ -1757,7 +2050,7 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         mapping[name].meta.last_used = ggml_time_ms();
         mapping[name].req_count++;
     }
-    SRV_INF("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
 
     std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(meta->port) + req.path;
     if (!req.query_string.empty()) {
@@ -1768,7 +2061,8 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
     for (const auto & [key, value] : req.headers) {
         std::string lower = key;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        if (lower == "host" || lower == "connection" || lower == "upgrade" || lower.compare(0, 14, "sec-websocket-") == 0) {
+        if (lower == "host" || lower == "connection" || lower == "upgrade" || lower.compare(0, 14, "sec-websocket-") == 0
+                || is_browser_origin_header(key)) {
             continue;
         }
         headers.emplace(key, value);
@@ -1813,7 +2107,7 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
     }
 }
 
-void server_models::handle_child_state(const std::string & name, const std::string & raw_input) {
+void server_models::handle_child_state(const std::string & name, server_role_type role, const std::string & raw_input) {
     server_state state;
     json payload;
 
@@ -1838,12 +2132,15 @@ void server_models::handle_child_state(const std::string & name, const std::stri
                         return it->second.request_exit();
                     }
                 };
-                if (result == "download_finished") {
-                    update_download_progress(name, {}, true, true);
-                    request_exit();
-                } else if (result == "download_failed") {
-                    update_download_progress(name, {}, true, false);
-                    request_exit();
+                if (result == "download_finished" || result == "download_failed") {
+                    const bool ok = (result == "download_finished");
+                    if (role == SERVER_ROLE_DOWNLOAD) {
+                        // a download child only fetches files, an instance keeps loading the model
+                        update_download_progress(name, {}, true, ok);
+                        request_exit();
+                    } else {
+                        finish_instance_download(name, ok);
+                    }
                 } else if (!url.empty()) {
                     common_download_progress p;
                     p.url        = url;
@@ -1897,7 +2194,7 @@ void server_models::handle_child_state(const std::string & name, const std::stri
 }
 
 //
-// server_models_routes
+// server_models_sse
 //
 
 // RAII wrapper similar to server_response_reader, but doesn't use server_queue
@@ -1935,6 +2232,61 @@ struct server_models_sse_client {
         // should not reach here
     }
 };
+
+void server_models_sse::notify(const std::string & event, const std::string & model_id, const json & data) {
+    std::unique_ptr<server_task_result_router> result = std::make_unique<server_task_result_router>();
+    result->data = {
+        {"model", model_id},
+        {"event", event},
+    };
+    if (!data.is_null()) {
+        result->data["data"] = data;
+    }
+    SRV_DBG("notifying SSE clients about event '%s' for model '%s': %s\n", event.c_str(), model_id.c_str(), safe_json_to_str(result->data).c_str());
+    // under the lock, so that a client connecting meanwhile gets this event either replayed or queued, not both
+    std::lock_guard<std::mutex> lk(mutex);
+    if (replay_last) {
+        last_event = result->data;
+    }
+    queue.broadcast(std::move(result));
+}
+
+server_http_context::handler_t server_models_sse::make_handler(std::function<bool()> should_stop) {
+    return [this, should_stop = std::move(should_stop)](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "text/event-stream";
+        std::shared_ptr<server_models_sse_client> sse_client;
+        std::string pending; // the replayed event, sent first
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            sse_client = std::make_shared<server_models_sse_client>(queue);
+            if (replay_last && !last_event.is_null()) {
+                pending = "data: " + safe_json_to_str(last_event) + "\n\n";
+            }
+        }
+        res->next = [should_stop, sse_client, pending = std::move(pending), &req](std::string & output) mutable -> bool {
+            if (!pending.empty()) {
+                output = std::move(pending);
+                pending.clear();
+                return true;
+            }
+            auto result = sse_client->next([&]() {
+                return should_stop() || req.should_stop();
+            });
+            if (result == nullptr) {
+                return false; // client disconnected or should_stop
+            }
+            output = "data: " + safe_json_to_str(result->to_json()) + "\n\n";
+            return true; // listen for the next event
+        };
+        return res;
+    };
+}
+
+//
+// server_models_routes
+//
 
 static void res_ok(std::unique_ptr<server_http_res> & res, const json & response_data) {
     res->status = 200;
@@ -2024,7 +2376,7 @@ void server_models_routes::init_routes() {
             // main instance
             auto res = std::make_unique<server_http_res>();
             json props = {
-                // TODO: add support for this on web UI
+                // TODO: add support for this in Llama Chat
                 {"role",                 "router"},
                 {"max_instances",        params.models_max},
                 {"models_autoload",      params.models_autoload},
@@ -2274,27 +2626,21 @@ void server_models_routes::init_routes() {
             return res;
         }
         models.unload(model->name);
+        const std::string wait = req.get_param("wait");
+        if (wait == "1" || wait == "true") {
+            // a new port means another request already started the model again
+            const int port = model->port;
+            models.wait(model->name, [port](const server_model_meta & m) {
+                return !m.is_running() || m.port != port;
+            });
+        }
         res_ok(res, {{"success", true}});
         return res;
     };
 
-    this->get_router_models_sse = [this](const server_http_req & req) {
-        auto res = std::make_unique<server_http_res>();
-        res->status = 200;
-        res->content_type = "text/event-stream";
-        auto sse_client = std::make_shared<server_models_sse_client>(models.sse);
-        res->next = [this, sse_client, &req](std::string & output) -> bool {
-            auto result = sse_client->next([&]() {
-                return stopping.load(std::memory_order_relaxed) || req.should_stop();
-            });
-            if (result == nullptr) {
-                return false; // client disconnected or should_stop
-            }
-            output = "data: " + safe_json_to_str(result->to_json()) + "\n\n";
-            return true; // listen for the next event
-        };
-        return res;
-    };
+    this->get_router_models_sse = models.sse.make_handler([this]() {
+        return stopping.load(std::memory_order_relaxed);
+    });
 
     this->post_router_models = [this](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
@@ -2409,7 +2755,7 @@ void server_models_routes::init_routes() {
                 CHILD_ADDR,
                 owner->port,
                 child_path,
-                req.headers,
+                child_request_headers(req.headers),
                 req.body,
                 req.files,
                 req.should_stop,
@@ -2624,7 +2970,8 @@ server_http_proxy::server_http_proxy(
         const std::map<std::string, uploaded_file> & files,
         const std::function<bool()> should_stop,
         int32_t timeout_read,
-        int32_t timeout_write
+        int32_t timeout_write,
+        const std::string & resolved_addr
         ) {
     // shared between reader and writer threads
     auto cli  = std::make_shared<httplib::ClientImpl>(host, port);
@@ -2639,7 +2986,11 @@ server_http_proxy::server_http_proxy(
     }
 
     // setup Client
-    cli->set_follow_location(true);
+    if (!resolved_addr.empty()) {
+        // pin the checked address; a redirect could lead to an unchecked one
+        cli->set_direct_hostname_addr_map({{host, resolved_addr}});
+    }
+    cli->set_follow_location(resolved_addr.empty());
     cli->set_connection_timeout(timeout_read, 0); // use --timeout value instead of hardcoded 5 s
     cli->set_write_timeout(timeout_read, 0); // reversed for cli (client) vs srv (server)
     cli->set_read_timeout(timeout_write, 0);
