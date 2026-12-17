@@ -60,6 +60,42 @@ def test_agent_default(server):
         assert call(c, "list")[0]["id"] == sid
 
 
+def test_agent_lock(server, tmp_path):
+    server.start()
+    assert server.make_request("GET", "/props").body["agent_enabled"]
+    other = ServerPreset.router()
+    other.server_port = server.server_port + 1
+    other.config_dir = server.config_dir
+    other.no_ui = True
+    other.log_path = str(tmp_path / "second.log")
+    other.start()
+    assert not other.make_request("GET", "/props").body["agent_enabled"]
+    assert requests.get(other.make_url("/agent/status"), timeout=5).status_code == 404
+    other.stop()
+    assert "disabling agent mode" in Path(other.log_path).read_text()
+
+    other.server_agent = True
+    with pytest.raises(RuntimeError, match="Server process died"):
+        other.start(timeout_seconds=10)
+    other.stop()
+    assert "agent.lock" in Path(other.log_path).read_text()
+
+    other.config_dir = str(tmp_path / "independent")
+    other.start()
+    assert other.make_request("GET", "/props").body["agent_enabled"]
+    other.stop()
+
+    other.config_dir = server.config_dir
+    other.server_agent = None
+    other.start()
+    server.process.kill()
+    server.process.wait(timeout=5)
+    assert not other.make_request("GET", "/props").body["agent_enabled"]
+    other.stop()
+    other.start()
+    assert other.make_request("GET", "/props").body["agent_enabled"]
+
+
 def test_agent_no_tools(server):
     server.server_tools = "none"
     server.start()

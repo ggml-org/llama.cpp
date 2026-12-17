@@ -209,6 +209,10 @@ bool cli_context::init() {
 void cli_context::fetch_server_props() {
     try {
         json props = json::parse(client.get("/props"));
+        if (server && params.server_agent && !props.value("agent_enabled", true)) {
+            params.server_agent = false;
+            client.agent_key.clear();
+        }
         model_name = props.value("model_alias", "");
         if (model_name.empty()) {
             const std::string path = props.value("model_path", "");
