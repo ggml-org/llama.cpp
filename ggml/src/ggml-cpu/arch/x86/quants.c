@@ -3745,10 +3745,6 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined __AVX2__
-#ifdef __BMI2__
-    const bool use_pdep = iq1_use_pdep();
-#endif
-
 
     __m256 accum = _mm256_setzero_ps();
     float accum1 = 0;
@@ -3763,7 +3759,7 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         for (int ib = 0; ib < QK_K/32; ib += 2) {
             __m256i q1b_1, q1b_2;
 #ifdef __BMI2__
-            if (use_pdep) {
+            if (iq1_use_pdep()) {
                 const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib], 0x700070007000700ULL);
                 const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib + 1], 0x700070007000700ULL);
                 const uint16_t *idx1 = (const uint16_t *)(&packed_idx1);
@@ -3874,10 +3870,6 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     iq1m_scale_t scale;
 
 #if defined __AVX2__
-#ifdef __BMI2__
-    const bool use_pdep = iq1_use_pdep();
-#endif
-
 
     const __m256i mask = _mm256_set1_epi16(0x7);
     const __m256i mone = _mm256_set1_epi16(1);
@@ -3910,7 +3902,7 @@ void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         for (int ib = 0; ib < QK_K/32; ib += 2) {
             __m256i q1b_1, q1b_2, delta1, delta2;
 #ifdef __BMI2__
-            if (use_pdep) {
+            if (iq1_use_pdep()) {
                 const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL)
                                            | _pdep_u64(*(const uint16_t*)(qh) & 0x7777, 0xf000f000f000f00ULL);
                 const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL)
