@@ -439,6 +439,55 @@ kernel void kernel_opt_step_sgd_f32(
     x[gid] = x[gid] * (1.0f - pars[0] * pars[1]) - pars[0] * g[gid];
 }
 
+// dst[i0,i1,i2,i3] = sum_k src0[i0,k,i02,i03] * src1[i1,k,i2,i3]
+// one thread per dst element, the src1 row is staged in threadgroup memory
+kernel void kernel_out_prod_f32(
+        constant ggml_metal_kargs_out_prod & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t tiitg = tpitg.x;
+    const int32_t nth   = ntg.x;
+
+    const int32_t i0 = tgpig.x*nth + tiitg;
+    const int32_t i1 = tgpig.y;
+    const int32_t i2 = tgpig.z % args.ne2;
+    const int32_t i3 = tgpig.z / args.ne2;
+
+    const int32_t i02 = i2/(args.ne2/args.ne02);
+    const int32_t i03 = i3/(args.ne3/args.ne03);
+
+    device const char * src0_ptr = src0 + i02*args.nb02 + i03*args.nb03 + i0*args.nb00;
+    device const char * src1_ptr = src1 + i1*args.nb10 + i2*args.nb12 + i3*args.nb13;
+
+    float sumf = 0.0f;
+
+    for (int32_t k0 = 0; k0 < args.ne01; k0 += nth) {
+        const int32_t k = k0 + tiitg;
+
+        shmem[tiitg] = k < args.ne01 ? *((device const float *) (src1_ptr + k*args.nb11)) : 0.0f;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (i0 < args.ne0) {
+            const int32_t nk = min(nth, args.ne01 - k0);
+            for (int32_t j = 0; j < nk; ++j) {
+                sumf += *((device const float *) (src0_ptr + (k0 + j)*args.nb01)) * shmem[j];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (i0 < args.ne0) {
+        *((device float *) (dst + i0*args.nb0 + i1*args.nb1 + i2*args.nb2 + i3*args.nb3)) = sumf;
+    }
+}
+
 template<typename T>
 kernel void kernel_memset(
         constant ggml_metal_kargs_memset & args,
