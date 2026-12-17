@@ -8,7 +8,7 @@ server = ServerPreset.tinyllama2()
 TAG_WAIT = "__TEST_TAG_WAIT_DONOR_SLOT__"
 TAG_COPY = "__TEST_TAG_SHARE_PROMPT__"
 
-N_SAME = 200  # tokens shared by the prompts
+N_SAME = 256  # tokens shared by the prompts
 N_OWN  = 40   # tokens of each prompt after the shared part
 
 
@@ -144,7 +144,7 @@ def test_no_share():
     log = LogReader(server.log_path)
 
     # the shared part is too short
-    prompts = [make_prompt(3, n_same=40), make_prompt(5, n_same=40)]
+    prompts = [make_prompt(3, n_same=N_SAME - 1), make_prompt(5, n_same=N_SAME - 1)]
     res = completions(prompts)
     assert res[1]["timings"]["cache_n"] == 0
 

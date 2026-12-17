@@ -254,7 +254,7 @@ struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
     // a donor must give at least this many tokens more than the slot of the task already has
-    int32_t n_donor_min = 64;
+    int32_t n_donor_min = 256;
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;

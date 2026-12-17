@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import statistics
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -157,7 +158,8 @@ def main():
     with ThreadPoolExecutor(args.slots) as pool:
         for case in args.cases:
             report = run(args, sessions, case, pool)
-            print(json.dumps(report), flush=True)
+            sys.stdout.write(json.dumps(report) + "\n")
+            sys.stdout.flush()
             failed |= bool(report.get("mismatches"))
     return int(failed)
 
