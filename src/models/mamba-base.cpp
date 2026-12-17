@@ -292,8 +292,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         }
 
         // Keep the state copy next to the scan so the backend can fuse them.
-        if (inp->input_rows) {
-            auto * rows = ggml_view_2d(ctx0, inp->input_rows, n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
+        if (auto * rows = inp->ssm_rows) {
             auto append = [&](ggml_tensor * value, ggml_tensor * cache) {
                 const int64_t width = value->ne[0]*value->ne[1];
                 auto * src = ggml_view_3d(ctx0, value, width, n_seq_tokens, n_seqs, value->nb[2], value->nb[3], 0);

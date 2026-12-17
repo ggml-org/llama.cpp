@@ -4339,6 +4339,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I64, n_cols, n_seqs);
             ggml_set_input(inp->input_rows);
             ggml_set_name(inp->input_rows, "ssm_input_rows");
+            inp->ssm_rows = n_cols == ubatch.n_seq_tokens ? inp->input_rows :
+                ggml_view_2d(ctx0, inp->input_rows, ubatch.n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
         }
         const bool mask = append || (cparams.ssm_replay_window && !cparams.n_rs_seq);
         inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, mask ? 2 : 1);
