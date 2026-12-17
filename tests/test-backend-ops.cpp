@@ -15562,6 +15562,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                               "permuted_view"}) {
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
+    // CUDA batch-1 MMVQ on Hopper: nwarps rows per block for at least 2048 rows, beyond the small K range
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 1, type_a == GGML_TYPE_Q8_0 ? 3072 : 5120, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_K, 2048, 1, 5120, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
     // CUDA few-row MMQ: 1-3 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units (one unit per ring stage)
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
@@ -17598,6 +17603,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t rows : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
+    }
+
+    // CUDA batch-1 MMVQ on Hopper with a fused bias: nwarps rows per block
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 2048, type == GGML_TYPE_Q8_0 ? 2048 : 5120,
+            false, 1, 1, false, true, false, false, { 1, 1 }));
     }
 
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.

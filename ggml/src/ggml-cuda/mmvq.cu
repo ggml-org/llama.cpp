@@ -109,7 +109,8 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
-    MMVQ_PARAMETERS_ORIN
+    MMVQ_PARAMETERS_ORIN,
+    MMVQ_PARAMETERS_HOPPER
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
@@ -131,6 +132,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_GB10;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
     return MMVQ_PARAMETERS_ORIN;
+#elif __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+    return MMVQ_PARAMETERS_HOPPER;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
     return MMVQ_PARAMETERS_PASCAL_DP4A;
 #else
@@ -165,6 +168,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
         return MMVQ_PARAMETERS_ORIN;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_HOPPER) {
+        return MMVQ_PARAMETERS_HOPPER;
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
         return MMVQ_PARAMETERS_PASCAL_DP4A;
@@ -662,7 +668,8 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return generic;
     }
-    if (table_id == MMVQ_PARAMETERS_ORIN) {
+    // The Hopper entry must stay equal to GENERIC: the host can pick GENERIC while the device runs sm_90 PTX.
+    if (table_id == MMVQ_PARAMETERS_ORIN || table_id == MMVQ_PARAMETERS_HOPPER) {
         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
     }
     return 1;
@@ -682,7 +689,25 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
+// Types that use nwarps rows per block beyond the small K range on Hopper, see should_use_small_k.
+static constexpr __host__ bool mmvq_small_k_hopper(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    // Must stay equal to GENERIC, see calc_nwarps.
+    if (table_id == MMVQ_PARAMETERS_HOPPER) {
+        return calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
             case 2:
@@ -1381,6 +1406,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {
             use = false;
+        }
+
+        // Hopper (measured on H100 and H200): nwarps rows per block is faster for most longer-K shapes with at least 2048 rows. Q8_0: at most 3 K loop iterations. Fused gate: mixed results.
+        // rows % nwarps == 0: rows are read without a bounds check.
+        if (table_id == MMVQ_PARAMETERS_HOPPER && cc == GGML_CUDA_CC_HOPPER && mmvq_small_k_hopper(type) && c_ncols_dst == 1 &&
+                !has_ids && fusion.gate == nullptr && nrows_x >= 2048 && nrows_x % nwarps == 0 &&
+                (type != GGML_TYPE_Q8_0 || blocks_per_row_x <= 3 * nwarps * blocks_per_iter_1warp)) {
+            use = true;
         }
 
         return use;
