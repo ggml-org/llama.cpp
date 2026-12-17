@@ -1,3 +1,6 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #if !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
 #define USE_CUB
 #endif // !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
@@ -218,7 +221,7 @@ __global__ void __launch_bounds__(d_state, 1)
         }
 
         // parallel accumulation for output
-        state_sum = warp_reduce_sum(state_sum);
+        state_sum = warp_reduce_sum<WARP_SIZE, true>(state_sum);
 
         if (lane == 0) {
             y_warp[i * stride_y] = state_sum;

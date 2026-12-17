@@ -58,6 +58,11 @@ class QwenModel(TextModel):
 class Qwen2Model(TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN2
 
+    def _transform_fp8_scale(self, name: str, scale: Tensor) -> tuple[Tensor, ...] | None:
+        if type(self).modify_tensors is Qwen2Model.modify_tensors and len(self._map_fp8_weight_names(name)) == 1:
+            return (scale,)
+        return None
+
     def set_vocab(self):
         # HuggingFaceBio/Carbon-14B: Qwen3 with the HybridDNATokenizer (Qwen3 BPE plus DNA 6-mers)
         if self._is_hybriddna():
@@ -91,6 +96,11 @@ class Qwen2MoeModel(TextModel):
                 self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP_EXP, bid),
             )
         return super()._map_fp8_weight_names(name)
+
+    def _transform_fp8_scale(self, name: str, scale: Tensor) -> tuple[Tensor, ...] | None:
+        if type(self).modify_tensors is Qwen2MoeModel.modify_tensors and len(self._map_fp8_weight_names(name)) == 1:
+            return (scale,)
+        return None
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -170,7 +180,12 @@ class Qwen2MoeModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
-@ModelBase.register("Qwen3ForCausalLM", "Qwen3Model", "LlavaOnevision2ForConditionalGeneration")
+@ModelBase.register(
+    "Qwen3ForCausalLM",
+    "Qwen3Model",
+    "LlavaOnevision2ForConditionalGeneration",
+    "MageVLForConditionalGeneration",
+)
 @ModelBase.example("Qwen/Qwen3-8B")
 class Qwen3Model(Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
@@ -395,12 +410,49 @@ class Qwen3NextModel(_QwenMtpMixin, Qwen2MoeModel):
     def _map_fp8_weight_names(self, name: str) -> tuple[str, ...]:
         if name.endswith(".linear_attn.in_proj_qkvz.weight"):
             bid = next(int(part) for part in self.map_tensor_name(name).split(".") if part.isdecimal())
-            # Both split projections keep the original per-tensor scales.
             return (
                 self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid),
                 self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid),
             )
         return super()._map_fp8_weight_names(name)
+
+    def _transform_fp8_scale(self, name: str, scale: Tensor) -> tuple[Tensor, ...] | None:
+        if type(self).modify_tensors is not Qwen3NextModel.modify_tensors:
+            return None
+        if name.endswith(".linear_attn.in_proj_qkvz.weight"):
+            return self._split_qkvz(scale)
+        if len(self._map_fp8_weight_names(name)) == 1:
+            return (scale,)
+        return None
+
+    def _split_qkvz(self, data_torch: Tensor) -> tuple[Tensor, Tensor]:
+        # original order:  [q, k, v, z] * head_count
+        # corrected order: [q * head_count, k * head_count, v * head_count, z * head_count]
+        head_k_dim = self.hparams["linear_key_head_dim"]
+        head_v_dim = self.hparams["linear_value_head_dim"]
+        num_v_heads = self.hparams["linear_num_value_heads"]
+        num_k_heads = self.hparams["linear_num_key_heads"]
+        hidden_size = data_torch.shape[1]
+        split_arg_list_qkvz = [
+            head_k_dim, # q partition
+            head_k_dim, # k partition
+            (num_v_heads // num_k_heads * head_v_dim), # v partition
+            (num_v_heads // num_k_heads * head_v_dim), # z partition
+        ]
+        # view as (n_embd, head_count, [q+k+v+z])
+        data_torch = data_torch.permute(1, 0).contiguous()
+        data_torch = data_torch.view(-1, num_k_heads, sum(split_arg_list_qkvz))
+        # split into q, k, v, z
+        q, k, v, z = torch.split(data_torch, split_arg_list_qkvz, dim=-1)
+        # flatten dim + head_count
+        q = q.contiguous().view(hidden_size, -1)
+        k = k.contiguous().view(hidden_size, -1)
+        v = v.contiguous().view(hidden_size, -1)
+        z = z.contiguous().view(hidden_size, -1)
+        # stack back
+        qkv = torch.cat([q, k, v], dim=-1).permute(1, 0).contiguous()
+        z = z.permute(1, 0).contiguous()
+        return qkv, z
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -432,32 +484,7 @@ class Qwen3NextModel(_QwenMtpMixin, Qwen2MoeModel):
             data_torch = data_torch + 1
 
         if "in_proj_qkvz.weight" in name:
-            # original order:  [q, k, v, z] * head_count
-            # corrected order: [q * head_count, k * head_count, v * head_count, z * head_count]
-            head_k_dim = self.hparams["linear_key_head_dim"]
-            head_v_dim = self.hparams["linear_value_head_dim"]
-            num_v_heads = self.hparams["linear_num_value_heads"]
-            num_k_heads = self.hparams["linear_num_key_heads"]
-            hidden_size = self.hparams["hidden_size"]
-            split_arg_list_qkvz = [
-                head_k_dim, # q partition
-                head_k_dim, # k partition
-                (num_v_heads // num_k_heads * head_v_dim), # v partition
-                (num_v_heads // num_k_heads * head_v_dim), # z partition
-            ]
-            # view as (n_embd, head_count, [q+k+v+z])
-            data_torch = data_torch.permute(1, 0).contiguous()
-            data_torch = data_torch.view(-1, num_k_heads, sum(split_arg_list_qkvz))
-            # split into q, k, v, z
-            q, k, v, z = torch.split(data_torch, split_arg_list_qkvz, dim=-1)
-            # flatten dim + head_count
-            q = q.contiguous().view(hidden_size, -1)
-            k = k.contiguous().view(hidden_size, -1)
-            v = v.contiguous().view(hidden_size, -1)
-            z = z.contiguous().view(hidden_size, -1)
-            # stack back
-            qkv = torch.cat([q, k, v], dim=-1).permute(1, 0).contiguous()
-            z = z.permute(1, 0).contiguous()
+            qkv, z = self._split_qkvz(data_torch)
             yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV,  bid, ".weight"), qkv)
             yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid, ".weight"), z)
         else:
@@ -871,9 +898,15 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
+        self._target_is_qwen4_moe = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            from . import get_model_class
+            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
+            self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -914,6 +947,12 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if self._target_is_qwen4:
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -968,6 +1007,18 @@ class DFlashModel(Qwen3Model):
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
+
+        # which target hidden state the draft was trained on: the layer input (default) or the attention input.
+        # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
+        # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self._target_is_qwen4_moe:
+            tap_mode = "attn_mix"
+        if tap_mode is not None:
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            if tap_mode not in taps:
+                raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
+            self.gguf_writer.add_target_feature_tap(taps[tap_mode])
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
@@ -1071,6 +1122,8 @@ class DFlashModel(Qwen3Model):
     _ROPE_PERMUTE_SUFFIXES = (
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
         "self_attn.q_norm.weight",
         "self_attn.k_norm.weight",
     )

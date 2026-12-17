@@ -320,17 +320,26 @@ struct realtime_conversation {
 
         const size_t pa = a.find(user);
         const size_t pc = c.find(reply);
-        const size_t pd = d.find(user, c.size());
-        if (pa == std::string::npos || pc == std::string::npos || pd == std::string::npos ||
-            c.compare(0, a.size(), a) != 0 || d.compare(0, c.size(), c) != 0 || g.compare(0, a.size(), a) != 0 || pc < a.size()) {
+        if (pa == std::string::npos || pc == std::string::npos ||
+            c.compare(0, a.size(), a) != 0 || d.compare(0, a.size(), a) != 0 || g.compare(0, a.size(), a) != 0 || pc < a.size()) {
             return false;
         }
-        // the response opens with the generation prompt, a past turn may render differently (e.g. its think block)
+        // the response opens with the generation prompt, a past turn may render differently (e.g. its think block),
+        // so the next user turn is taken after the reply in d
         first_header     = a.substr(0, pa);
         user_footer      = a.substr(pa + user.size());
         assistant_header = g.substr(a.size());
         assistant_footer = c.substr(pc + reply.size());
-        user_header      = d.substr(c.size(), pd - c.size());
+        const size_t pr = d.find(reply, a.size());
+        if (pr == std::string::npos || d.compare(pr + reply.size(), assistant_footer.size(), assistant_footer) != 0) {
+            return false;
+        }
+        const size_t ph = pr + reply.size() + assistant_footer.size();
+        const size_t pd = d.find(user, ph);
+        if (pd == std::string::npos) {
+            return false;
+        }
+        user_header = d.substr(ph, pd - ph);
 
         // a tool result follows the assistant turn that called the tool
         if (!tools.empty()) {
@@ -1121,8 +1130,11 @@ bool server_realtime_slot::decode(const llama_token * tokens, const float * rows
         const llama_pos pos    = n_past + i;
         const bool      output = logits_last && i == n - 1;
         if (rows) {
+            // M-RoPE: one position per section, all equal for audio rows
+            llama_pos pos_embd[GGML_MROPE_SECTIONS];
+            std::fill(pos_embd, pos_embd + GGML_MROPE_SECTIONS, pos);
             const llama_embd e = { rows + (size_t) i * n_embd, 1, (size_t) n_embd };
-            batch.add_embd(e, &pos, seq_id, output);
+            batch.add_embd(e, pos_embd, seq_id, output);
         } else {
             batch.add(tokens[i], pos, seq_id, output);
         }

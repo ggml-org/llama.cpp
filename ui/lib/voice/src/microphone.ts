@@ -12,7 +12,10 @@ import {
 	VOICE_BUILT_IN_LABEL_PATTERN,
 	VOICE_DEVICE_ALIAS,
 	VOICE_MICROPHONE_CONSTRAINTS,
-	VOICE_MICROPHONE_PERMISSION
+	VOICE_MICROPHONE_PERMISSION,
+	VOICE_TRACK_LIVE,
+	VOICE_WEBKIT_UNPROMPTED_REOPEN_MS,
+	VOICE_WEBKIT_VENDOR
 } from './constants.js';
 
 export const VOICE_MICROPHONE_AUTO = 'auto';
@@ -20,6 +23,9 @@ export const VOICE_MICROPHONE_DEFAULT = 'default';
 
 // Chrome lists the system default and the communications device as extra entries
 const ALIASES = new Set<string>(Object.values(VOICE_DEVICE_ALIAS));
+
+// when a live microphone was last let go, see microphoneAllowedWithoutPress
+let releasedAt = -Infinity;
 
 export interface Microphone {
 	deviceId: string;
@@ -84,7 +90,11 @@ export async function resolveMicrophone(choice: string): Promise<string | undefi
 
 /** Lets go of a microphone: its tracks stop, and the browser's recording indicator goes. */
 export function stopStream(stream: MediaStream | null | undefined): void {
-	for (const track of stream?.getTracks() ?? []) track.stop();
+	for (const track of stream?.getTracks() ?? []) {
+		if (track.readyState === VOICE_TRACK_LIVE) releasedAt = Date.now();
+
+		track.stop();
+	}
 }
 
 /**
@@ -120,4 +130,20 @@ export async function microphoneAllowed(): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Whether the page may open the microphone with no press and without the browser asking:
+ * access was granted, and in WebKit a microphone was let go only moments ago (see
+ * VOICE_WEBKIT_UNPROMPTED_REOPEN_MS).
+ */
+export async function microphoneAllowedWithoutPress(): Promise<boolean> {
+	if (
+		navigator.vendor === VOICE_WEBKIT_VENDOR &&
+		Date.now() - releasedAt > VOICE_WEBKIT_UNPROMPTED_REOPEN_MS
+	) {
+		return false;
+	}
+
+	return microphoneAllowed();
 }

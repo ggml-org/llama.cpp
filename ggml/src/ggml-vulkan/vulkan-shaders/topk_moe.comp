@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 #include "types.glsl"
+#include "utils.glsl"
 
 #define GATING_FUNC_SOFTMAX 0
 #define GATING_FUNC_SIGMOID 1
@@ -19,6 +20,7 @@ layout (push_constant) uniform parameter
     uint n_expert_used;
     float clamp_min;
     float clamp_max;
+    float norm_bias;
     uint gating_func;
     uint has_bias;
     uint with_norm;
@@ -71,7 +73,7 @@ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit
             vals[i]         = val;
             sum += val;
         } else {
-            vals[i] = 0.f;
+            vals[i] = -INFINITY;
         }
     }
 
@@ -108,34 +110,38 @@ void main() {
     }
 
     [[unroll]]
-    for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+    for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
         const uint expert = i + lane;
-        probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+        probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
     }
 
     if (gating_func == GATING_FUNC_SOFTMAX) {
         softmax_warp_inplace(probs, n_experts, lane, nexperts_use_push);
     } else if (gating_func == GATING_FUNC_SIGMOID) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
         }
     } else if (gating_func == GATING_FUNC_SQRT_SOFTPLUS) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
             const float val = probs[i / WARP_SIZE];
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log(1.0f + exp(val))) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
         }
     }
 
     float selection_probs[experts_per_thread];
     if (has_bias != 0) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (int i = 0; i < experts_per_thread; i++) {
+            selection_probs[i] = -INFINITY;
+        }
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            selection_probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
+            selection_probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
         }
     } else {
         [[unroll]]
@@ -162,10 +168,12 @@ void main() {
         float max_val_s  = selection_probs[0];
         uint   max_expert = lane;
 
+        // Use the compile-time bound to allow full unrolling and keep
+        // the per-thread arrays in registers. Invalid entries are -INFINITY.
         [[unroll]]
-        for (uint i = WARP_SIZE; i < n_experts; i += WARP_SIZE) {
+        for (uint i = WARP_SIZE; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_probs[i / WARP_SIZE] > max_val_s) {
+            if (selection_probs[i / WARP_SIZE] > max_val_s) {
                 max_val    = probs[i / WARP_SIZE];
                 max_val_s  = selection_probs[i / WARP_SIZE];
                 max_expert = expert;
@@ -198,7 +206,7 @@ void main() {
 
     if (with_norm != 0) {
         wt_sum              = subgroupAdd(wt_sum);
-        wt_sum              = clamp(wt_sum, clamp_min, clamp_max);
+        wt_sum              = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
         [[unroll]]

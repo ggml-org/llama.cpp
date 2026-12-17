@@ -5,6 +5,73 @@ set(TARGET_NAME ggml-opencl)
 
 ggml_add_backend_library(${TARGET_NAME}
                          ggml-opencl.cpp
+                         cl-common.h
+                         cl-common.cpp
+                         ops.h
+                         repack.cpp
+                         unpack.cpp
+                         ops/unary_ext.cpp
+                         ops/get_rows.cpp
+                         ops/set_rows.cpp
+                         ops/add.cpp
+                         ops/add_id.cpp
+                         ops/mul.cpp
+                         ops/div.cpp
+                         ops/sub.cpp
+                         ops/sqr.cpp
+                         ops/sqrt.cpp
+                         ops/mean.cpp
+                         ops/ssm_conv.cpp
+                         ops/ssm_scan.cpp
+                         ops/gelu.cpp
+                         ops/silu.cpp
+                         ops/relu.cpp
+                         ops/sigmoid.cpp
+                         ops/tri.cpp
+                         ops/fill.cpp
+                         ops/arange.cpp
+                         ops/clamp.cpp
+                         ops/norm.cpp
+                         ops/rms_norm.cpp
+                         ops/group_norm.cpp
+                         ops/l2_norm.cpp
+                         ops/tanh.cpp
+                         ops/neg.cpp
+                         ops/exp.cpp
+                         ops/expm1.cpp
+                         ops/abs.cpp
+                         ops/xielu.cpp
+                         ops/softplus.cpp
+                         ops/repeat.cpp
+                         ops/pad.cpp
+                         ops/upscale.cpp
+                         ops/concat.cpp
+                         ops/timestep_embedding.cpp
+                         ops/flash_attn.cpp
+                         ops/mul_mat.cpp
+                         ops/mul_mat_adreno.cpp
+                         ops/conv_2d.cpp
+                         ops/conv_2d_dw.cpp
+                         ops/mul_mat_id.cpp
+                         ops/scale.cpp
+                         ops/cpy.cpp
+                         ops/set.cpp
+                         ops/diag.cpp
+                         ops/soft_max.cpp
+                         ops/rope.cpp
+                         ops/solve_tri.cpp
+                         ops/im2col.cpp
+                         ops/im2col_3d.cpp
+                         ops/argmax.cpp
+                         ops/lightning_indexer.cpp
+                         ops/top_k.cpp
+                         ops/top_k_mask.cpp
+                         ops/argsort.cpp
+                         ops/dsv4_hc.cpp
+                         ops/sum_rows.cpp
+                         ops/cumsum.cpp
+                         ops/glu.cpp
+                         ops/gated_delta_net.cpp
                          cl-program-cache.cpp
                          cl-program-cache.h
                          ../../include/ggml-opencl.h)
@@ -39,22 +106,58 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
     target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif ()
 
-# The library is only published for Windows on ARM64. A failed download is not
-# fatal: without the library the backend uses its builtin kernels.
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR)
-if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH AND
-    WIN32 AND ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    # Bump the version and hash together when a new library release is published.
-    set(ADRENO_BIN_KERNELS_VERSION "0.0.15")
-    set(ADRENO_BIN_KERNELS_ZIP_SHA256 "325c89a3bce51abe95f40c6bacece005d5ca9cf6166eb5f17d33592cd13ab795")
-    set(ADRENO_BIN_KERNELS_URL "https://softwarecenter.qualcomm.com/api/download/software/tools/Adreno_Kernel_Library_GGML/Windows/${ADRENO_BIN_KERNELS_VERSION}/adreno-opencl-kernels-${ADRENO_BIN_KERNELS_VERSION}.zip")
+# The library is only published for Windows on ARM64 and Android on ARM64. A
+# failed download is not fatal: without the library the backend uses its
+# builtin kernels.
+set(GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION "" CACHE STRING
+    "ggml: Adreno binary kernel library version to fetch (empty: the pinned version)")
+set(GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256 "" CACHE STRING
+    "ggml: SHA256 of the Adreno binary kernel library zip for GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION")
 
-    set(ADRENO_BIN_KERNELS_ROOT "${CMAKE_BINARY_DIR}/_deps/adreno-opencl-kernels-${ADRENO_BIN_KERNELS_VERSION}")
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR)
+set(ADRENO_BIN_KERNELS_PACKAGE "")
+if (ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    # Bump the version and hash together when a new library release is published.
+    if (WIN32)
+        set(ADRENO_BIN_KERNELS_VERSION "0.0.15")
+        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "325c89a3bce51abe95f40c6bacece005d5ca9cf6166eb5f17d33592cd13ab795")
+        set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-")
+        set(ADRENO_BIN_KERNELS_URL_PLATFORM "Windows")
+        set(ADRENO_BIN_KERNELS_LIB_NAME "adreno-opencl-kernels.dll")
+        set(ADRENO_BIN_KERNELS_INSTALL_DIR "${CMAKE_INSTALL_BINDIR}")
+    elseif (ANDROID)
+        set(ADRENO_BIN_KERNELS_VERSION "0.0.1")
+        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "c56be4c8bd1ad848b18407c7c6c5e3ad8bc6bc4c22cabc6b782cf9977227d2b5")
+        set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-android-arm64-")
+        set(ADRENO_BIN_KERNELS_URL_PLATFORM "LinuxAndroid/ARM64")
+        set(ADRENO_BIN_KERNELS_LIB_NAME "libadreno-opencl-kernels.so")
+        set(ADRENO_BIN_KERNELS_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}")
+    endif ()
+
+    if (ADRENO_BIN_KERNELS_PACKAGE_PREFIX)
+        # A different release can be selected without editing this file. Its hash is
+        # checked when GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256 is given.
+        if (GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION AND
+            NOT GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION STREQUAL ADRENO_BIN_KERNELS_VERSION)
+            set(ADRENO_BIN_KERNELS_VERSION "${GGML_OPENCL_ADRENO_BIN_KERNELS_VERSION}")
+            set(ADRENO_BIN_KERNELS_ZIP_SHA256 "")
+        endif ()
+        if (GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256)
+            string(TOLOWER "${GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256}" ADRENO_BIN_KERNELS_ZIP_SHA256)
+        endif ()
+
+        set(ADRENO_BIN_KERNELS_PACKAGE "${ADRENO_BIN_KERNELS_PACKAGE_PREFIX}${ADRENO_BIN_KERNELS_VERSION}")
+        set(ADRENO_BIN_KERNELS_URL "https://softwarecenter.qualcomm.com/api/download/software/tools/Adreno_Kernel_Library_GGML/${ADRENO_BIN_KERNELS_URL_PLATFORM}/${ADRENO_BIN_KERNELS_VERSION}/${ADRENO_BIN_KERNELS_PACKAGE}.zip")
+    endif ()
+endif ()
+
+if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH AND ADRENO_BIN_KERNELS_PACKAGE)
+    set(ADRENO_BIN_KERNELS_ROOT "${CMAKE_BINARY_DIR}/_deps/${ADRENO_BIN_KERNELS_PACKAGE}")
     set(ADRENO_BIN_KERNELS_ZIP "${ADRENO_BIN_KERNELS_ROOT}.zip")
-    set(ADRENO_BIN_KERNELS_DLL "${ADRENO_BIN_KERNELS_ROOT}/adreno-opencl-kernels.dll")
+    set(ADRENO_BIN_KERNELS_LIB "${ADRENO_BIN_KERNELS_ROOT}/${ADRENO_BIN_KERNELS_LIB_NAME}")
     set(ADRENO_BIN_KERNELS_LICENSE "${ADRENO_BIN_KERNELS_ROOT}/license.txt")
 
-    if (NOT EXISTS "${ADRENO_BIN_KERNELS_DLL}" OR NOT EXISTS "${ADRENO_BIN_KERNELS_LICENSE}")
+    if (NOT EXISTS "${ADRENO_BIN_KERNELS_LIB}" OR NOT EXISTS "${ADRENO_BIN_KERNELS_LICENSE}")
         message(STATUS "OpenCL: fetching Adreno binary kernel library ${ADRENO_BIN_KERNELS_VERSION} from Qualcomm; its use is subject to the license in license.txt")
         file(DOWNLOAD "${ADRENO_BIN_KERNELS_URL}" "${ADRENO_BIN_KERNELS_ZIP}"
             TLS_VERIFY ON
@@ -64,7 +167,10 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH 
         list(GET ADRENO_BIN_KERNELS_DOWNLOAD_STATUS 0 ADRENO_BIN_KERNELS_DOWNLOAD_RESULT)
         if (ADRENO_BIN_KERNELS_DOWNLOAD_RESULT EQUAL 0)
             file(SHA256 "${ADRENO_BIN_KERNELS_ZIP}" ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256)
-            if (NOT ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256 STREQUAL ADRENO_BIN_KERNELS_ZIP_SHA256)
+            if (NOT ADRENO_BIN_KERNELS_ZIP_SHA256)
+                message(WARNING "Adreno binary kernel library ${ADRENO_BIN_KERNELS_VERSION} is not verified: "
+                                "set GGML_OPENCL_ADRENO_BIN_KERNELS_SHA256=${ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256} to pin this download.")
+            elseif (NOT ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256 STREQUAL ADRENO_BIN_KERNELS_ZIP_SHA256)
                 file(REMOVE "${ADRENO_BIN_KERNELS_ZIP}")
                 message(FATAL_ERROR "Adreno binary kernel library hash mismatch: expected ${ADRENO_BIN_KERNELS_ZIP_SHA256}, got ${ADRENO_BIN_KERNELS_ZIP_ACTUAL_SHA256}")
             endif ()
@@ -85,7 +191,7 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH 
         file(REMOVE "${ADRENO_BIN_KERNELS_ZIP}")
     endif ()
 
-    if (EXISTS "${ADRENO_BIN_KERNELS_DLL}" AND EXISTS "${ADRENO_BIN_KERNELS_LICENSE}")
+    if (EXISTS "${ADRENO_BIN_KERNELS_LIB}" AND EXISTS "${ADRENO_BIN_KERNELS_LICENSE}")
         if (COMMAND license_add_file)
             license_add_file("Adreno OpenCL kernels" "${ADRENO_BIN_KERNELS_LICENSE}")
         endif ()
@@ -102,11 +208,11 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH 
         endforeach ()
         add_custom_target(ggml-opencl-adreno-bin-kernels ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ADRENO_BIN_KERNELS_OUTPUT_DIR}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ADRENO_BIN_KERNELS_DLL}" "${ADRENO_BIN_KERNELS_OUTPUT_DIR}/adreno-opencl-kernels.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ADRENO_BIN_KERNELS_LIB}" "${ADRENO_BIN_KERNELS_OUTPUT_DIR}/${ADRENO_BIN_KERNELS_LIB_NAME}"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ADRENO_BIN_KERNELS_LICENSE}" "${ADRENO_BIN_KERNELS_OUTPUT_DIR}/LICENSE-adreno-opencl-kernels.txt")
         add_dependencies(${TARGET_NAME} ggml-opencl-adreno-bin-kernels)
-        install(FILES "${ADRENO_BIN_KERNELS_DLL}" DESTINATION ${CMAKE_INSTALL_BINDIR})
-        install(FILES "${ADRENO_BIN_KERNELS_LICENSE}" DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME LICENSE-adreno-opencl-kernels.txt)
+        install(FILES "${ADRENO_BIN_KERNELS_LIB}" DESTINATION ${ADRENO_BIN_KERNELS_INSTALL_DIR})
+        install(FILES "${ADRENO_BIN_KERNELS_LICENSE}" DESTINATION ${ADRENO_BIN_KERNELS_INSTALL_DIR} RENAME LICENSE-adreno-opencl-kernels.txt)
     endif ()
 endif ()
 
@@ -397,6 +503,7 @@ set(GGML_OPENCL_KERNELS
     expm1
     abs
     unary_ext
+    xielu
     softplus
     pad
     repeat
@@ -421,7 +528,18 @@ set(GGML_OPENCL_KERNELS
 )
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
-    list(APPEND GGML_OPENCL_KERNELS gemm_xmem_f16_f32_os8 sdpa_xmem_f32_f16_os8 gemm_moe_mxfp4_f32_ns_coopmat gemm_moe_q4_0_f32_ns_coopmat gemm_moe_q4_1_f32_ns_coopmat gemm_moe_q5_0_f32_ns_coopmat gemm_moe_q5_1_f32_ns_coopmat gemm_moe_q4_k_f32_ns_coopmat gemm_moe_q5_k_f32_ns_coopmat gemm_moe_q6_k_f32_ns_coopmat)
+    list(APPEND GGML_OPENCL_KERNELS
+        gemm_xmem_f16_f32_os8
+        gemm_moe_mxfp4_f32_ns_coopmat
+        gemm_moe_q4_0_f32_ns_coopmat
+        gemm_moe_q4_1_f32_ns_coopmat
+        gemm_moe_q4_k_f32_ns_coopmat
+        gemm_moe_q5_0_f32_ns_coopmat
+        gemm_moe_q5_1_f32_ns_coopmat
+        gemm_moe_q5_k_f32_ns_coopmat
+        gemm_moe_q6_k_f32_ns_coopmat
+        mul_mm_f16_f32_attn_adreno
+        sdpa_xmem_f32_f16_os8)
 endif ()
 
 foreach (K ${GGML_OPENCL_KERNELS})

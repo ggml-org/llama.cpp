@@ -966,12 +966,14 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_SUB:
         case HTP_OP_DIV:
         case HTP_OP_ADD_ID:
+        case HTP_OP_MUL_ID:
             return op_binary(octx);
 
         case HTP_OP_NORM:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
         case HTP_OP_RMS_NORM_MUL_ADD:
+        case HTP_OP_RMS_NORM_MUL_GLU:
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_LEAKY_RELU:
@@ -1097,6 +1099,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_DSV4_HC_POST:
             return op_dsv4_hc_post(octx);
+
+        case HTP_OP_DSV4_HC_COMB:
+            return op_dsv4_hc_comb(octx);
 
         case HTP_OP_CONCAT:
             return op_concat(octx);

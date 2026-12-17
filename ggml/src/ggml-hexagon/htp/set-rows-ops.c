@@ -56,7 +56,6 @@ typedef void (*set_rows_compute_fn_t)(void * restrict dst, const void * restrict
 
 struct set_rows_context {
     struct htp_ops_context * octx;
-    const struct htp_set_rows_kernel_params * kparams;
     struct htp_set_rows_vtcm_layout vtcm_layout;
     set_rows_compute_fn_t compute;
     uint8_t * vtcm_base;
@@ -267,7 +266,6 @@ int op_set_rows(struct htp_ops_context * octx) {
 
     struct set_rows_context srctx;
     srctx.octx = octx;
-    srctx.kparams = kparams;
     srctx.task_start = task_start;
     srctx.tasks = tasks;
     srctx.tasks_per_hvx = fastdiv(tasks + n_hvx - 1, &octx->n_hvx_div);

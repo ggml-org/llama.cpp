@@ -117,8 +117,8 @@ function streamReply(reply: string, chunkDelayMs: number, signal?: AbortSignal |
 }
 
 /**
- * Stand-in for llama-server: answers chat completions with a streamed reply and
- * every other API call with a harmless empty result. Returns the restore.
+ * Stand-in for llama-server on top of the default fake API: answers chat completions with a
+ * streamed reply and leaves every other API call to it. Returns the restore.
  */
 export function installFakeServer(options: FakeServerOptions = {}): () => void {
 	const { chunkDelayMs = 30, errorMessage = 'Internal server error', reply = REPLY_TEXT } = options;
@@ -143,11 +143,8 @@ export function installFakeServer(options: FakeServerOptions = {}): () => void {
 			return streamReply(reply, chunkDelayMs, init?.signal);
 		}
 
-		if (url.includes('/props')) return json(modelServerProps());
-
-		if (url.includes('/v1/models')) return json({ data: [], object: 'list' });
-
-		return json({}, 404);
+		// /props, /tools and the rest are answered by the default fake API (.storybook/fake-api.ts)
+		return realFetch(input, init);
 	};
 
 	return () => {

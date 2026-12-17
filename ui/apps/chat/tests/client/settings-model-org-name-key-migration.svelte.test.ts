@@ -34,17 +34,17 @@ describe('showModelOrgNameInTrigger rename', () => {
 
 	it('carries an enabled trigger over to the selector-wide key', async () => {
 		await seedConfig({ showModelOrgNameInTrigger: true });
-		expect(settingsStore.config.showModelOrgName).toBe(true);
+		expect(persisted().showModelOrgName).toBe(true);
 	});
 
 	it('carries a disabled trigger over to the selector-wide key', async () => {
 		await seedConfig({ showModelOrgNameInTrigger: false });
-		expect(settingsStore.config.showModelOrgName).toBe(false);
+		expect(persisted().showModelOrgName).toBe(false);
 	});
 
 	it('keeps an explicit user preference over the legacy key', async () => {
 		await seedConfig({ showModelOrgName: false, showModelOrgNameInTrigger: true });
-		expect(settingsStore.config.showModelOrgName).toBe(false);
+		expect(persisted().showModelOrgName).toBe(false);
 	});
 
 	it('drops the legacy key from the persisted config', async () => {
@@ -52,8 +52,8 @@ describe('showModelOrgNameInTrigger rename', () => {
 		expect(persisted().showModelOrgNameInTrigger).toBeUndefined();
 	});
 
-	it('leaves the selector-wide key on its default when nothing is stored', async () => {
+	it('leaves the selector-wide key unset when nothing is stored', async () => {
 		await seedConfig({});
-		expect(settingsStore.config.showModelOrgName).toBe(true);
+		expect(persisted().showModelOrgName).toBeUndefined();
 	});
 });

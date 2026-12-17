@@ -1,5 +1,7 @@
 import { STORAGE_APP_NAME } from './storage.constants';
+import { VOICE_WAVEFORM_DEFAULT_LABEL } from '@ggml-org/llama-ui/constants';
 import { VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
+import { VOICE_ERROR_MESSAGE } from '@ggml-org/llama-voice';
 import { ChatFormVoiceState } from '#lib/enums/voice.enums.ts';
 
 /** What the chat form's microphone says it will do, or why it can't, on its button. */
@@ -17,10 +19,29 @@ export const VOICE_MODE_MESSAGE = {
 	tooQuiet:
 		'Your microphone sounds quiet. Move closer, or turn its input level up in your system settings.',
 	transcribing: 'Transcribing...',
-	transcriptionFailed: 'Transcription failed',
+	transcriptionFailed: VOICE_ERROR_MESSAGE.transcriptionFailed,
 	unavailable:
 		'No model with audio input is available. In router mode, load one or pick a transcription model in Settings > Voice.',
 	voiceMessage: 'Send a voice message'
+} as const;
+
+/** The microphone's hover card while no model takes a recording but one could. */
+export const VOICE_SUGGESTION_TEXT = {
+	BODY: (model: string) => `${model} can transcribe what you say. Use it for dictation?`,
+	TITLE: 'Turn on voice input',
+	USE: 'Use for dictation'
+} as const;
+
+/**
+ * What switching the conversation to the model listed under it for dictation asks first: that
+ * model transcribes rather than chats, so the switch is more than another model pick.
+ */
+export const VOICE_DICTATION_SWITCH_TEXT = {
+	BODY: (model: string) =>
+		`${model} is listed for dictation. Switch to it as the main model and it will work as the conversation's voice model as well.`,
+	CANCEL: 'Keep the current model',
+	CONFIRM: 'Switch to it',
+	TITLE: 'Switch to this model?'
 } as const;
 
 /** The status of a server that has no such route for the model, e.g. a live-only model asked over HTTP. */
@@ -40,12 +61,6 @@ export const VOICE_CLIP_ID_LENGTH = 8;
 
 /** How often the recording's elapsed time is updated. */
 export const VOICE_ELAPSED_TICK_MS = 200;
-
-/**
- * A mouse starts recording on press, so the click that ends that press comes within this
- * long and is not another tap.
- */
-export const VOICE_PRESS_CLICK_MS = 1000;
 
 /**
  * How long the pointer or the focus rests on the microphone button before the microphone
@@ -85,8 +100,38 @@ export const VOICE_SETTINGS_LABEL = {
 	systemDefault: 'System default'
 } as const;
 
+/** The languages the menu beside the microphone offers to transcribe, as ISO 639-1 codes. */
+export const VOICE_LANGUAGE_CODES = [
+	'ar',
+	'de',
+	'en',
+	'es',
+	'fr',
+	'hi',
+	'it',
+	'ja',
+	'ko',
+	'nl',
+	'pl',
+	'pt',
+	'ru',
+	'sv',
+	'tr',
+	'uk',
+	'zh'
+] as const;
+
+/** What the menu beside the chat form's microphone says. */
+export const VOICE_MENU_TEXT = {
+	ALWAYS_DICTATE: 'Always dictate',
+	AUTO_LANGUAGE: 'Auto',
+	LANGUAGE: 'Language',
+	MICROPHONE: 'Microphone',
+	TRIGGER: 'Voice options'
+} as const;
+
 /** What a voice message attachment is called, in place of its file name. */
-export const VOICE_MESSAGE_LABEL = 'Voice message';
+export const VOICE_MESSAGE_LABEL = VOICE_WAVEFORM_DEFAULT_LABEL;
 
 /**
  * The Transcription model setting's Automatic choice: the chat model when it hears, else a
@@ -115,13 +160,26 @@ export const VOICE_MODEL_ROLE_LABEL = {
  */
 export const VOICE_DICTATION_MODEL_LABEL = {
 	automatic: 'Transcribes dictation, picked automatically. Click to keep it',
-	chosen: 'Transcribes dictation. Click to pick automatically',
+	chosen: 'Transcribes dictation. Click to unlink it',
 	current: 'transcribes dictation',
-	/** The phone menu's keep on the model Automatic picked. */
+	/** A menu's keep on the model Automatic picked. */
 	keep: 'Keep for dictation',
-	/** The phone menu's way back from a chosen model to Automatic. */
-	pickAutomatically: 'Pick dictation model automatically',
+	/** A menu's way back from the model the conversation chose; the confirm says what it frees. */
+	unlink: 'Unlink from dictation',
 	use: 'Use for dictation'
+} as const;
+
+/**
+ * What unlinking the model chosen for dictation asks about first: the conversation needed a
+ * model that hears, so that model is loaded for the microphone alone and unlinking it puts the
+ * memory back.
+ */
+export const VOICE_DICTATION_UNLINK_TEXT = {
+	BODY: (model: string) =>
+		`${model} stops transcribing what you say, and it is unloaded as well: the conversation's own model cannot hear, so this model was loaded for the microphone alone.`,
+	CANCEL: 'Keep transcribing',
+	CONFIRM: 'Unlink and unload',
+	TITLE: 'Unlink the dictation model?'
 } as const;
 
 /** What each kind means, in the badge's tooltip. */
@@ -131,6 +189,9 @@ export const VOICE_MODEL_ROLE_DESCRIPTION = {
 	voice:
 		'Hears audio: as the chat model it gets your voice messages, and it can also transcribe dictation.'
 } as const;
+
+/** The quiet after speech that ends a voice message's turn and sends it. */
+export const VOICE_AUTO_SEND_PAUSE_MS = 1500;
 
 /** What the recording bar shows for each state of the chat form's recording. */
 export const VOICE_RECORDING_BAR_STATUS: Record<ChatFormVoiceState, VoiceRecordingBarStatus> = {
