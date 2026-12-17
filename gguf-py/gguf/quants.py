@@ -95,6 +95,11 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.Q6_K:   ((208, np.uint16),),                                 # d
     GGMLQuantizationType.IQ4_NL: ((0,   np.uint16),),                                 # d
     GGMLQuantizationType.IQ4_XS: ((0,   np.uint16), (2, np.uint16)),                  # d, scales_h
+    GGMLQuantizationType.JQ2_K:  ((0,   np.uint16), (2, np.uint16)),                  # d, extra
+    GGMLQuantizationType.JQ3_K:  ((0,   np.uint16), (2, np.uint16), (4, np.uint16)),  # d, extra, scales_h
+    GGMLQuantizationType.JQ4_K:  ((0,   np.uint16), (2, np.uint16)),                  # d, extra
+    GGMLQuantizationType.JQ5_K:  ((0,   np.uint16), (2, np.uint16)),                  # d, extra
+    GGMLQuantizationType.JQ6_K:  ((0,   np.uint16), (2, np.uint16)),                  # d, extra
     GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
