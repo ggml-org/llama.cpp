@@ -11,6 +11,8 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x);
+
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
 
 void quantize_row_q8_1_cuda(
