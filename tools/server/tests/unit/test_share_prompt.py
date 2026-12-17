@@ -77,13 +77,13 @@ def test_share_prompt():
     global server
     server.start()
     log = LogReader(server.log_path)
-    assert "prompt sharing between slots is enabled" in log.drain()
 
     # the first prompt is processed, the 2 others wait for it and copy the shared part
     prompts = [make_prompt(3), make_prompt(5), make_prompt(7)]
     res = completions(prompts)
 
     content = log.drain()
+    assert "prompt sharing between slots is enabled" in content
     assert content.count(TAG_WAIT) == 2
     assert content.count(TAG_COPY) == 2
 
@@ -210,12 +210,12 @@ def test_disabled(kv_unified: bool, ctx_shift: bool, env: dict, reason: str, mon
     server.enable_ctx_shift = ctx_shift
     server.start()
     log = LogReader(server.log_path)
-    assert f"prompt sharing between slots is disabled: {reason}" in log.drain()
 
     prompts = [make_prompt(3), make_prompt(5)]
     res = completions(prompts)
 
     content = log.drain()
+    assert f"prompt sharing between slots is disabled: {reason}" in content
     assert TAG_WAIT not in content
     assert TAG_COPY not in content
     assert res[1]["timings"]["cache_n"] == 0
