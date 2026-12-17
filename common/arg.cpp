@@ -2812,6 +2812,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-norm-cal"},
+        string_format("calibrate MoE routed weights with Watch Your Norms Eq. 4 (token_alpha) when expert_used_count is overridden (default: %s)", params.moe_norm_cal ? "true" : "false"),
+        [](common_params & params) {
+            params.moe_norm_cal = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_NORM_CAL"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

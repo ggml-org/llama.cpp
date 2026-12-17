@@ -424,11 +424,12 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
 
     template<typename T>
-    bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
-        auto it = kv_overrides.find(key);
-
-        const struct llama_model_kv_override * override =
-            it != kv_overrides.end() ? &it->second : nullptr;
+    bool llama_model_loader::get_key(const std::string & key, T & result, bool required, bool allow_override) {
+        const struct llama_model_kv_override * override = nullptr;
+        if (allow_override) {
+            auto it = kv_overrides.find(key);
+            override = it != kv_overrides.end() ? &it->second : nullptr;
+        }
 
         const bool found = GGUFMeta::GKV<T>::set(metadata, key, result, override);
 
@@ -440,20 +441,20 @@ namespace GGUFMeta {
     }
 
     template<typename T>
-    bool llama_model_loader::get_key(enum llm_kv kid, T & result, bool required) {
-        return get_key(llm_kv(kid), result, required);
+    bool llama_model_loader::get_key(enum llm_kv kid, T & result, bool required, bool allow_override) {
+        return get_key(llm_kv(kid), result, required, allow_override);
     }
 
-    template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required);
-    template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required);
-    template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
-    template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required);
-    template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required);
+    template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required, bool allow_override);
+    template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required, bool allow_override);
+    template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required, bool allow_override);
+    template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required, bool allow_override);
+    template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required, bool allow_override);
 
     template<>
-    bool llama_model_loader::get_key(enum llm_kv kid, enum llama_pooling_type & result, bool required) {
+    bool llama_model_loader::get_key(enum llm_kv kid, enum llama_pooling_type & result, bool required, bool allow_override) {
         uint32_t tmp;
-        const bool found = get_key(kid, tmp, required);
+        const bool found = get_key(kid, tmp, required, allow_override);
         if (found) {
             result = (enum llama_pooling_type) tmp;
         } else {
@@ -464,7 +465,7 @@ namespace GGUFMeta {
 
     // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
-    bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
+    bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required, bool allow_override) {
         const int kid = gguf_find_key(metadata, key.c_str());
 
         if (kid < 0) {
@@ -491,7 +492,7 @@ namespace GGUFMeta {
 
         T value;
 
-        bool ok = get_key(key, value, required);
+        bool ok = get_key(key, value, required, allow_override);
         if (!ok) {
             return false;
         }
@@ -504,8 +505,8 @@ namespace GGUFMeta {
     }
 
     template<typename T>
-    bool llama_model_loader::get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required) {
-        return get_key_or_arr(llm_kv(kid), result, n, required);
+    bool llama_model_loader::get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required, bool allow_override) {
+        return get_key_or_arr(llm_kv(kid), result, n, required, allow_override);
     }
 
     bool llama_model_loader::get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required) {
@@ -532,9 +533,9 @@ namespace GGUFMeta {
     }
 
     // TODO: this is not very clever - figure out something better
-    template bool llama_model_loader::get_key_or_arr<std::array<int,      4>>  (enum llm_kv kid, std::array<int,      4>   & result, uint32_t n, bool required);
-    template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
-    template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
+    template bool llama_model_loader::get_key_or_arr<std::array<int,      4>>  (enum llm_kv kid, std::array<int,      4>   & result, uint32_t n, bool required, bool allow_override);
+    template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required, bool allow_override);
+    template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required, bool allow_override);
 
 
 llama_model_loader::llama_model_loader(

@@ -57,6 +57,7 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    bool moe_norm_cal;       // Watch Your Norms Eq. 4 (token_alpha) when expert_used_count is overridden
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

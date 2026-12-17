@@ -2573,7 +2573,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (norm_w) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        const int64_t n_expert_used_train =
+            (cparams.moe_norm_cal && il >= 0 && (uint32_t) il < hparams.n_layer_all)
+                ? hparams.n_expert_used_train(il)
+                : 0;
+        const bool use_norm_cal =
+            n_expert_used_train > 0 &&
+            n_expert_used_train != n_expert_used &&
+            n_expert_used_train <= n_expert &&
+            n_expert == hparams.n_expert &&
+            selected_experts_in == nullptr &&
+            gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT;
+
+        ggml_tensor * weights_sum = nullptr;
+        if (use_norm_cal) {
+            // Watch Your Norms Eq. 4 (Ebing & Glavas, EMNLP 2026): normalize top-r weights by top-k_train mass
+            ggml_tensor * ref_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train); // [n_expert_used_train, n_tokens]
+            ggml_tensor * ref_weights = ggml_get_rows(ctx0, probs, ref_experts); // [1, n_expert_used_train, n_tokens]
+            ref_weights = ggml_reshape_2d(ctx0, ref_weights, n_expert_used_train, n_tokens);
+            weights_sum = ggml_sum_rows(ctx0, ref_weights); // [1, n_tokens]
+        } else {
+            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        }
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {
