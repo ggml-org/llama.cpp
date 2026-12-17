@@ -3709,6 +3709,19 @@ void common_speculative_draft(common_speculative * spec) {
     }
 }
 
+llama_tokens common_speculative_verify(common_speculative * spec, llama_seq_id seq_id,
+        common_sampler * smpl, llama_context * ctx_tgt, std::vector<int32_t> & rows,
+        bool replay, std::mt19937 & synth_rng) {
+    const auto draft = spec->dparams.at(seq_id).get_tree();
+    common_sampler_accept_params params;
+    params.replay = replay;
+    if (!spec->synth_probs.empty()) {
+        params.synth_probs = &spec->synth_probs;
+        params.synth_rng   = &synth_rng;
+    }
+    return common_sampler_sample_and_accept_n(smpl, ctx_tgt, draft, rows, params);
+}
+
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
