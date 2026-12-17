@@ -21,6 +21,10 @@
 
 #include "types.glsl"
 #define FA_KV_ROWS_SHMEM
+#if defined(V_INTEL_LAYOUT)
+// bias query/head per row after the row list, bit 31 marks padding rows; per-lane copies get hoisted out of the KV loop and spill
+#define FA_KV_ROWS_SH_EXTRA (USE_BIAS ? 2 * Br : 0)
+#endif
 #include "flash_attn_base.glsl"
 #if !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
@@ -84,6 +88,18 @@ shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 const bool direct_v = (SHMEM_STAGING | uint(USE_DECODE_V) | uint(KV_bounds_check) | uint(GATHER_KV) | uint(sg_split == 1)) == 0;
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
+
+#if defined(V_INTEL_LAYOUT)
+bool bias_row_sh(const uint32_t r, out uint32_t query, out uint32_t head) {
+    query = kv_rows_sh[kv_rows_sh_size + 2 * r];
+    head = kv_rows_sh[kv_rows_sh_size + 2 * r + 1] & 0x7FFFFFFFu;
+    return kv_rows_sh[kv_rows_sh_size + 2 * r + 1] < 0x80000000u;
+}
+#define FA_BIAS_ROW bias_row_sh
+#else
+#define FA_BIAS_ROW fa_bias_row
+#endif
+
 #if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
 const uint32_t pv_per_acc = 2;
 O_TYPEV4 pvsh_load(const uint32_t i) {
@@ -251,6 +267,18 @@ void main() {
         }
     }
 
+#if defined(V_INTEL_LAYOUT)
+    if (USE_BIAS && tid < Br) {
+        uint32_t q, h;
+        const bool v = fa_bias_row(tid, q, h);
+        kv_rows_sh[kv_rows_sh_size + 2 * tid] = q;
+        kv_rows_sh[kv_rows_sh_size + 2 * tid + 1] = v ? h : (h | 0x80000000u);
+    }
+    if (USE_BIAS) {
+        barrier();
+    }
+#endif
+
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
     // mo_offset will point to the tile starting at row i*Br and col 0
     uint32_t mo_offset = mo_stride * i;
@@ -275,7 +303,7 @@ void main() {
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
     uint32_t mask_opt_bits = 0;
-    f16vec4 mask_cache[Bc * Br / 4 / WorkGroupSize];
+    f16vec4 mask_cache[CEIL_DIV(Bc * Br / 4, WorkGroupSize)];
 
     // split-K: every k_num-th block, so the visible blocks of a sliding window are spread over all workgroups
     uint32_t j_step = 1;
@@ -372,12 +400,12 @@ void main() {
                                 m = f16vec4(0.0);
                             }
                             uint32_t bq0, bh0;
-                            if (USE_BIAS && fa_bias_row(r * 4, bq0, bh0)) {
+                            if (USE_BIAS && FA_BIAS_ROW(r * 4, bq0, bh0)) {
                                 vec4 mb = vec4(m);
                                 uint32_t bq[4], bh[4];
                                 bool bv[4];
                                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                                    bv[k] = fa_bias_row(r * 4 + k, bq[k], bh[k]);
+                                    bv[k] = FA_BIAS_ROW(r * 4 + k, bq[k], bh[k]);
                                     bq[k] = bv[k] ? bq[k] : bq0;
                                     bh[k] = bv[k] ? bh[k] : bh0;
                                 }
@@ -546,16 +574,18 @@ void main() {
         }
 
         if (sg_split > 1) {
-            // q_tiles == 1
-            if (sg_half == 1) {
+            // q_tiles == 1, partial sums chained from the last split down to split 0
+            if (sg_half == sg_split - 1) {
                 coopMatStore(SfMat0, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
             }
-            barrier();
-            if (sg_half == 0) {
-                coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfPart;
-                coopMatLoad(SfPart, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
-                SfMat0 = SfMat0 + SfPart;
-                coopMatStore(SfMat0, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (int32_t h = int32_t(sg_split) - 2; h >= 0; --h) {
+                barrier();
+                if (sg_half == h) {
+                    coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfPart;
+                    coopMatLoad(SfPart, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
+                    SfMat0 = SfMat0 + SfPart;
+                    coopMatStore(SfMat0, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
+                }
             }
         } else {
             coopMatStore(SfMat0, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
@@ -812,14 +842,14 @@ void main() {
                 if (q_tiles > 1) {
                     coopMatStore(PVMat0, sfsh, o_offset / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
                     coopMatStore(PVMat1, sfsh, (o_offset + MatBc * osh_stride) / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
-                } else if (sg_split == 1 || sg_half == 1) {
+                } else if (sg_half == sg_split - 1) {
                     coopMatStore(PVMat0, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
                 }
             }
 
-            if (sg_split > 1) {
+            [[unroll]] for (int32_t h = int32_t(sg_split) - 2; h >= 0; --h) {
                 barrier();
-                if (sg_half == 0 && hsv_offset < HSV_pad) {
+                if (sg_half == h && hsv_offset < HSV_pad) {
                     coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVPart;
                     coopMatLoad(PVPart, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
                     PVMat0 = PVMat0 + PVPart;

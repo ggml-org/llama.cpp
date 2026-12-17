@@ -10225,7 +10225,9 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 
     const uint32_t kv_rows_sh = (params.kv_rows ? std::max(Bc, 128u) : 4u) * (uint32_t)sizeof(uint32_t);
 
-    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + kv_rows_sh + params.limit_occupancy_shmem * 16;
+    const uint32_t bias_rows_sh = ggml_vk_fa_cm1_intel(device, params.subgroup_size) ? Br * 2 * (uint32_t)sizeof(uint32_t) : 0;
+
+    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + kv_rows_sh + bias_rows_sh + params.limit_occupancy_shmem * 16;
 
     if (params.flip) {
         const uint32_t d_pad = std::max(hsk_pad, hsv_pad);
@@ -10340,8 +10342,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
     auto vk_dev = ctx->device.get();
-    static const bool disable_xe_fa = getenv("GGML_VK_DISABLE_XE_FA") != nullptr;
-    const bool xe_fa_supported_platform = !disable_xe_fa && vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
@@ -10483,9 +10484,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
     // Intel needs more workgroups in flight
-    static const char * fa_core_mult = getenv("GGML_VK_FA_CORE_MULT");
     const uint32_t intel_core_multiplier = ctx->device->architecture == INTEL_XE2 ? 4 : 2;
-    const uint32_t shader_core_count_multiplier = fa_core_mult ? (uint32_t)atoi(fa_core_mult) : ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? intel_core_multiplier : 1;
+    const uint32_t shader_core_count_multiplier = ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? intel_core_multiplier : 1;
 
     // Use a placeholder core count if one isn't available. split_k is a big help for perf.
     const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
@@ -10527,17 +10527,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (is_intel && gqa_ratio > 1 && tuning_params.path == FA_SCALAR && tuning_params.row_split == 8) {
         // More lanes per row improve grouped decode throughput.
         tuning_params.row_split = 4;
-    }
-
-    // Intel cm1: two subgroups per column tile split its reduction, fewer registers per thread (4 subgroups spill above HSV 128)
-    if (is_intel && (gqa_ratio > 1 || HSV > 128) && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip &&
-        tuning_params.row_split * 16 == tuning_params.block_cols) {
-        vk_fa_tuning_params split_params = tuning_params;
-        split_params.row_split *= 2;
-        split_params.workgroup_size = split_params.row_split * split_params.subgroup_size;
-        if (ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, split_params, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
-            tuning_params = split_params;
-        }
     }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
@@ -10591,6 +10580,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, false);
             alignment = tuning_params.block_cols;
             aligned = fa_aligned(tuning_params);
+        }
+    }
+
+    // Intel cm1: 2 or 4 subgroups per column tile split its reduction, so each thread holds fewer O rows and K/V loads.
+    // Without it, in-shader dequant (quant, bf16) and row lists spill registers.
+    if (is_intel && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip) {
+        const bool kv_not_f16 = k_type_eff != GGML_TYPE_F16 || v_type_eff != GGML_TYPE_F16;
+        uint32_t sg_split = (gqa_ratio > 1 || HSV > 128 || kv_not_f16) ? 2 : 1;
+        const bool kv_q8_0 = k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0;
+        if ((kv_not_f16 && (HSV > 256 || (HSV == 256 && !kv_q8_0))) || (use_kv_rows && HSV > 256)) {
+            sg_split = 4;
+        }
+        while (tuning_params.row_split * 16 < sg_split * tuning_params.block_cols) {
+            vk_fa_tuning_params split_params = tuning_params;
+            split_params.row_split *= 2;
+            split_params.workgroup_size = split_params.row_split * split_params.subgroup_size;
+            if (!ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, split_params, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                break;
+            }
+            tuning_params = split_params;
         }
     }
 
@@ -10706,20 +10715,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Compile early to initialize wg_denoms.
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     }
-    if (getenv("GGML_VK_FA_PATH_LOG")) {
-        static std::string last;
-        const char * pn = xe_fa_opt ? (xe_fa_decode ? "xe_decode" : "xe_prefill") :
-                          tuning_params.path == FA_COOPMAT1 ? (tuning_params.flip ? "cm1_flip" : "cm1") :
-                          tuning_params.path == FA_COOPMAT2 ? "cm2" : "scalar";
-        std::string key = std::string(pn) + " hsk=" + std::to_string(HSK) + " hsv=" + std::to_string(HSV) + " nq=" + std::to_string(neq1) +
-                          " nh=" + std::to_string(neq2) + " kv=" + std::to_string(KV) + " k=" + ggml_type_name(k->type) + " gqa=" + std::to_string(gqa_ratio) +
-                          " Br=" + std::to_string(tuning_params.block_rows) + " sparse=" + std::to_string(use_sparse) + " rows=" + std::to_string(kv_rows != nullptr);
-        if (key != last) {
-            fprintf(stderr, "FA_PATH %s\n", key.c_str());
-            last = key;
-        }
-    }
-
     uint32_t split_kv = KV;
     uint32_t split_k = 1;
 
