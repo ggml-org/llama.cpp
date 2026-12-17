@@ -1534,35 +1534,19 @@ void common_moe_cache_fit(common_params & params) {
     const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
         params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
-    // CPU share: the CPU takes the misses that the upload link is too slow for, and they are not cached
-    // so the share falls as the cache holds more of the experts, and with most of them cached a share only costs
+    // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
+    // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
+    // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
     // the compute buffers that are lent to the cache hold experts during generation too
     const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
     const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
+    bool tune_hint = false;
     if (!keep.cpu_share) {
-        std::string why;
-        if (!cuda) {
-            params.moe_cache_cpu_share = 0.0f;
-            why = "not measured for this backend";
-        } else if (igpu) {
-            // no link to be slow: the device copies the misses within the RAM, faster than the CPU computes them
-            params.moe_cache_cpu_share = 0.0f;
-            why = "integrated GPU, the misses are copied within the RAM";
-        } else if (!pinned && (ram_avail == 0 || ram_need > ram_avail)) {
-            params.moe_cache_cpu_share = 0.0f;
-            why = "the host experts do not fit in the available RAM";
-        } else if (cached >= 0.5) {
-            params.moe_cache_cpu_share = 0.0f;
-            why = string_format("the cache holds %.0f%% of the experts", 100.0*cached);
-        } else if (pinned) {
-            params.moe_cache_cpu_share = cached < 0.25 ? 0.75f : 0.5f;
-            why = string_format("host experts in pinned memory, the cache holds %.0f%% of them", 100.0*cached);
-        } else {
-            params.moe_cache_cpu_share = 0.9f;
-            why = string_format("pageable host experts, their uploads are slow, the cache holds %.0f%% of them", 100.0*cached);
-        }
-        line_share = string_format("%.2f (%s)", (double) params.moe_cache_cpu_share, why.c_str());
+        // not on an integrated GPU: the device copies the misses within the RAM, faster than the CPU computes them
+        // not with host experts that the RAM cannot hold: the CPU would read them from the file
+        tune_hint  = !igpu && cached < 0.5 && (pinned || (ram_avail > 0 && ram_need <= ram_avail));
+        line_share = string_format("%.2f (not measured on this machine)", (double) params.moe_cache_cpu_share);
     }
 
     // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
@@ -1572,11 +1556,6 @@ void common_moe_cache_fit(common_params & params) {
     if (params.moe_cache_cpu_share > 0.0f && pinned && m.devs.size() == 1 && n_cpu > 2) {
         const int32_t limit = n_cpu - 2;
         if (params.cpuparams.n_threads > limit && keep.threads) {
-            if (!keep.cpu_share) {
-                // the share would run through the host lookup with every CPU busy, which is slower than no share
-                params.moe_cache_cpu_share = 0.0f;
-                line_share = "0.00 (the threads leave fewer than 2 CPUs free)";
-            }
             line_threads = string_format("%d, batch %d (kept as given, fewer than 2 of %d CPUs are free for a CPU share within the graph)",
                 params.cpuparams.n_threads, params.cpuparams_batch.n_threads, n_cpu);
         } else {
@@ -1668,6 +1647,12 @@ void common_moe_cache_fit(common_params & params) {
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
         params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "");
+    if (tune_hint) {
+        const double part = host_experts > 0 ? (double) ((int64_t) params.moe_cache_size + std::max<int64_t>(lent, 0))/(double) host_experts : 1.0;
+        LOG_INF("%s: the cache holds %.0f%% of the %s in the CPU: --moe-cache-cpu-share may be faster on this machine, "
+                "scripts/moe-cache-tune.py measures it (see docs/moe-cache.md)\n",
+                __func__, 100.0*std::min(part, 1.0), placement_user ? "weights" : "experts");
+    }
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {

@@ -2819,7 +2819,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache-fit"},
-        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-cpu-share, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
             params.moe_cache_fit = true;
         }
