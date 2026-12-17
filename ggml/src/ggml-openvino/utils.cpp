@@ -830,7 +830,9 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
         auto & cached = ggml_decoder->runtime_input_tensors[param_name];
         if (!cached || cached.get_element_type() != extra_input->second.type ||
             cached.get_shape() != extra_input->second.shape) {
-            if (ggml_openvino_is_gpu() && !ggml_decoder->is_static() && !ggml_decoder->is_stateful()) {
+            // The GPU plugin converts boolean host inputs to u8.
+            if (ggml_openvino_is_gpu() && !ggml_decoder->is_static() && !ggml_decoder->is_stateful() &&
+                extra_input->second.type != ov::element::boolean) {
                 auto context =
                     ggml_openvino_get_remote_context(ggml_decoder->device)->as<ov::intel_gpu::ocl::ClContext>();
                 auto storage = context.create_usm_host_tensor(extra_input->second.type, extra_input->second.shape);
@@ -1355,6 +1357,9 @@ bool stageable_size(const ov::Tensor & t) {
 bool stageable_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                      const std::string & name,
                      const ov::Tensor & t) {
+    if (t.get_element_type() == ov::element::boolean) {
+        return false;
+    }
     static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
     if (host_get_rows && t.get_byte_size() > 0 && ggml_decoder->get_model_extra_inputs().count(name) == 0) {
         const auto * src = ggml_decoder->get_input_ggml_tensor(name);
