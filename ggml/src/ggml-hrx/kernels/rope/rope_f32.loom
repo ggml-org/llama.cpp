@@ -1,3 +1,4 @@
+// One work item for each pair of values. A pair is two adjacent values or, in the neox modes, two values half of n_dims apart.
 // Matches ggml-cpu rope_flt, forward only.
 
 // 0 is normal, 1 is neox, 2 is mrope, 3 is imrope. The mrope modes use neox pairs.

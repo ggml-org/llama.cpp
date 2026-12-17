@@ -1,3 +1,4 @@
+// One work item decodes one value. It reads the scale and the min of its sub-block and the nibble of the value.
 // q4_K block of 256 values in 144 bytes: f16 d, f16 dmin, 12 bytes of 6-bit scales and mins, 128 bytes of nibbles.
 // src strides are in bytes. dst must be contiguous.
 // A row id out of range leaves the dst element unchanged.

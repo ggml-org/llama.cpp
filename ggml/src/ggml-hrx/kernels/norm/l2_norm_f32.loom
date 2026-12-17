@@ -1,3 +1,5 @@
+// One workgroup for each row. Each work item sums the squares of its elements. A workgroup reduce gives the norm of the row.
+
 config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64

@@ -1,3 +1,4 @@
+// One workgroup for each row in three passes: the row maximum, the sum of the exponentials and the scaled values. The first two passes add the mask.
 // ALiBi and sinks are not supported.
 // Masked entries are -inf. The afn exp gives 0 for them.
 

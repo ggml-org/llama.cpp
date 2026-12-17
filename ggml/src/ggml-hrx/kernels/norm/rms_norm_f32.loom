@@ -1,4 +1,8 @@
 // Rows can be strided. The elements in a row must be contiguous.
+//
+// ggml_rms_norm_f32 is the generic kernel: one workgroup for each row, and each load reads one element.
+// ggml_rms_norm_f32_rows is for short rows: one workgroup does several rows, and each lane loads vec4 values that can become global_load_b128.
+// ggml_rms_norm_f32_wg is for long rows: one workgroup for each row, with vec4 loads.
 
 // Only ggml_rms_norm_f32_rows uses these.
 config.decl @ggml.rms_norm.lanes : %value: index where [range(%value, 16, 64)]

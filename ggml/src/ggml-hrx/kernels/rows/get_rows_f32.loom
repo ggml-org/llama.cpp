@@ -1,3 +1,6 @@
+// ggml_get_rows_f32 is the generic kernel: one work item for each element.
+// ggml_get_rows_f32_rows copies 4 values for each work item with a vec4 load.
+// ggml_get_rows_f32_stream also copies 4 values for each work item, and a grid-stride loop lets a small grid cover all values.
 // Strides are in elements. dst must be contiguous.
 // A row id out of range leaves the dst element unchanged.
 
