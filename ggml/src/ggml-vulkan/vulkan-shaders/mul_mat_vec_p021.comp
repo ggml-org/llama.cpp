@@ -25,7 +25,15 @@ layout (push_constant) uniform parameter
     uint b_offset;
     uint d_offset;
     uint fusion_flags;
+
+#ifdef EPILOGUE
+    // element offsets into the tensors a generated epilogue reads and writes (see store_hook.glsl)
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
+
+#define STORE_DEFAULT(idx, v) data_d[idx] = D_TYPE(v)
+#include "store_hook.glsl"
 
 #if !USE_SUBGROUP_ADD
 shared FLOAT_TYPE tmp[8][BLOCK_SIZE];
@@ -150,7 +158,7 @@ void main() {
             if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
                 temp[c] += FLOAT_TYPE(data_fuse1[idst]);
             }
-            data_d[idst] = temp[c];
+            store_result(idst, temp[c]);
         }
     }
 }
