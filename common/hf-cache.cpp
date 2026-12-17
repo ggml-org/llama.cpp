@@ -337,7 +337,7 @@ hf_files get_repo_files(const std::string & repo_id,
                 continue;
             }
 
-            file.url = endpoint + repo_id + "/resolve/" + commit + "/" + file.path;
+            file.url = endpoint + repo_id + "/resolve/" + commit + "/" + common_http_encode_path(file.path);
 
             fs::path final_path = commit_path / subpath;
             file.final_path = final_path.string();
