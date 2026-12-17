@@ -35,6 +35,10 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+// instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -131,6 +135,10 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
@@ -169,6 +177,9 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+
+// Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
 //
 // model/context data extraction

@@ -27,6 +27,7 @@
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
 		SIDEBAR_KEYS_TEXT,
+		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_MAX_WIDTH,
 		SIDEBAR_MIN_WIDTH,
 		SIDEBAR_OVERSTRETCH_PX,
@@ -633,7 +634,7 @@
 		bind:this={asideEl}
 		style:--sidebar-top={SIDEBAR_TOP_INSET[titlebarLayout]}
 		class={[
-			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
+			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 md:pt-(--sidebar-key-inset) z-0 w-(--sidebar-reveal)',
 			// over the tabs in the title bar (z-25) while it peeks
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
 			'h-dvh md:top-(--sidebar-top) md:mt-(--sidebar-top) md:h-[calc(100dvh-var(--sidebar-top)-0.625rem)]',
@@ -699,7 +700,7 @@
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
-				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
+				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-0 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
 					? 'md:opacity-0'
 					: ''}"
 				inert={isStripHidden}
@@ -708,7 +709,9 @@
 				{#if !isOnMobile}
 					<!-- under the logo by the step its own icons keep, in the open sidebar and on the rail alike -->
 					<SidebarNavigationActions
-						class="px-2 md:mb-1 {isTitlebarToggleShown ? '' : 'md:mt-0.5'}"
+						class="{isCollapsedRail
+							? 'px-(--sidebar-key-inset)'
+							: 'px-(--sidebar-padding)'} {isTitlebarToggleShown ? '' : 'md:mt-0.5'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
 						rail={isCollapsedRail}
@@ -717,6 +720,7 @@
 
 				<!-- on a phone only the conversations scroll, fading out above the pinned keys; under the rail they stay mounted, hidden and inert, so they keep their scroll position -->
 				<div
+					{...{ [SIDEBAR_LIST_SCROLLER_ATTRIBUTE]: '' }}
 					class="flex min-h-0 flex-1 flex-col overflow-y-auto max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)] {isCollapsedRail
 						? 'opacity-0 transition-opacity duration-150'
 						: 'opacity-(--sidebar-fade)'}"
@@ -852,11 +856,7 @@
 	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
 {/if}
 
-<DialogSearch
-	bind:open={searchOpen}
-	onAction={handleSidebarAction}
-	onOpenSetting={openSettingsAt}
-/>
+<DialogSearch bind:open={searchOpen} onOpenSetting={openSettingsAt} />
 
 <DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 

@@ -201,9 +201,22 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     mtmd_image_f32_batch batch;
     mtmd_image_f32 img;
     if (model.modality == MTMD_MODALITY_VISION) {
-        const int sz = hparams.warmup_image_size;
-        img.set_size({sz, sz}, false, false);
-        LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
+        mtmd_image_size size = {hparams.warmup_image_size, hparams.warmup_image_size};
+        if (model.proj_type == PROJECTOR_TYPE_GRANITE4_VISION) {
+            // the overview and the tiles are stacked on the Y axis, use the grid with the most tiles
+            const int tile_size = hparams.image_size;
+            GGML_ASSERT(tile_size > 0);
+            for (const auto & res : hparams.image_res_candidates) {
+                const int grid_x = res.width  / tile_size;
+                const int grid_y = res.height / tile_size;
+                if (grid_x * grid_y > img.anyres.grid_x * img.anyres.grid_y) {
+                    img.anyres = {grid_x, grid_y, res.width, res.height};
+                }
+            }
+            size = {tile_size, tile_size * (1 + img.anyres.grid_x * img.anyres.grid_y)};
+        }
+        img.set_size(size, false, false);
+        LOG_INF("%s: warmup with image size = %d x %d\n", __func__, size.width, size.height);
     } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
         // TODO: improve this, move to per-model impl
         const int n_embd = model.n_mmproj_embd();
@@ -310,6 +323,16 @@ void mtmd_subcontext::warmup_steps() {
     const auto batch1 = make_batch(1, 1);
 
     switch (model.proj_type) {
+        case PROJECTOR_TYPE_DEEPSEEKOCR:
+            {
+                // get_dummy_batch() is the global view, also reserve the widest row of tiles
+                const int tile_size = model.hparams.preproc_tile_size;
+                mtmd_image_f32 img;
+                img.set_size({tile_size, tile_size * model.hparams.preproc_max_tiles}, true, false);
+                mtmd_image_f32_batch batch;
+                batch.entries.push_back(std::move(img));
+                reserve_step(batch, {});
+            } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
                 // one gen-audio step, the input of every gen step

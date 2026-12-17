@@ -57,6 +57,10 @@ export const SIDEBAR_ROW_HOVER_FORCED_CLASS = 'hover:bg-foreground/10! hover:sha
  */
 export const SIDEBAR_SECTION_TINT_CLASS = 'md:bg-foreground/3 md:[--sidebar-section-tint:3%]';
 
+/** A section's corners, which follow those of the rows inside its padding. */
+export const SIDEBAR_SECTION_RADIUS_CLASS =
+	'rounded-lg md:rounded-[calc(var(--radius-lg)+var(--sidebar-section-padding))]';
+
 /** The same tint while the pointer is on the section's heading. */
 export const SIDEBAR_SECTION_HOVER_CLASS =
 	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3 md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:[--sidebar-section-tint:3%]';
@@ -64,8 +68,11 @@ export const SIDEBAR_SECTION_HOVER_CLASS =
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;
 
-/** Chats a sidebar section shows before its "Show more" row. */
+/** Chats a sidebar section shows before its "Show more" row. Recent shows more where the sidebar has room. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
+
+/** The element the sidebar's conversations scroll in. */
+export const SIDEBAR_LIST_SCROLLER_ATTRIBUTE = 'data-sidebar-list-scroller';
 
 /**
  * The "Show less" row of an opened section stays at the bottom of the sidebar
@@ -76,9 +83,9 @@ export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
  */
 /**
  * A sidebar list whose rows sit flush, each taller by the gap they had, so the hover fill passes straight to the next row.
- * The first and last rows give back their half, which keeps every row's text where it was.
+ * The first row gives back its half, which keeps its text where it was under the heading; the last one keeps its own, so the section's padding is the same under it as at its sides.
  */
-export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px md:[&>li:last-child]:-mb-px';
+export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px';
 
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
