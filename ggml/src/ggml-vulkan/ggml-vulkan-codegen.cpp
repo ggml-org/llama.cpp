@@ -1367,24 +1367,24 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     switch (node->op) {
         case GGML_OP_MUL_MAT:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
             }
             switch (ggml_vk_mul_mat_path(ctx, node)) {
                 case VK_MUL_MAT_VEC:
-                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
                 // These two don't fold a weight scale.
                 case VK_MUL_MAT_VEC_P021:
-                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 5 };
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 4 };
                 case VK_MUL_MAT_VEC_NC:
-                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 5 };
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 4 };
                 default:
                     return { 0, 0 };
             }
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
