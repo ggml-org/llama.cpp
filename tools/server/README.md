@@ -2691,16 +2691,20 @@ llama service run       # in the foreground, for systemd or launchd
 llama serve -hf ggml-org/gemma-3-1b-it-GGUF -c 8192
 ```
 
-The model is spawned with these arguments (see `POST /service/spawn` below), and its output is streamed to the terminal. Ctrl+C unloads the model, the service keeps running. The model is served on the port of the service, so the router options such as `--port` are ignored. `llama serve` without a model, and `llama-server`, still run a single server in the foreground as before.
+The model is spawned with these arguments (see `POST /service/spawn` below), and its output is streamed to the terminal. Ctrl+C or closing the terminal unloads the model, the service keeps running until `llama service stop`.
+
+Every model is served on the address of the service. The router options (`--port`, `--host`, `--api-key`, `--agent`, `--models-max`, ...) go to the service that `llama serve` starts. When a service is already running with other values, `llama serve` refuses to start the model: restart the service with these options, or leave them out.
+
+`llama serve` runs a router in the foreground, without the service, when it has no model or when `-hf` names a preset repo. `llama-server` never uses the service.
 
 The service is a router that also listens on a UNIX socket, `service.sock` in the user config directory (`~/.config/llama.cpp` on Linux and macOS, `%APPDATA%\llama.cpp` on Windows). The socket serves the whole router API without an API key, plus a few routes only available there:
 
 - `GET /service/status`: pid, address, build and the running models
 - `POST /service/spawn`: start a model with its own arguments, as `llama serve` would. Body: `{"args": ["-hf", "...", "-c", "8192"], "cwd": "...", "env": {...}, "name": "...", "replace": false}`. The arguments win over the ones the service was started with; the router-controlled ones (host, port, API key, SSL, `--models-*`) are dropped. Relative model paths are resolved against `cwd`, and only these environment variables are forwarded: the ones known to the argument table (`LLAMA_ARG_*`, `HF_TOKEN`, `LLAMA_CACHE`) and the backend and device selection ones (`GGML_*`, `CUDA_*`, `HIP_*`, `ROCR_*`, `HSA_*`, `MUSA_*`, `SYCL_*`, `ONEAPI_*`, `ZE_*`, for ex. `CUDA_VISIBLE_DEVICES`). The others are ignored with a warning in the service log. A running model of the same name is an error unless `replace` is set.
 - `POST /service/stop`: shut the service down
-- `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs
+- `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs. With `lease=1`, the stream also holds the model: it is unloaded when the last stream holding it ends, as when a `llama serve` terminal closes
 
-A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
+A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, with `"evicted": true` in its status, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
 
 Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
 
