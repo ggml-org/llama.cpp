@@ -10360,8 +10360,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const bool force_xe_fa = getenv("GGML_VK_FORCE_XE_FA") != nullptr;
     const bool xe2_cm1_fa = !force_xe_fa && vk_dev->architecture == INTEL_XE2 && vk_dev->coopmat1_fa_support &&
                             vk_dev->coopmat_support_16x16x16_f16acc && vk_dev->coopmat_support_16x16x16_f32acc;
-    const bool xe_fa_shape_ok = !xe2_cm1_fa && (neq1 > 4 || pv_ratio <= 64);
-    const bool xe_fa_usage = xe_fa_supported_platform && xe_fa_shape_ok && neq0 % 32 == 0 && nev0 % 16 == 0 &&
+    const bool xe_fa_usage = xe_fa_supported_platform && !xe2_cm1_fa && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                              q->type == GGML_TYPE_F32 && mask != nullptr && mask->type == GGML_TYPE_F16 &&
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
