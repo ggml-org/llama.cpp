@@ -24,7 +24,6 @@ set(GGML_HRX_KERNEL_LIBS
     motifs/q4_0.loom
     matmul/lib/mm_wmma.loom
     motifs/wmma.loom
-    motifs/reduce.loom
 )
 
 # The device architectures. Each one gets a .loomb file of its target records. The names must match the loom_target values in ggml-hrx-arch.cpp.

@@ -8,8 +8,6 @@ config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), m
 
 target.decl @ggml_wave64
 
-template.decl @ggml.reduce.sum_f32(%value: f32, %lanes: index) -> (f32)
-
 func.def inline @ggml_hrx_rms_norm_load(%src: buffer, %span: index, %base: index, %col: index, %ne0: index, %use: i1) -> (vector<4xf32>) {
   %c3 = index.constant 3 : index
   %zero = index.constant 0 : offset
@@ -163,7 +161,23 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32_rows") @ggml_rms_norm_
   %partial = func.call @ggml_hrx_rms_norm_sq(%q6, %v7) : (f32, vector<4xf32>) -> (f32)
 
   // All lanes must join the cluster reduce. Lanes past the last row add zeros.
-  %sum = template.apply<@ggml.reduce.sum_f32>(%partial, %lanes) : (f32, index) -> (f32)
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lanes_16 = index.cmp eq, %lanes, %c16 : index
+  %lanes_32 = index.cmp eq, %lanes, %c32 : index
+  %sum = scf.if %lanes_16 -> (f32) {
+    %s16 = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+    scf.yield %s16 : f32
+  } else {
+    %s_wide = scf.if %lanes_32 -> (f32) {
+      %s32 = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
+      scf.yield %s32 : f32
+    } else {
+      %s64 = kernel.subgroup.reduce<addf> %partial : f32
+      scf.yield %s64 : f32
+    }
+    scf.yield %s_wide : f32
+  }
 
   %eps_i32 = index.cast %eps_bits : index to i32
   %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
