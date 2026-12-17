@@ -156,6 +156,17 @@ struct llama_test_moe_cache_borrow_info {
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// the reads ahead of the large batches of the MoE cache (moe_cache_prefetch)
+// Useful for testing purposes.
+struct llama_test_moe_cache_prefetch_info {
+    bool   direct_io;   // the uploads read the experts with direct I/O
+    bool   buffer;      // the buffer of the reads ahead is allocated
+    size_t bytes_read;  // by the uploads, with direct I/O
+    size_t bytes_ahead; // by the reads ahead
+};
+
+LLAMA_API llama_test_moe_cache_prefetch_info llama_test_get_moe_cache_prefetch_info(const struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

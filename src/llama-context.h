@@ -216,6 +216,7 @@ struct llama_context {
     llama_memory_breakdown memory_breakdown() const;
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+    llama_test_moe_cache_prefetch_info moe_cache_prefetch_info() const;
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
