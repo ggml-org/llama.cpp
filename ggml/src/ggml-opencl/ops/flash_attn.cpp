@@ -3770,7 +3770,16 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const ggml_tensor * mask = dst->src[3];
 
     const int dv = v->ne[0];
-    const auto & fk = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][ggml_cl_fa_coopmat_hd_idx(q->ne[0], dv)];
+    const int hd_idx = ggml_cl_fa_coopmat_hd_idx(q->ne[0], dv);
+    // q8_0 / q4_0 prefill: dequantize K and V to f16 once and run the f16 kernel, instead of every query
+    // head and 64-row tile dequantizing the same blocks inside the kernel (which also spills). Costs one
+    // layer's K and V in f16. Qwen3-4B pp512 @ d4096 on the 850: q8_0 K/V 468 -> 596 t/s, q4_0 479 -> 594
+    // (f16 K/V 594). GGML_OPENCL_FA_COOPMAT_QDEQ=0 keeps the quantized build.
+    static const bool qdeq_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_QDEQ"); return !(e && e[0] == '0'); }();
+    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 && q->ne[0] != 512 &&
+                      backend_ctx->fa.fa_coopmat[0][hd_idx].plain != nullptr &&
+                      backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
+    const auto & fk = backend_ctx->fa.fa_coopmat[qdeq ? 0 : ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
     if (fk.plain == nullptr) {
         GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
                    "set GGML_OPENCL_FA_COOPMAT=0");
@@ -3866,6 +3875,30 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     cl_ulong nb3_unused;
     ggml_cl_flash_attn_reconstruct_aos(backend_ctx, k, temp_k_aos, buf_k, offk, nbk1, nbk2, nb3_unused);
     ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, temp_v_aos, buf_v, offv, nbv1, nbv2, nb3_unused);
+    if (qdeq) {
+        const auto & fq = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
+        auto deq = [&](const ggml_tensor * t, ggml_cl_buffer & out, cl_mem & buf, cl_ulong & off, cl_ulong & nb1, cl_ulong & nb2) {
+            const cl_int nblk0 = (cl_int) (t->ne[0] / 32), ne1 = (cl_int) t->ne[1], n = nblk0 * ne1 * (cl_int) t->ne[2];
+            out.allocate(backend_ctx->context, (size_t) n * 32 * sizeof(cl_half));
+            cl_uint ai = 0;
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_mem),   &buf));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &off));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &nb1));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &nb2));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &nblk0));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &ne1));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &n));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_mem),   &out.buffer));
+            size_t g[3] = { (size_t) (n + 63) / 64 * 64, 1, 1 }, l[3] = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(fq.deq, 1, g, l, dst);
+            buf = out.buffer;
+            off = 0;
+            nb1 = (cl_ulong) t->ne[0] * sizeof(cl_half);
+            nb2 = nb1 * ne1;
+        };
+        deq(k, backend_ctx->fa.prealloc_fa_cm_k16, buf_k, offk, nbk1, nbk2);
+        deq(v, backend_ctx->fa.prealloc_fa_cm_v16, buf_v, offv, nbv1, nbv2);
+    }
 
     cl_kernel kn = use_vec ? fk.vec : (F > 1 && fk.sb) ? fk.sb : fk.plain;
     // DV = 256 prefill: splitting O over two waves (each recomputing S, 1.5x the QK work) halves the

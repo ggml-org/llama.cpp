@@ -446,7 +446,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             const int dk = hd % 64 == 0 ? hd : 128;
             const std::string hd_opts = opts + " -cl-fast-relaxed-math" + kv_defs[ti] + " -DDK=" + std::to_string(dk) +
                 (dk != hd ? " -DDR=" + std::to_string(hd) : "") + (dv != hd ? " -DDVO=" + std::to_string(dv) : "");
-            auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr, cl_kernel * kv = nullptr) {
+            auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr, cl_kernel * kv = nullptr, cl_kernel * kd = nullptr) {
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hd_opts + defs, false);
                 if (prog) {
                     CL_CHECK((*kn = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
@@ -456,6 +456,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
                     if (kv) {
                         CL_CHECK((*kv = clCreateKernel(prog, "kernel_fa_vec_dec", &err), err));
                     }
+                    if (kd) {
+                        CL_CHECK((*kd = clCreateKernel(prog, "kernel_fa_coopmat_deq", &err), err));
+                    }
                     CL_CHECK(clReleaseProgram(prog));
                     GGML_LOG_CONT(".");
                 }
@@ -464,7 +467,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             // all 576 dims. Youtu-LLM-2B pp512 @ d4096 on the 850: 121 -> 181 t/s
             fk.shared_s = ti == 0 && dv == 512;
             const char * shs = fk.shared_s ? " -DFA_SHARED_S" : "";
-            build(shs, &fk.plain, &fk.reduce, dk <= 128 ? &fk.vec : nullptr);
+            build(shs, &fk.plain, &fk.reduce, dk <= 128 ? &fk.vec : nullptr, ti != 0 ? &fk.deq : nullptr);
             // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
             build((std::string(" -DFA_STREAM_P") + shs).c_str(), &fk.sb, nullptr);
             if (hd == 256) {

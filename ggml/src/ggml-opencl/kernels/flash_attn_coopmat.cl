@@ -476,6 +476,23 @@ kernel void kernel_fa_coopmat_reduce(
     dst[((ulong)i * n_head + h) * DVO + d] = L > 0.0f ? O / L : 0.0f;
 }
 
+#ifdef FA_KV_QUANT
+// prefill: K or V to dense f16 [DK, ne1, heads] for the f16 build, one block of 32 per work item
+kernel void kernel_fa_coopmat_deq(global const char * src, ulong off, ulong nb1, ulong nb2,
+                                  int nblk0, int ne1, int n, global half * dst) {
+    const int g = get_global_id(0);
+    if (g >= n) {
+        return;
+    }
+    const int b = g % nblk0;
+    const int r = g / nblk0;
+    half16 lo, hi;
+    deq_blk(src + off + (ulong)(r / ne1) * nb2 + (ulong)(r % ne1) * nb1 + b * KV_BLK, &lo, &hi);
+    vstore16(lo, 0, dst + (ulong)g * 32);
+    vstore16(hi, 0, dst + (ulong)g * 32 + 16);
+}
+#endif
+
 #if DK <= 128 && !defined(FA_STREAM_P) && !defined(FA_DV_SPLIT) && !defined(FA_SHARED_S)
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 // Small-batch decode without the matrix unit (f16, q8_0 or q4_0 K/V): one 64-lane wave per (kv head, KV split)
