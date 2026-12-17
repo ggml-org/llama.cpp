@@ -9,11 +9,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -106,12 +104,10 @@ struct agent_auth {
     const device_ptr cli = std::make_shared<device>();
     std::string key;
     std::string name;
+    std::string pairing_url;
     std::string path;
     bool secure;
     std::mutex mu;
-    std::condition_variable cv;
-    std::thread renewal;
-    bool stopping = false;
     bool paired = false;
     const std::string startup = server_agent_generate_key().substr(0, 16);
     std::map<std::string, steady_clock::time_point> tokens;
@@ -148,17 +144,6 @@ struct agent_auth {
             } catch (const std::exception &) {
                 SRV_WRN("cannot load paired device: %s\n", file.string().c_str());
             }
-        }
-    }
-
-    ~agent_auth() {
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            stopping = true;
-        }
-        cv.notify_all();
-        if (renewal.joinable()) {
-            renewal.join();
         }
     }
 
@@ -239,7 +224,6 @@ struct agent_auth {
         if (!paired) {
             tokens.clear();
             paired = true;
-            cv.notify_all();
         }
     }
 
@@ -256,32 +240,27 @@ struct agent_auth {
         return code;
     }
 
-    void start(std::string url, int port) {
+    void start(const std::string & url, int port, bool service) {
         std::lock_guard<std::mutex> guard(mu);
         name = "llama_agent_" + std::to_string(port);
-        renewal = std::thread([this, url] {
-            std::unique_lock<std::mutex> lock(mu);
-            while (!stopping && !paired) {
-                try {
-                    auto code = issue();
-                    fprintf(stderr, "Agent pairing link (single use, expires in 5 minutes): %s#agent-pair=%s\n", url.c_str(), code.c_str());
-                } catch (const std::exception & e) {
-                    SRV_ERR("pairing failed: %s\n", e.what());
-                    return;
-                }
-                if (!cv.wait_for(lock, minutes(4), [&] { return stopping || paired; })) {
-                    SRV_INF("%s", "previous agent pairing link expires in 60 seconds\n");
-                }
-            }
-        });
+        if (service) {
+            pairing_url = url + "agent";
+            return;
+        }
+        try {
+            const auto code = issue();
+            fprintf(stderr, "Agent pairing link (single use, expires in 5 minutes): %s#agent-pair=%s\n", url.c_str(), code.c_str());
+        } catch (const std::exception & e) {
+            SRV_ERR("pairing failed: %s\n", e.what());
+        }
     }
 
-    server_http_res_ptr handle(const server_http_req & req, const std::string & action) try {
+    server_http_res_ptr handle(const server_http_req & req, const std::string & action, bool service = false) try {
         auto res = std::make_unique<server_http_res>();
         res->headers["Cache-Control"] = "no-store";
         std::lock_guard<std::mutex> lock(mu);
         message result;
-        auto current = lookup(action == "status" ? "" : header_value(req, "authorization"), header_value(req, "cookie"));
+        auto current = service ? cli : lookup(action == "status" ? "" : header_value(req, "authorization"), header_value(req, "cookie"));
         if (action != "status" && action != "auth" && !current) {
             res->status = 401;
             result = {{"error", "Agent pairing required"}};
@@ -330,6 +309,9 @@ struct agent_auth {
                 res->status = 429;
             }
             result = {{"token", token}};
+            if (service) {
+                result["url"] = pairing_url;
+            }
         } else {
             auto it = tokens.find(req.body);
             if (it == tokens.end() || it->second <= steady_clock::now()) {
@@ -432,22 +414,29 @@ struct server_agent {
 }
 
 void server_agent_register(server_http_context & http, const common_params & params) {
-    // TODO @ngxson : let `llama pair` request a fresh pairing token over a private Unix socket
     auto auth = std::make_shared<agent_auth>(params, http);
+    http.register_agent_service = [auth](server_http_context & service) {
+        service.post("/service/agent", [auth](const server_http_req & req) { return auth->handle(req, "token", true); });
+        service.del("/service/agent", [auth](const server_http_req & req) { return auth->handle(req, "revoke_all", true); });
+    };
     http.agent_authorized = [auth](const std::string & header, const std::string & cookies) {
         return auth->authenticate(header, cookies) != nullptr;
     };
     http.start_pairing = [auth, &http, &params] {
-        auto host = params.hostnames.front();
+        const auto it = std::find_if(params.hostnames.begin(), params.hostnames.end(), [](const std::string & host) {
+            return !string_ends_with(host, ".sock");
+        });
+        if (it == params.hostnames.end()) {
+            return;
+        }
+        auto host = *it;
         if (host == "0.0.0.0") {
             host = "127.0.0.1";
         } else if (host == "::" || host == "[::]") {
             host = "::1";
         }
-        if (!string_ends_with(host, ".sock")) {
-            auth->start(std::string(http.is_ssl ? "https://" : "http://") + common_http_format_host(host) +
-                        ":" + std::to_string(http.port) + http.path_prefix + "/", http.port);
-        }
+        auth->start(std::string(http.is_ssl ? "https://" : "http://") + common_http_format_host(host) +
+                    ":" + std::to_string(http.port) + http.path_prefix + "/", http.port, !params.service_sock.empty());
     };
     http.get("/agent/status", [auth](const server_http_req & req) { return auth->handle(req, "status"); });
     http.post("/agent/auth", [auth](const server_http_req & req) { return auth->handle(req, "auth"); });

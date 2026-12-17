@@ -39,12 +39,12 @@
 				{#if agentPairing.restarted}The server restarted. Pair again to continue.
 				{/if}
 
+				Run <code>llama agent</code> on the server and open the link or paste its code below.
 				{#if agentPairing.paired}
-					On a paired browser, open Settings > General > Pair another device to get a code or QR
-					code. If you no longer have access to a paired browser, restart llama-server for a new
-					pairing link.
+					On a paired browser, open Settings > General > Pair another device for a code or QR code.
+					For standalone llama-server, restart it for a new terminal link.
 				{:else}
-					Open the pairing link printed in the llama-server terminal or paste its code below.
+					For standalone llama-server, use the link in its terminal.
 				{/if}
 			</AlertDialog.Description>
 		</AlertDialog.Header>

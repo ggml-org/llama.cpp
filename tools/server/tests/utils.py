@@ -198,6 +198,8 @@ class ServerProcess:
         if self.llama_home is not None:
             os.makedirs(self.llama_home, exist_ok=True)
             env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
+            # the user config stays out of the tests too
+            env["XDG_CONFIG_HOME"] = env["APPDATA"] = os.path.join(env["LLAMA_HOME"], "config")
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return

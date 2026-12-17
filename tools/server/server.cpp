@@ -633,7 +633,13 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     std::optional<server_service> service;
     if (!params.service_sock.empty()) {
         service.emplace();
-        if (!service->init(params, *models_routes, register_router_routes, ex_wrapper, []() { llama_server_terminate(); })) {
+        auto register_service_routes = [&](server_http_context & ctx) {
+            register_router_routes(ctx);
+            if (ctx_http.register_agent_service) {
+                ctx_http.register_agent_service(ctx);
+            }
+        };
+        if (!service->init(params, *models_routes, register_service_routes, ex_wrapper, []() { llama_server_terminate(); })) {
             return 1;
         }
     }

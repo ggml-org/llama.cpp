@@ -15,7 +15,7 @@ from utils import ServerPreset
 def server(tmp_path, monkeypatch):
     monkeypatch.setenv("LLAMA_ARG_AGENT_KEY", "test-agent-key")
     srv = ServerPreset.router()
-    srv.config_dir = str(tmp_path)
+    srv.llama_home = str(tmp_path)
     srv.no_ui = True
     yield srv
     srv.stop()
@@ -65,7 +65,7 @@ def test_agent_lock(server, tmp_path):
     assert server.make_request("GET", "/props").body["agent_enabled"]
     other = ServerPreset.router()
     other.server_port = server.server_port + 1
-    other.config_dir = server.config_dir
+    other.llama_home = server.llama_home
     other.no_ui = True
     other.log_path = str(tmp_path / "second.log")
     other.start()
@@ -80,12 +80,12 @@ def test_agent_lock(server, tmp_path):
     other.stop()
     assert "agent.lock" in Path(other.log_path).read_text()
 
-    other.config_dir = str(tmp_path / "independent")
+    other.llama_home = str(tmp_path / "independent")
     other.start()
     assert other.make_request("GET", "/props").body["agent_enabled"]
     other.stop()
 
-    other.config_dir = server.config_dir
+    other.llama_home = server.llama_home
     other.server_agent = None
     other.start()
     server.process.kill()
@@ -171,7 +171,7 @@ def test_agent_pair(server, tmp_path, monkeypatch):
     cookie = next(iter(browser.cookies))
     assert cookie.path == "/agent/" and cookie.has_nonstandard_attr("HttpOnly")
     device_id, secret = cookie.value.split(".")
-    file = tmp_path / "llama.cpp" / "devices" / f"{device_id}.json"
+    file = tmp_path / "config" / "llama" / "devices" / f"{device_id}.json"
     record = json.loads(file.read_text())
     assert record["token_hash"] == hashlib.sha256(secret.encode()).hexdigest()
     assert secret not in file.read_text()
@@ -230,7 +230,7 @@ def test_agent_devices(server, tmp_path):
     assert not b.cookies
     assert requests.post(url + "auth", data=token, timeout=5).status_code == 401
     assert requests.get(devices, headers=key, timeout=5).json() == []
-    assert not list((tmp_path / "llama.cpp" / "devices").glob("*.json"))
+    assert not list((tmp_path / "config" / "llama" / "devices").glob("*.json"))
 
 
 def test_agent_network_bind(server, monkeypatch):

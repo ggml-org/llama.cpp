@@ -314,6 +314,7 @@ bool server_service::init(const common_params & params,
 
     params_service = params;
     params_service.hostnames = { sock };
+    params_service.api_prefix.clear();
     params_service.api_keys.clear();
     params_service.ssl_file_key.clear();
     params_service.ssl_file_cert.clear();
@@ -341,6 +342,7 @@ bool server_service::init(const common_params & params,
             {"sock",    models_routes.params.service_sock},
             {"build",   std::string(llama_build_info())},
             {"running", running},
+            {"agent_enabled", models_routes.params.server_agent},
             {"check_router_options", true},
             {"check_api_key_env", true},
         });
@@ -446,7 +448,7 @@ bool server_service::init(const common_params & params,
 }
 
 bool server_service::start() {
-    if (!ctx->start()) {
+    if (!ctx->start(true)) {
         SRV_ERR("%s", "failed to start the service socket\n");
         return false;
     }

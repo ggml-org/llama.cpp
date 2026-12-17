@@ -71,6 +71,7 @@ struct server_http_context {
     std::atomic<bool> is_ready = false;
     std::function<bool(const std::string &, const std::string &)> agent_authorized;
     std::function<void()> start_pairing;
+    std::function<void(server_http_context &)> register_agent_service;
 
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;
@@ -98,7 +99,7 @@ struct server_http_context {
     ~server_http_context();
 
     bool init(const common_params & params);
-    bool start();
+    bool start(bool private_socket = false);
     void stop() const;
     void join();
 

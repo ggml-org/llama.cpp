@@ -117,15 +117,15 @@ By default, `llama-server` generates a random 256-bit agent key at startup. Brow
 
 **How does the browser get access?** It doesn't need the agent key.
 
-1. Open the pairing link printed in the `llama-server` terminal. The part after `#` contains a single-use code, so the browser doesn't send it in the initial HTTP request.
+1. Run `llama agent` and open the link it prints. For standalone `llama-server`, use the link in its terminal. The part after `#` contains a single-use code, so the browser doesn't send it in the initial HTTP request.
 2. Llama Chat immediately removes the code from the address bar and exchanges it via `POST /agent/auth` for an `HttpOnly` cookie scoped to `/agent/`.
 3. The browser sends the cookie when opening `/agent/ws`. The cookie expires 366 days after pairing.
 
 Each pairing creates `devices/<id>.json` in the config directory. It stores a SHA-256 hash of the random browser secret, the user agent and timestamps. The server updates `last_seen` at most once every five minutes. Revoking a device through the [devices API](../server/README-dev.md#authentication) removes its file and closes its WebSockets. Conversation history stays in `sessions/`.
 
-The link is valid for 5 minutes. While waiting for the first browser to pair, the server prints a new link every 4 minutes. This gives you a minute to finish using the previous link.
+The link is valid for 5 minutes. Run `llama agent` again for a fresh link. Standalone `llama-server` prints one link at startup.
 
-Once paired, the server stops printing links, even if all clients disconnect. To pair another device, open **Settings > General > Pair another device** in a paired browser. You can share a link, copy the code or scan the QR code. If you lose access to all paired browsers, restart `llama-server` for a fresh terminal link.
+To pair another device, open **Settings > General > Pair another device** in a paired browser. You can share a link, copy the code or scan the QR code. If you lose access to all paired browsers on a standalone server, restart `llama-server` for a fresh terminal link.
 
 **What about `llama-cli --agent`?** The embedded server and CLI share the key in memory. With `--server-base`, set the same agent key on both sides. The CLI sends it as a bearer token. Use HTTPS for remote access.
 

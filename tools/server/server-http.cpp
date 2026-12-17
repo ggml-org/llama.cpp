@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdio>
 #include <functional>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <string>
@@ -71,6 +72,9 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
 
     SRV_TRC("done request: %s %s %s %d\n", req.method.c_str(), req.path.c_str(), req.remote_addr.c_str(), res.status);
 
+    if (req.path == "/service/agent" || string_ends_with(req.path, "/agent/auth") || string_ends_with(req.path, "/agent/token")) {
+        return;
+    }
     SRV_DBG("request:  %s\n", req.body.c_str());
     SRV_DBG("response: %s\n", res.body.c_str());
 }
@@ -328,7 +332,7 @@ bool server_http_context::init_listener(const common_params & params) {
 
     // Frontend paths - all embedded UI assets
     static const std::unordered_set<std::string> frontend_paths = []() {
-        std::unordered_set<std::string> paths { "/" };
+        std::unordered_set<std::string> paths { "/", "/agent" };
         for (const llama_ui_asset & a : llama_ui_get_assets()) {
             paths.insert("/" + a.name);
         }
@@ -345,14 +349,14 @@ bool server_http_context::init_listener(const common_params & params) {
         return endpoints;
     }();
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [this, api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
         // If API key is not set, skip validation
         if (api_keys.empty()) {
             return true;
         }
 
         // If path is public or a UI asset, skip validation
-        if (get_public_endpoints.count(req.path)) {
+        if (string_starts_with(req.path, path_prefix) && get_public_endpoints.count(req.path.substr(path_prefix.size()))) {
             return true;
         }
 
@@ -522,6 +526,11 @@ bool server_http_context::init_listener(const common_params & params) {
                 SRV_ERR("static assets path not found: %s\n", params.public_path.c_str());
                 return false;
             }
+            if (params.server_agent) {
+                srv->Get(params.api_prefix + "/agent", [](const httplib::Request &, httplib::Response & res) {
+                    res.set_redirect("./");
+                });
+            }
         } else {
 #if defined(LLAMA_UI_HAS_ASSETS)
             static auto handle_gzip_header = [](const httplib::Request & req, httplib::Response & res) {
@@ -590,6 +599,9 @@ bool server_http_context::init_listener(const common_params & params) {
             // main index file -- revalidated, so a new build is picked up on the next load
             srv->Get(params.api_prefix + "/",           serve_asset_cached("index.html", true, cache_revalidate));
             srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
+            if (params.server_agent) {
+                srv->Get(params.api_prefix + "/agent", serve_asset_cached("index.html", true, cache_revalidate));
+            }
 
             // All remaining assets registered directly from the embedded asset table.
             // PWA revalidation files (service workers, manifest, version.json) use no-cache;
@@ -638,7 +650,7 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
     return true;
 }
 
-bool server_http_context::start() {
+bool server_http_context::start(bool private_socket) {
     // Bind and listen
 
     listening_addresses.clear();
@@ -652,6 +664,16 @@ bool server_http_context::start() {
             srv->set_address_family(AF_UNIX);
             // AF_UNIX ignores the port, but bind_to_port requires a nonzero value.
             was_bound = srv->bind_to_port(host, 8080);
+#ifndef _WIN32
+            if (was_bound && private_socket) {
+                std::error_code ec;
+                std::filesystem::permissions(host, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+                if (ec) {
+                    SRV_ERR("cannot restrict service socket permissions: %s\n", ec.message().c_str());
+                    was_bound = false;
+                }
+            }
+#endif
         } else if (port == 0) {
             const auto bound_port = srv->bind_to_any_port(host);
             was_bound = bound_port >= 0;
