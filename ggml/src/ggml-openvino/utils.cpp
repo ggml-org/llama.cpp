@@ -2712,13 +2712,28 @@ static bool reads_openvino_weights(const ggml_cgraph * cgraph) {
     return false;
 }
 
+constexpr int DEFAULT_PREFILL_CHUNK_SIZE = 256;
+// Models with GATED_DELTA_NET (Qwen3.5, Qwen3.6) prefill 24-40% faster with 512 than with 256
+constexpr int GDN_PREFILL_CHUNK_SIZE = 512;
+
+static bool cgraph_has_gated_delta_net(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            return true;
+        }
+    }
+    return false;
+}
+
 enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
 
-    auto get_prefill_chunk_size = [] {
-        static const int chunk_size = []() {
+    auto get_prefill_chunk_size = [cgraph] {
+        static const int chunk_size = [cgraph]() {
             int env_prefill_chunk_size = ggml_openvino_getenv_int("GGML_OPENVINO_PREFILL_CHUNK_SIZE");
-            return env_prefill_chunk_size > 0 ? env_prefill_chunk_size : 256;
+            const int default_chunk_size =
+                cgraph_has_gated_delta_net(cgraph) ? GDN_PREFILL_CHUNK_SIZE : DEFAULT_PREFILL_CHUNK_SIZE;
+            return env_prefill_chunk_size > 0 ? env_prefill_chunk_size : default_chunk_size;
         }();
         return chunk_size;
     };
