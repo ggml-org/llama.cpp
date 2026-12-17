@@ -13,7 +13,7 @@
 | `GGML_OP_GET_ROWS` | [`ggml_get_rows_q4_k`](../kernels/rows/get_rows_q4_k.loom#L12), [`ggml_get_rows_f32_stream`](../kernels/rows/get_rows_f32.loom#L111), [`ggml_get_rows_f32_rows`](../kernels/rows/get_rows_f32.loom#L74), [`ggml_get_rows_f32`](../kernels/rows/get_rows_f32.loom#L15) |
 | `GGML_OP_SET_ROWS` | [`ggml_set_rows_f32`](../kernels/rows/set_rows_f32.loom#L9) |
 | `GGML_OP_SOFT_MAX` | [`ggml_soft_max_f32`](../kernels/softmax/soft_max_f32.loom#L12) |
-| `GGML_OP_ROPE` | [`ggml_rope_f32`](../kernels/rope/rope_f32.loom#L12) |
+| `GGML_OP_ROPE` | [`ggml_rope_f32`](../kernels/rope/rope_f32.loom#L14) |
 | `GGML_OP_PAD` | [`ggml_pad_f32`](../kernels/copy/pad_f32.loom#L7) |
 | `GGML_OP_FILL` | None |
 | `GGML_OP_UNARY` | [`ggml_unary_f32`](../kernels/elementwise/unary_f32.loom#L72), [`ggml_unary_f32_rows`](../kernels/elementwise/unary_f32.loom#L148) |

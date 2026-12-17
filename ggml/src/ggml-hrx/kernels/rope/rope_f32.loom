@@ -4,6 +4,8 @@
 // 0 is normal, 1 is neox, 2 is mrope, 3 is imrope. The mrope modes use neox pairs.
 config.decl @ggml.rope.mode : %value: index where [range(%value, 0, 3)]
 config.decl @ggml.rope.freq_factors : %value: index where [range(%value, 0, 1)]
+// 1 if ext_factor is not 0.
+config.decl @ggml.rope.yarn : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -40,6 +42,7 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
   %sec3 = index.assume %sec3_in [range(%sec3_in, 0, 1073741823)] : index
   %mode = config.get @ggml.rope.mode : index
   %has_ff = config.get @ggml.rope.freq_factors : index
+  %has_yarn = config.get @ggml.rope.yarn : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -187,21 +190,25 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
       // As in ggml-cpu, YaRN is not used when ext_factor is 0.
       %c0_f32 = scalar.constant 0.0 : f32
       %c1_f32 = scalar.constant 1.0 : f32
-      %min_span = scalar.constant 0.001 : f32
       %theta_interp = scalar.mulf %freq_scale, %theta_extrap : f32
-      %corr_span = scalar.subf %corr1, %corr0 : f32
-      %corr_span_safe = scalar.maxnumf %corr_span, %min_span : f32
-      %ramp_num = scalar.subf %k_f32, %corr0 : f32
-      %ramp_y = scalar.divf %ramp_num, %corr_span_safe : f32
-      %ramp_y_clamped = scalar.clampf<number> %ramp_y, %c0_f32, %c1_f32 : f32
-      %ramp = scalar.subf %c1_f32, %ramp_y_clamped : f32
-      %ramp_mix = scalar.mulf %ramp, %ext_factor : f32
-      %keep = scalar.subf %c1_f32, %ramp_mix : f32
-      %interp_part = scalar.mulf %theta_interp, %keep : f32
-      %extrap_part = scalar.mulf %theta_extrap, %ramp_mix : f32
-      %theta_yarn = scalar.addf %interp_part, %extrap_part : f32
-      %has_ext = scalar.cmpf one, %ext_factor, %c0_f32 : f32
-      %theta = scf.select %has_ext, %theta_yarn, %theta_interp : f32
+      %yarn_on = index.cmp ne, %has_yarn, %c0 : index
+      %theta = scf.if %yarn_on -> (f32) {
+        %min_span = scalar.constant 0.001 : f32
+        %corr_span = scalar.subf %corr1, %corr0 : f32
+        %corr_span_safe = scalar.maxnumf %corr_span, %min_span : f32
+        %ramp_num = scalar.subf %k_f32, %corr0 : f32
+        %ramp_y = scalar.divf %ramp_num, %corr_span_safe : f32
+        %ramp_y_clamped = scalar.clampf<number> %ramp_y, %c0_f32, %c1_f32 : f32
+        %ramp = scalar.subf %c1_f32, %ramp_y_clamped : f32
+        %ramp_mix = scalar.mulf %ramp, %ext_factor : f32
+        %keep = scalar.subf %c1_f32, %ramp_mix : f32
+        %interp_part = scalar.mulf %theta_interp, %keep : f32
+        %extrap_part = scalar.mulf %theta_extrap, %ramp_mix : f32
+        %theta_yarn = scalar.addf %interp_part, %extrap_part : f32
+        scf.yield %theta_yarn : f32
+      } else {
+        scf.yield %theta_interp : f32
+      }
 
       // The approximate sin and cos need an angle in [-pi, pi]. A two-part 2*pi keeps the precision.
       %inv_two_pi = scalar.constant 0.15915494309189535 : f32

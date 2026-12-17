@@ -120,6 +120,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node, 
     desc.config = {
         { "ggml.rope.mode",         std::to_string(ggml_hrx_rope_mode_code(mode)) },
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
+        { "ggml.rope.yarn",         ext_factor != 0.0f ? "1" : "0" },
     };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
