@@ -181,8 +181,7 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
         kv_mla->state_read(io, seq_id, flags);
         kv_lid->state_read(io, seq_id, flags);
     } catch (...) {
-        kv_mla->state_clear(seq_id, flags);
-        kv_lid->state_clear(seq_id, flags);
+        state_clear(seq_id, flags);
 
         throw;
     }

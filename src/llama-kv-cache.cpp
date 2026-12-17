@@ -2499,17 +2499,10 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
-    std::vector<std::pair<uint32_t, slot_info>> restored;
-    if (seq_id != -1) {
-        restored.reserve(n_stream);
-    }
-
     for (uint32_t s = 0; s < n_stream; ++s) {
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
         slot_info sinfo;
-        bool res       = true;
-        bool meta_ok   = false;
-        bool has_cells = false;
+        bool res = true;
         const char * err_msg = "failed to restore kv cache";
 
         try {
@@ -2523,9 +2516,8 @@ const slot_info_vec_t *   sinfos_in) {
                     res = false;
                 }
             } else {
-                has_cells = true;
-                meta_ok = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
-                res = meta_ok && state_read_data(io, strm, cell_count, sinfo);
+                res = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+                res = res && state_read_data(io, strm, cell_count, sinfo);
                 if (res && sinfos_out) {
                     (*sinfos_out)[s] = sinfo;
                 }
@@ -2536,21 +2528,8 @@ const slot_info_vec_t *   sinfos_in) {
 
         if (!res) {
             io.discard();
-            if (seq_id == -1) {
-                clear(true);
-            } else {
-                if (meta_ok && !sinfo.empty()) {
-                    state_clear(seq_id, strm, sinfo);
-                }
-                for (const auto & prev : restored) {
-                    state_clear(seq_id, prev.first, prev.second);
-                }
-            }
+            state_clear(seq_id);
             throw std::runtime_error(err_msg);
-        }
-
-        if (has_cells && seq_id != -1) {
-            restored.emplace_back(strm, std::move(sinfo));
         }
     }
 }
