@@ -322,7 +322,7 @@ int main() {
 
         // Case 1: seq_cp(0 -> 1) then seq_add(1, 0, 5, +3) must NOT shift seq 0.
         kv.seq_cp(0, 1, -1, -1);
-        kv.seq_add(1, 0, 5, +3);
+        GGML_ASSERT(kv.seq_add(1, 0, 5, +3));
 
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
         GGML_ASSERT(kv.seq_pos_min(1) == 3 && kv.seq_pos_max(1) == 7);
@@ -418,7 +418,7 @@ int main() {
         }
 
         kv.seq_cp(0, 1, -1, -1);
-        kv.seq_add(1, 0, 4, +2);
+        GGML_ASSERT(!kv.seq_add(1, 0, 4, +2));
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 3);
         GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
         GGML_ASSERT(errors.find("failed to split") != std::string::npos);

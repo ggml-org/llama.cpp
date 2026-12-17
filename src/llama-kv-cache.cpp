@@ -614,10 +614,10 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 }
 
-void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+bool llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
-        return;
+        return true;
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
@@ -629,7 +629,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     auto & head  = v_heads[s];
 
     if (shift == 0) {
-        return;
+        return true;
     }
 
     uint32_t new_head = cells.size();
@@ -644,7 +644,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
     // If there is no range then return early to avoid looping over all cells.
     if (p0 == p1) {
-        return;
+        return true;
     }
 
     // Collect matching cells up front so newly allocated CoW cells are not shifted twice.
@@ -669,7 +669,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         if (n_cow > n_free) {
             LLAMA_LOG_ERROR("%s: failed to split %u shared KV cells for seq %d (%u free cells available)\n",
                     __func__, n_cow, seq_id, n_free);
-            return;
+            return false;
         }
     }
 
@@ -722,12 +722,14 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    return true;
 }
 
-void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+bool llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
-        return;
+        return true;
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
@@ -738,7 +740,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     auto & cells = v_cells[s];
 
     if (d == 1) {
-        return;
+        return true;
     }
 
     if (p0 < 0) {
@@ -751,7 +753,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     // If there is no range then return early to avoid looping over the cache.
     if (p0 == p1) {
-        return;
+        return true;
     }
 
     std::vector<uint32_t> target_cells;
@@ -775,7 +777,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
         if (n_cow > n_free) {
             LLAMA_LOG_ERROR("%s: failed to split %u shared KV cells for seq %d (%u free cells available)\n",
                     __func__, n_cow, seq_id, n_free);
-            return;
+            return false;
         }
     }
 
@@ -814,6 +816,8 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cc_info.copies.push_back({ s, i, dst });
         }
     }
+
+    return true;
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -1008,57 +1012,101 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     if (!cc_info.empty()) {
         if (lctx) {
             llama_synchronize(lctx);
-        }
 
-        std::vector<uint8_t> tmp;
+            // Split into dependency-safe waves so chained copies (dst -> src)
+            // never read an uninitialized destination within the same graph.
+            constexpr size_t k_max_copy_batch = 512;
+            const auto & copies = cc_info.copies;
 
-        for (const auto & cp : cc_info.copies) {
-            assert(cp.strm < n_stream);
-            assert(cp.src < v_cells[cp.strm].size());
-            assert(cp.dst < v_cells[cp.strm].size());
-            assert(cp.src != cp.dst);
+            std::unordered_set<uint64_t> batch_dsts;
+            size_t start = 0;
 
-            for (const auto & layer : layers) {
-                const uint32_t il = layer.il;
-
-                auto * k = layer.k_stream[cp.strm];
-                if (k && k->buffer) {
-                    const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
-                    if (tmp.size() < k_size_row) {
-                        tmp.resize(k_size_row);
+            while (start < copies.size()) {
+                batch_dsts.clear();
+                size_t end = start;
+                while (end < copies.size() && (end - start) < k_max_copy_batch) {
+                    const auto & cp = copies[end];
+                    const uint64_t src_key = ((uint64_t) cp.strm << 32) | cp.src;
+                    if (batch_dsts.count(src_key)) {
+                        break;
                     }
-                    ggml_backend_tensor_get(k, tmp.data(), cp.src * k_size_row, k_size_row);
-                    ggml_backend_tensor_set(k, tmp.data(), cp.dst * k_size_row, k_size_row);
+                    batch_dsts.insert(((uint64_t) cp.strm << 32) | cp.dst);
+                    ++end;
                 }
 
-                auto * v = layer.v_stream[cp.strm];
-                if (v && v->buffer) {
-                    const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
-                    if (!v_trans) {
-                        const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
-                        if (tmp.size() < v_size_row) {
-                            tmp.resize(v_size_row);
+                ggml_backend_sched_reset(sched);
+
+                auto * res = lctx->get_gf_res_reserve();
+                res->reset();
+
+                auto * gf = build_graph_copy(res, lctx, copies.data() + start, end - start);
+                if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate compute graph for cell copy\n", __func__);
+                    return updated;
+                }
+
+                res->set_inputs(nullptr);
+
+                if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+                    LLAMA_LOG_ERROR("%s: failed to compute cell copy\n", __func__);
+                    return updated;
+                }
+
+                updated = true;
+                start = end;
+            }
+        } else {
+            // Fallback for standalone unit tests without a llama_context.
+            std::vector<uint8_t> tmp;
+
+            for (const auto & cp : cc_info.copies) {
+                assert(cp.strm < n_stream);
+                assert(cp.src < v_cells[cp.strm].size());
+                assert(cp.dst < v_cells[cp.strm].size());
+                assert(cp.src != cp.dst);
+
+                for (const auto & layer : layers) {
+                    const uint32_t il = layer.il;
+
+                    auto * k = layer.k_stream[cp.strm];
+                    if (k && k->buffer) {
+                        const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
+                        if (tmp.size() < k_size_row) {
+                            tmp.resize(k_size_row);
                         }
-                        ggml_backend_tensor_get(v, tmp.data(), cp.src * v_size_row, v_size_row);
-                        ggml_backend_tensor_set(v, tmp.data(), cp.dst * v_size_row, v_size_row);
-                    } else {
-                        const uint32_t kv_size = v_cells[cp.strm].size();
-                        const size_t v_size_el = ggml_type_size(v->type);
-                        if (tmp.size() < v_size_el) {
-                            tmp.resize(v_size_el);
-                        }
-                        for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                            const size_t src_off = (cp.src + j * kv_size) * v_size_el;
-                            const size_t dst_off = (cp.dst + j * kv_size) * v_size_el;
-                            ggml_backend_tensor_get(v, tmp.data(), src_off, v_size_el);
-                            ggml_backend_tensor_set(v, tmp.data(), dst_off, v_size_el);
+                        ggml_backend_tensor_get(k, tmp.data(), cp.src * k_size_row, k_size_row);
+                        ggml_backend_tensor_set(k, tmp.data(), cp.dst * k_size_row, k_size_row);
+                    }
+
+                    auto * v = layer.v_stream[cp.strm];
+                    if (v && v->buffer) {
+                        const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+                        if (!v_trans) {
+                            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+                            if (tmp.size() < v_size_row) {
+                                tmp.resize(v_size_row);
+                            }
+                            ggml_backend_tensor_get(v, tmp.data(), cp.src * v_size_row, v_size_row);
+                            ggml_backend_tensor_set(v, tmp.data(), cp.dst * v_size_row, v_size_row);
+                        } else {
+                            const uint32_t kv_size = v_cells[cp.strm].size();
+                            const size_t v_size_el = ggml_type_size(v->type);
+                            if (tmp.size() < v_size_el) {
+                                tmp.resize(v_size_el);
+                            }
+                            for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                                const size_t src_off = (cp.src + j * kv_size) * v_size_el;
+                                const size_t dst_off = (cp.dst + j * kv_size) * v_size_el;
+                                ggml_backend_tensor_get(v, tmp.data(), src_off, v_size_el);
+                                ggml_backend_tensor_set(v, tmp.data(), dst_off, v_size_el);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        updated = true;
+            updated = true;
+        }
     }
 
     if (do_shift) {
@@ -2551,6 +2599,149 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
         ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
+    }
+
+    res->add_input(std::move(inp));
+
+    return gf;
+}
+
+class llm_graph_input_cell_copy : public llm_graph_input_i {
+public:
+    llm_graph_input_cell_copy(
+            const std::vector<llama_kv_cache::cell_copy_info::copy> & copies,
+            uint32_t kv_size,
+            uint32_t n_embd_v_gqa_max,
+            bool     v_trans)
+        : copies(copies), kv_size(kv_size), n_embd_v_gqa_max(n_embd_v_gqa_max), v_trans(v_trans) {}
+    virtual ~llm_graph_input_cell_copy() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+
+        const size_t n_copy = copies.size();
+
+        if (k_src_idxs && k_src_idxs->buffer) {
+            std::vector<int32_t> data(n_copy);
+            for (size_t i = 0; i < n_copy; ++i) {
+                data[i] = (int32_t) ((uint64_t) copies[i].strm * kv_size + copies[i].src);
+            }
+            if (ggml_backend_buffer_is_host(k_src_idxs->buffer)) {
+                memcpy(k_src_idxs->data, data.data(), data.size() * sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(k_src_idxs, data.data(), 0, data.size() * sizeof(int32_t));
+            }
+        }
+
+        if (k_dst_idxs && k_dst_idxs->buffer) {
+            std::vector<int64_t> data(n_copy);
+            for (size_t i = 0; i < n_copy; ++i) {
+                data[i] = (int64_t) copies[i].strm * kv_size + copies[i].dst;
+            }
+            if (ggml_backend_buffer_is_host(k_dst_idxs->buffer)) {
+                memcpy(k_dst_idxs->data, data.data(), data.size() * sizeof(int64_t));
+            } else {
+                ggml_backend_tensor_set(k_dst_idxs, data.data(), 0, data.size() * sizeof(int64_t));
+            }
+        }
+
+        if (v_trans && v_src_idxs && v_src_idxs->buffer) {
+            std::vector<int32_t> data(n_copy * n_embd_v_gqa_max);
+            for (size_t i = 0; i < n_copy; ++i) {
+                const uint64_t offs = (uint64_t) copies[i].strm * kv_size * n_embd_v_gqa_max;
+                for (uint32_t j = 0; j < n_embd_v_gqa_max; ++j) {
+                    data[i * n_embd_v_gqa_max + j] = (int32_t) (offs + (uint64_t) j * kv_size + copies[i].src);
+                }
+            }
+            if (ggml_backend_buffer_is_host(v_src_idxs->buffer)) {
+                memcpy(v_src_idxs->data, data.data(), data.size() * sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(v_src_idxs, data.data(), 0, data.size() * sizeof(int32_t));
+            }
+        }
+
+        if (v_trans && v_dst_idxs && v_dst_idxs->buffer) {
+            std::vector<int64_t> data(n_copy * n_embd_v_gqa_max);
+            for (size_t i = 0; i < n_copy; ++i) {
+                const uint64_t offs = (uint64_t) copies[i].strm * kv_size * n_embd_v_gqa_max;
+                for (uint32_t j = 0; j < n_embd_v_gqa_max; ++j) {
+                    data[i * n_embd_v_gqa_max + j] = (int64_t) (offs + (uint64_t) j * kv_size + copies[i].dst);
+                }
+            }
+            if (ggml_backend_buffer_is_host(v_dst_idxs->buffer)) {
+                memcpy(v_dst_idxs->data, data.data(), data.size() * sizeof(int64_t));
+            } else {
+                ggml_backend_tensor_set(v_dst_idxs, data.data(), 0, data.size() * sizeof(int64_t));
+            }
+        }
+    }
+
+    ggml_tensor * k_src_idxs = nullptr;
+    ggml_tensor * k_dst_idxs = nullptr;
+    ggml_tensor * v_src_idxs = nullptr;
+    ggml_tensor * v_dst_idxs = nullptr;
+
+    std::vector<llama_kv_cache::cell_copy_info::copy> copies;
+    uint32_t kv_size;
+    uint32_t n_embd_v_gqa_max;
+    bool     v_trans;
+};
+
+ggml_cgraph * llama_kv_cache::build_graph_copy(
+        llm_graph_result * res,
+           llama_context * lctx,
+const cell_copy_info::copy * copies,
+                  size_t   n_copy) const {
+    GGML_UNUSED(lctx);
+    GGML_ASSERT(!other);
+    GGML_ASSERT(n_copy > 0);
+
+    auto * ctx = res->get_ctx();
+    auto * gf  = res->get_gf();
+
+    const uint32_t kv_size = get_size();
+    const uint32_t n_embd_v_gqa_max = hparams.n_embd_v_gqa_max();
+
+    std::vector<cell_copy_info::copy> batch(copies, copies + n_copy);
+    auto inp = std::make_unique<llm_graph_input_cell_copy>(std::move(batch), kv_size, n_embd_v_gqa_max, v_trans);
+
+    inp->k_src_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_copy);
+    inp->k_dst_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, (int64_t) n_copy);
+    ggml_set_input(inp->k_src_idxs);
+    ggml_set_input(inp->k_dst_idxs);
+
+    const bool has_v = std::any_of(layers.begin(), layers.end(), [](const auto & layer) {
+        return layer.v && layer.v->buffer;
+    });
+
+    if (v_trans && has_v) {
+        inp->v_src_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_copy * n_embd_v_gqa_max);
+        inp->v_dst_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, (int64_t) n_copy * n_embd_v_gqa_max);
+        ggml_set_input(inp->v_src_idxs);
+        ggml_set_input(inp->v_dst_idxs);
+    }
+
+    for (const auto & layer : layers) {
+        if (layer.k && layer.k->buffer) {
+            ggml_tensor * k_2d  = ggml_reshape_2d(ctx, layer.k, layer.k->ne[0], (int64_t) kv_size * n_stream);
+            ggml_tensor * k_src = ggml_get_rows(ctx, k_2d, inp->k_src_idxs);
+            ggml_tensor * k_dst = ggml_set_rows(ctx, k_2d, k_src, inp->k_dst_idxs);
+            ggml_build_forward_expand(gf, k_dst);
+        }
+
+        if (layer.v && layer.v->buffer) {
+            if (!v_trans) {
+                ggml_tensor * v_2d  = ggml_reshape_2d(ctx, layer.v, layer.v->ne[0], (int64_t) kv_size * n_stream);
+                ggml_tensor * v_src = ggml_get_rows(ctx, v_2d, inp->k_src_idxs);
+                ggml_tensor * v_dst = ggml_set_rows(ctx, v_2d, v_src, inp->k_dst_idxs);
+                ggml_build_forward_expand(gf, v_dst);
+            } else {
+                ggml_tensor * v_view = ggml_reshape_2d(ctx, layer.v, 1, ggml_nelements(layer.v));
+                ggml_tensor * v_src  = ggml_get_rows(ctx, v_view, inp->v_src_idxs);
+                ggml_tensor * v_dst  = ggml_set_rows(ctx, v_view, v_src, inp->v_dst_idxs);
+                ggml_build_forward_expand(gf, v_dst);
+            }
+        }
     }
 
     res->add_input(std::move(inp));

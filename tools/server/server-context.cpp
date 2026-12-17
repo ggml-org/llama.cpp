@@ -3875,11 +3875,18 @@ private:
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
-                slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                if (!slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard)) {
+                    SLT_WRN(slot, "failed to shift KV cache during context shift, truncating to n_keep = %d\n", n_keep);
+                    slot.mem.seq_rm(slot.id, n_keep, -1);
 
-                // add generated tokens to cache
-                // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
-                {
+                    llama_tokens new_tokens = slot.prompt.tokens.get_tokens();
+                    new_tokens.resize(n_keep);
+
+                    slot.prompt.clear();
+                    slot.prompt.tokens.insert(new_tokens);
+                } else {
+                    // add generated tokens to cache
+                    // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
                     GGML_ASSERT(!slot.prompt.tokens.has_mtmd);
 
                     llama_tokens new_tokens = slot.prompt.tokens.get_tokens(); // copy
@@ -4235,7 +4242,10 @@ private:
                                             const int64_t kv_shift = (int64_t) head_p - (int64_t) head_c;
 
                                             slot.mem.seq_rm (slot.id, head_p, head_c);
-                                            slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
+                                            if (!slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift)) {
+                                                SLT_WRN(slot, "failed to shift KV cache during context reuse, stopping at n_past = %d\n", n_past);
+                                                break;
+                                            }
 
                                             for (size_t i = 0; i < n_match; i++) {
                                                 slot.prompt.tokens.set_token(head_p + i, slot.prompt.tokens[head_c + i]);
