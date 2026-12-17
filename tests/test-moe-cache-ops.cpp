@@ -1,4 +1,4 @@
-// MoE cache internal ops and compute buffer borrowing, against a reference on the host
+// MoE cache internal ops, compute buffer borrowing and reads ahead, against a reference on the host
 // ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
 // (see ggml-cuda/internal-ops.cu)
 
@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <string>
@@ -888,6 +889,18 @@ static void set_borrow_tensor(ggml_tensor * t, void *) {
     set_tensor(t, data);
 }
 
+// the router picks among every third expert, by the token
+static void set_sparse_tensor(ggml_tensor * t, void * user_data) {
+    set_borrow_tensor(t, user_data);
+    if (strstr(t->name, "exp_probs_b") != nullptr) {
+        std::vector<float> data(ggml_nelements(t));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = i % 3 == 0 ? 0.0f : -100.0f;
+        }
+        set_tensor(t, data);
+    }
+}
+
 static gguf_context_ptr borrow_model_meta() {
     // four main MoE layers and one MTP layer
     gguf_context_ptr meta(gguf_init_empty());
@@ -1048,6 +1061,116 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     return TEST_OK;
 }
 
+struct prefetch_run {
+    std::vector<float> logits;
+    std::vector<bool>  buffer; // the buffer of the reads ahead is allocated, after each batch
+    llama_test_moe_cache_prefetch_info info = {}; // after the last batch
+};
+
+// decode batches of these sizes, with the logits of all the tokens or only of the last one
+static bool prefetch_decode(llama_model * model, bool prefetch, const std::vector<uint32_t> & sizes, bool all_logits, prefetch_run & res) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads          = 4;
+    cp.n_threads_batch    = 4;
+    cp.n_ctx              = 256;
+    cp.n_ubatch           = 64;
+    cp.moe_cache_size     = 1024*1024;
+    cp.moe_cache_prefetch = prefetch;
+
+    // a read ahead can still run when the context is freed
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    if (!ctx) {
+        return false;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    int pos = 0;
+    for (size_t c = 0; c < sizes.size(); ++c) {
+        auto output = [&](uint32_t i) { return all_logits || (c + 1 == sizes.size() && i + 1 == sizes[c]); };
+        common_batch batch(ctx.get());
+        for (uint32_t i = 0; i < sizes[c]; ++i) {
+            const int idx = pos + i;
+            batch.add(idx % n_vocab, idx, 0, output(i));
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            return false;
+        }
+        for (uint32_t i = 0; i < sizes[c]; ++i) {
+            if (output(i)) {
+                const float * l = llama_get_logits_ith(ctx.get(), i);
+                res.logits.insert(res.logits.end(), l, l + n_vocab);
+            }
+        }
+        res.info = llama_test_get_moe_cache_prefetch_info(ctx.get());
+        res.buffer.push_back(res.info.buffer);
+        pos += sizes[c];
+    }
+    return true;
+}
+
+// the reads ahead of large batches (moe_cache_prefetch), with the host experts of a model file read with direct I/O
+static test_result test_prefetch(ggml_backend_dev_t dev, const std::string & path, std::string & err) {
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.load_mode             = LLAMA_LOAD_MODE_MMAP;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
+    if (!model) {
+        err = "failed to load " + path;
+        return TEST_FAIL;
+    }
+
+    // without the reads ahead in r[0], with them in r[1]
+    auto decode = [&](const std::vector<uint32_t> & sizes, bool all_logits, prefetch_run * r) {
+        for (int i = 0; i < 2; ++i) {
+            if (!prefetch_decode(model.get(), i == 1, sizes, all_logits, r[i])) {
+                err = "failed to decode";
+                return false;
+            }
+        }
+        if (r[0].logits != r[1].logits) {
+            err = "the logits with the reads ahead differ";
+            return false;
+        }
+        return true;
+    };
+
+    // two ubatches of 64 tokens: the reads ahead take the bytes that the uploads would read
+    prefetch_run r[2];
+    if (!decode({ 128 }, true, r)) {
+        return TEST_FAIL;
+    }
+    if (!r[0].info.direct_io) {
+        return TEST_NOT_SUPPORTED;
+    }
+    if (r[1].info.bytes_ahead == 0 || r[1].info.bytes_read + r[1].info.bytes_ahead != r[0].info.bytes_read) {
+        err = "the uploads read " + std::to_string(r[1].info.bytes_read) + " bytes and the reads ahead " + std::to_string(r[1].info.bytes_ahead) +
+            ", the uploads without them " + std::to_string(r[0].info.bytes_read);
+        return TEST_FAIL;
+    }
+
+    // small batches fill the cache, and they free the buffer of the reads ahead
+    const std::vector<uint32_t> sizes = { 128, 1, 64, 1 };
+    prefetch_run rs[2];
+    if (!decode(sizes, true, rs)) {
+        return TEST_FAIL;
+    }
+    for (size_t c = 0; c < sizes.size(); ++c) {
+        if (rs[0].buffer[c] || rs[1].buffer[c] != (sizes[c] > 32)) {
+            err = "after " + std::to_string(sizes[c]) + " tokens the buffer of the reads ahead is " + (rs[1].buffer[c] ? "allocated" : "free");
+            return TEST_FAIL;
+        }
+    }
+
+    // only the logits of the last token: the last layer gets no large batch, so the reads ahead for it are never used
+    prefetch_run rl[2];
+    if (!decode({ 128 }, false, rl)) {
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1095,6 +1218,45 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
 static test_case borrow_case() {
     return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
         return test_borrow(dev, err);
+    } };
+}
+
+// four MoE layers: 2 experts, all of them used by a ubatch, so the next layer is read ahead too, or sparse: 64 experts, of which a ubatch
+// uses less than half, every third one at most, read ahead in separate ranges with the bytes after them
+static test_case prefetch_case(bool sparse) {
+    return { sparse ? "prefetch: sparse" : "prefetch", [sparse](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        gguf_context_ptr meta = borrow_model_meta();
+        gguf_set_val_u32(meta.get(), "deepseek2.block_count",          5);
+        gguf_set_val_u32(meta.get(), "deepseek2.nextn_predict_layers", 0);
+        if (!sparse) {
+            gguf_set_val_u32(meta.get(), "deepseek2.expert_count", 2);
+        }
+        ggml_backend_dev_t cpu[] = { nullptr };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices = cpu;
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), sparse ? set_sparse_tensor : set_borrow_tensor, nullptr, mp));
+        if (!model) {
+            err = "failed to create model";
+            return TEST_FAIL;
+        }
+        const std::string name = "test-moe-cache-prefetch-" + std::to_string(std::random_device{}()) + ".gguf";
+        const std::string path = (std::filesystem::temp_directory_path() / name).string();
+        llama_model_save_to_file(model.get(), path.c_str());
+
+        // direct I/O also for a model that fits in the RAM
+#ifdef _WIN32
+        _putenv_s("LLAMA_MOE_CACHE_DIRECT_IO", "1");
+#else
+        setenv("LLAMA_MOE_CACHE_DIRECT_IO", "1", 1);
+#endif
+        const test_result res = test_prefetch(dev, path, err);
+#ifdef _WIN32
+        _putenv_s("LLAMA_MOE_CACHE_DIRECT_IO", "");
+#else
+        unsetenv("LLAMA_MOE_CACHE_DIRECT_IO");
+#endif
+        std::filesystem::remove(path);
+        return res;
     } };
 }
 
@@ -1155,6 +1317,10 @@ int main(void) {
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());
+        }
+        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) && copies_host_experts(dev)) {
+            tests.push_back(prefetch_case(false));
+            tests.push_back(prefetch_case(true));
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
