@@ -243,6 +243,51 @@ typedef struct {
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
+// PRQ2: seed s expands to 8 weights, weight j is the E2M1 code in nibble j of PRQ_LCG_A*s + PRQ_LCG_C
+#define QK_PRQ 128
+#define PRQ_LCG_A 1664525u
+#define PRQ_LCG_C 1013904223u
+typedef struct {
+    uint8_t d;            // signed E4M3 scale
+    uint8_t qs[QK_PRQ/4]; // little-endian 16-bit seeds, one per 8 weights
+} block_prq2;
+static_assert(sizeof(block_prq2) == sizeof(uint8_t) + QK_PRQ/4, "wrong prq2 block size/padding");
+
+// PRQ2 with a scale per 32 or 16 weights, the scales come first in all PRQ blocks
+typedef struct {
+    uint8_t d[QK_PRQ/32]; // signed E4M3 scales
+    uint8_t qs[QK_PRQ/4];
+} block_prq2_g32;
+static_assert(sizeof(block_prq2_g32) == QK_PRQ/32 + QK_PRQ/4, "wrong prq2_g32 block size/padding");
+
+typedef struct {
+    uint8_t d[QK_PRQ/16]; // signed E4M3 scales
+    uint8_t qs[QK_PRQ/4];
+} block_prq2_g16;
+static_assert(sizeof(block_prq2_g16) == QK_PRQ/16 + QK_PRQ/4, "wrong prq2_g16 block size/padding");
+
+// PRQ1: seed s expands to 16 weights, weights 8-15 are the nibbles of PRQ1_LCG_A*s + PRQ1_LCG_C
+#define PRQ1_LCG_A 1103515245u
+#define PRQ1_LCG_C 12345u
+typedef struct {
+    uint8_t d;            // signed E4M3 scale
+    uint8_t qs[QK_PRQ/8]; // little-endian 16-bit seeds, one per 16 weights
+} block_prq1;
+static_assert(sizeof(block_prq1) == sizeof(uint8_t) + QK_PRQ/8, "wrong prq1 block size/padding");
+
+// PRQ3: 12-bit seed s expands to 4 weights, the nibbles 0-3 of PRQ_LCG_A*s + PRQ_LCG_C
+typedef struct {
+    uint8_t d;              // signed E4M3 scale
+    uint8_t qs[3*QK_PRQ/8]; // 12-bit seeds, one per 4 weights, seeds 2i and 2i + 1 in 3 little-endian bytes
+} block_prq3;
+static_assert(sizeof(block_prq3) == sizeof(uint8_t) + 3*QK_PRQ/8, "wrong prq3 block size/padding");
+
+typedef struct {
+    uint8_t d[QK_PRQ/16]; // signed E4M3 scales
+    uint8_t qs[3*QK_PRQ/8];
+} block_prq3_g16;
+static_assert(sizeof(block_prq3_g16) == QK_PRQ/16 + 3*QK_PRQ/8, "wrong prq3_g16 block size/padding");
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta

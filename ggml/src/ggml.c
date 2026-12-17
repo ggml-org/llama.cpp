@@ -782,6 +782,54 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_PRQ2] = {
+        .type_name                = "prq2",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq2,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_PRQ2_G32] = {
+        .type_name                = "prq2_g32",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq2_g32),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq2_g32,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_PRQ2_G16] = {
+        .type_name                = "prq2_g16",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq2_g16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq2_g16,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_PRQ1] = {
+        .type_name                = "prq1",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq1,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_PRQ3] = {
+        .type_name                = "prq3",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq3),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq3,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_PRQ3_G16] = {
+        .type_name                = "prq3_g16",
+        .blck_size                = QK_PRQ,
+        .type_size                = sizeof(block_prq3_g16),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_prq3_g16,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -1483,6 +1531,12 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4; break;
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
+        case GGML_FTYPE_MOSTLY_PRQ2:          wtype = GGML_TYPE_PRQ2;  break;
+        case GGML_FTYPE_MOSTLY_PRQ2_G32:      wtype = GGML_TYPE_PRQ2_G32; break;
+        case GGML_FTYPE_MOSTLY_PRQ2_G16:      wtype = GGML_TYPE_PRQ2_G16; break;
+        case GGML_FTYPE_MOSTLY_PRQ1:          wtype = GGML_TYPE_PRQ1;  break;
+        case GGML_FTYPE_MOSTLY_PRQ3:          wtype = GGML_TYPE_PRQ3;  break;
+        case GGML_FTYPE_MOSTLY_PRQ3_G16:      wtype = GGML_TYPE_PRQ3_G16; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
