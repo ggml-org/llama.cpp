@@ -5,6 +5,7 @@
 	// control targets exactly this reply.
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { SkipForward } from '@lucide/svelte';
+	import { SKIP_REASONING_LABEL, SKIP_REASONING_TITLE } from '#lib/constants/index.ts';
 	import { ChatService } from '#lib/services/index.ts';
 	import type { DatabaseMessage } from '#lib/types/index.ts';
 
@@ -19,22 +20,16 @@
 	}
 </script>
 
-<div class="skip-reasoning-row -mt-1 flex justify-end pr-1">
+<!-- outside the block, so it shows whether or not the block is open -->
+<div class="-mt-1 mb-2 flex">
 	<Button
-		class="group size-7 rounded-full p-0"
+		data-skip-reasoning
 		onclick={skipReasoning}
-		title="Skip reasoning"
-		type="button"
+		size="xs"
+		title={SKIP_REASONING_TITLE}
 		variant="secondary"
 	>
-		<span class="sr-only">Skip reasoning</span>
-
-		<SkipForward class="size-icon-xs stroke-muted-foreground group-hover:stroke-foreground" />
+		<SkipForward />
+		{SKIP_REASONING_LABEL}
 	</Button>
 </div>
-
-<style>
-	.skip-reasoning-row {
-		width: 100%;
-	}
-</style>
