@@ -14,6 +14,14 @@
 #include <string>
 #include <vector>
 
+// the DeepSeek V4 cache keeps no snapshots: it rolls back as far as its window reaches
+static bool is_dsv4(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    const llm_arch arch = llama_arch_from_string(arch_name);
+    return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41;
+}
+
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
 // seq's replay spans several ubatches while its rollback restore is still pending. Compared against a reference context
 // that never advanced past the rollback point and decodes the identical replay batch. Only the first replayed token of
@@ -75,8 +83,8 @@ struct case_multi_seq_split_replay : ctx_test {
 
             ok = ok && llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0, -1);
 
-            // a second partial removal while one is pending must be refused
-            ok = ok && !llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0 - 1, -1);
+            // a second partial removal while one is pending must be refused (the DSV4 window allows it)
+            ok = ok && (is_dsv4(mr.model) || !llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), (llama_seq_id) s, p0 - 1, -1));
         }
         CTX_REQUIRE(ok, "the multi-seq prefill / rollback failed");
 
@@ -281,9 +289,10 @@ struct case_rollback : ctx_test {
                     "replay logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
         }
 
-        // the replay ran in single-token ubatches, which hold no snapshot that deep
-        CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx_src.get()), 0, rollback_pos, -1) &&
-                    !llama_memory_seq_rm(llama_get_memory(ctx_dst.get()), 0, rollback_pos, -1),
+        // the replay ran in single-token ubatches, which hold no snapshot that deep (the DSV4 window does)
+        CTX_REQUIRE(is_dsv4(mr.model) ||
+                    (!llama_memory_seq_rm(llama_get_memory(ctx_src.get()), 0, rollback_pos, -1) &&
+                     !llama_memory_seq_rm(llama_get_memory(ctx_dst.get()), 0, rollback_pos, -1)),
                 "a rollback past the snapshots of single-token ubatches was accepted");
 
         // Repeat the load into a context that already has its own rollback state:
@@ -352,13 +361,9 @@ struct case_rollback_bound : ctx_test {
 
         constexpr llama_pos n_prefix = 16;
 
-        char arch_name[64] = {};
-        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
-        const llm_arch arch = llama_arch_from_string(arch_name);
-
-        // the DSV4 cache rebuilds snapshot d from the state before the ubatch, so d <= n is exact;
+        // the DSV4 cache rolls back anywhere in its window, which reaches past every probe;
         // the recurrent memory gets snapshots 0..n-1 from ggml_ssm_scan, only for n <= n_rs_seq + 1
-        const bool from_ubatch_start = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41;
+        const bool window = is_dsv4(mr.model);
 
         const auto make_ctx = [&]() {
             ctx_opts opts;
@@ -380,7 +385,7 @@ struct case_rollback_bound : ctx_test {
         }
 
         for (const uint32_t n : { 1u, 2u, n_rs_seq + 1, n_rs_seq + 2 }) {
-            const uint32_t r_max = from_ubatch_start ? std::min(n, n_rs_seq) : (n <= n_rs_seq + 1 ? n - 1 : 0);
+            const uint32_t r_max = window ? n_rs_seq + 1 : (n <= n_rs_seq + 1 ? n - 1 : 0);
 
             ctx = make_ctx();
             if (!ctx) {

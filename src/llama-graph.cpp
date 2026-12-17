@@ -990,7 +990,7 @@ static void dsv4_set_i64(ggml_tensor * dst, const std::vector<int64_t> & src) {
         return;
     }
 
-    GGML_ASSERT(dst->ne[0] == (int64_t) src.size());
+    GGML_ASSERT(ggml_nelements(dst) == (int64_t) src.size());
     ggml_backend_tensor_set(dst, src.data(), 0, src.size()*ggml_element_size(dst));
 }
 
@@ -999,192 +999,64 @@ static void dsv4_set_i32(ggml_tensor * dst, const std::vector<int32_t> & src) {
         return;
     }
 
-    GGML_ASSERT(dst->ne[0] == (int64_t) src.size());
+    GGML_ASSERT(ggml_nelements(dst) == (int64_t) src.size());
     ggml_backend_tensor_set(dst, src.data(), 0, src.size()*ggml_element_size(dst));
 }
 
-static void dsv4_set_kq_mask(
-        ggml_tensor * dst,
-        const llama_kv_cache_dsv4_context::comp_plan & plan,
-        uint32_t n_tokens,
-        int64_t n_stream) {
+// fill a [n_kv, n_tps, 1, n_slices] mask from visible(slice, token, column)
+template <typename F>
+static void dsv4_fill_mask(ggml_tensor * dst, F && visible) {
     if (!dst || !dst->buffer) {
         return;
     }
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
-    GGML_ASSERT(n_stream > 0);
-    GGML_ASSERT(n_tokens%n_stream == 0);
-    GGML_ASSERT(dst->ne[0] == plan.n_kv);
-    GGML_ASSERT(dst->ne[1] == (int64_t) n_tokens/n_stream);
-    GGML_ASSERT(dst->ne[2] == 1);
-    GGML_ASSERT(dst->ne[3] == n_stream);
-    GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tps    = dst->ne[1];
+    const int64_t n_slices = dst->ne[3];
 
     if (dst->type == GGML_TYPE_F32) {
         float * data = (float *) dst->data;
-
-        for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
-            const int32_t n_visible = plan.n_visible[i];
-
-            for (int64_t j = 0; j < dst->ne[0]; ++j) {
-                data[i*dst->ne[0] + j] = j < n_visible ? 0.0f : -INFINITY;
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t t = 0; t < n_tps; ++t) {
+                float * row = data + (s*n_tps + t)*n_kv;
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    row[j] = visible(s, t, j) ? 0.0f : -INFINITY;
+                }
             }
         }
-    } else if (dst->type == GGML_TYPE_F16) {
+    } else {
         ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
         const ggml_fp16_t fp16_ninf = llama_cast<ggml_fp16_t>(-INFINITY);
         const ggml_fp16_t fp16_zero = llama_cast<ggml_fp16_t>(0.0f);
-
-        for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
-            const int32_t n_visible = plan.n_visible[i];
-
-            for (int64_t j = 0; j < dst->ne[0]; ++j) {
-                data[i*dst->ne[0] + j] = j < n_visible ? fp16_zero : fp16_ninf;
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t t = 0; t < n_tps; ++t) {
+                ggml_fp16_t * row = data + (s*n_tps + t)*n_kv;
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    row[j] = visible(s, t, j) ? fp16_zero : fp16_ninf;
+                }
             }
         }
     }
 }
 
-static ggml_tensor * dsv4_build_raw_kq_mask(
-        ggml_context * ctx,
-        const llama_kv_cache_dsv4_raw_context * mctx,
-        const llama_ubatch & ubatch,
-        const llama_cparams & cparams,
-        int64_t n_stream) {
-    const auto n_kv     = mctx->get_n_kv();
-    const auto n_tokens = ubatch.n_tokens;
-
-    GGML_ASSERT(n_stream > 0);
-    GGML_ASSERT(n_tokens%n_stream == 0);
-
-    const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-
-    ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
-    ggml_set_input(res);
-    ggml_set_name(res, "attn_inp_kq_mask");
-
-    return res;
-}
-
-static bool dsv4_can_reuse_raw_kq_mask(
-        ggml_tensor * kq_mask,
-        const llama_kv_cache_dsv4_raw_context * mctx,
-        const llama_ubatch & ubatch,
-        int64_t n_stream) {
-    const auto n_kv     = mctx->get_n_kv();
-    const auto n_tokens = ubatch.n_tokens;
-
-    GGML_ASSERT(n_stream > 0);
-
-    bool res = true;
-
-    res &= (kq_mask->ne[0] == n_kv);
-    res &= (kq_mask->ne[1] == n_tokens/n_stream);
-    res &= (kq_mask->ne[2] == 1);
-    res &= (kq_mask->ne[3] == n_stream);
-
-    return res;
-}
-
-static std::string dsv4_plan_positions(const std::vector<int32_t> & values) {
-    std::ostringstream ss;
-    ss << "[";
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i > 0) {
-            ss << ", ";
-        }
-        ss << values[i];
+static void dsv4_set_comp_mask(ggml_tensor * dst, const llama_kv_cache_dsv4_context::read_info & ri) {
+    if (!dst || !dst->buffer) {
+        return;
     }
-    ss << "]";
-    return ss.str();
+    const int64_t n_tps = dst->ne[1];
+    GGML_ASSERT(dst->ne[0] == ri.n_kv);
+    GGML_ASSERT(dst->ne[3] == ri.n_slices);
+    GGML_ASSERT((int64_t) ri.n_visible.size() == n_tps*ri.n_slices);
+    // columns are sorted by block: the visible ones are a prefix
+    dsv4_fill_mask(dst, [&](int64_t s, int64_t t, int64_t j) {
+        return j < ri.n_visible[s*n_tps + t];
+    });
 }
 
-static bool dsv4_compress_debug() {
-    static const bool debug = []() {
-        const char * env = getenv("LLAMA_DSV4_COMPRESS_DEBUG");
-        return env && atoi(env) > 0;
-    }();
-
-    return debug;
-}
-
-static void dsv4_set_comp_inputs(
-        const llm_graph_input_dsv4::comp_input & inp,
-        const llama_kv_cache_dsv4_context::comp_plan & plan,
-        const char * name,
-        bool debug,
-        uint32_t n_tokens,
-        int64_t n_stream) {
-    dsv4_set_i32(inp.state_pos, plan.state_pos);
-    dsv4_set_i32(inp.state_persist_src_idxs, plan.state_persist_src_idxs);
-    dsv4_set_i32(inp.state_persist_dst_idxs, plan.state_persist_dst_idxs);
-    dsv4_set_i32(inp.state_restore_src_idxs, plan.state_restore_src_idxs);
-    dsv4_set_i32(inp.state_restore_dst_idxs, plan.state_restore_dst_idxs);
-    dsv4_set_i32(inp.state_snapshot_src_idxs, plan.state_snapshot_src_idxs);
-    dsv4_set_i32(inp.state_snapshot_dst_idxs, plan.state_snapshot_dst_idxs);
-    dsv4_set_i32(inp.state_read_idxs, plan.state_read_idxs);
-    dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
-    dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
-    dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
-
-    if (debug || dsv4_compress_debug()) {
-        LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
-                __func__, name, n_tokens, (int) n_stream,
-                dsv4_plan_positions(plan.state_persist_dst_idxs).c_str(),
-                dsv4_plan_positions(plan.state_write_pos).c_str());
-    }
-}
-
-static bool dsv4_can_reuse_tensor_1d(ggml_tensor * t, int64_t ne0) {
-    return (t == nullptr && ne0 == 0) || (t != nullptr && t->ne[0] == ne0);
-}
-
-static bool dsv4_can_reuse_kq_mask(
-        ggml_tensor * t,
-        const llama_kv_cache_dsv4_context::comp_plan & plan,
-        uint32_t n_tokens,
-        int64_t n_stream) {
-    if (plan.n_kv == 0) {
-        return t == nullptr;
-    }
-
-    GGML_ASSERT(n_stream > 0);
-
-    return t != nullptr &&
-           t->ne[0] == plan.n_kv &&
-           t->ne[1] == (int64_t) n_tokens/n_stream &&
-           t->ne[2] == 1 &&
-           t->ne[3] == n_stream;
-}
-
-static bool dsv4_can_reuse_comp_input(
-        const llm_graph_input_dsv4::comp_input & inp,
-        const llama_kv_cache_dsv4_context::comp_plan & plan,
-        uint32_t n_tokens,
-        int64_t n_stream) {
-    bool res = true;
-    res &= dsv4_can_reuse_tensor_1d(inp.state_pos, plan.state_pos.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_persist_src_idxs, plan.state_persist_src_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_persist_dst_idxs, plan.state_persist_dst_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_restore_src_idxs, plan.state_restore_src_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_restore_dst_idxs, plan.state_restore_dst_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_snapshot_src_idxs, plan.state_snapshot_src_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_snapshot_dst_idxs, plan.state_snapshot_dst_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_read_idxs, plan.state_read_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_write_idxs, plan.state_write_idxs.size());
-    res &= dsv4_can_reuse_tensor_1d(inp.state_write_pos, plan.state_write_pos.size());
-    res &= dsv4_can_reuse_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
-
-    return res;
-}
-
-static ggml_tensor * dsv4_build_input_1d(
-        ggml_context * ctx,
-        ggml_type type,
-        int64_t ne0,
-        const std::string & name) {
+static ggml_tensor * dsv4_build_input(ggml_context * ctx, ggml_type type, int64_t ne0, const std::string & name) {
     if (ne0 == 0) {
         return nullptr;
     }
@@ -1196,58 +1068,124 @@ static ggml_tensor * dsv4_build_input_1d(
     return res;
 }
 
+static ggml_tensor * dsv4_build_mask(ggml_context * ctx, ggml_type type, int64_t n_kv, int64_t n_tokens, int64_t n_slices, const std::string & name) {
+    GGML_ASSERT(n_tokens % n_slices == 0);
+
+    ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_slices, 1, n_slices);
+    ggml_set_input(res);
+    ggml_set_name(res, name.c_str());
+
+    return res;
+}
+
 static void dsv4_build_comp_inputs(
         ggml_context * ctx,
         llm_graph_input_dsv4::comp_input & inp,
-        const llama_kv_cache_dsv4_context::comp_plan & plan,
+        const llama_kv_cache_dsv4_context::pool_plan & plan,
+        const llama_kv_cache_dsv4_context::read_info & ri,
         const char * name,
-        const llama_cparams & cparams,
-        int64_t n_stream) {
-    inp.state_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_pos.size(), std::string("dsv4_") + name + "_state_pos");
-    inp.state_persist_src_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_src_idxs.size(), std::string("dsv4_") + name + "_state_persist_src_idxs");
-    inp.state_persist_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_dst_idxs.size(), std::string("dsv4_") + name + "_state_persist_dst_idxs");
-    inp.state_restore_src_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_restore_src_idxs.size(), std::string("dsv4_") + name + "_state_restore_src_idxs");
-    inp.state_restore_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_restore_dst_idxs.size(), std::string("dsv4_") + name + "_state_restore_dst_idxs");
-    inp.state_snapshot_src_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_snapshot_src_idxs.size(), std::string("dsv4_") + name + "_state_snapshot_src_idxs");
-    inp.state_snapshot_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_snapshot_dst_idxs.size(), std::string("dsv4_") + name + "_state_snapshot_dst_idxs");
-    inp.state_read_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_read_idxs.size(), std::string("dsv4_") + name + "_state_read_idxs");
-    inp.state_write_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I64, plan.state_write_idxs.size(), std::string("dsv4_") + name + "_state_write_idxs");
-    inp.state_write_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_write_pos.size(), std::string("dsv4_") + name + "_state_write_pos");
+        ggml_type mask_type,
+        int64_t n_tokens) {
+    const std::string pfx = std::string("dsv4_") + name;
 
-    if (plan.n_kv > 0) {
-        const int64_t n_tokens = (int64_t) plan.n_visible.size();
+    inp.state_pos  = dsv4_build_input(ctx, GGML_TYPE_I32, plan.state_pos.size(),  pfx + "_state_pos");
+    inp.read_idxs  = dsv4_build_input(ctx, GGML_TYPE_I32, plan.read_idxs.size(),  pfx + "_read_idxs");
+    inp.read_mask  = dsv4_build_input(ctx, GGML_TYPE_F32, plan.read_mask.size(),  pfx + "_read_mask");
+    inp.write_idxs = dsv4_build_input(ctx, GGML_TYPE_I64, plan.write_idxs.size(), pfx + "_write_idxs");
+    inp.write_pos  = dsv4_build_input(ctx, GGML_TYPE_I32, plan.write_pos.size(),  pfx + "_write_pos");
 
-        GGML_ASSERT(n_stream > 0);
-        GGML_ASSERT(n_tokens%n_stream == 0);
+    inp.strm = ri.strm;
+    inp.rows = ri.view ? nullptr : dsv4_build_input(ctx, GGML_TYPE_I32, ri.n_kv*ri.n_slices, pfx + "_rows");
 
-        inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
-        ggml_set_input(inp.kq_mask);
-        ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
-    }
+    inp.kq_mask = dsv4_build_mask(ctx, mask_type, ri.n_kv, n_tokens, ri.n_slices, pfx + "_kq_mask");
 }
 
-void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
+static void dsv4_set_comp_inputs(
+        const llm_graph_input_dsv4::comp_input & inp,
+        const llama_kv_cache_dsv4_context::pool_plan & plan,
+        const llama_kv_cache_dsv4_context::read_info & ri) {
+    dsv4_set_i32(inp.state_pos,  plan.state_pos);
+    dsv4_set_i32(inp.read_idxs,  plan.read_idxs);
+    if (inp.read_mask && inp.read_mask->buffer) {
+        GGML_ASSERT(ggml_nelements(inp.read_mask) == (int64_t) plan.read_mask.size());
+        ggml_backend_tensor_set(inp.read_mask, plan.read_mask.data(), 0, plan.read_mask.size()*sizeof(float));
+    }
+    dsv4_set_i64(inp.write_idxs, plan.write_idxs);
+    dsv4_set_i32(inp.write_pos,  plan.write_pos);
+    dsv4_set_i32(inp.rows,       ri.rows);
+    dsv4_set_comp_mask(inp.kq_mask, ri);
+}
+
+static bool dsv4_can_reuse_1d(ggml_tensor * t, int64_t ne0) {
+    return (t == nullptr && ne0 == 0) || (t != nullptr && t->ne[0] == ne0);
+}
+
+static bool dsv4_can_reuse_comp_input(
+        const llm_graph_input_dsv4::comp_input & inp,
+        const llama_kv_cache_dsv4_context::pool_plan & plan,
+        const llama_kv_cache_dsv4_context::read_info & ri,
+        int64_t n_tokens) {
+    bool res = true;
+    res &= dsv4_can_reuse_1d(inp.state_pos,  plan.state_pos.size());
+    res &= dsv4_can_reuse_1d(inp.read_idxs,  plan.read_idxs.size());
+    res &= dsv4_can_reuse_1d(inp.read_mask,  plan.read_mask.size());
+    res &= dsv4_can_reuse_1d(inp.write_idxs, plan.write_idxs.size());
+    res &= dsv4_can_reuse_1d(inp.write_pos,  plan.write_pos.size());
+    if ((inp.rows == nullptr) != ri.view) {
+        return false;
+    }
+    res &= ri.view ? inp.strm == ri.strm : inp.rows->ne[0] == ri.n_kv*ri.n_slices;
+    res &= inp.kq_mask != nullptr &&
+           inp.kq_mask->ne[0] == ri.n_kv &&
+           inp.kq_mask->ne[1] == n_tokens/ri.n_slices &&
+           inp.kq_mask->ne[3] == ri.n_slices;
+    return res;
+}
+
+void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch, const llama_kv_cache_dsv4_context * mctx_all) {
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs);
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    const auto & ri = mctx_all->get_read_raw(*ubatch);
+
+    dsv4_set_i32(self_k_rows, ri.rows);
+
+    ggml_tensor * mask = self_attn_mask.raw;
+    if (mask && mask->buffer) {
+        const int64_t n_tps  = mask->ne[1];
+        const bool    causal = cparams.causal_attn;
+        GGML_ASSERT(mask->ne[0] == ri.n_kv && mask->ne[3] == ri.n_slices);
+        dsv4_fill_mask(mask, [&](int64_t s, int64_t t, int64_t j) {
+            const llama_pos p = ri.pos[s*ri.n_kv + j];
+            if (p < 0) {
+                return false;
+            }
+            const llama_pos p1 = ubatch->pos[s*n_tps + t];
+            if (causal && p > p1) {
+                return false;
+            }
+            return !llama_hparams::is_masked_swa(hparams.n_swa, hparams.swa_type, p, p1);
+        });
     }
 }
 
 void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
-    const auto & plan_csa = mctx->get_csa_plan(*ubatch);
-    const auto & plan_hca = mctx->get_hca_plan(*ubatch);
-    const auto & plan_lid = mctx->get_lid_plan(*ubatch);
-    const int64_t n_stream = plan_csa.n_stream;
-
     inp_raw->mctx = mctx->get_raw();
-    inp_raw->set_input(ubatch);
+    inp_raw->set_input(ubatch, mctx);
 
-    dsv4_set_comp_inputs(inp_csa, plan_csa, "csa", debug > 0, ubatch->n_tokens, n_stream);
-    dsv4_set_comp_inputs(inp_hca, plan_hca, "hca", debug > 0, ubatch->n_tokens, n_stream);
-    dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream);
+    const auto & plan_csa = mctx->get_plan_csa(*ubatch);
+    const auto & plan_hca = mctx->get_plan_hca(*ubatch);
+    const auto & read_csa = mctx->get_read_csa(*ubatch);
+    const auto & read_hca = mctx->get_read_hca(*ubatch);
+
+    dsv4_set_comp_inputs(inp_csa, plan_csa, read_csa);
+    dsv4_set_comp_inputs(inp_hca, plan_hca, read_hca);
+
+    // the indexer reads the CSA pools: the same plan and rows, its own mask
+    if (inp_lid.kq_mask != inp_csa.kq_mask) {
+        dsv4_set_comp_mask(inp_lid.kq_mask, read_csa);
+    }
 }
 
 bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
@@ -1256,26 +1194,26 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     this->mctx = mctx;
     inp_raw->mctx = mctx->get_raw();
 
+    const int64_t n_tokens = params.ubatch.n_tokens;
+
     bool res = true;
 
-    const auto & plan_csa = mctx->get_csa_plan(params.ubatch);
-    const auto & plan_hca = mctx->get_hca_plan(params.ubatch);
-    const auto & plan_lid = mctx->get_lid_plan(params.ubatch);
-    const int64_t n_stream = plan_csa.n_stream;
-
-    const auto * raw_ctx = mctx->get_raw();
-    inp_raw->mctx = raw_ctx;
-
-    if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
-        res &= inp_raw->self_k_idxs->ne[0] == raw_ctx->get_n_write();
-    }
-    if (inp_raw->self_attn_mask.raw && inp_raw->self_attn_mask.raw->buffer) {
-        res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_attn_mask.raw, raw_ctx, params.ubatch, n_stream);
+    res &= mctx->get_n_slices(params.ubatch) == n_slices;
+    if (!res) {
+        return false;
     }
 
-    res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+    const auto & ri = mctx->get_read_raw(params.ubatch);
+    res &= inp_raw->self_k_idxs && inp_raw->self_k_idxs->ne[0] == n_tokens;
+    if ((inp_raw->self_k_rows == nullptr) != ri.view) {
+        return false;
+    }
+    res &= ri.view ? inp_raw->strm == ri.strm : inp_raw->self_k_rows->ne[0] == ri.n_kv*ri.n_slices;
+    res &= inp_raw->self_attn_mask.raw->ne[0] == ri.n_kv;
+    res &= inp_raw->self_attn_mask.raw->ne[1] == n_tokens/n_slices;
+
+    res &= dsv4_can_reuse_comp_input(inp_csa, mctx->get_plan_csa(params.ubatch), mctx->get_read_csa(params.ubatch), n_tokens);
+    res &= dsv4_can_reuse_comp_input(inp_hca, mctx->get_plan_hca(params.ubatch), mctx->get_read_hca(params.ubatch), n_tokens);
 
     return res;
 }
@@ -4218,21 +4156,39 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_dsv4_context *>(mctx);
     const auto * raw_ctx  = mctx_cur->get_raw();
 
-    auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(cparams, raw_ctx);
-
-    const int64_t n_stream = mctx_cur->get_csa_plan(ubatch).n_stream;
-
     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE && "DSV4 expects SWA raw cache");
 
-    inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ubatch);
-    inp_raw->self_attn_mask.raw = dsv4_build_raw_kq_mask(ctx0, raw_ctx, ubatch, cparams, n_stream);
+    const int64_t n_slices  = mctx_cur->get_n_slices(ubatch);
+    const ggml_type type_fa = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    inp_raw->self_k_rot = raw_ctx->get_k_rot();
+    auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(hparams, cparams, raw_ctx);
+
+    {
+        const auto & ri = mctx_cur->get_read_raw(ubatch);
+
+        inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ubatch);
+        inp_raw->strm        = ri.strm;
+        inp_raw->self_k_rows = ri.view ? nullptr : dsv4_build_input(ctx0, GGML_TYPE_I32, ri.n_kv*ri.n_slices, "dsv4_raw_rows");
+        inp_raw->self_attn_mask.raw = dsv4_build_mask(ctx0, type_fa, ri.n_kv, ubatch.n_tokens, n_slices, "attn_inp_kq_mask");
+        inp_raw->self_k_rot  = raw_ctx->get_k_rot();
+    }
+
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
 
-    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream);
+    inp->n_slices = n_slices;
+
+    const auto & plan_csa = mctx_cur->get_plan_csa(ubatch);
+    const auto & read_csa = mctx_cur->get_read_csa(ubatch);
+
+    dsv4_build_comp_inputs(ctx0, inp->inp_csa, plan_csa, read_csa, "csa", type_fa, ubatch.n_tokens);
+    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_plan_hca(ubatch), mctx_cur->get_read_hca(ubatch), "hca", type_fa, ubatch.n_tokens);
+
+    // the lightning indexer wants an F16 mask
+    inp->inp_lid = inp->inp_csa;
+    if (type_fa != GGML_TYPE_F16) {
+        inp->inp_lid.kq_mask = dsv4_build_mask(ctx0, GGML_TYPE_F16, read_csa.n_kv, ubatch.n_tokens, n_slices, "dsv4_lid_kq_mask");
+    }
+
     inp->inp_csa.k_rot = mctx_cur->get_csa()->get_k_rot();
     inp->inp_hca.k_rot = mctx_cur->get_hca()->get_k_rot();
     inp->inp_lid.k_rot = mctx_cur->get_lid()->get_k_rot();
