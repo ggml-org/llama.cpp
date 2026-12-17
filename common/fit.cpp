@@ -166,6 +166,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
+    // some models cannot use the full training context yet
+    if (cparams->n_ctx == 0) {
+        hp_n_ctx_train = std::min(hp_n_ctx_train, llama_n_ctx(ctx));
+    }
+
     common_memory_breakdown_print(ctx);
 
     llama_free(ctx);

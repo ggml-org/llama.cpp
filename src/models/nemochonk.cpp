@@ -72,7 +72,6 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error(format("invalid NemoChonk expert dimensions in layer %u", i));
         }
     }
-    hparams.n_ctx_train = std::min(hparams.n_ctx_train, hparams.indexer_top_k);
 }
 
 void llama_model_nemochonk::load_arch_tensors(llama_model_loader &) {
@@ -87,14 +86,11 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader &) {
 
     for (int i = 0; i < n_layer; ++i) {
         auto & l = layers[i];
-        auto weight = [&](llm_tensor id, std::initializer_list<int64_t> shape, const char * suffix = "weight") {
-            return create_tensor(tn(id, suffix, i), shape, 0);
-        };
 
-        l.attn_norm     = weight(LLM_TENSOR_ATTN_NORM,     {n_embd});
-        l.hc_attn_read  = weight(LLM_TENSOR_HC_ATTN_READ,  {n_stream});
-        l.hc_attn_write = weight(LLM_TENSOR_HC_ATTN_WRITE, {n_stream});
-        l.hc_attn_mix   = weight(LLM_TENSOR_HC_ATTN_MIX,   {n_stream, n_stream});
+        l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
+        l.hc_attn_read  = create_tensor(tn(LLM_TENSOR_HC_ATTN_READ,  "weight", i), {n_stream}, 0);
+        l.hc_attn_write = create_tensor(tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), {n_stream}, 0);
+        l.hc_attn_mix   = create_tensor(tn(LLM_TENSOR_HC_ATTN_MIX,   "weight", i), {n_stream, n_stream}, 0);
 
         if (hparams.is_recr(i)) {
             const int64_t h = hparams.ssm_n_group;
@@ -103,64 +99,62 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader &) {
             const int64_t r = hparams.ssm_householder_count;
             const int64_t k = hparams.ssm_d_conv;
 
-            l.wq         = weight(LLM_TENSOR_ATTN_Q,       {n_embd, d});
-            l.wk         = weight(LLM_TENSOR_ATTN_K,       {n_embd, d*r});
-            l.wv         = weight(LLM_TENSOR_ATTN_V,       {n_embd, v*r});
-            l.wo         = weight(LLM_TENSOR_ATTN_OUT,     {v, n_embd});
-            l.wg         = weight(LLM_TENSOR_ATTN_GATE,    {n_embd, v});
-            l.ssm_q_conv = weight(LLM_TENSOR_SSM_CONV1D_Q, {k, d});
-            l.ssm_k_conv = weight(LLM_TENSOR_SSM_CONV1D_K, {k, d*r});
-            l.ssm_v_conv = weight(LLM_TENSOR_SSM_CONV1D_V, {k, v*r});
-            l.ssm_alpha  = weight(LLM_TENSOR_SSM_ALPHA,    {n_embd, h});
-            l.ssm_beta   = weight(LLM_TENSOR_SSM_BETA,     {n_embd, h*r});
-            l.ssm_a      = weight(LLM_TENSOR_SSM_A_NOSCAN, {h});
-            l.ssm_dt_b   = weight(LLM_TENSOR_SSM_DT,       {h}, "bias");
-            l.ssm_norm   = weight(LLM_TENSOR_SSM_NORM,     {v});
+            l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", i), {n_embd, d}, 0);
+            l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", i), {n_embd, d*r}, 0);
+            l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", i), {n_embd, v*r}, 0);
+            l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), {v, n_embd}, 0);
+            l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {n_embd, v}, 0);
+            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {k, d + r*(d + v)}, 0);
+            l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, h}, 0);
+            l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, h*r}, 0);
+            l.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, "weight", i), {h}, 0);
+            l.ssm_dt_b   = create_tensor(tn(LLM_TENSOR_SSM_DT,       "bias",   i), {h}, 0);
+            l.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,     "weight", i), {v}, 0);
         } else {
             const int64_t h = hparams.indexer_n_head;
             const int64_t d = hparams.indexer_head_size;
 
-            l.wq = weight(LLM_TENSOR_ATTN_Q,   {n_embd, n_embd_head_k*n_head});
-            l.wk = weight(LLM_TENSOR_ATTN_K,   {n_embd, hparams.n_embd_k_gqa(i)});
-            l.wv = weight(LLM_TENSOR_ATTN_V,   {n_embd, hparams.n_embd_v_gqa(i)});
-            l.wo = weight(LLM_TENSOR_ATTN_OUT, {n_embd_head_v*n_head, n_embd});
+            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k*n_head}, 0);
+            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, hparams.n_embd_k_gqa(i)}, 0);
+            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, hparams.n_embd_v_gqa(i)}, 0);
+            l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v*n_head, n_embd}, 0);
 
-            l.indexer_q_norm   = weight(LLM_TENSOR_INDEXER_Q_NORM,   {n_embd});
-            l.indexer_q_norm_b = weight(LLM_TENSOR_INDEXER_Q_NORM,   {n_embd}, "bias");
-            l.indexer_k_norm   = weight(LLM_TENSOR_INDEXER_K_NORM,   {d});
-            l.indexer_k_norm_b = weight(LLM_TENSOR_INDEXER_K_NORM,   {d}, "bias");
-            l.indexer_attn_q_b = weight(LLM_TENSOR_INDEXER_ATTN_Q_B, {n_embd, d*h});
-            l.indexer_attn_k   = weight(LLM_TENSOR_INDEXER_ATTN_K,   {n_embd, d});
-            l.indexer_proj     = weight(LLM_TENSOR_INDEXER_PROJ,     {n_embd, h});
+            l.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, 0);
+            l.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias",   i), {n_embd}, 0);
+            l.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {d}, 0);
+            l.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {d}, 0);
+            l.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_embd, d*h}, 0);
+            l.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, d}, 0);
+            l.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, h}, 0);
         }
 
         if (!hparams.n_ff(i) && !hparams.n_ff_exp(i)) {
             continue;
         }
 
-        l.ffn_norm     = weight(LLM_TENSOR_FFN_NORM,     {n_embd});
-        l.hc_ffn_read  = weight(LLM_TENSOR_HC_FFN_READ,  {n_stream});
-        l.hc_ffn_write = weight(LLM_TENSOR_HC_FFN_WRITE, {n_stream});
-        l.hc_ffn_mix   = weight(LLM_TENSOR_HC_FFN_MIX,   {n_stream, n_stream});
+        l.ffn_norm     = create_tensor(tn(LLM_TENSOR_FFN_NORM,     "weight", i), {n_embd}, 0);
+        l.hc_ffn_read  = create_tensor(tn(LLM_TENSOR_HC_FFN_READ,  "weight", i), {n_stream}, 0);
+        l.hc_ffn_write = create_tensor(tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), {n_stream}, 0);
+        l.hc_ffn_mix   = create_tensor(tn(LLM_TENSOR_HC_FFN_MIX,   "weight", i), {n_stream, n_stream}, 0);
 
         if (!hparams.n_ff_exp(i)) {
-            l.ffn_up   = weight(LLM_TENSOR_FFN_UP,   {n_embd, hparams.n_ff(i)});
-            l.ffn_down = weight(LLM_TENSOR_FFN_DOWN, {hparams.n_ff(i), n_embd});
+            l.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)}, 0);
+            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd}, 0);
         } else {
             const int64_t d = hparams.moe_latent_size;
             const int64_t f = hparams.n_ff_exp(i);
 
-            l.hc_moe_read      = weight(LLM_TENSOR_HC_MOE_READ,      {n_stream});
-            l.ffn_pre_exp_norm = weight(LLM_TENSOR_FFN_PRE_EXP_NORM, {n_embd});
-            l.ffn_gate_inp     = weight(LLM_TENSOR_FFN_GATE_INP,     {n_embd, n_expert});
-            l.ffn_exp_probs_b  = weight(LLM_TENSOR_FFN_EXP_PROBS_B,  {n_expert}, "bias");
-            l.ffn_latent_down  = weight(LLM_TENSOR_FFN_LATENT_DOWN,  {n_embd, d});
-            l.ffn_latent_up    = weight(LLM_TENSOR_FFN_LATENT_UP,    {d, n_embd});
-            l.ffn_routed_norm  = weight(LLM_TENSOR_FFN_ROUTED_NORM,  {d});
-            l.ffn_up_exps      = weight(LLM_TENSOR_FFN_UP_EXPS,      {d, f, n_expert});
-            l.ffn_down_exps    = weight(LLM_TENSOR_FFN_DOWN_EXPS,    {f, d, n_expert});
-            l.ffn_up_shexp     = weight(LLM_TENSOR_FFN_UP_SHEXP,     {n_embd, f});
-            l.ffn_down_shexp   = weight(LLM_TENSOR_FFN_DOWN_SHEXP,   {f, n_embd});
+            l.hc_moe_read      = create_tensor(tn(LLM_TENSOR_HC_MOE_READ,      "weight", i), {n_stream}, 0);
+            l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, 0);
+            l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
+            l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, 0);
+            l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, 0);
+            l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, 0);
+            l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, 0);
+            l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, 0);
+            l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_expert}, 0);
+            l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, f}, 0);
+            l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {f, n_embd}, 0);
         }
     }
 }
@@ -171,10 +165,6 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
 
 llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
-    if (cparams.n_ctx_seq > hparams.indexer_top_k) {
-        throw std::runtime_error(format("NemoChonk: sparse attention is not implemented, use -c %u or less", hparams.indexer_top_k));
-    }
-
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
     auto * x   = build_inp_embd(model.tok_embd);
@@ -267,21 +257,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
-    auto * kernel = ggml_concat(ctx0, ggml_concat(ctx0, l.ssm_q_conv, l.ssm_k_conv, 1), l.ssm_v_conv, 1);
-    auto * conv   = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
-    auto * mixed  = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, kernel));
+    auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
+    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
-    // move the updates next to the tokens so each update is one delta-net step
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        auto * a = ggml_view_4d(ctx0, mixed, width, steps, h, n_tokens, width*mixed->nb[0],
-                width*steps*mixed->nb[0], channels*mixed->nb[0], offset*mixed->nb[0]);
-        return ggml_cont(ctx0, ggml_permute(ctx0, a, 0, 2, 1, 3));
+        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
     };
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_reshape_3d(ctx0, build_lora_mm(l.ssm_beta, x), r, h, n_tokens);
-    beta = ggml_sigmoid(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, beta)));
+    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
