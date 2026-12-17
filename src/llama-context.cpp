@@ -963,9 +963,14 @@ void llama_context::sched_sync_family() {
     }
 }
 
-void llama_context::sched_reserve() {
+void llama_context::sched_reserve(bool embd_input_dev) {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
+
+    if (embd_input_dev && !cparams.embd_input_dev) {
+        cparams.embd_input_dev = true;
+        sched_need_reserve = true;
+    }
 
     if (!sched_need_reserve) {
         return;
@@ -2138,6 +2143,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        // the previous graph may still read the device input
+        if (ubatch.has_embd() && cparams.embd_input_dev) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -2215,7 +2224,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         t_compute_start_us = ggml_time_us();
     }
 
-    sched_reserve();
+    sched_reserve(batch_inp.has_device_embd());
 
     n_queued_tokens += n_tokens;
 
@@ -2546,7 +2555,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    sched_reserve(batch_inp.has_device_embd());
 
     bool did_optimize = false;
 

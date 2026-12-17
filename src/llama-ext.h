@@ -32,6 +32,17 @@ LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
+// TODO: remove this soon when mtmd moves into libllama
+// copy n_tokens rows from a contiguous F32 tensor [n_embd, n_rows], starting at offset
+// src must be ready to read and can be freed on return. Set positions separately
+// returns the first batch index, a llama_batch_ext_add() error code or -4 (allocation failed)
+LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
+        llama_batch_ext * batch,
+        llama_seq_id seq_id,
+        const ggml_tensor * src,
+        int32_t offset,
+        int32_t n_tokens);
+
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
