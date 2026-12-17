@@ -52,7 +52,6 @@ class NemoChonkModel(TextModel):
         return super().filter_tensors((name, gen))
 
     def set_vocab(self):
-        self.disable_mistral_community_chat_template = True
         self._set_vocab_mistral()
 
     def set_gguf_parameters(self):

@@ -1,0 +1,69 @@
+{%- macro content(message) -%}
+    {%- if message.content is string -%}
+        {{- message.content -}}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}
+                {{- part.text -}}
+            {%- elif part.type in ['image', 'image_url'] and message.role in ['user', 'tool'] -%}
+                {{- '[IMG]' -}}
+            {%- elif part.type == 'thinking' and message.role == 'assistant' -%}
+                {{- '[THINK]' + part.thinking -}}
+                {%- if part.closed is not defined or part.closed -%}
+                    {{- '[/THINK]' -}}
+                {%- endif -%}
+            {%- else -%}
+                {{- raise_exception('Unsupported content for ' + message.role) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(first_user=true) -%}
+{%- for message in messages -%}
+    {%- if message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + content(message) + '[/SYSTEM_PROMPT]' -}}
+    {%- elif message.role == 'user' -%}
+        {%- if ns.first_user -%}
+            {%- set ns.first_user = false -%}
+            {%- if tools -%}
+                {{- '[AVAILABLE_TOOLS][' -}}
+                {%- for tool in tools -%}
+                    {%- set fn = tool.function -%}
+                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
+                    {{- {'type': 'function', 'function': spec} | tojson -}}
+                    {%- if not loop.last %}{{ ', ' }}{% endif -%}
+                {%- endfor -%}
+                {{- '][/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {%- set effort = reasoning_effort | default('high', true) -%}
+            {%- if effort not in ['low', 'high', 'max'] -%}
+                {{- raise_exception('reasoning_effort must be low, high or max') -}}
+            {%- endif -%}
+            {%- set settings = {'reasoning_effort': effort} -%}
+            {%- if json_schema is defined and json_schema is not none -%}
+                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
+        {%- endif -%}
+        {{- '[INST]' + content(message) + '[/INST]' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.reasoning_content -%}
+            {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+        {%- endif -%}
+        {{- content(message) -}}
+        {%- for call in message.tool_calls or [] -%}
+            {%- set args = call.function.arguments or {} -%}
+            {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' -}}
+            {{- args if args is string else args | tojson -}}
+        {%- endfor -%}
+        {%- if not message.prefix -%}
+            {{- eos_token -}}
+        {%- endif -%}
+    {%- elif message.role == 'tool' -%}
+        {{- '[TOOL_RESULTS]' + content(message) + '[/TOOL_RESULTS]' -}}
+    {%- else -%}
+        {{- raise_exception('Unsupported role: ' + message.role) -}}
+    {%- endif -%}
+{%- endfor -%}
