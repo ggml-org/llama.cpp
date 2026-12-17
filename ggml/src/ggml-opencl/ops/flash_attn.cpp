@@ -3748,9 +3748,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const std::pair<int, int> dk_dv = {d_head_q, d_head_v};
     const int mq_gqa = n_head_kv > 0 ? n_head / n_head_kv : 0;
     const std::tuple<int, int, int> mq_decode_key = {d_head_q, d_head_v, mq_gqa};
-    // X2E also takes GQA 2 and 6 at head size 256 (gemma-4 SWA layers, Qwen3.5-27B),
+    // X2E and A8X also take GQA 2 and 6 at head size 256 (gemma-4 SWA layers, Qwen3.5-27B),
     // GQA 16 at 512 and 128 (gemma-4-12b global layers, muse-glimmer) and GQA 2 at 512 (gemma-4-E4B MTP drafter)
-    const bool mq_decode_x2e = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E &&
+    const bool mq_decode_x2e = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) &&
                                ((d_head_q == 256 && (mq_gqa == 2 || mq_gqa == 6)) ||
                                 (d_head_q == 512 && (mq_gqa == 2 || mq_gqa == 16)) ||
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
