@@ -233,6 +233,22 @@ void server_decision_context::init(const llama_model * model) {
         }
         if (model_type == COMMON_DECISION_TYPE_GRANITE_SWITCH) {
             noul_true_first = decision_meta_str(model, prefix + "noul_false_first") != "true";
+            // `labels: letters` writes no label list, so the full pool above stays in force.
+            // An explicit list is written to GGUF and replaces the pool with exactly those labels.
+            if (llama_model_decision_label(model, 0) != nullptr) {
+                labels.clear();
+                label_texts.clear();
+                for (uint32_t i = 0; llama_model_decision_label(model, i) != nullptr; i++) {
+                    const std::string text = llama_model_decision_label(model, i);
+                    const auto toks = common_tokenize(vocab, text, false, false);
+                    if (toks.size() != 1 || std::find(labels.begin(), labels.end(), toks[0]) != labels.end()) {
+                        throw std::runtime_error(string_format("decision label \"%s\" is not a single distinct token", text.c_str()));
+                    }
+                    labels.push_back(toks[0]);
+                    label_texts.push_back(text);
+                }
+                n_options_max = labels.size();
+            }
         }
     } else if (model_type == COMMON_DECISION_TYPE_KEV) {
         // the hidden state of an option is read at the token that ends it

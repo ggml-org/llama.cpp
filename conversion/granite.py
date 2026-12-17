@@ -21,6 +21,22 @@ _SENTINELS = {"state": "SYSTEMONESTATEQQ", "instructions": "SYSTEMONEINSTRUCTION
 _SENTINEL_EXPRS = {"state": "{{ st }}", "instructions": "{{ ins }}", "options": "{{ ns.opts }}"}
 
 
+def _validate_decision_labels(adapter_name: str, labels: Any) -> None:
+    if labels == "letters":
+        return
+    if (
+        not isinstance(labels, list)
+        or len(labels) < 2
+        or len(labels) > 255
+        or not all(isinstance(label, str) and label for label in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise ValueError(
+            f"decision adapter {adapter_name!r} labels must be 'letters' or a list of "
+            "2 to 255 distinct non-empty strings"
+        )
+
+
 def _jinja_str(text: str) -> str:
     text = text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     return "'" + text + "'"
@@ -72,14 +88,15 @@ def _systemone_template_from_rendering(spec: dict[str, Any], rendered: str, spec
     head = (
         "{% if type not in " + str(present) + " %}{{ raise_exception('this decision adapter does not answer ' + type + ' questions') }}{% endif %}"
         "{% macro esc(x) %}{{ " + escape + " }}{% endmacro %}"
-        "{% macro text(x) %}{% if x is none %}{% elif x is string %}{{ x }}{% elif x is boolean %}{{ 'True' if x else 'False' }}{% elif x is mapping or x is sequence %}{{ x | tojson }}{% else %}{{ x }}{% endif %}{% endmacro %}"
+        "{% macro json_text(x) %}{% if x is none %}{% elif x is string %}{{ x }}{% elif x is boolean %}{{ 'True' if x else 'False' }}{% elif x is mapping or x is sequence %}{{ x | tojson }}{% else %}{{ x }}{% endif %}{% endmacro %}"
+        "{% macro str_text(x) %}{% if x is none %}{% elif x is string %}{{ x }}{% elif x is boolean %}{{ 'True' if x else 'False' }}{% elif x is mapping or x is sequence %}{{ x | string }}{% else %}{{ x }}{% endif %}{% endmacro %}"
         "{% set empty = state is none or ((state is string or state is mapping or state is sequence) and state | length == 0) %}"
-        "{% set st = " + _jinja_str(spec["empty_state"]) + " if empty else esc(text(state)) %}"
-        "{% set ins = esc(text(instructions)) %}"
+        "{% set st = " + _jinja_str(spec["empty_state"]) + " if empty else esc(json_text(state)) %}"
+        "{% set ins = esc(str_text(instructions)) %}"
         "{% set ns = namespace(opts='') %}"
         "{% for o in options %}"
         "{% set d = o.description %}"
-        "{% set txt = esc(text(d) if d else " + fallbacks + ") %}"
+        "{% set txt = esc(str_text(d) if d is defined and d is not none and d != '' else " + fallbacks + ") %}"
         "{% set ns.opts = ns.opts + " + line + " + ('' if loop.last else " + _jinja_str(spec["option_separator"]) + ") %}"
         "{% endfor %}"
     )
@@ -372,13 +389,57 @@ class GraniteSwitchModel(GraniteMoeModel):
             return None
         return specs[self._decision_adapter()]["question_types"].get("noul", {}).get("order")
 
+    def _decision_labels(self) -> list[str] | None:
+        # `letters` leaves the server's full A..Z/AA..ZZ pool in place; an explicit list is used exactly.
+        specs = self.hparams.get("decision_specs")
+        if not specs:
+            return None
+        name = self._decision_adapter()
+        labels = specs[name]["labels"]
+        _validate_decision_labels(name, labels)
+        return None if labels == "letters" else labels
+
+    def _write_decision_metadata(self) -> None:
+        if self._noul_order() == ["no", "yes"]:
+            self.gguf_writer.add_decision_noul_false_first(True)
+        labels = self._decision_labels()
+        if labels is not None:
+            self.gguf_writer.add_decision_labels(labels)
+
+    def _check_legacy_decision_trigger(self) -> None:
+        # The fixed legacy template opens the question with "<|decision|> DECISION".
+        # Any other trigger would activate the adapter at the wrong position.
+        substitute_ids = self.hparams.get("adapter_substitute_token_ids")
+        if not substitute_ids:
+            return
+        name = self._decision_adapter()
+        names = self.hparams["adapter_names"]
+        if len(substitute_ids) != len(names):
+            raise ValueError(
+                f"decision adapter {name!r} has no decision_specs and "
+                f"adapter_substitute_token_ids has {len(substitute_ids)} entries for {len(names)} adapters"
+            )
+        index = names.index(name)
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        expected = tokenizer.encode("###", add_special_tokens=False)
+        if len(expected) != 1 or substitute_ids[index] != expected[0]:
+            raise ValueError(
+                f"decision adapter {name!r} has no decision_specs and its substitute token id "
+                f"{substitute_ids[index]} is not '###' ({expected}); the legacy systemone "
+                "template would activate it at the wrong position"
+            )
+
     def set_vocab(self):
         super().set_vocab()
         if self._has_decision_adapter():
-            systemone_template = self._systemone_template_from_spec() if self.hparams.get("decision_specs") else self._systemone_template()
+            if self.hparams.get("decision_specs"):
+                systemone_template = self._systemone_template_from_spec()
+            else:
+                self._check_legacy_decision_trigger()
+                systemone_template = self._systemone_template()
             logger.info("System One Template: %s", systemone_template)
-            if self._noul_order() == ["no", "yes"]:
-                self.gguf_writer.add_decision_noul_false_first(True)
+            self._write_decision_metadata()
             self.gguf_writer.add_chat_template([{"name": "systemone", "template": systemone_template}])
 
     def _systemone_template(self) -> str:
@@ -409,12 +470,14 @@ class GraniteSwitchModel(GraniteMoeModel):
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
 
+        _validate_decision_labels(name, spec["labels"])
         if spec["labels"] != "letters":
-            # llama-server labels the options A..Z, then the two-letter codes that are one token, up to 255
-            codes = list(string.ascii_uppercase) + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
-            server_labels = [code for code in codes if len(tokenizer(code, add_special_tokens=False)["input_ids"]) == 1][:255]
-            if spec["labels"] != server_labels[:len(spec["labels"])]:
-                raise ValueError(f"the labels of decision adapter {name!r} are not the first labels of llama-server: {server_labels[:3]} ... {server_labels[-1:]}, one token each")
+            # The server reads this exact list from the GGUF, so only tokenizability matters.
+            for label in spec["labels"]:
+                if len(tokenizer(label, add_special_tokens=False)["input_ids"]) != 1:
+                    raise ValueError(
+                        f"label {label!r} of decision adapter {name!r} is not a single token"
+                    )
 
         # the chat template of the checkpoint puts the control token, the converter does not know where
         control = f"<|{name}|>"

@@ -4,10 +4,10 @@ Install dependencies and run from the repository root:
     python -m pip install -r requirements/requirements-convert_hf_to_gguf.txt
     python -m unittest discover -s tests -p 'test_granite_switch_systemone.py' -v
 
-The prompts in tests/granite-switch-systemone.json come from render_question() of decision_spec.py in
-generative-computing/granite-switch at 54bc2cdbb859a121c0a38f400d3a464d3cb85833, and the chat template ROLE_HEADER_TEMPLATE below.
-To make them again, call it for each case with the escaped special tokens of the tokenizer and apply the chat template with adapter_name="decision".
-test-jinja renders the same file with the jinja engine of llama.cpp.
+The template in tests/granite-switch-systemone.json is built from SPEC below by
+`_systemone_template_from_spec`, and the expected prompts are rendered from the same spec and
+ROLE_HEADER_TEMPLATE. test-jinja renders the same file with llama.cpp's jinja engine, which is the
+implementation under test; the Python render is the reference for text and object formatting.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ import string
 from pathlib import Path
 import tempfile
 import unittest
-from typing import Any
+from typing import Any, cast
+from unittest.mock import patch
 
 from tokenizers import Tokenizer, models
 from transformers.utils.chat_template_utils import _compile_jinja_template
@@ -57,7 +58,7 @@ SPEC: dict[str, Any] = {
     "invocation_marker": "",
     "system_prompt": None,
     "messages": [
-        {"role": "user", "content": "State:\n{state}"},
+        {"role": "user", "content": "{state}"},
         {"role": "user", "content": "Question:\n{instructions}\n\nOptions:\n{options}\n\nReply with exactly one option label."},
     ],
     "option_line": "{label}: {text}",
@@ -67,7 +68,7 @@ SPEC: dict[str, Any] = {
     "request_instructions": "reject",
     "question_types": {
         "choice": {"order": None, "fallback_text": {}},
-        "noul": {"order": None, "fallback_text": {"no": "No / false", "yes": "Yes / true"}},
+        "noul": {"order": None, "fallback_text": {"no": "false", "yes": "true"}},
         "score": {"order": None, "fallback_text": {}},
     },
 }
@@ -146,17 +147,30 @@ class GraniteSwitchSystemOneTest(unittest.TestCase):
         template = build_template(SPEC, ROLE_HEADER_TEMPLATE)
         for state in ["", None, {}, []]:
             with self.subTest(state=state):
-                self.assertIn("State:\n(empty)<|end_of_text|>", render(template, "choice", choice("x", "y"), state=state))
-        self.assertIn("State:\n0<|end_of_text|>", render(template, "choice", choice("x", "y"), state="0"))
-        for description in [None, "", 0, False, {}, []]:
+                self.assertIn("(empty)<|end_of_text|>", render(template, "choice", choice("x", "y"), state=state))
+        self.assertIn(">0<|end_of_text|>", render(template, "choice", choice("x", "y"), state="0"))
+        for description, expected in [(None, "k0"), ("", "k0"), (0, "0"), (False, "False"), ({}, "{}"), ([], "[]")]:
             with self.subTest(description=description):
-                self.assertIn("\nA: k0\n", render(template, "choice", choice(description, "y")))
+                self.assertIn(f"\nA: {expected}\n", render(template, "choice", choice(description, "y")))
 
     def test_scalars_as_text(self):
         template = build_template(SPEC, ROLE_HEADER_TEMPLATE)
         prompt = render(template, "choice", choice(True, 3), state=False, instructions=1.5)
-        self.assertIn("State:\nFalse<|end_of_text|>", prompt)
+        self.assertIn(">False<|end_of_text|>", prompt)
         self.assertIn("Question:\n1.5\n\nOptions:\nA: True\nB: 3\n", prompt)
+
+    def test_objects_use_engine_text(self):
+        template = build_template(SPEC, ROLE_HEADER_TEMPLATE)
+        options = [
+            {"key": "a", "label": "A", "description": {"x": 1}},
+            {"key": "b", "label": "B", "description": ["p", "q"]},
+        ]
+        prompt = render(template, "choice", options, state={"ticket": 7}, instructions={"task": "route"})
+        # state follows the official route's text_of: JSON.
+        self.assertIn('{"ticket": 7}<|end_of_text|>', prompt)
+        # vLLM stringifies instructions and option descriptions before the route.
+        self.assertIn("Question:\n{'task': 'route'}", prompt)
+        self.assertIn("A: {'x': 1}\nB: ['p', 'q']", prompt)
 
     def test_special_tokens_in_request(self):
         template = build_template(SPEC, ROLE_HEADER_TEMPLATE)
@@ -194,21 +208,22 @@ class GraniteSwitchSystemOneTest(unittest.TestCase):
         pairs = [a + b for a in letters for b in letters]
         # llama-server uses the two-letter codes that are one token, up to 255 labels
         wide = [*letters, *pairs[:229]]
-        for labels in [wide, wide[:30], letters]:
+        for labels in [wide, wide[:30], letters, [*letters[1::-1], *letters[2:]], ["X", "Y"]]:
             with self.subTest(len(labels)):
                 self.assertIn("A: ", render(build_template({**SPEC, "labels": labels}, ROLE_HEADER_TEMPLATE, pair_codes=pairs), "choice", choice("x", "y")))
-        for labels, pair_codes in [
-            ([*letters[1::-1], *letters[2:]], pairs),  # out of order
-            ([*letters, "AA", "AB", "AC"], ["AA", "AB", "AD"]),  # AC is two tokens, the server skips it
-            ([*wide, "ZZ"], pairs),  # more than 255
+        for labels, pair_codes, message in [
+            (["A"], pairs, "2 to 255"),
+            (["A", "A"], pairs, "2 to 255"),
+            ([*letters, "AA", "AB", "AC"], ["AA", "AB", "AD"], "not a single token"),
+            ([*wide, "ZZ"], pairs, "2 to 255"),
         ]:
             with self.subTest(labels[-1]):
-                with self.assertRaisesRegex(ValueError, "not the first labels of llama-server"):
+                with self.assertRaisesRegex(ValueError, message):
                     build_template({**SPEC, "labels": labels}, ROLE_HEADER_TEMPLATE, pair_codes=pair_codes)
 
     def test_unsupported_spec(self):
-        with self.assertRaisesRegex(ValueError, "not the first labels of llama-server"):
-            build_template({**SPEC, "labels": ["X", "Y"]}, ROLE_HEADER_TEMPLATE)
+        with self.assertRaisesRegex(ValueError, "2 to 255 distinct"):
+            build_template({**SPEC, "labels": ["X", "X"]}, ROLE_HEADER_TEMPLATE)
         with self.assertRaisesRegex(ValueError, "not one"):
             build_template(SPEC, "{% for m in messages %}{{ m.content }}{% endfor %}")
         with self.assertRaisesRegex(ValueError, "inside the question"):
@@ -222,7 +237,7 @@ class GraniteSwitchSystemOneTest(unittest.TestCase):
         template = build_template(spec, ROLE_HEADER_TEMPLATE)
         # the server lists false first when the GGUF has noul_false_first
         options = [{"key": "false", "label": "A", "description": None}, {"key": "true", "label": "B", "description": None}]
-        self.assertIn("Options:\nA: No / false\nB: Yes / true\n", render(template, "noul", options))
+        self.assertIn("Options:\nA: false\nB: true\n", render(template, "noul", options))
 
     def test_chat_template_changes_text(self):
         for new in ["{{ m.content | trim }}", "{{ m.content[:12] }}"]:
@@ -230,7 +245,7 @@ class GraniteSwitchSystemOneTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changes the text"):
                     build_template(SPEC, ROLE_HEADER_TEMPLATE.replace("{{ m.content }}", new))
         # a change of the fallback text of one question type only
-        for spec, text, qtype in [(SPEC, "Yes / true", "noul"), (FULL_SPEC, "worst", "score"), (FULL_SPEC, "it's a", "choice")]:
+        for spec, text, qtype in [(SPEC, "true", "noul"), (FULL_SPEC, "worst", "score"), (FULL_SPEC, "it's a", "choice")]:
             with self.subTest(text):
                 with self.assertRaisesRegex(ValueError, f"changes the text of a {qtype} message"):
                     build_template(spec, ROLE_HEADER_TEMPLATE.replace("{{ m.content }}", "{{ m.content.replace(" + repr(text) + ", 'x') }}"))
@@ -249,6 +264,69 @@ class GraniteSwitchSystemOneTest(unittest.TestCase):
             "<|start_of_role|>user<|end_of_role|><|decision|> DECISION\nQuestion:\nq\n\nOptions:\nA: one\nB: \n\nReply with exactly one option label.<|end_of_text|>\n"
             "<|start_of_role|>assistant<|end_of_role|>"
         ))
+
+    def test_decision_labels(self):
+        model = GraniteSwitchModel.__new__(GraniteSwitchModel)
+        model.hparams = {"decision_specs": {"decision": SPEC}}
+        self.assertIsNone(model._decision_labels())
+        model.hparams = {"decision_specs": {"decision": {**SPEC, "labels": ["C", "A", "B"]}}}
+        self.assertEqual(model._decision_labels(), ["C", "A", "B"])
+        model.hparams = {"decision_specs": {"decision": {**SPEC, "labels": []}}}
+        with self.assertRaisesRegex(ValueError, "2 to 255 distinct"):
+            model._decision_labels()
+
+    def test_decision_metadata(self):
+        class Writer:
+            def __init__(self):
+                self.labels = None
+                self.noul_false_first = False
+
+            def add_decision_labels(self, labels):
+                self.labels = labels
+
+            def add_decision_noul_false_first(self, value):
+                self.noul_false_first = value
+
+        model = GraniteSwitchModel.__new__(GraniteSwitchModel)
+        model.hparams = {"decision_specs": {"decision": {**SPEC, "labels": ["C", "A", "B"]}}}
+        writer = Writer()
+        model.gguf_writer = cast(Any, writer)
+        model._write_decision_metadata()
+        self.assertEqual(writer.labels, ["C", "A", "B"])
+        self.assertFalse(writer.noul_false_first)
+
+        model.hparams = {"decision_specs": {"decision": SPEC}}
+        writer = Writer()
+        model.gguf_writer = cast(Any, writer)
+        model._write_decision_metadata()
+        self.assertIsNone(writer.labels)
+        self.assertFalse(writer.noul_false_first)
+
+        spec = copy.deepcopy(SPEC)
+        spec["question_types"]["noul"]["order"] = ["no", "yes"]
+        model.hparams = {"decision_specs": {"decision": spec}}
+        writer = Writer()
+        model.gguf_writer = cast(Any, writer)
+        model._write_decision_metadata()
+        self.assertTrue(writer.noul_false_first)
+
+    def test_legacy_trigger_guard(self):
+        class Tokenizer:
+            def __init__(self, token_id):
+                self.token_id = token_id
+
+            def encode(self, text, add_special_tokens=False):
+                return [self.token_id]
+
+        model = GraniteSwitchModel.__new__(GraniteSwitchModel)
+        model.dir_model = Path("/tmp")
+        model.hparams = {"adapter_names": ["decision"], "adapter_substitute_token_ids": [14711]}
+        with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer(14711)):
+            model._check_legacy_decision_trigger()
+        model.hparams["adapter_substitute_token_ids"][0] = 100264
+        with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer(14711)):
+            with self.assertRaisesRegex(ValueError, "would activate it at the wrong position"):
+                model._check_legacy_decision_trigger()
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import string
 import struct
 from pathlib import Path
 
@@ -800,7 +801,7 @@ def skip_gguf_value(data: bytes, pos: int, value_type: int) -> int:
     return pos + GGUF_SCALAR_SIZES[value_type]
 
 
-def set_gguf_metadata(source: Path, target: Path, values: dict[str, str | bool]) -> None:
+def set_gguf_metadata(source: Path, target: Path, values: dict[str, str | bool | list[str]]) -> None:
     """copies a GGUF file with new string or bool values, instead of the gguf package that the tests do not install"""
     data = source.read_bytes()
     magic, version, n_tensors, n_kv = struct.unpack_from("<4sIQQ", data, 0)
@@ -828,6 +829,10 @@ def set_gguf_metadata(source: Path, target: Path, values: dict[str, str | bool])
         added += struct.pack("<Q", len(key)) + key.encode()
         if isinstance(value, bool):
             added += struct.pack("<I?", GGUF_TYPE_BOOL, value)
+        elif isinstance(value, list):
+            added += struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_STRING, len(value))
+            for item in value:
+                added += struct.pack("<Q", len(item.encode())) + item.encode()
         else:
             added += struct.pack("<IQ", GGUF_TYPE_STRING, len(value.encode())) + value.encode()
     head = struct.pack("<4sIQQ", magic, version, n_tensors, n_kept + len(values)) + kept + added + data[kv_end:infos_end]
@@ -835,22 +840,30 @@ def set_gguf_metadata(source: Path, target: Path, values: dict[str, str | bool])
     target.write_bytes(head + bytes(-len(head) % alignment) + data[data_start:])
 
 
-def start_granite_switch(tmp_path: Path, template: str, noul_false_first: bool = False) -> ServerProcess:
-    """starts the tiny granite switch model with another systemone template, and the key of the order of noul options if asked"""
+def start_granite_switch(
+    tmp_path: Path,
+    template: str,
+    noul_false_first: bool = False,
+    labels: list[str] | None = None,
+) -> ServerProcess:
+    """starts the tiny granite switch model with another systemone template, noul order and explicit labels"""
     # the first start downloads the model
     first = ServerPreset.tinydecision("granite-switch")
     first.start()
     first.stop()
     source = next(path for path in Path(os.environ.get("LLAMA_CACHE", "tmp")).rglob("*.gguf") if "granite-switch" in str(path))
 
-    values: dict[str, str | bool] = {"tokenizer.chat_template.systemone": template}
+    values: dict[str, str | bool | list[str]] = {"tokenizer.chat_template.systemone": template}
     if noul_false_first:
         values["graniteswitch.decision.noul_false_first"] = True
+    if labels is not None:
+        values["graniteswitch.decision.labels"] = labels
     set_gguf_metadata(source, tmp_path / "granite-switch.gguf", values)
 
     server = ServerPreset.tinydecision("granite-switch")
     server.model_hf_repo = None
     server.model_file = str(tmp_path / "granite-switch.gguf")
+    server.model_alias = "tiny-granite-switch"
     server.start()
     return server
 
@@ -858,7 +871,7 @@ def start_granite_switch(tmp_path: Path, template: str, noul_false_first: bool =
 def test_systemone_granite_switch_template(tmp_path):
     global server
     server = start_granite_switch(tmp_path, GRANITE_SWITCH_TEMPLATE)
-    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": TEST_QUESTIONS})
+    res = server.make_request("POST", "/v1/systemone", data={"model": "tiny-granite-switch", "state": TEST_STATE, "questions": TEST_QUESTIONS})
     assert res.status_code == 200
     assert list(res.body["answers"].keys()) == list(TEST_QUESTIONS.keys())
 
@@ -869,13 +882,41 @@ def test_systemone_granite_switch_noul_false_first(tmp_path):
     for noul_false_first in [False, True]:
         # the template does not list the options, so only the label that the server reads for "true" can change the answer
         server = start_granite_switch(tmp_path, "<|start_of_role|>user<|end_of_role|>{{ state }} {{ instructions }}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>", noul_false_first)
-        res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": {"q": TEST_QUESTIONS["angry"]}})
+        res = server.make_request("POST", "/v1/systemone", data={"model": "tiny-granite-switch", "state": TEST_STATE, "questions": {"q": TEST_QUESTIONS["angry"]}})
         assert res.status_code == 200
         answers.append(res.body["answers"]["q"]["noul"])
         server.stop()
     # "true" is label A without the key and label B with it, a softmax over the two labels
     assert abs(answers[0] + answers[1] - 1.0) < 1e-3
     assert abs(answers[0] - answers[1]) > 1e-3
+
+
+def test_systemone_granite_switch_letters_are_not_capped_at_26(tmp_path):
+    global server
+    server = start_granite_switch(tmp_path, GRANITE_SWITCH_TEMPLATE)
+    criteria = {f"option {i}": None for i in range(27)}
+    res = server.make_request("POST", "/v1/systemone", data={
+        "model": "tiny-granite-switch",
+        "state": TEST_STATE,
+        "questions": {"q": {"type": "choice", "instructions": "Pick one.", "criteria": criteria}},
+    })
+    assert res.status_code == 200
+    assert len(res.body["answers"]["q"]["probabilities"]) == 27
+
+
+def test_systemone_granite_switch_explicit_labels_are_exact(tmp_path):
+    global server
+    labels = ["AD", "AA", *string.ascii_uppercase, "AB", "AC"]
+    server = start_granite_switch(tmp_path, GRANITE_SWITCH_TEMPLATE, labels=labels)
+    criteria = {f"option {i}": None for i in range(30)}
+    question = {"type": "choice", "instructions": "Pick one.", "criteria": criteria}
+    res = server.make_request("POST", "/v1/systemone", data={"model": "tiny-granite-switch", "state": TEST_STATE, "questions": {"q": question}})
+    assert res.status_code == 200
+    assert len(res.body["answers"]["q"]["probabilities"]) == 30
+
+    criteria["option 30"] = None
+    res = server.make_request("POST", "/v1/systemone", data={"model": "tiny-granite-switch", "state": TEST_STATE, "questions": {"q": question}})
+    assert res.status_code == 400
 
 
 def test_systemone_clef():
