@@ -1,3 +1,5 @@
+import threading
+import time
 import pytest
 from utils import *
 
@@ -136,3 +138,32 @@ def test_kv_preempt_with_speculative_decoding(spec_type, n_predict_vals):
     for res, n_predict in zip(results, n_predict_vals):
         assert res.status_code == 200
         assert res.body["timings"]["predicted_n"] == n_predict
+
+
+# short requests keep coming, a bigger request that arrives while a request is paused must not wait for them to stop
+def test_kv_preempt_does_not_starve_a_request():
+    server.start()
+    t_end = time.time() + 8
+    latencies = []
+
+    def short(k):
+        while time.time() < t_end:
+            res = server.make_request("POST", "/completion", {"prompt": f"{k} " + "the cat sat on a mat " * 5, "n_predict": 60})
+            assert res.status_code == 200
+
+    threads = [threading.Thread(target=short, args=(k,)) for k in range(3)]
+    for t in threads:
+        t.start()
+    time.sleep(0.5)
+    while time.time() < t_end - 1:
+        t0 = time.time()
+        res = server.make_request("POST", "/completion", {"prompt": "big " + "a dog ran to the park and " * 12, "n_predict": 40})
+        assert res.status_code == 200
+        latencies.append(time.time() - t0)
+    for t in threads:
+        t.join()
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    assert latencies
+    assert max(latencies) < 3.0
+
+
