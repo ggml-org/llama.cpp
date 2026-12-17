@@ -3803,9 +3803,11 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         n_split = std::max(1, std::min(4, n_kv / 256));
     }
     int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
-    // single-token decode with G <= 4 (GQA 1-4) on the vector kernel, split to about 512 waves:
-    // Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B 23.7 -> 25.7
-    const bool use_vec = fk.vec && n_q == 1 && G <= 4;
+    // n_q * G <= 4 query rows per kv head (decode at GQA 1-4, spec verify of up to 4 tokens at GQA 1) on the vector
+    // kernel, split to about 512 waves: Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B
+    // 23.7 -> 25.7. More rows would need a second wave per kv head re-reading the KV: the matrix unit kernel,
+    // which takes up to 64 rows per KV pass, is faster there.
+    const bool use_vec = fk.vec && n_q * G <= 4;
     if (use_vec) {
         n_split = std::max(1, std::min(n_kv / 128, (512 + n_head_kv - 1) / n_head_kv));
         kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
