@@ -1,6 +1,7 @@
 #include "llama-memory.h"
 
 #include "llama-ext.h"
+#include "llama-impl.h"
 #include "llama-io.h"
 
 #include <set>
@@ -72,16 +73,23 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
 
 ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name) {
     ggml_backend_buffer_ptr buf;
+    size_t size = 0;
     if (no_alloc) {
         buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0)); // dummy buffer
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             t->buffer = buf.get(); // set dummy buffer so that the backend scheduler won't try to allocate the tensors
         }
     } else {
+        // After a partial allocation the size calculation skips tensors that already have data.
+        size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)); // real buffer
     }
     if (!buf) {
-        throw std::runtime_error(std::string("failed to allocate buffer for ") + name);
+        std::string msg = format("failed to allocate buffer for %s on %s", name, ggml_backend_buft_name(buft));
+        if (size > 0) {
+            msg += format(" (%zu bytes requested)", size);
+        }
+        throw std::runtime_error(msg);
     }
     return buf;
 }
