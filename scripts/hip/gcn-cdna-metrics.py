@@ -18,17 +18,18 @@ import yaml
 # Very small functional kernels may also be excluded.
 MIN_BASELINE_CODE_SIZE = 96  # bytes
 
-METRICS = ('occupancy', 'vgpr_spill', 'sgpr_spill')
+METRICS = ('occupancy', 'vgpr_spill', 'sgpr_spill', 'scratch_size')
 REPORT_METRICS = METRICS + ('vgpr_total',)
 RULES = {
     'vgpr_limit': 'blocking',
     'vgpr_spill_increase': 'blocking',
     'sgpr_spill_increase': 'blocking',
+    'scratch_size_increase': 'warning',
     'occupancy_vgpr_increase': 'blocking',
     'occupancy_drop': 'warning',
 }
-REMARK_NAMES = {'NumVGPR': 'vgprs', 'Occupancy': 'occupancy', 'VGPRSpill': 'vgpr_spill', 'SGPRSpill': 'sgpr_spill'}
-METRIC_NAMES = {'occupancy': 'Occupancy [waves/SIMD]', 'vgpr_spill': 'VGPRs Spill', 'sgpr_spill': 'SGPRs Spill', 'vgpr_total': 'Total VGPRs (limit 256)'}
+REMARK_NAMES = {'NumVGPR': 'vgprs', 'Occupancy': 'occupancy', 'VGPRSpill': 'vgpr_spill', 'SGPRSpill': 'sgpr_spill', 'ScratchSize': 'scratch_size'}
+METRIC_NAMES = {'occupancy': 'Occupancy [waves/SIMD]', 'vgpr_spill': 'VGPRs Spill', 'sgpr_spill': 'SGPRs Spill', 'scratch_size': 'Scratch size [bytes/lane]', 'vgpr_total': 'Total VGPRs (limit 256)'}
 
 IGNORED_VGPR = {
 
@@ -104,7 +105,7 @@ def parse_remarks(filepath):
     if not files:
         raise ValueError(f'No optimization records found in {filepath}')
 
-    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'vgpr_usage': [], 'location': ''})
+    functions = defaultdict(lambda: {'vgprs': [], 'occupancy': [], 'vgpr_spill': [], 'sgpr_spill': [], 'scratch_size': [], 'vgpr_usage': [], 'location': ''})
     for file in files:
         vgpr_records: dict[str, dict[str, int]] = defaultdict(dict)
         with file.open('r') as f:
@@ -230,9 +231,9 @@ def dump_tsv(path, baseline_log, pr_log, base_count, pr_count, common_count, row
         f.write(f'#pr_kernels\t{pr_count}\n')
         f.write(f'#kernels_compared\t{common_count}\n')
         f.write(f'#small_baseline_kernels\t{skipped_count}\n')
-        f.write('metric\tkernel\tlocation\tbaseline\tpr\tstatus\n')
+        f.write('metric\tkernel\tlocation\tbaseline\tpr\tstatus\tdetail\n')
         for row in rows:
-            f.write('\t'.join(str(col) for col in row) + '\n')
+            f.write('\t'.join(str(col) for col in row) + ('\t' if len(row) == 6 else '') + '\n')
 
 
 def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, dump=None, baseline_sizes=None, min_baseline_code_size=MIN_BASELINE_CODE_SIZE):
@@ -254,7 +255,7 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
 
     changes = {metric: compare_metric(base, pr, common, metric, tolerance) for metric in METRICS}
     issues = []  # metric, kernel, baseline, PR, severity, extra details
-    for metric, rule in (('vgpr_spill', 'vgpr_spill_increase'), ('sgpr_spill', 'sgpr_spill_increase')):
+    for metric, rule in (('vgpr_spill', 'vgpr_spill_increase'), ('sgpr_spill', 'sgpr_spill_increase'), ('scratch_size', 'scratch_size_increase')):
         for name, base_val, pr_val in changes[metric][0]:
             issues.append((metric, name, base_val, pr_val, RULES[rule], ''))
     for name, base_val, pr_val in changes['occupancy'][0]:
@@ -262,7 +263,7 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
         pr_vgprs = worst(pr[name]['vgprs'], 'vgprs') if pr[name]['vgprs'] else None
         increasing = base_vgprs is not None and pr_vgprs is not None and pr_vgprs > base_vgprs
         rule = 'occupancy_vgpr_increase' if increasing else 'occupancy_drop'
-        detail = f', VGPRs: {base_vgprs} -> {pr_vgprs}' if increasing else ''
+        detail = f'VGPRs: {base_vgprs} -> {pr_vgprs}' if increasing else ''
         issues.append(('occupancy', name, base_val, pr_val, RULES[rule], detail))
 
     print(f'Kernels compared: {len(common)} (baseline {len(base_names)}, PR {len(pr_names)})')  # noqa: NP100
@@ -272,7 +273,8 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
     for severity, color, label in (('blocking', '91', 'REGRESSION'), ('warning', '93', 'WARNING')):
         for metric, name, base_val, pr_val, level, detail in sorted(issues):
             if level == severity:
-                print(f"\033[{color}m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val}{detail} ({label})\033[0m")  # noqa: NP100
+                suffix = f', {detail}' if detail else ''
+                print(f"\033[{color}m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val}{suffix} ({label})\033[0m")  # noqa: NP100
     for metric in METRICS:
         for name, base_val, pr_val in sorted(changes[metric][1]):
             print(f"\033[92m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val} (improved)\033[0m")  # noqa: NP100
@@ -286,8 +288,8 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
     vgpr_failed = check_vgpr(pr, pr_log, vgpr_rows)
     if dump:
         rows = []
-        for metric, name, base_val, pr_val, severity, _ in issues:
-            rows.append((metric, name, locations[name], base_val, pr_val, 'regression' if severity == 'blocking' else 'warning'))
+        for metric, name, base_val, pr_val, severity, detail in issues:
+            rows.append((metric, name, locations[name], base_val, pr_val, 'regression' if severity == 'blocking' else 'warning', detail))
         for metric in METRICS:
             for name, base_val, pr_val in sorted(changes[metric][1]):
                 rows.append((metric, name, locations[name], base_val, pr_val, 'improved'))
@@ -327,7 +329,7 @@ def read_deltas(filepath):
                         meta[parts[0].strip()] = parts[1].strip()
                     continue
                 cols = line.split('\t')
-                if len(cols) == 6 and cols[0] in REPORT_METRICS:
+                if len(cols) in (6, 7) and cols[0] in REPORT_METRICS:
                     rows.append(cols)
     except FileNotFoundError:
         print(f"Error: File {filepath} not found", file=sys.stderr)  # noqa: NP100
@@ -340,9 +342,9 @@ def write_report(path, meta, rows):
     tables = {}  # (metric, status) -> list of (kernel, location, baseline, pr)
     added = {}   # kernel -> [location, {metric: value}]
     removed = {} # kernel -> [location, {metric: value}]
-    for metric, kernel, location, baseline, pr, status in rows:
+    for metric, kernel, location, baseline, pr, status, *details in rows:
         if status in ('regression', 'warning', 'improved'):
-            tables.setdefault((metric, status), []).append((kernel, location, baseline, pr))
+            tables.setdefault((metric, status), []).append((kernel, location, baseline, pr, details[0] if details else ''))
         elif status == 'added':
             added.setdefault(kernel, [location, {}])[1][metric] = pr
         elif status == 'removed':
@@ -362,6 +364,8 @@ def write_report(path, meta, rows):
             statuses = (('regression', 'regressions'), ('improved', 'improvements'))
             if metric == 'occupancy':
                 statuses = (('regression', 'regressions'), ('warning', 'warnings'), ('improved', 'improvements'))
+            elif metric == 'scratch_size':
+                statuses = (('warning', 'warnings'), ('improved', 'improvements'))
             elif metric == 'vgpr_total':
                 statuses = (('regression', 'regressions'), ('warning', 'warnings'))
             if metric == 'vgpr_total':
@@ -370,9 +374,12 @@ def write_report(path, meta, rows):
                 entries = tables.get((metric, status), [])
                 f.write(f'## {name} {title} ({len(entries)})\n\n')
                 if entries:
-                    f.write('| Location | Kernel | Baseline | PR |\n|---|---|---|---|\n')
-                    for kernel, location, baseline, pr in entries:
-                        f.write(f'| {location} | `{names[kernel]}` | {baseline} | {pr} |\n')
+                    show_detail = metric == 'occupancy' and status == 'regression'
+                    f.write('| Location | Kernel | Baseline | PR |' + (' Reason |' if show_detail else '') + '\n')
+                    f.write('|---|---|---|---|' + ('---|' if show_detail else '') + '\n')
+                    for kernel, location, baseline, pr, detail in entries:
+                        row = f'| {location} | `{names[kernel]}` | {baseline} | {pr} |'
+                        f.write(row + (f' {detail} |' if show_detail else '') + '\n')
                 else:
                     f.write('None.\n')
                 f.write('\n')
@@ -380,13 +387,14 @@ def write_report(path, meta, rows):
         for title, kernels in (('Added kernels', added), ('Removed kernels', removed)):
             f.write(f'## {title} ({len(kernels)})\n\n')
             if kernels:
-                f.write('| Location | Kernel | Occupancy | VGPRs Spill | SGPRs Spill |\n|---|---|---|---|---|\n')
+                f.write('| Location | Kernel | Occupancy | VGPRs Spill | SGPRs Spill | Scratch size [bytes/lane] |\n|---|---|---|---|---|---|\n')
                 for kernel in sorted(kernels):
                     location, values = kernels[kernel]
                     occupancy = values.get('occupancy', '')
                     vspill = values.get('vgpr_spill', '')
                     sspill = values.get('sgpr_spill', '')
-                    f.write(f'| {location} | `{names[kernel]}` | {occupancy} | {vspill} | {sspill} |\n')
+                    scratch_size = values.get('scratch_size', '')
+                    f.write(f'| {location} | `{names[kernel]}` | {occupancy} | {vspill} | {sspill} | {scratch_size} |\n')
             else:
                 f.write('None.\n')
             f.write('\n')
@@ -397,7 +405,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     vgpr = commands.add_parser('vgpr', help='check the 256 VGPR limit')
     vgpr.add_argument('records', help='directory of Clang .opt.yaml files')
-    compare = commands.add_parser('compare', help='compare occupancy and register spills')
+    compare = commands.add_parser('compare', help='compare occupancy, register spills and scratch size')
     compare.add_argument('baseline_log', help='baseline optimization records')
     compare.add_argument('pr_log', help='PR optimization records')
     compare.add_argument('-t', '--tolerance', type=int, default=0, help='allowed occupancy drop in waves/SIMD')

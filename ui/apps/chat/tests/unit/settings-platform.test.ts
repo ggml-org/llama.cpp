@@ -25,7 +25,7 @@ describe('settings platform', () => {
 	});
 
 	it('leaves phone settings off a desktop', () => {
-		expect(shownKeys(false)).not.toContain(SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE);
-		expect(shownKeys(true)).toContain(SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE);
+		expect(isSettingShownOn({ platform: SettingsPlatform.MOBILE }, false)).toBe(false);
+		expect(isSettingShownOn({ platform: SettingsPlatform.MOBILE }, true)).toBe(true);
 	});
 });
