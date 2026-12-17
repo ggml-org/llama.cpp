@@ -879,6 +879,59 @@ def test_completion_checkpoint_hybrid_swa():
     assert_same_output(actual, expected)
 
 
+# a recurrent state is computed from the cached prompt and a KV shift does not change it, so only a model without recurrent state reuses the shifted chunk
+@pytest.mark.fresh_server
+@pytest.mark.parametrize("hybrid", [False, True], ids=["attention", "hybrid"])
+def test_completion_cache_reuse(hybrid: bool):
+    global server
+    if hybrid:
+        server = ServerPreset.tinylfm3omni()
+        # with the mmproj loaded, the multimodal check already refuses cache reuse
+        server.no_mmproj = True
+        # with a full-size SWA cache the memory can shift, so only the recurrent state blocks cache reuse
+        server.swa_full = True
+        # one token per ubatch: the runs with and without the cache go through the same kernels
+        server.n_ubatch = 1
+    server.n_slots = 1
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.start()
+
+    def complete(prompt, cache_prompt=True, n_cache_reuse=0, n_predict=4):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "n_probs": 5,
+            "cache_prompt": cache_prompt,
+            "n_cache_reuse": n_cache_reuse,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def top_logprobs(body):
+        return [(p["id"], p["logprob"]) for p in body["completion_probabilities"][0]["top_logprobs"]]
+
+    prefix = [100 + i for i in range(16)]
+    middle = [200 + i for i in range(16)]
+    chunk  = [300 + i for i in range(32)]
+    suffix = [400 + i for i in range(8)]
+
+    if hybrid:
+        expected = complete(prefix + chunk + suffix, cache_prompt=False)
+
+    # n_predict = 1: the cached tokens end with the chunk
+    complete(prefix + middle + chunk, n_predict=1)
+    actual = complete(prefix + chunk + suffix, n_cache_reuse=16)
+
+    if hybrid:
+        assert actual["timings"]["cache_n"] <= len(prefix)
+        assert actual["tokens"] == expected["tokens"]
+        assert top_logprobs(actual) == top_logprobs(expected)
+    else:
+        assert actual["timings"]["cache_n"] == len(prefix) + len(chunk)
+
+
 # the prompt cache has to be consulted even when the selected slot already holds a usable prefix, and even when the slot was picked by id
 # ref: https://github.com/ggml-org/llama.cpp/issues/28139
 # ref: https://github.com/ggml-org/llama.cpp/issues/28276
