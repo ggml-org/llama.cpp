@@ -75,7 +75,8 @@ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2;
 const uint v_cols = MatBc / 4 * col_sgs; // total cols, 4 vec4s per MatBc * number of column subgroups
 const uint vsh_stride = v_cols;
-shared FLOAT_TYPEV4 kvsh[(sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];
+const bool kvsh_used = SHMEM_STAGING != 0 || USE_DECODE_K || USE_DECODE_V || KV_bounds_check || GATHER_KV || HSK != HSK_pad;
+shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];
 
 shared ACC_TYPE slope[Br];
 
@@ -85,7 +86,7 @@ shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 
 // bitwise: glslang emits invalid SPIR-V for && / || chains of spec constants here
 // double-buffered V loads only pay off with split subgroups
-const bool direct_v = (SHMEM_STAGING | uint(USE_DECODE_V) | uint(KV_bounds_check) | uint(GATHER_KV) | uint(sg_split == 1)) == 0;
+const bool direct_v = !(SHMEM_STAGING != 0 || USE_DECODE_V || KV_bounds_check || GATHER_KV || sg_split == 1);
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
 
