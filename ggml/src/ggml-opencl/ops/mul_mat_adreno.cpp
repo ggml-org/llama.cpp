@@ -3360,6 +3360,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled =
             clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_tiled", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_h =
+            clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_tiled_h", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc3 =
             clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_tiled_mc3", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -8986,9 +8988,20 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         img_desc.buffer = b_sub_buffer;
         CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
+        // half-superblock K split (balanced when the superblock count is not a multiple of
+        // 4, K = 2560 is 10): Qwen3-4B lm_head 4.28 -> 3.21 ms on the Adreno 850. Default
+        // there only until measured elsewhere; GGML_OPENCL_Q6K_GEMV_TILED_H=0/1 forces it.
+        static const int q6k_tiled_h_env = []{
+            const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_TILED_H");
+            return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+        }();
+        const bool q6k_tiled_h = q6k_tiled_h_env >= 0 ? q6k_tiled_h_env == 1
+            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X &&
+               backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat != nullptr);
         kernel = use_q6k_mc3      ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_mc3
                : use_q6k_tiled_mc ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc3
-               : use_tiled        ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled
+               : use_tiled        ? (q6k_tiled_h ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_h
+                                                 : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled)
                : use_o4_global ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4_global
                : use_o4        ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4
                                : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32;
