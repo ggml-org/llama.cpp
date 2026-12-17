@@ -641,6 +641,7 @@ struct llama_layer {
 
     // metis16 per-pass hyper-connection mixes, attention pass LoRA, expert route embeddings
     struct ggml_tensor * hc_attn_mix         = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * hc_attn_read        = nullptr;
     struct ggml_tensor * hc_attn_write       = nullptr;
     struct ggml_tensor * hc_ffn_mix          = nullptr;
@@ -898,6 +899,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 
@@ -1045,6 +1047,9 @@ struct llama_model {
     bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+    size_t lazy_size() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

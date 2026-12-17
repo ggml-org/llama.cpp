@@ -363,6 +363,10 @@ struct common_params_speculative_draft {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
+    // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
+    // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
+    bool ctx_paired = false;
+
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
@@ -624,6 +628,17 @@ struct common_params {
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+
+    // parameters set by the user, which moe_cache_fit keeps
+    struct {
+        bool load_mode     = false;
+        bool threads       = false;
+        bool threads_batch = false;
+        bool n_ubatch      = false;
+        bool n_batch       = false;
+        bool cpu_share     = false;
+    } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -766,16 +781,18 @@ struct common_params {
     int32_t i_pos  = -1;  // position of the passkey in the junk text
 
     // imatrix params
-    int32_t n_out_freq  = 10; // output the imatrix every n_out_freq iterations
-    int32_t n_save_freq =  0; // save the imatrix every n_save_freq iterations
-    int32_t i_chunk     =  0; // start processing from this chunk
-    int8_t  imat_dat    =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_out_freq     = 10; // output the imatrix every n_out_freq iterations
+    int32_t n_save_freq    =  0; // save the imatrix every n_save_freq iterations
+    int32_t i_chunk        =  0; // start processing from this chunk
+    int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity
     bool show_statistics        = false; // show imatrix statistics per tensor
     bool activation_statistics  = false; // generate data to calculate activation based statistics
     bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
+    bool dkl_probe              = false; // measure the degrade-one delta-KL of each tensor
 
     // cvector-generator params
     int n_pca_batch = 100;
@@ -1056,6 +1073,10 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+
+// --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)
+// from the free memory and the CPUs, no-op if params.moe_cache_fit is false
+void common_moe_cache_fit(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);

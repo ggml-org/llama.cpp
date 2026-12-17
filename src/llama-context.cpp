@@ -411,7 +411,8 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -886,14 +887,36 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
     const uint32_t n_seqs     = cparams.n_seq_max;
     const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
-    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx)) {
+    // without allocations, the reserve gives the sizes that the buffers would have
+    std::vector<size_t> sizes(backend_ptrs.size(), 0);
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
         LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
         return res;
     }
     for (ggml_backend_t backend : backends) {
-        res.emplace_back(backend, (size_t) ((uint64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend)*n_tokens/n_measured));
+        const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+        const size_t size = model.no_alloc() ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        res.emplace_back(backend, (size_t) ((uint64_t) size*n_tokens/n_measured));
     }
     return res;
+}
+
+// what sched_shared_parent needs of each of the two contexts
+bool llama_context::sched_shareable() const {
+    // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
+    if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
+        return false;
+    }
+
+    {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return false;
+        }
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    return !cparams.pipeline_parallel;
 }
 
 // a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
@@ -910,16 +933,11 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
-    {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
-            return nullptr;
-        }
+    if (!sched_shareable() || !parent->sched_shareable()) {
+        return nullptr;
     }
 
-    // pipeline parallelism keeps several copies of the split inputs in flight
-    bool ok = parent->sched != nullptr && !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
-            parent->backend_ptrs.size() == backend_ptrs.size();
+    bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
         ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
@@ -1005,8 +1023,9 @@ void llama_context::sched_reserve() {
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
+    // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
@@ -1053,11 +1072,12 @@ void llama_context::sched_reserve() {
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
     for (const auto & [backend, need] : borrow_need) {
-        const size_t have   = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+        const size_t have   = model.no_alloc() ? backend_buf_exp_size[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
         const size_t margin = need/4;
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
-        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0);
+        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1267,9 +1287,24 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
+        std::vector<size_t> sizes_prev;
+        for (ggml_backend_t backend : backend_ptrs) {
+            sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+        }
+
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+        }
+
+        // the memory module can raise its worst case with an update
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            if (size > sizes_prev[i]) {
+                backend_buf_exp_size[i] = size;
+                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                        ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
+            }
         }
     }
 
@@ -4522,6 +4557,10 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
+    return moe_cache ? moe_cache->borrow_size(dev) : 0;
+}
+
 //
 // training
 //
@@ -5548,6 +5587,14 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->moe_cache_borrow_size(dev);
+}
+
+bool llama_get_compute_shareable(const struct llama_context * ctx) {
+    return ctx->sched_shareable();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

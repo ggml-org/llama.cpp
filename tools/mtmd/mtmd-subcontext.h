@@ -226,17 +226,27 @@ struct mtmd_subcontext {
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
 
 private:
+    // a copy of the node, as later graph builds reuse the memory of its tensor
     struct support_info_op {
-        ggml_tensor * op;
+        ggml_op   op;
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
 
         // true if the op runs on the accelerated backend
         bool is_accel = true;
     };
 
+    struct support_info_tensor {
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
+        size_t    nb[GGML_MAX_DIMS];
+    };
+
     struct support_info_graph {
         // whether the backend supports flash attention
         bool fattn = true;
-        ggml_tensor * fattn_op = nullptr; // for debugging
+        // copies of the unsupported flash attention node and its q, k, v, for debugging
+        std::vector<support_info_tensor> fattn_op;
 
         std::vector<support_info_op> ops;
     };

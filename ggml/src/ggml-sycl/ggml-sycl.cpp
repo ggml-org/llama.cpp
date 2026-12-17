@@ -6684,6 +6684,16 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_TOP_K_MASK:
             ggml_sycl_op_top_k_mask(ctx, dst);
             break;
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(dst);
+                if (id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    ggml_sycl_op_top_k_rows(ctx, dst);
+                } else {
+                    return false;
+                }
+            }
+            break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
             break;
@@ -8093,6 +8103,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         }
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0 &&
+                       ggml_sycl_internal_top_k_rows_supported(op);
+            }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
         case GGML_OP_ACC:

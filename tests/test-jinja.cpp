@@ -579,6 +579,12 @@ static void test_expressions(testing & t) {
         "True"
     );
 
+    test_template(t, "array in array",
+        "{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}|{{ [1] in [[1], [2]] }}",
+        {{"x", json::array({"string", "null"})}},
+        "False|True|True"
+    );
+
     test_template(t, "dot notation",
         "{{ user.name }}",
         {{"user", {{"name", "Bob"}}}},

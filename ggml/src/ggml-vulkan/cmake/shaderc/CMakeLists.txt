@@ -45,6 +45,22 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+# Optimize runtime shader compilation in Debug and unconfigured builds.
+if (MSVC)
+    set(shaderc_opt /O2 /DNDEBUG)
+    # MSVC runtime checks are incompatible with /O2.
+    set(CMAKE_MSVC_RUNTIME_CHECKS "")
+    set(msvc_debug_flag "[-/](Od|Ob0|RTC[1csu]+)")
+    foreach(lang IN ITEMS C CXX)
+        string(REGEX REPLACE "(^|[ \t])${msvc_debug_flag}([ \t]+${msvc_debug_flag})*([ \t]|$)" " "
+            CMAKE_${lang}_FLAGS_DEBUG "${CMAKE_${lang}_FLAGS_DEBUG}")
+    endforeach()
+else()
+    set(shaderc_opt -O2 -DNDEBUG)
+endif()
+add_compile_options("$<$<OR:$<CONFIG:Debug>,$<STREQUAL:$<CONFIG>,>>:${shaderc_opt}>")
+
 if (MSVC AND (NOT CMAKE_MSVC_RUNTIME_LIBRARY OR CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL"))
     set(SHADERC_ENABLE_SHARED_CRT ON)
 endif()
