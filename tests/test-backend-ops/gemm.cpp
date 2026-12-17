@@ -475,6 +475,11 @@ struct test_mul_mat_reused_weight : public test_case {
         return 5e-4;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * k * k * n;
+    }
+
     test_mul_mat_reused_weight(ggml_type type_a = GGML_TYPE_Q8_0, int64_t k = 256, int64_t n = 128)
         : type_a(type_a), k(k), n(n) {}
 
@@ -487,7 +492,8 @@ struct test_mul_mat_reused_weight : public test_case {
         ggml_set_name(y1, "y1");
         ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(xn, "xn");
-        ggml_tensor * xb = ggml_add(ctx, xn, y1);
+        // scaled down so that the shared y1 term does not hide errors in single columns
+        ggml_tensor * xb = ggml_add(ctx, xn, ggml_scale(ctx, y1, 1.0f / k));
         ggml_set_name(xb, "xb");
         ggml_tensor * out = ggml_mul_mat(ctx, w, xb);
         ggml_set_name(out, "out");
@@ -1717,6 +1723,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
 
+    // The dense ESIMD cases below are smaller than GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS (16M weights), so with the default
+    // thresholds they check the paths that replace the dense ESIMD GEMM. Lower the threshold to run them on it.
     // Dense ESIMD K ranges (few row tiles, K of >= 16 stored blocks): ranges on separate threads, summed atomically.
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
         for (int n : {17, 64, 100}) {
@@ -1745,6 +1753,21 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 32, 129, 1536, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 25, 65, 768, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_reused_weight(type, 768, 65));
+    }
+
+    // These reach the dense ESIMD GEMM with the default thresholds in a GGML_SYCL_F16 build: 2048 rows split K into
+    // ranges, 2064 rows use 16-row tiles, 8192 rows keep the whole K per thread, and the reused-weight products have
+    // more columns than the XMX mat-vec takes (80).
+    for (ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+                            GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        for (int n : {17, 127}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 2048, n, 8192, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 2064, 65, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 8192, 65, 2048, {1, 1}, {1, 1}));
+        for (int n : {81, 127}) {
+            test_cases.emplace_back(new test_mul_mat_reused_weight(type, 4096, n));
+        }
     }
 
     // SIMD K boundaries, including tails shorter than one vector.
@@ -2071,7 +2094,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // The same product on a weight an earlier mat-vec used: a backend that reorders weights on their first mat-vec
     // (as in real inference, after the first decode) computes these from the reordered layout. Only the last node
-    // is timed, so this is the wide product alone.
+    // is repeated; the mat-vec and add before it run once per graph and add a small share to the time.
     // Square sizes from 4M to 67M weights, also as a plain product (canonical layout), to place the dense ESIMD
     // GEMM's size threshold (GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS).
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_S}) {

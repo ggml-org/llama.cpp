@@ -1095,6 +1095,18 @@ static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void *
     if constexpr (!fg_esimd_combo<S>() || S::SG != 16) {
         return false;
     } else {
+        // decline unsupported shapes before packing B
+        bool supported = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                          !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
+                supported = ggml_sycl_dense_gemm_esimd_supported<block_q_t>((const char *) src0, (int) M, (int) K, reordered);
+            }
+        });
+        if (!supported) {
+            return false;
+        }
         const int Npad = (int) (((N + S::BN - 1) / S::BN) * S::BN);
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
         fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream);

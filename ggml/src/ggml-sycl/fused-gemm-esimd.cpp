@@ -1594,30 +1594,38 @@ static void dense_gemm_esimd_launch(const char * weights, const T * packed, floa
         range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, gm, kr });
 }
 
-// 32 x 64 tiles (16 x 64 where M is not a multiple of 32). A 256-GRF thread takes 4 of the 8 slots of
-// an XVE: 160 XVEs x 4 = 640 threads in flight on a B60; fewer tiles than that split K instead.
+// 32 x 64 tiles (16 x 64 where M is a multiple of 16 but not of 32). A 256-GRF thread takes 4 of the 8 slots of
+// an XVE: 160 XVEs x 4 = 640 threads in flight on a B60; at 320 tiles or fewer, auto splits K instead when
+// each range keeps at least 8 stored blocks.
+template <typename block_q_t>
+bool ggml_sycl_dense_gemm_esimd_supported(const char * weights, int M, int K, bool reordered) {
+    using F32 = grouped_gemm_esimd_a<block_q_t, 32>;
+    using F16 = grouped_gemm_esimd_a<block_q_t, 16>;
+    static_assert(!F32::plain, "the dense kernel takes quantized weights");
+    const int  mr = M % 32 == 0 ? 32 : 16;
+    const bool ok = mr == 32 ? F32::ok(K, !reordered) : F16::ok(K, !reordered);
+    return M > 0 && M % mr == 0 && ok && K >= GROUPED_GEMM_QK && grouped_gemm_esimd_weights_ok(weights, 0, reordered);
+}
+
 template <typename block_q_t, typename T>
 bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
                                 bool reordered, dpct::queue_ptr stream) {
     using F32 = grouped_gemm_esimd_a<block_q_t, 32>;
-    using F16 = grouped_gemm_esimd_a<block_q_t, 16>;
-    static_assert(!F32::plain, "the dense kernel takes quantized weights");
     constexpr int NT     = 4;
     const int     ntiles = (N + NT * 16 - 1) / (NT * 16);
     const int     mr     = M % 32 == 0 ? 32 : 16;
-    const bool    ok     = mr == 32 ? F32::ok(K, !reordered) : F16::ok(K, !reordered);
-    if (M <= 0 || N <= 0 || M % mr != 0 || !ok || K < GROUPED_GEMM_QK ||
-        !grouped_gemm_esimd_weights_ok(weights, 0, reordered) || ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0 ||
-        N > Npad) {
+    if (!ggml_sycl_dense_gemm_esimd_supported<block_q_t>(weights, M, K, reordered) || N <= 0 ||
+        ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0 || N > Npad) {
         return false;
     }
-    const int gm = std::max(1, g_ggml_sycl_dense_esimd_gm);
-    // fewer tiles than thread slots: give K ranges (>= 8 stored blocks each) to separate threads, summed with atomics
+    const int gm = std::clamp(g_ggml_sycl_dense_esimd_gm, 1, M / mr);
+    // auto splits K at 320 tiles or fewer, into ranges of >= 8 stored blocks (rows of < 16 blocks stay whole) on
+    // separate threads, summed with atomics
     const int64_t tiles = (int64_t) (M / mr) * ntiles;
     int           kr    = g_ggml_sycl_dense_esimd_kranges >= 1 ?
                               g_ggml_sycl_dense_esimd_kranges :
                               (int) std::min<int64_t>(4, std::max<int64_t>(1, 640 / tiles));
-    kr                  = std::max(1, std::min(kr, (K / F32::qk) / 8));
+    kr                  = std::clamp(kr, 1, std::max(1, std::min(4, (K / F32::qk) / 8)));
     if (mr == 32) {
         if (reordered) {
             dense_gemm_esimd_launch<block_q_t, T, false, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, stream);
@@ -1637,8 +1645,9 @@ bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * 
 #define DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, T)                                                                  \
     template bool ggml_sycl_dense_gemm_esimd<block_q_t, T>(const char *, const T *, float *, int, int, int, int, bool, \
                                                            dpct::queue_ptr);
-#define DENSE_GEMM_ESIMD_INSTANCE(block_q_t)               \
-    DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half) \
+#define DENSE_GEMM_ESIMD_INSTANCE(block_q_t)                                                              \
+    template bool ggml_sycl_dense_gemm_esimd_supported<block_q_t>(const char *, int, int, bool); \
+    DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half)                                            \
     DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16)
 DENSE_GEMM_ESIMD_INSTANCE(block_q8_0)
 DENSE_GEMM_ESIMD_INSTANCE(block_iq4_nl)
