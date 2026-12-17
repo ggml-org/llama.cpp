@@ -2068,21 +2068,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                      v->type == GGML_TYPE_Q4_0 && op->type == GGML_TYPE_F32 &&
                                      dk % 32 == 0 && dv % 32 == 0;
 
-            // A7X (Adreno 740, compiler E031.41) SIGSEGVs inside clBuildProgram
-            // building the flash_attn programs whose KV path is mixed-type or
-            // dequantized - f32_f16, q8_0, q4_0 (reproduced at DK=40 and DK=64; it
-            // is DK-independent). It is a driver crash, not codegen-wrong-output, so
-            // it cannot be caught in-process (fatal=false only handles clean compile
-            // errors). The uniform f16_f16 / f32_f32 programs compile fine on this
-            // compiler, so decline only the KV-convert variants; ggml then runs
-            // those (f16-KV / quant-KV) attention layers on the CPU backend.
-            // Negative compiler carve-out, same idiom as the Intel DK=512 decline
-            // below and the X1E driver-quirk guards.
-            if (backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
-                return false;
-            }
-
             // Asymmetric KV: host-dequants both sides to F32, uses f32 kernel.
             auto is_kv_type_ok = [](ggml_type t) {
                 return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
@@ -2095,14 +2080,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             const bool kv_combo_ok = is_f32_f32 || is_f16_f16 || is_f32_f16 ||
                                          is_f32_q8_0 || is_f32_q4_0 || is_f32_asym;
             if (!kv_combo_ok) {
-                return false;
-            }
-
-            // Some compilers for A7x (Adreno 740, compiler E031.41) crashes when
-            // building FA kernels with mixed or quant types (f32_f16, f32_q8_0, f32_q4_0)
-            // Here we skip all A7x for these kernels to avoid crash
-            if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
                 return false;
             }
 

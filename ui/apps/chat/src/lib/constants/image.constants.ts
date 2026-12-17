@@ -3,6 +3,8 @@
 export const IMAGE = {
 	/** JPEG quality used when transcoding HEIC images. */
 	HEIC_JPEG_QUALITY: 0.85,
+	/** Images larger than this are scaled down before they reach the model: text in a screenshot stays readable. */
+	MAX_MEGAPIXELS: 4,
 	/** Unit conversion: pixels per megapixel. */
 	MEGAPIXELS_TO_PIXELS: 1_000_000
 } as const;

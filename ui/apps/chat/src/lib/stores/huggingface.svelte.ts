@@ -38,14 +38,21 @@ export const huggingFace = new HfAccount({
 	storagePrefix: STORAGE_APP_NAME
 });
 
+/** Whether the Search Hugging Face models setting is on. */
+export function isHuggingFaceModelSearchOn(): boolean {
+	return Boolean(settingsStore.getConfig(SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS));
+}
+
 /**
  * Whether Llama Chat reads from the Hugging Face Hub API: model details and avatars, and
- * Discover. The Hub's MCP server turns it on: it is the Hugging Face MCP server, so the Hub is
- * used while that server is added and on, and MCP is on.
+ * Discover. The Search Hugging Face models setting turns it on, and so does the Hub's MCP server
+ * while it is added and on, and MCP is on.
  */
 export function isHuggingFaceHubOn(): boolean {
 	return (
-		toolsStore.isSourceEnabled(ToolSource.MCP) && savedHubServers().some((server) => server.enabled)
+		isHuggingFaceModelSearchOn() ||
+		(toolsStore.isSourceEnabled(ToolSource.MCP) &&
+			savedHubServers().some((server) => server.enabled))
 	);
 }
 

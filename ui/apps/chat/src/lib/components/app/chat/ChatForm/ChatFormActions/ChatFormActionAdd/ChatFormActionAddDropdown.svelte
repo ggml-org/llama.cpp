@@ -8,6 +8,7 @@
 	import {
 		ATTACHMENT_MENU_TEXT,
 		attachmentTooltipText,
+		CHAT_FORM_PANEL_GAP_PX,
 		ICON_CLASS_DEFAULT
 	} from '#lib/constants/index.ts';
 	import { getChatFormActionsContext } from '#lib/contexts/index.ts';
@@ -15,6 +16,7 @@
 	import { useAttachmentMenu } from '#lib/hooks/use-attachment-menu.svelte.ts';
 	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+	import { chatFormCardAnchor } from '#lib/utils/index.ts';
 
 	interface Props {
 		class?: string;
@@ -30,6 +32,10 @@
 	);
 
 	let dropdownOpen = $state(false);
+	// the trigger's box: the tooltip around the trigger keeps its ref to itself
+	let triggerRef = $state<HTMLElement | null>(null);
+	// clear of the chat form's card, as the model and context panels open
+	const cardAnchor = $derived(dropdownOpen ? chatFormCardAnchor(triggerRef) : null);
 	// The system message action moves focus to the message editor, so the menu
 	// must not restore focus to the trigger on close
 	let suppressCloseAutoFocus = false;
@@ -50,7 +56,7 @@
 	);
 </script>
 
-<div class="flex items-center gap-1 {className}">
+<div bind:this={triggerRef} class="flex items-center gap-1 {className}">
 	<DropdownMenu.Root
 		bind:open={dropdownOpen}
 		onOpenChange={(open) => {
@@ -90,12 +96,14 @@
 		<DropdownMenu.Content
 			align="start"
 			class="w-52"
+			customAnchor={cardAnchor}
 			onCloseAutoFocus={(e) => {
 				if (suppressCloseAutoFocus) {
 					suppressCloseAutoFocus = false;
 					e.preventDefault();
 				}
 			}}
+			sideOffset={CHAT_FORM_PANEL_GAP_PX}
 		>
 			<DropdownMenu.Item
 				class="flex cursor-pointer items-center gap-2"
