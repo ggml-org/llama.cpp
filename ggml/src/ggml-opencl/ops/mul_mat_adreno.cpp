@@ -323,6 +323,23 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
+    // gemm_noshuffle_q4_1_f32_coopmat
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_noshuffle_q4_1_f32_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_noshuffle_q4_1_f32_coopmat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_1_f32_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+    }
+
     // gemm_noshuffle_q5_0_f32_coopmat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5568,6 +5585,11 @@ void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int M = ne01;
     int N = ne1;
     int K = ne00;
+
+    if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
+            { extra0_q4_1->q, extra0_q4_1->d, extra0_q4_1->m }, src1, dst, K, M, N)) {
+        return;
+    }
 
     // Multi-column (N=3) verify GEMV for q4_1
     static const bool q41_mc3 = (getenv("GGML_OPENCL_Q4_1_MC3") != nullptr);
