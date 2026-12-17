@@ -115,6 +115,10 @@ typedef sycl::half2 ggml_half2;
 #define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 #define QR_NVFP4 2
 
+// as for 2 bits per value (PRQ2), the same for all PRQ types
+#define QI_PRQ (QK_PRQ / (4 * QR_PRQ))
+#define QR_PRQ 4
+
 #define QI5_0 (QK5_0 / (4 * QR5_0))
 #define QR5_0 2
 
