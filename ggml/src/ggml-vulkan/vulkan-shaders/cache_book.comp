@@ -1,0 +1,70 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, as cache_book in ggml-cuda/internal-ops.cu:
+// the CRF and the promotion of the hits, then the misses again, the clock and the counters
+
+#include "cache_lru.glsl"
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint64_t lru;
+    uint64_t crf;
+    uint64_t last_use;
+    uint64_t clock_;
+    uint64_t decay;
+    int layer;
+    int n_slots;
+    int n_expert;
+    int n_layer;
+    int n_class;
+    int n_decay;
+} p;
+
+shared int s_n_hit;
+shared int s_n_miss;
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+
+    lru      = I32(p.lru);
+    crf      = F32(p.crf);
+    last_use = I64(p.last_use);
+    clock_   = I64(p.clock_);
+    decay    = F32(p.decay);
+    n_slots  = p.n_slots;
+    n_class  = p.n_class;
+    n_decay  = p.n_decay;
+
+    const int il = p.layer;
+
+    if (tid == 0) {
+        s_n_hit  = LOG(0);
+        s_n_miss = LOG(1);
+    }
+    barrier();
+    const int n_hit  = s_n_hit;
+    const int n_miss = s_n_miss;
+
+    for (int k = tid; k < n_hit; k += BLOCK_SIZE) {
+        cache_use(il, il*p.n_expert + LOG(3 + 2*k));
+    }
+    memoryBarrier();
+    barrier();
+
+    if (tid == 0) {
+        for (int k = 0; k < n_hit + n_miss; ++k) {
+            cache_move(LOG(3 + 2*k + 1), cache_class_of(il*p.n_expert + LOG(3 + 2*k)));
+        }
+        clock_.v[il]            += int64_t(LOG(2));
+        clock_.v[p.n_layer + 0] += int64_t(n_hit);
+        clock_.v[p.n_layer + 1] += int64_t(n_miss);
+        LOG(0) = 0;
+        LOG(1) = 0;
+        LOG(2) = 0;
+    }
+}

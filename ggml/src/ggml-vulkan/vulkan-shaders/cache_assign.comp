@@ -1,0 +1,219 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// ggml_internal_cache_assign: give a cache slot to each selected expert of a layer, as cache_assign in ggml-cuda/internal-ops.cu
+// one workgroup, the list updates are serial
+
+#include "cache_lru.glsl"
+
+#define BLOCK_SIZE 256
+#define MAX_EXPERT 1024
+#define MAX_IDS    256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint64_t ids;      // [n_ids]
+    uint64_t dst;      // [n_ids, 4]
+    uint64_t map;
+    uint64_t lru;
+    uint64_t crf;
+    uint64_t last_use;
+    uint64_t clock_;
+    uint64_t decay;
+    int layer;
+    int n_slots;
+    int n_expert;
+    int n_class;
+    int n_decay;
+    int n_ids;
+    int n_tokens;
+} p;
+
+shared int s_slot [MAX_EXPERT]; // slot of each expert, -2 if not selected, -1 if a miss without a slot yet
+shared int s_first[MAX_EXPERT]; // 1 + index of the expert in s_uniq, 0 if not selected
+shared int s_uniq [MAX_IDS];    // selected experts in the order of their first use
+shared int s_pos  [MAX_IDS];    // index in ids of the first use
+shared int s_copy [MAX_IDS];    // 1 if the expert got a slot in this lookup
+shared int s_miss [MAX_IDS];    // misses, as indices in s_uniq
+shared int s_ids  [MAX_IDS];
+shared int s_n_uniq;
+shared int s_n_miss;
+
+// the victim candidate of each class list
+shared int     v_slot [MAX_CLASS];
+shared int64_t v_score[MAX_CLASS];
+shared int     v_empty[MAX_CLASS];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+
+    lru      = I32(p.lru);
+    crf      = F32(p.crf);
+    last_use = I64(p.last_use);
+    clock_   = I64(p.clock_);
+    decay    = F32(p.decay);
+    n_slots  = p.n_slots;
+    n_class  = p.n_class;
+    n_decay  = p.n_decay;
+
+    I32 ids = I32(p.ids);
+    I32 dst = I32(p.dst);
+    I32 map = I32(p.map);
+
+    const int il       = p.layer;
+    const int n_expert = p.n_expert;
+    const int n_ids    = p.n_ids;
+    const int map_off  = il*n_expert;
+
+    for (int e = tid; e < n_expert; e += BLOCK_SIZE) {
+        s_slot[e]  = -2;
+        s_first[e] = 0;
+    }
+    barrier();
+
+    for (int i = tid; i < n_ids; i += BLOCK_SIZE) {
+        const int e = ids.v[i];
+        s_ids[i]  = e;
+        s_slot[e] = map.v[map_off + e];
+    }
+    barrier();
+
+    if (tid == 0) {
+        int n = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int e = s_ids[i];
+            if (s_first[e] == 0) {
+                s_uniq[n] = e;
+                s_pos[n]  = i;
+                s_copy[n] = 0;
+                s_first[e] = ++n;
+            }
+        }
+        s_n_uniq = n;
+    }
+    barrier();
+    const int n_uniq = s_n_uniq;
+
+    // the CRF of the misses, the hits are left to cache_book
+    for (int k = tid; k < n_uniq; k += BLOCK_SIZE) {
+        if (s_slot[s_uniq[k]] < 0) {
+            cache_use(il, map_off + s_uniq[k]);
+        }
+    }
+    memoryBarrier();
+    barrier();
+
+    if (tid == 0) {
+        int n     = 0;
+        int n_hit = 0;
+        for (int k = 0; k < n_uniq; ++k) {
+            const int s = s_slot[s_uniq[k]];
+            if (s < 0) {
+                s_miss[n++] = k;
+            } else {
+                LOG(3 + 2*n_hit + 0) = s_uniq[k];
+                LOG(3 + 2*n_hit + 1) = s;
+                n_hit++;
+            }
+        }
+        // the misses in expert order, so that consecutive experts often get consecutive slots
+        for (int i = 1; i < n; ++i) {
+            const int k = s_miss[i];
+            int j = i;
+            for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                s_miss[j] = s_miss[j - 1];
+            }
+            s_miss[j] = k;
+        }
+        s_n_miss = n;
+    }
+    memoryBarrier();
+    barrier();
+    const int n_miss = s_n_miss;
+
+    for (int i = 0; i < n_miss; ++i) {
+        // an empty slot, else the least recently used slot of each list not selected by this layer with the max age/2^class
+        if (tid < n_class) {
+            int     s     = HEAD(tid);
+            int64_t score = -1; // no candidate
+            int     empty = 0;
+            for (; s >= 0; s = NEXT(s)) {
+                const int key = KEY(s);
+                if (key < 0 || key / n_expert != il || s_slot[key % n_expert] == -2) {
+                    break;
+                }
+            }
+            if (s >= 0) {
+                const int key = KEY(s);
+                empty = key < 0 ? 1 : 0;
+                if (empty == 0) {
+                    // age/2^class, times 2^(n_class - 1)
+                    score = (clock_.v[key / n_expert] - last_use.v[key]) << (n_class - 1 - tid);
+                }
+            }
+            v_slot[tid]  = s;
+            v_score[tid] = score;
+            v_empty[tid] = empty;
+        }
+        barrier();
+
+        if (tid == 0) {
+            int  v     = -1;
+            bool empty = false;
+            for (int c = 0; c < n_class && !empty; ++c) {
+                if (v_empty[c] != 0) {
+                    v     = v_slot[c];
+                    empty = true;
+                }
+            }
+            if (!empty) {
+                // the max score, the lower class on ties
+                int64_t best = -1;
+                for (int c = 0; c < n_class; ++c) {
+                    if (v_score[c] > best) {
+                        best = v_score[c];
+                        v    = v_slot[c];
+                    }
+                }
+            }
+            if (v >= 0) {
+                const int k   = s_miss[i];
+                const int e   = s_uniq[k];
+                const int old = KEY(v);
+                if (old >= 0) {
+                    map.v[old] = -1;
+                } else {
+                    NFILL = NFILL + 1;
+                }
+                KEY(v)              = map_off + e;
+                map.v[map_off + e]  = v;
+                s_slot[e]           = v;
+                s_copy[k]           = 1;
+                cache_move(v, cache_class_of(map_off + e));
+                LOG(3 + 2*(n_uniq - n_miss + i) + 0) = e;
+                LOG(3 + 2*(n_uniq - n_miss + i) + 1) = v;
+            }
+        }
+        memoryBarrier();
+        barrier();
+    }
+
+    for (int i = tid; i < n_ids; i += BLOCK_SIZE) {
+        const int  e      = s_ids[i];
+        const int  s      = s_slot[e];
+        const int  k      = s_first[e] - 1;
+        const bool copied = s_copy[k] != 0;
+        dst.v[i]           = s;
+        dst.v[n_ids + i]   = copied && s_pos[k] == i ? e : -1;
+        dst.v[2*n_ids + i] = copied ? -1 : s;
+        dst.v[3*n_ids + i] = copied ? s : -1;
+    }
+
+    if (tid == 0) {
+        LOG(0) = n_uniq - n_miss;
+        LOG(1) = n_miss;
+        LOG(2) = p.n_tokens;
+    }
+}

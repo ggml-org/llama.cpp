@@ -1,0 +1,56 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ggml_internal_cache_fill: copy rows from host memory to rows of a tensor, as cache_fill in ggml-cuda/internal-ops.cu
+// few workgroups: the source is read over the bus, more loads in flight do not make it faster
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint64_t fills;    // I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+    uint64_t host;
+    uint64_t rows;
+    uint64_t row_size; // in bytes
+    uint     n;
+    uint     n_unit;   // units of a row
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = UNIT_SIZE) buffer UNITS { UNIT v[]; };
+
+void main() {
+    I32 fills = I32(p.fills);
+
+    const uint i0 = gl_WorkGroupID.x*BLOCK_SIZE + gl_LocalInvocationID.x;
+    const uint di = gl_NumWorkGroups.x*BLOCK_SIZE;
+
+    for (uint k = 0; k < p.n; ++k) {
+        const int src_row = fills.v[p.n + k];
+        if (src_row < 0) {
+            continue;
+        }
+        UNITS src = UNITS(p.host + uint64_t(src_row)*p.row_size);
+        UNITS dst = UNITS(p.rows + uint64_t(fills.v[k])*p.row_size);
+
+        uint i = i0;
+        // several loads in flight
+        for (; i + 3*di < p.n_unit; i += 4*di) {
+            const UNIT a = src.v[i + 0*di];
+            const UNIT b = src.v[i + 1*di];
+            const UNIT c = src.v[i + 2*di];
+            const UNIT d = src.v[i + 3*di];
+            dst.v[i + 0*di] = a;
+            dst.v[i + 1*di] = b;
+            dst.v[i + 2*di] = c;
+            dst.v[i + 3*di] = d;
+        }
+        for (; i < p.n_unit; i += di) {
+            dst.v[i] = src.v[i];
+        }
+    }
+}
