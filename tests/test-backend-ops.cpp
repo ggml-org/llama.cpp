@@ -2550,7 +2550,7 @@ struct test_get_rows : public test_case {
             ggml_set_name(in_padded, "in_padded");
             in = ggml_view_4d(ctx, in_padded, n, m, be1, be2,
                               in_padded->nb[1], in_padded->nb[2], in_padded->nb[3],
-                            offset_cols * in_padded->nb[0] + offset_rows * in_padded->nb[1]);
+                              ggml_row_size(type, offset_cols) + offset_rows * in_padded->nb[1]);
             ggml_set_name(in, "in_view");
         } else {
             in = ggml_new_tensor_4d(ctx, type, n, m, be1, be2);
@@ -2594,6 +2594,19 @@ struct test_get_rows : public test_case {
         }
     }
 
+};
+
+struct test_get_rows_q8_0_rounding : public test_get_rows {
+    test_get_rows_q8_0_rounding() : test_get_rows(GGML_TYPE_Q8_0, 32, 1, 1) {}
+
+    std::string vars() override { return test_get_rows::vars() + ",rounding=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows::initialize_tensors(ctx);
+        // Scale 17/4096 and code 127 give 2159/4096. An FP16 product rounds to 2160/4096.
+        constexpr float value = 2159.0f / 4096.0f;
+        init_tensor_uniform(ggml_get_tensor(ctx, "in"), value, value);
+    }
 };
 
 // GGML_OP_GET_ROWS on a weight also used by GGML_OP_MUL_MAT (tied embeddings)
@@ -13977,6 +13990,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_get_rows_q8_0_rounding());
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q8_0, 96, 8, 10, 3, 2, true, true, 32));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
