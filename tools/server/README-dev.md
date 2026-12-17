@@ -187,13 +187,16 @@ See [tools/agent](../agent/README.md) for the architecture, why we share the loo
 
 #### Authentication
 
-`/agent/ws` and `POST /agent/token` require `Authorization: Bearer <agent-key>` or a paired browser cookie. The inference API key doesn't grant agent access.
+`/agent/ws`, `POST /agent/token` and all `/agent/devices` routes require `Authorization: Bearer <agent-key>` or a paired browser cookie. The inference API key doesn't grant agent access.
 
 | Request | What it does |
 |---|---|
 | `GET /agent/status` | Returns `authenticated` for the browser cookie, `paired` for the server and a `startup` ID that changes on restart. |
 | `POST /agent/token` | Returns `{"token":"..."}` for pairing another browser. The token works once and expires in 5 minutes. |
-| `POST /agent/auth` | Exchanges the raw token in the request body for a 30-day `HttpOnly`, `SameSite=Strict` cookie scoped to `/agent/`. |
+| `POST /agent/auth` | Exchanges the raw token in the request body for a 366-day `HttpOnly`, `SameSite=Strict` cookie scoped to `/agent/`. |
+| `GET /agent/devices` | Returns an array of `{id, user_agent, created_at, last_seen, expires_at, current}`. Times are Unix seconds. `current` identifies the requesting browser and is false for bearer authentication. |
+| `DELETE /agent/devices/:id` | Revokes one browser and closes its WebSockets. Returns `{"revoked":true}` or 404 for an unknown ID. |
+| `DELETE /agent/devices` | Revokes all browsers including the caller and invalidates outstanding pairing codes. Returns `{"revoked":true}`. |
 
 Put the token in the UI URL fragment `#agent-pair=<token>`. The UI removes the fragment before it exchanges the token. Don't put the agent key in the URL.
 

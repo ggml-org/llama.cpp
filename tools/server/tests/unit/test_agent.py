@@ -1,11 +1,11 @@
-import hmac
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 import pytest
 import requests
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
 from utils import ServerPreset
@@ -155,7 +155,7 @@ def test_agent_api_key(server):
         assert call(ws, "list") == []
 
 
-def test_agent_pair(server):
+def test_agent_pair(server, tmp_path, monkeypatch):
     server.start()
     url = server.make_url("/agent/")
     browser = requests.Session()
@@ -170,17 +170,67 @@ def test_agent_pair(server):
     assert requests.post(url + "auth", data=second, timeout=5).status_code == 200
     cookie = next(iter(browser.cookies))
     assert cookie.path == "/agent/" and cookie.has_nonstandard_attr("HttpOnly")
-    value, signature = cookie.value.rsplit(".", 1)
-    signed = f"{cookie.name}:{cookie.path}:{value}".encode()
-    assert signature == hmac.digest(b"test-agent-key", signed, "sha256").hex()
+    device_id, secret = cookie.value.split(".")
+    file = tmp_path / "llama.cpp" / "devices" / f"{device_id}.json"
+    record = json.loads(file.read_text())
+    assert record["token_hash"] == hashlib.sha256(secret.encode()).hexdigest()
+    assert secret not in file.read_text()
+    assert record["expires_at"] - record["created_at"] == 366 * 86400
+    assert abs(cookie.expires - record["expires_at"]) < 10
     with open_agent(server, additional_headers={"Cookie": f"{cookie.name}={cookie.value}"}) as ws:
         assert call(ws, "list") == []
     with pytest.raises(InvalidStatus) as exc:
         open_agent(server, additional_headers={"Cookie": f"{cookie.name}={cookie.value}0"})
     assert exc.value.response.status_code == 401
     server.stop()
+    record["last_seen"] -= 600
+    file.write_text(json.dumps(record))
+    expired = file.with_name("0" * 32 + ".json")
+    expired.write_text(json.dumps({**record, "id": expired.stem, "expires_at": 1}))
+    monkeypatch.delenv("LLAMA_ARG_AGENT_KEY")
     server.start()
     assert browser.get(url + "status", timeout=5).json()["authenticated"]
+    assert not expired.exists()
+    updated = json.loads(file.read_text())
+    assert updated["last_seen"] > record["last_seen"]
+    assert updated["expires_at"] == record["expires_at"]
+    assert not requests.get(url + "status", cookies={cookie.name: f"{expired.stem}.{secret}"}, timeout=5).json()["authenticated"]
+
+
+def test_agent_devices(server, tmp_path):
+    server.start()
+    url = server.make_url("/agent/")
+    key = {"Authorization": "Bearer test-agent-key"}
+    devices = url + "devices"
+    assert requests.get(devices, timeout=5).status_code == 401
+    assert requests.delete(devices, timeout=5).status_code == 401
+    assert requests.get(devices, headers=key, timeout=5).json() == []
+    a, b = requests.Session(), requests.Session()
+    for browser in (a, b):
+        token = requests.post(url + "token", headers=key, timeout=5).json()["token"]
+        assert browser.post(url + "auth", data=token, headers={"User-Agent": "Same UA"}, timeout=5).ok
+    rows = a.get(devices, timeout=5).json()
+    assert len(rows) == 2 and sum(d["current"] for d in rows) == 1
+    assert all(d["user_agent"] == "Same UA" and "token_hash" not in d for d in rows)
+    target = devices + "/" + next(d["id"] for d in rows if d["current"])
+    assert requests.delete(target, timeout=5).status_code == 401
+    assert b.delete(target, headers={"Origin": "https://evil.com"}, timeout=5).status_code == 403
+    cookie = next(iter(a.cookies))
+    with open_agent(server, additional_headers={"Cookie": f"{cookie.name}={cookie.value}"}) as ws:
+        assert call(ws, "list") == []
+        assert b.delete(target, timeout=5).ok
+        with pytest.raises(ConnectionClosed):
+            ws.recv(timeout=5)
+    assert b.delete(target, timeout=5).status_code == 404
+    assert a.get(devices, timeout=5).status_code == 401
+    assert not a.get(url + "status", timeout=5).json()["authenticated"]
+    assert len(b.get(devices, timeout=5).json()) == 1
+    token = b.post(url + "token", timeout=5).json()["token"]
+    assert b.delete(devices, timeout=5).ok
+    assert not b.cookies
+    assert requests.post(url + "auth", data=token, timeout=5).status_code == 401
+    assert requests.get(devices, headers=key, timeout=5).json() == []
+    assert not list((tmp_path / "llama.cpp" / "devices").glob("*.json"))
 
 
 def test_agent_network_bind(server, monkeypatch):

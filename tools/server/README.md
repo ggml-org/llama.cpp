@@ -401,7 +401,7 @@ Paired clients share the server's tools and conversation history under `sessions
 
 Open the single-use pairing link in the terminal. It expires after 5 minutes. Until the first pairing, the server prints a new link every 4 minutes. To pair another browser, open Settings > General > Pair another device in a paired browser. Use the link, code or QR code. If all paired browsers are unavailable, restart `llama-server` for a new terminal link.
 
-By default the server generates a random 256-bit agent key at startup. Restarting invalidates browser credentials. To keep them across restarts or connect a remote CLI, set `LLAMA_ARG_AGENT_KEY` or `--agent-key` to a persistent secret. Use HTTPS for remote access.
+Each paired browser gets a cookie valid for 366 days across server restarts. Use the [devices API](./README-dev.md#authentication) to list or revoke browser access. Changing the agent key only affects bearer authentication. To connect a remote CLI, set `LLAMA_ARG_AGENT_KEY` or `--agent-key` to the same secret on both sides. Use HTTPS for remote access.
 
 The agent enables all built-in tools by default. Use `--tools read_file,grep_search` to select tools or `--tools none` to disable all built-ins. `--tools-runtime` selects where they run. The MCP CORS proxy is a separate option (`--ui-mcp-proxy`).
 

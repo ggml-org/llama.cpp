@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <thread>
@@ -73,24 +74,36 @@ bool matches(const std::string & a, const std::string & b) {
     return diff == 0;
 }
 
-std::string hmac_sha256(std::string key, const std::string & data) {
-    if (key.size() > 64) {
-        auto digest = hash_sha256(key.data(), key.size());
-        key.assign(reinterpret_cast<const char *>(digest.data()), digest.size());
+std::string header_value(const server_http_req & req, const std::string & name) {
+    for (const auto & header : req.headers) {
+        auto field = header.first;
+        std::transform(field.begin(), field.end(), field.begin(), [](unsigned char ch) { return std::tolower(ch); });
+        if (field == name) {
+            return header.second;
+        }
     }
-    key.resize(64, 0);
-    std::string inner = key, outer = key;
-    for (size_t i = 0; i < key.size(); ++i) {
-        inner[i] ^= 0x36;
-        outer[i] ^= 0x5c;
-    }
-    inner += data;
-    auto digest = hash_sha256(inner.data(), inner.size());
-    outer.append(reinterpret_cast<const char *>(digest.data()), digest.size());
-    return hash_sha256_hex(outer.data(), outer.size());
+    return {};
 }
 
 struct agent_auth {
+    struct device {
+        std::string id;
+        std::string user_agent;
+        std::string token_hash;
+        int64_t created_at;
+        std::atomic<int64_t> last_seen{0};
+        int64_t expires_at;
+        std::atomic<bool> revoked{false};
+
+        message info() const {
+            return {{"id", id}, {"user_agent", user_agent}, {"created_at", created_at},
+                    {"last_seen", last_seen.load()}, {"expires_at", expires_at}};
+        }
+    };
+    using device_ptr = std::shared_ptr<device>;
+    const std::filesystem::path dir = fs_get_config_directory() / "devices";
+    std::map<std::string, device_ptr> devices;
+    const device_ptr cli = std::make_shared<device>();
     std::string key;
     std::string name;
     std::string path;
@@ -105,7 +118,38 @@ struct agent_auth {
 
     agent_auth(const common_params & params, const server_http_context & http) :
         key(params.agent_key), name("llama_agent_" + std::to_string(http.port)),
-        path(http.path_prefix + "/agent/"), secure(http.is_ssl) {}
+        path(http.path_prefix + "/agent/"), secure(http.is_ssl) {
+        if (!std::filesystem::exists(dir)) {
+            return;
+        }
+        for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+            const auto file = entry.path();
+            if (file.extension() != ".json" || entry.is_symlink() || !entry.is_regular_file()) {
+                continue;
+            }
+            try {
+                auto data = message::parse(std::ifstream(file));
+                auto d = std::make_shared<device>();
+                d->id = data.at("id").get<std::string>();
+                if (d->id.size() != 32 || d->id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                        file.stem() != d->id) {
+                    throw std::runtime_error("invalid device id");
+                }
+                d->user_agent = data.at("user_agent").get<std::string>();
+                d->token_hash = data.at("token_hash").get<std::string>();
+                d->created_at = data.at("created_at").get<int64_t>();
+                d->last_seen = data.at("last_seen").get<int64_t>();
+                d->expires_at = data.at("expires_at").get<int64_t>();
+                if (d->expires_at <= now()) {
+                    std::filesystem::remove(file);
+                } else {
+                    devices.emplace(d->id, d);
+                }
+            } catch (const std::exception &) {
+                SRV_WRN("cannot load paired device: %s\n", file.string().c_str());
+            }
+        }
+    }
 
     ~agent_auth() {
         {
@@ -122,13 +166,15 @@ struct agent_auth {
         return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
     }
 
-    std::string sign(const std::string & value) const {
-        return hmac_sha256(key, name + ":" + path + ":" + value);
+    void save(const device & d) {
+        auto data = d.info();
+        data["token_hash"] = d.token_hash;
+        fs_write_atomic(dir / (d.id + ".json"), data.dump(-1, ' ', false, message::error_handler_t::replace));
     }
 
-    bool authorized(const std::string & auth, const std::string & cookies) const {
+    device_ptr lookup(const std::string & auth, const std::string & cookies) {
         if (matches(auth, "Bearer " + key)) {
-            return true;
+            return cli;
         }
         for (auto part : string_split<std::string>(cookies, ';')) {
             part = string_strip(part);
@@ -136,13 +182,57 @@ struct agent_auth {
                 continue;
             }
             auto cookie = part.substr(name.size() + 1);
-            auto pos = cookie.rfind('.');
-            if (pos == std::string::npos || !matches(cookie.substr(pos + 1), sign(cookie.substr(0, pos)))) {
-                return false;
+            const auto pos = cookie.find('.');
+            if (pos == std::string::npos) {
+                return {};
             }
-            return std::stoll(cookie) > now();
+            auto it = devices.find(cookie.substr(0, pos));
+            auto secret = cookie.substr(pos + 1);
+            if (it == devices.end() || it->second->expires_at <= now() ||
+                    !matches(it->second->token_hash, hash_sha256_hex(secret.data(), secret.size()))) {
+                return {};
+            }
+            touch(it->second, now());
+            return it->second;
         }
-        return false;
+        return {};
+    }
+
+    device_ptr authenticate(const std::string & auth, const std::string & cookies) {
+        std::lock_guard<std::mutex> lock(mu);
+        return lookup(auth, cookies);
+    }
+
+    void touch(const device_ptr & d, int64_t time) {
+        if (!d->revoked && time - d->last_seen >= 300) {
+            d->last_seen = time;
+            try {
+                save(*d);
+            } catch (const std::exception & e) {
+                SRV_WRN("cannot update device: %s\n", e.what());
+            }
+        }
+    }
+
+    bool active(const device_ptr & d) {
+        if (d == cli) {
+            return true;
+        }
+        const auto time = now();
+        if (!d || d->revoked || time >= d->expires_at) {
+            return false;
+        }
+        if (time - d->last_seen >= 300) {
+            std::lock_guard<std::mutex> lock(mu);
+            touch(d, time);
+        }
+        return !d->revoked;
+    }
+
+    void revoke(device_ptr d) {
+        std::filesystem::remove(dir / (d->id + ".json"));
+        d->revoked = true;
+        devices.erase(d->id);
     }
 
     void mark_paired() {
@@ -166,7 +256,9 @@ struct agent_auth {
         return code;
     }
 
-    void start(std::string url) {
+    void start(std::string url, int port) {
+        std::lock_guard<std::mutex> guard(mu);
+        name = "llama_agent_" + std::to_string(port);
         renewal = std::thread([this, url] {
             std::unique_lock<std::mutex> lock(mu);
             while (!stopping && !paired) {
@@ -184,25 +276,54 @@ struct agent_auth {
         });
     }
 
-    server_http_res_ptr handle(const server_http_req & req, const std::string & action) {
+    server_http_res_ptr handle(const server_http_req & req, const std::string & action) try {
         auto res = std::make_unique<server_http_res>();
         res->headers["Cache-Control"] = "no-store";
         std::lock_guard<std::mutex> lock(mu);
         message result;
-        if (action == "status") {
-            std::string cookie;
-            for (const auto & header : req.headers) {
-                auto field = header.first;
-                std::transform(field.begin(), field.end(), field.begin(), [](unsigned char ch) { return std::tolower(ch); });
-                if (field == "cookie") {
-                    cookie = header.second;
-                }
-            }
-            const bool authenticated = authorized("", cookie);
+        auto current = lookup(action == "status" ? "" : header_value(req, "authorization"), header_value(req, "cookie"));
+        if (action != "status" && action != "auth" && !current) {
+            res->status = 401;
+            result = {{"error", "Agent pairing required"}};
+        } else if (action == "status") {
+            const bool authenticated = current != nullptr;
             if (authenticated) {
                 mark_paired();
             }
             result = {{"startup", startup}, {"paired", paired}, {"authenticated", authenticated}};
+        } else if (action == "devices") {
+            result = message::array();
+            for (auto it = devices.begin(); it != devices.end();) {
+                auto d = (it++)->second;
+                if (d->expires_at <= now()) {
+                    revoke(d);
+                    continue;
+                }
+                auto info = d->info();
+                info["current"] = d == current;
+                result.push_back(std::move(info));
+            }
+        } else if (action == "revoke" || action == "revoke_all") {
+            if (action == "revoke_all") {
+                tokens.clear();
+                while (!devices.empty()) {
+                    revoke(devices.begin()->second);
+                }
+            } else {
+                auto it = devices.find(req.get_param("id"));
+                if (it == devices.end()) {
+                    res->status = 404;
+                    result = {{"error", "Unknown device"}};
+                } else {
+                    revoke(it->second);
+                }
+            }
+            if (current->revoked) {
+                res->headers["Set-Cookie"] = name + "=; Path=" + path + "; Max-Age=0; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "");
+            }
+            if (res->status == 200) {
+                result = {{"revoked", true}};
+            }
         } else if (action == "token") {
             auto token = issue();
             if (token.empty()) {
@@ -215,16 +336,30 @@ struct agent_auth {
                 res->status = 401;
                 result = {{"error", "Invalid or expired pairing code"}};
             } else {
-                constexpr int lifetime = 30 * 24 * 3600;
-                auto value = std::to_string(now() + lifetime) + "." + server_agent_generate_key();
-                res->headers["Set-Cookie"] = name + "=" + value + "." + sign(value) + "; Path=" + path +
+                constexpr int lifetime = 366 * 24 * 3600;
+                auto d = std::make_shared<device>();
+                auto secret = server_agent_generate_key();
+                d->id = server_agent_generate_key().substr(0, 32);
+                d->user_agent = header_value(req, "user-agent");
+                d->token_hash = hash_sha256_hex(secret.data(), secret.size());
+                d->created_at = d->last_seen = now();
+                d->expires_at = d->created_at + lifetime;
+                save(*d);
+                devices.emplace(d->id, d);
+                res->headers["Set-Cookie"] = name + "=" + d->id + "." + secret + "; Path=" + path +
                     "; Max-Age=" + std::to_string(lifetime) + "; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "");
                 tokens.erase(it);
                 mark_paired();
                 result = {{"authenticated", true}};
             }
         }
-        res->data = result.dump();
+        res->data = result.dump(-1, ' ', false, message::error_handler_t::replace);
+        return res;
+    } catch (const std::exception & e) {
+        SRV_ERR("agent authentication failed: %s\n", e.what());
+        auto res = std::make_unique<server_http_res>();
+        res->status = 500;
+        res->data = R"({"error":"Agent authentication failed"})";
         return res;
     }
 };
@@ -256,10 +391,11 @@ struct server_agent {
         sessions = std::make_unique<agent_native_sessions>(std::move(native), (fs_get_config_directory() / "sessions").string());
     }
 
-    void serve(const server_http_req & req, server_http_context::ws_conn & conn) {
+    void serve(const server_http_req & req, server_http_context::ws_conn & conn, agent_auth & auth) {
+        auto device = auth.authenticate(header_value(req, "authorization"), header_value(req, "cookie"));
         auto peer = sessions->connect();
         std::string input;
-        while (!req.should_stop()) {
+        while (!req.should_stop() && auth.active(device)) {
             message event;
             for (int i = 0; i < 64 && sessions->receive(*peer, event, 0); ++i) {
                 if (!conn.send(event.dump(-1, ' ', false, message::error_handler_t::replace))) {
@@ -271,7 +407,7 @@ struct server_agent {
             if (type == -1) {
                 continue;
             }
-            if (type != 1) {
+            if (type != 1 || !auth.active(device)) {
                 break;
             }
             message reply = {{"id", nullptr}};
@@ -287,6 +423,9 @@ struct server_agent {
             }
         }
         sessions->disconnect(*peer);
+        if (conn.is_open()) {
+            conn.close();
+        }
     }
 };
 
@@ -296,7 +435,7 @@ void server_agent_register(server_http_context & http, const common_params & par
     // TODO @ngxson : let `llama pair` request a fresh pairing token over a private Unix socket
     auto auth = std::make_shared<agent_auth>(params, http);
     http.agent_authorized = [auth](const std::string & header, const std::string & cookies) {
-        return auth->authorized(header, cookies);
+        return auth->authenticate(header, cookies) != nullptr;
     };
     http.start_pairing = [auth, &http, &params] {
         auto host = params.hostnames.front();
@@ -306,19 +445,21 @@ void server_agent_register(server_http_context & http, const common_params & par
             host = "::1";
         }
         if (!string_ends_with(host, ".sock")) {
-            auth->name = "llama_agent_" + std::to_string(http.port);
             auth->start(std::string(http.is_ssl ? "https://" : "http://") + common_http_format_host(host) +
-                        ":" + std::to_string(http.port) + http.path_prefix + "/");
+                        ":" + std::to_string(http.port) + http.path_prefix + "/", http.port);
         }
     };
     http.get("/agent/status", [auth](const server_http_req & req) { return auth->handle(req, "status"); });
     http.post("/agent/auth", [auth](const server_http_req & req) { return auth->handle(req, "auth"); });
     http.post("/agent/token", [auth](const server_http_req & req) { return auth->handle(req, "token"); });
+    http.get("/agent/devices", [auth](const server_http_req & req) { return auth->handle(req, "devices"); });
+    http.del("/agent/devices/:id", [auth](const server_http_req & req) { return auth->handle(req, "revoke"); });
+    http.del("/agent/devices", [auth](const server_http_req & req) { return auth->handle(req, "revoke_all"); });
     auto agent = std::make_shared<server_agent>();
-    http.ws("/agent/ws", [agent, &http, &params](const server_http_req & req, server_http_context::ws_conn & conn) {
+    http.ws("/agent/ws", [agent, auth, &http, &params](const server_http_req & req, server_http_context::ws_conn & conn) {
         try {
             std::call_once(agent->init, [&] { agent->start(http, params); });
-            agent->serve(req, conn);
+            agent->serve(req, conn, *auth);
         } catch (const std::exception & e) {
             SRV_ERR("agent session failed: %s\n", e.what());
             conn.close();
