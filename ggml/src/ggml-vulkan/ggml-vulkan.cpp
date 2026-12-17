@@ -11138,8 +11138,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const bool force_xe_fa = getenv("GGML_VK_FORCE_XE_FA") != nullptr;
     const bool xe2_cm1_fa = !force_xe_fa && ctx->device->architecture == INTEL_XE2 && ctx->device->coopmat1_fa_support &&
                             ctx->device->coopmat_support_16x16x16_f16acc && ctx->device->coopmat_support_16x16x16_f32acc;
-    const bool xe_fa_shape_ok = !xe2_cm1_fa && (neq1 > 4 || pv_ratio <= 64);
-    const bool xe_fa_usage = xe_fa_supported_platform && xe_fa_shape_ok && neq0 % 32 == 0 && nev0 % 16 == 0 &&
+    const bool xe_fa_usage = xe_fa_supported_platform && !xe2_cm1_fa && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                              q->type == GGML_TYPE_F32 && !(xe_fa_alchemist && xe_fa_decode) &&
                              xe_fa_mask_ok && (mask == nullptr || mask->type == GGML_TYPE_F16) &&
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
