@@ -200,6 +200,24 @@ int main(int argc, char **argv) {
 
     const bool add_special = false;
 
+    // Qwen splits before each space-prefixed word, so repeating a line preserves its token boundaries.
+    char pre[32] = {};
+    if (fname_text.empty() && llama_model_meta_val_str(model, "tokenizer.ggml.pre", pre, sizeof(pre)) > 0 &&
+            std::string(pre) == "qwen35") {
+        const std::string line = " hello antidisestablishmentarianism e\xcc\x81 123\n";
+        const auto tokens = common_tokenize(ctx, line, false, false);
+        std::vector<llama_token> expected;
+        std::string text;
+        for (int i = 0; i < 128; ++i) {
+            text += line;
+            expected.insert(expected.end(), tokens.begin(), tokens.end());
+        }
+        if (tokens.empty() || common_tokenize(ctx, text, false, false) != expected) {
+            fprintf(stderr, "%s: repeated words changed the token sequence\n", __func__);
+            success = false;
+        }
+    }
+
     // multi-threaded tokenization
     const int nthread = std::thread::hardware_concurrency();
     std::vector<std::thread> threads(nthread);
