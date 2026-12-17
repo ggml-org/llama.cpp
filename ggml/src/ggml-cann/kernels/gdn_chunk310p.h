@@ -21,9 +21,7 @@
  */
 
 // Parameters of the 310P chunked GDN prefill kernel (kernels/gdn_chunk310p.cpp).
-// Only the scalar-gate (kda=0) path with S_v == 128 is implemented. The block
-// travels as GDN_CHUNK_PARAM_WORDS uint64_t scalars, for the same ABI reason as
-// gdn_kernel_params.
+// Only the scalar-gate (kda=0) path with S_v == 128 is implemented. The block travels as GDN_CHUNK_PARAM_WORDS uint64_t scalars, for the same ABI reason as gdn_kernel_params.
 
 #ifndef GGML_CANN_GDN_CHUNK310P_H
 #define GGML_CANN_GDN_CHUNK310P_H

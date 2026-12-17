@@ -66,10 +66,7 @@ extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclr
 
 namespace {
 
-// Tilings of the three matmul shape families of the chunk kernel. The shapes are
-// fixed (C=64, S_v=128), so they are built once per process with the same host
-// tiling API the standalone prototype used. The device reads the three
-// TCubeTiling structs from the front of the workspace.
+// Tilings of the three matmul shape families of the chunk kernel. The shapes are fixed (C=64, S_v=128), so they are built once per process with the same host tiling API the standalone prototype used. The device reads the three TCubeTiling structs from the front of the workspace.
 uint8_t gdn_chunk_tiling[GDN_CHUNK_TILING_BYTES];
 
 bool gdn_chunk_tiling_ready() {
@@ -115,9 +112,7 @@ bool gdn_chunk_tiling_ready() {
     return ok;
 }
 
-// The chunked path serves the scalar-gate prefill: no replay, no snapshots,
-// one-shot state write, a full 64-token chunk count, and the plain contiguous
-// [S,H,T,B] layouts. Everything else keeps the sequential vector kernel.
+// The chunked path serves the scalar-gate prefill: no replay, no snapshots, one-shot state write, a full 64-token chunk count, and the plain contiguous [S,H,T,B] layouts. Everything else keeps the sequential vector kernel.
 bool gdn_chunk_supported(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
@@ -132,8 +127,7 @@ bool gdn_chunk_supported(const ggml_tensor * dst) {
     if (ggml_get_op_params_i32(dst, 0) != 1) {
         return false;   // the kernel writes the newest state slot only (k_snap == 1)
     }
-    // keep is only meaningful together with a replay (and the op asserts it is
-    // false otherwise), so the replay check above already excludes it.
+    // keep is only meaningful together with a replay (and the op asserts it is false otherwise), so the replay check above already excludes it.
     if (g->ne[0] != 1) {
         return false;   // kda = 1 (per-key-dimension gate) is not in the chunk formulation
     }
@@ -214,8 +208,7 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst, void *
     uint64_t words[GDN_CHUNK_PARAM_WORDS] = {};
     memcpy(words, &p, sizeof(p));
 
-    // One allocation: [tiling][per-pair workspace], 512-byte aligned so every
-    // per-pair region stays aligned for the matmul operands.
+    // One allocation: [tiling][per-pair workspace], 512-byte aligned so every per-pair region stays aligned for the matmul operands.
     const size_t bytes = (size_t) GDN_CHUNK_TILING_BYTES + (size_t) pairs * GDN_CHUNK_WS_HEAD_BYTES + 512;
     ggml_cann_pool_alloc ws_alloc(ctx.pool());
     uint8_t * base = (uint8_t *) ws_alloc.alloc(bytes);
@@ -249,9 +242,7 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst, void *
 #if defined(ASCEND_910B)
 namespace {
 
-// Chunked prefill kernel (kernels/gdn_chunk_kernel.cpp): one block per (head, sequence), 64-token
-// chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles
-// the kernel, and every other shape keeps the value kernel below.
+// Chunked prefill kernel (kernels/gdn_chunk_kernel.cpp): one block per (head, sequence), 64-token chunks, d=128, scalar gate (kda=0), one snapshot slot, no replay. Only the 910B build compiles the kernel, and every other shape keeps the value kernel below.
 constexpr uint32_t GDN_CHUNK_C         = 64;
 constexpr uint32_t GDN_CHUNK_D         = 128;
 constexpr uint32_t GDN_CHUNK_WS_END    = 770048;  // per-block workspace bytes, must match the kernel
@@ -309,8 +300,7 @@ const gdn_chunk_host_tiling & gdn_chunk_get_tiling() {
     return t;
 }
 
-// A row copy of the chunk kernel moves 64 floats per row with 32-byte DataCopy blocks, so every
-// per-row stride must be a 32-byte multiple.
+// A row copy of the chunk kernel moves 64 floats per row with 32-byte DataCopy blocks, so every per-row stride must be a 32-byte multiple.
 bool gdn_chunk_stride_ok(const ggml_tensor * t, int dim) {
     return t->nb[0] == sizeof(float) && (t->nb[dim] % 32) == 0;
 }
@@ -327,8 +317,7 @@ bool gdn_chunk_enabled() {
     return enabled;
 }
 
-// The chunk kernel serves the prefill of the decoder-shaped GDN only; everything else (decode,
-// replay, keep, KDA, snapshots, other head sizes, unaligned views) keeps the value kernel.
+// The chunk kernel serves the prefill of the decoder-shaped GDN only; everything else (decode, replay, keep, KDA, snapshots, other head sizes, unaligned views) keeps the value kernel.
 bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
         const ggml_tensor * g, const ggml_tensor * beta, const ggml_tensor * state,
         const ggml_tensor * dst, const ggml_tensor * pend_k, uint32_t k_snap) {
@@ -347,8 +336,7 @@ bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggm
     if (n_tokens < GDN_CHUNK_C || (n_tokens % GDN_CHUNK_C) != 0) {
         return false;
     }
-    // One block per (head, sequence) pair drives one AIC; below ~16 pairs the Cube is too idle and
-    // the value kernel (which also splits state rows across cores) is faster at every token count.
+    // One block per (head, sequence) pair drives one AIC; below ~16 pairs the Cube is too idle and the value kernel (which also splits state rows across cores) is faster at every token count.
     if (n_heads <= 0 || n_seqs <= 0 || q->ne[1] <= 0 || (uint64_t) n_heads * n_seqs > 1024 ||
         (uint64_t) n_heads * n_seqs < 16) {
         return false;
@@ -358,9 +346,7 @@ bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggm
         !gdn_chunk_stride_ok(v, 1) || !gdn_chunk_stride_ok(v, 2) || !gdn_chunk_stride_ok(v, 3)) {
         return false;
     }
-    // g/beta: one scalar per token. The kernel copies the [C, H] gate block of a chunk in one
-    // 1-D DataCopy when the layout is the contiguous [1, H, T, B] one, which needs a 32-byte
-    // aligned sequence start; other strides fall back to per-token scalar reads.
+    // g/beta: one scalar per token. The kernel copies the [C, H] gate block of a chunk in one 1-D DataCopy when the layout is the contiguous [1, H, T, B] one, which needs a 32-byte aligned sequence start; other strides fall back to per-token scalar reads.
     if (g->nb[0] != sizeof(float) || beta->nb[0] != sizeof(float) ||
         g->nb[3] % 32 != 0 || beta->nb[3] % 32 != 0 ||
         g->nb[1] > UINT32_MAX || g->nb[2] > UINT32_MAX || g->nb[3] > UINT32_MAX ||
@@ -453,9 +439,7 @@ void ggml_cann_gated_delta_net_fused(ggml_backend_cann_context & ctx, ggml_tenso
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
 #if defined(ASCEND_310P)
-    // Prefill with a full chunk count and the scalar gate runs 2.7x faster on the
-    // chunked kernel; the sequential vector kernel keeps everything else
-    // (decode, replay, snapshots, kda=1, short/tail shapes and views).
+    // Prefill with a full chunk count and the scalar gate runs 2.7x faster on the chunked kernel; the sequential vector kernel keeps everything else (decode, replay, snapshots, kda=1, short/tail shapes and views).
     if (gdn_chunk_supported(dst)) {
         if (gdn_chunk_launch(ctx, dst, state_out)) {
             return;

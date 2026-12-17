@@ -20,11 +20,9 @@
  * IN THE SOFTWARE.
  */
 
-// Parameters of the chunked gated delta net kernel (Ascend 910B only), implemented by
-// kernels/gdn_chunk_kernel.cpp. All strides are in float elements.
+// Parameters of the chunked gated delta net kernel (Ascend 910B only), implemented by kernels/gdn_chunk_kernel.cpp. All strides are in float elements.
 //
-// The block travels as GDN_CHUNK_PARAM_WORDS uint64_t scalars, like gdn_kernel_params, because the
-// AscendC launch stub passes scalar arguments with the standard ABI.
+// The block travels as GDN_CHUNK_PARAM_WORDS uint64_t scalars, like gdn_kernel_params, because the AscendC launch stub passes scalar arguments with the standard ABI.
 
 #ifndef GGML_CANN_GDN_CHUNK_KERNEL_H
 #define GGML_CANN_GDN_CHUNK_KERNEL_H

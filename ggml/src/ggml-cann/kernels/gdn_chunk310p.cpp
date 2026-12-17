@@ -20,13 +20,9 @@
  * IN THE SOFTWARE.
  */
 
-// Chunked GDN prefill kernel for Ascend310P3 (dav-m200). Only built for 310P
-// (kernels/CMakeLists.txt) and only launched from kernels/gdn.cpp for the
-// scalar-gate prefill shapes the chunk formulation supports.
+// Chunked GDN prefill kernel for Ascend310P3 (dav-m200). Only built for 310P (kernels/CMakeLists.txt) and only launched from kernels/gdn.cpp for the scalar-gate prefill shapes the chunk formulation supports.
 //
-// One combined-AICORE kernel (dav-m200 has no MIX / cross-core flags). One block
-// per (sequence, value head) pair; the block loops over n_chunks chunk-steps in
-// one launch and carries the recurrent state M = S^T in f32 through the loop.
+// One combined-AICORE kernel (dav-m200 has no MIX / cross-core flags). One block per (sequence, value head) pair; the block loops over n_chunks chunk-steps in one launch and carries the recurrent state M = S^T in f32 through the loop.
 //
 // Chunk math (kda=0 scalar gate, C=64 tokens, d=S_v=128):
 //   c_t = cumsum(g)                       (<= 0)
@@ -43,13 +39,7 @@
 //   OUT[t]    = exp(c_t)*P_q[t] + sum_{r<=t} Gqk_d[t][r] D[r]
 //   M_new     = exp(c_C)*M + sum_r D[r] (x) K'[r]
 //
-// Span robustness (why this form and not the exp(c_t-c_C) one): the decay is
-// applied per element in f32 before the f16 split -- the same form the solve's L
-// matrix uses -- and exp(c_C-c_r) is folded into K'. Every f16 operand (K,
-// Q*scale, M, Gqk_d, D, K') is bounded by an O(1) value for any per-chunk log
-// gate span. The earlier factorisation (raw G_qk, exp(c_C-c_r) on D,
-// exp(c_t-c_C) on the GEMM output) holds only while the span stays inside the
-// f16 range (~10) and produced inf*0 = NaN on the perf sweep's -20 gate.
+// Span robustness (why this form and not the exp(c_t-c_C) one): the decay is applied per element in f32 before the f16 split -- the same form the solve's L matrix uses -- and exp(c_C-c_r) is folded into K'. Every f16 operand (K, Q*scale, M, Gqk_d, D, K') is bounded by an O(1) value for any per-chunk log gate span. The earlier factorisation (raw G_qk, exp(c_C-c_r) on D, exp(c_t-c_C) on the GEMM output) holds only while the span stays inside the f16 range (~10) and produced inf*0 = NaN on the perf sweep's -20 gate.
 //
 // NT-only Cube form (dav-m200: no transA, transB=0 broken for N>64):
 //   GEMM1 G_kk  = K   * K^T   (64,64,128)   mmGram
@@ -61,8 +51,7 @@
 // (GEMM5, the solve GEMM, is the Vector forward substitution.)
 //
 // Operands f16 hi/lo, 3 accumulating IterateAll passes into f32 GM (AtomicAdd).
-// Every GEMM re-issues SetOrgShape/SetSingleShape/SetTensorA/SetTensorB before
-// IterateAll; each of the 3 Matmul objects owns a private SetLocalWorkspace.
+// Every GEMM re-issues SetOrgShape/SetSingleShape/SetTensorA/SetTensorB before IterateAll; each of the 3 Matmul objects owns a private SetLocalWorkspace.
 #include "kernel_operator.h"
 #include "adv_api/matmul/matmul_intf.h"
 
@@ -182,8 +171,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
     pipe.InitBuffer(bufF, 16 * 1024);
     pipe.InitBuffer(bufT, 16 * 1024);
     pipe.InitBuffer(bufS, 8 * 1024);
-    // One private SetLocalWorkspace region per Matmul object: sharing one region
-    // across objects corrupts the previous object's in-flight L0C->GM copy-out.
+    // One private SetLocalWorkspace region per Matmul object: sharing one region across objects corrupts the previous object's in-flight L0C->GM copy-out.
     pipe.InitBuffer(wsGram, 32 * 1024);   // gram 2 x transLen(16K)
     pipe.InitBuffer(wsProj, 64 * 1024);   // proj 2 x transLen(32K)
     pipe.InitBuffer(wsOut, 32 * 1024);    // out  2 x transLen(16K)
@@ -263,9 +251,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
         DataCopy(dst[outBase + (uint64_t) t0 * vStride], src[srcOff], p);
     };
     // f32 [nElems] -> f16 hi in fH / lo in fH; nElems <= 4096 (f32 scratch = tF)
-    // NOTE: every V->MTE3 edge below is a PipeBarrier<PIPE_ALL>. On dav-m200 a
-    // PipeBarrier<PIPE_V> only drains the vector pipe, so the MTE3 read of the
-    // same UB buffer races the vector writes.
+    // NOTE: every V->MTE3 edge below is a PipeBarrier<PIPE_ALL>. On dav-m200 a PipeBarrier<PIPE_V> only drains the vector pipe, so the MTE3 read of the same UB buffer races the vector writes.
     auto splitOne = [&](const LocalTensor<float> &src, uint32_t srcOff, const GlobalTensor<half> &dstHi,
                         const GlobalTensor<half> &dstLo, uint32_t n, const LocalTensor<float> &scratch) __aicore__ {
         Cast(fH, src[srcOff], RoundMode::CAST_NONE, static_cast<int32_t>(n));
@@ -344,8 +330,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
         }
     };
 
-    // One GEMM = 3 accumulating hi/lo passes. A full pipe barrier before every
-    // IterateAll serialises the passes (the 310P multi-IterateAll workspace race).
+    // One GEMM = 3 accumulating hi/lo passes. A full pipe barrier before every IterateAll serialises the passes (the 310P multi-IterateAll workspace race).
     auto gemm3 = [&](auto &mm, const GlobalTensor<half> &aHi, const GlobalTensor<half> &aLo,
                      const GlobalTensor<half> &bHi, const GlobalTensor<half> &bLo, const GlobalTensor<float> &c,
                      int32_t M, int32_t N, int32_t K) __aicore__ {
@@ -365,8 +350,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
 
         // ================= Vector phase A: per-token vectors =================
         {
-            // The gate/beta column of 64 tokens is loaded as one strided tile when
-            // the 8-head window [head&~7, +8) stays inside the head row (h % 8 == 0);
+            // The gate/beta column of 64 tokens is loaded as one strided tile when the 8-head window [head&~7, +8) stays inside the head row (h % 8 == 0);
             // otherwise it is read token by token.
             float acc = 0.0f;
             if ((h & 7u) == 0) {
@@ -402,9 +386,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
         {
             copyInRows(dF, gK, qkBase, qkStride, t0, C, 0);
             PipeBarrier<PIPE_ALL>();
-            // K raw for GEMM1/GEMM3, and K' = exp(c_C-c_r)*K for the state GEMM7,
-            // so the state's per-row decay rides on K instead of on D. Both the
-            // raw K and K' operands are bounded by |k|.
+            // K raw for GEMM1/GEMM3, and K' = exp(c_C-c_r)*K for the state GEMM7, so the state's per-row decay rides on K instead of on D. Both the raw K and K' operands are bounded by |k|.
             splitFull(dF, gKhi, gKlo, false, gKhi, gKlo);
             PipeBarrier<PIPE_ALL>();
             for (int32_t t = 0; t < C; ++t) {
@@ -472,9 +454,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
             Mul(ccF, ccF, tF, C * C);
             PipeBarrier<PIPE_ALL>();     // V read of tF done -> V overwrites tF
 
-            // Gqk_d = dec_incl .* G_qk -> tF, then hi/lo f16. The decay is applied
-            // per element in f32 before the split, so every operand of the
-            // intra-chunk GEMM stays <= |G_qk| for any per-chunk gate span.
+            // Gqk_d = dec_incl .* G_qk -> tF, then hi/lo f16. The decay is applied per element in f32 before the split, so every operand of the intra-chunk GEMM stays <= |G_qk| for any per-chunk gate span.
             buildTri(tF, true);
             PipeBarrier<PIPE_V>();
             Mul(dF, dF, tF, C * C);      // dF = dec_incl
@@ -509,9 +489,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
                 Muls(dF[t * D], dF[t * D], betaVec.GetValue(t), D);
             }
             PipeBarrier<PIPE_ALL>();
-            // D^T for both the intra-chunk GEMM (B operand) and the state GEMM
-            // (A operand). D is used unscaled: the per-row exp(c_C-c_r) decay is
-            // carried by K' instead.
+            // D^T for both the intra-chunk GEMM (B operand) and the state GEMM (A operand). D is used unscaled: the per-row exp(c_C-c_r) decay is carried by K' instead.
             splitTrans(dF, gDhi, gDlo);
             PipeBarrier<PIPE_ALL>();
         }
@@ -542,8 +520,7 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
             for (uint32_t s = 0; s < 4; ++s) {
                 const uint32_t off = s * 32 * D;
                 DataCopy(dF, gU2[off], 32 * D);
-                // chunk 0: the recurrent state still lives in the operator input
-                // (gMf32 is only written by this kernel from chunk 0 onwards).
+                // chunk 0: the recurrent state still lives in the operator input (gMf32 is only written by this kernel from chunk 0 onwards).
                 if (ch == 0) {
                     DataCopy(fF, gStateIn[stateBase + off], 32 * D);
                 } else {

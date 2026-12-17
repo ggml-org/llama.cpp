@@ -22,21 +22,13 @@
 
 // Chunked gated delta net (GDN) prefill kernel for Ascend 910B only.
 //
-// One __mix__(1,2) launch runs every 64-token chunk of one (head, sequence) pair: the AIC runs the
-// GEMMs on the Cube, the two AIVs split the value dimension (64 columns each) and run the decay
-// masks, the triangular solve and the state update. The recurrent state stays in UB (f32) across
-// chunks. Ported from the validated prototype output/c5-proto/gdn_chunk_loop8.asc (1.78x on the full
-// qwen3.5 d=128 prefill, NMSE 4e-11, see output/c5-phase-b4.md); the changes for the op are:
+// One __mix__(1,2) launch runs every 64-token chunk of one (head, sequence) pair: the AIC runs the GEMMs on the Cube, the two AIVs split the value dimension (64 columns each) and run the decay masks, the triangular solve and the state update. The recurrent state stays in UB (f32) across chunks. Ported from the validated prototype output/c5-proto/gdn_chunk_loop8.asc (1.78x on the full qwen3.5 d=128 prefill, NMSE 4e-11, see output/c5-phase-b4.md); the changes for the op are:
 //
 //   - strided q/k/v/g/beta input addressing: the op tensors are [S, H, T, n_seqs] views, so a
-//     (head, sequence) pair is not contiguous. g/beta are scalar-per-token and read with a strided
-//     DataCopyPad (the value kernel reads them one scalar at a time).
+//     (head, sequence) pair is not contiguous. g/beta are scalar-per-token and read with a strided DataCopyPad (the value kernel reads them one scalar at a time).
 //   - O layout: the op packs the attention scores as [token][head][S], while the kernel produces a
-//     [64, S] tile per chunk. The Cube accumulates O in a per-block double-buffered f32 scratch tile
-//     and the AIVs copy chunk n-2's tile into the packed layout during phase 0 of chunk n, off the
-//     critical chain (the scratch parity cannot collide with the chunk being produced).
-//   - the Gqk inclusive-lower mask is built in-kernel, and the final state is written either to the
-//     snapshot tail of dst or, with the state-cache fusion, to the recurrent-state cache.
+//     [64, S] tile per chunk. The Cube accumulates O in a per-block double-buffered f32 scratch tile and the AIVs copy chunk n-2's tile into the packed layout during phase 0 of chunk n, off the critical chain (the scratch parity cannot collide with the chunk being produced).
+//   - the Gqk inclusive-lower mask is built in-kernel, and the final state is written either to the snapshot tail of dst or, with the state-cache fusion, to the recurrent-state cache.
 //
 // Math (per chunk, C=64 tokens, d=128), identical to the value kernel:
 //   c_t = cumsum(g), A_t = exp(c_t)
@@ -49,8 +41,7 @@
 // Flags (cross-core, 0x2 mode): AIV->AIC is the AND of both AIVs, AIC->AIV is a broadcast.
 //   7 V0 done   8 grams done   9 D+Gqk written   10 state GEMM done   11 block solved
 //   12 correction ready   13 projections done   14 intra done (O tile final)
-// Flag 7 must be preceded by a PipeBarrier<PIPE_ALL>: a PIPE_MTE3 set does not order pending MTE3
-// writes on this part. Nothing may be set for chunk n+1 while chunk n's flag is in flight.
+// Flag 7 must be preceded by a PipeBarrier<PIPE_ALL>: a PIPE_MTE3 set does not order pending MTE3 writes on this part. Nothing may be set for chunk n+1 while chunk n's flag is in flight.
 
 #include "kernel_operator.h"
 #define ASCENDC_CUBE_ONLY
@@ -59,9 +50,7 @@
 
 #include "gdn_chunk_kernel.h"
 
-// kernels/CMakeLists.txt only adds this file for dav-2201 (910B). The AscendC compiler runs a host
-// pass without __NPU_ARCH__ (which emits the launch stub) and a device pass with it, so both have
-// to see the kernel.
+// kernels/CMakeLists.txt only adds this file for dav-2201 (910B). The AscendC compiler runs a host pass without __NPU_ARCH__ (which emits the launch stub) and a device pass with it, so both have to see the kernel.
 #if !defined(__NPU_ARCH__) || (__NPU_ARCH__ == 2201)
 
 using namespace AscendC;
@@ -137,8 +126,7 @@ __aicore__ inline void SplitHiLo(const LocalTensor<bfloat16_t>& hi, const LocalT
 using MmIn = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, bfloat16_t>;
 using MmOut = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>;
 using MmObj = Matmul<MmIn, MmIn, MmOut>;
-// f32 operands for the 4-block solve correction: no hi/lo split and more accurate than the bf16
-// hi/lo 3-pass it replaces
+// f32 operands for the 4-block solve correction: no hi/lo split and more accurate than the bf16 hi/lo 3-pass it replaces
 using MmInF = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>;
 using MmObjF = Matmul<MmInF, MmInF, MmOut>;
 
@@ -167,8 +155,7 @@ __aicore__ inline void Gemm1(MM& mm, int32_t orgM, int32_t orgN, int32_t orgK,
     mm.IterateAll(cg, 0);
 }
 
-// three accumulating IterateAlls: hi*hi + lo*hi + hi*lo added on top of what the C tile already
-// holds in GM (the projection already wrote O's Pq term there)
+// three accumulating IterateAlls: hi*hi + lo*hi + hi*lo added on top of what the C tile already holds in GM (the projection already wrote O's Pq term there)
 template <typename MM>
 __aicore__ inline void Gemm3A(MM& mm, int32_t orgM, int32_t orgN, int32_t orgK,
                               const GlobalTensor<bfloat16_t>& ah, const GlobalTensor<bfloat16_t>& al,
@@ -243,15 +230,13 @@ __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uin
         Gemm1(mmGP, C, C, K3D, kOp, kOpB, gkk, false, true);
         Gemm1(mmGP, C, C, K3D, qOp, kOpB, gqk, false, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(8);   // grams done: L / Gqk masks can start
-        // the Q projection uses the exp(c_t)-scaled q layout and writes O's first term straight into
-        // the scratch tile (parity of the chunk), so O needs no vector work and no pq round trip
+        // the Q projection uses the exp(c_t)-scaled q layout and writes O's first term straight into the scratch tile (parity of the chunk), so O needs no vector work and no pq round trip
         GlobalTensor<float> oT = oScr[(n & 1u) * E_CD];
         Gemm1(mmGP, C, D, K3D, kOp, mOp, pk, false, true);
         Gemm1(mmGP, C, D, K3D, qsOp, mOp, oT, false, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(13);  // projections done: Delta can start
         // three correction rounds for the 4-block solve: c1 = L[rows of block b+1, 0:C] * dAll[0:C]
-        // with one f32 IterateAll; dAll's unsolved rows are zero so this is exactly
-        // sum_{j<=b} L_{b+1,j} D_j.
+        // with one f32 IterateAll; dAll's unsolved rows are zero so this is exactly sum_{j<=b} L_{b+1,j} D_j.
         CrossCoreWaitFlag<0x2>(11);  // block b solved + written to dAll
         GemmF1(mmCorr, C / 4, D, C, lf[(C / 4) * C], dAll, c1, false, false);
         CrossCoreSetFlag<0x2, PIPE_FIX>(12);
@@ -368,8 +353,7 @@ private:
         DataCopy(gm[c0], ub, p);
     }
     // [C,H_D] UB bf16 -> K-concatenated [C,3D] GM, columns [c0,c0+H_D) of each segment.
-    // A operands are [hi|lo|hi], B operands [hi|hi|lo]: position i multiplies A_i*B_i, so the three
-    // products are hi*hi, lo*hi, hi*lo.
+    // A operands are [hi|lo|hi], B operands [hi|hi|lo]: position i multiplies A_i*B_i, so the three products are hi*hi, lo*hi, hi*lo.
     __aicore__ inline void CopyOutRow3(const GlobalTensor<bfloat16_t>& gm, const LocalTensor<bfloat16_t>& hi,
                                        const LocalTensor<bfloat16_t>& lo, uint32_t c0, bool seg0Hi, bool seg1Hi,
                                        bool seg2Hi)
@@ -398,8 +382,7 @@ private:
         DataCopy(gm[2 * C * D + c0], seg2Hi ? hi : lo, p);
     }
     // copy this AIV's columns of chunk m's O scratch tile into the packed gdn output rows.
-    // The caller guarantees chunk m's intra is done and that the Cube will not reuse the tile
-    // before the flush (the scratch is double buffered by chunk parity).
+    // The caller guarantees chunk m's intra is done and that the Cube will not reuse the tile before the flush (the scratch is double buffered by chunk parity).
     __aicore__ inline void FlushO(uint32_t m)
     {
         CopyInColsF32(T_, oScrG_, (uint64_t) (m & 1u) * E_CD, c0_);
@@ -533,10 +516,8 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
 // V0: cumsum, decay factors, q/k/ks hi-lo and state hi-lo operand prep -> GM
 __aicore__ inline void GdnVec::Phase0(uint32_t n)
 {
-    // gate and beta are one scalar per token; in the op layout [1, H, T, B] the C values of a chunk
-    // are strided by the head count. When that layout is the contiguous one (g_s1 == 1, g_s2 == H)
-    // the whole [C, H] block is one contiguous copy and this head's column is extracted in UB; the
-    // per-token global scalar reads are the fallback for other strides.
+    // gate and beta are one scalar per token; in the op layout [1, H, T, B] the C values of a chunk are strided by the head count. When that layout is the contiguous one (g_s1 == 1, g_s2 == H)
+    // the whole [C, H] block is one contiguous copy and this head's column is extracted in UB; the per-token global scalar reads are the fallback for other strides.
     const bool gate_blk = g_s1_ == 1u && b_s1_ == 1u && g_s2_ == nHeads_ && b_s2_ == nHeads_ &&
                           C * nHeads_ <= E_CC;
     if (gate_blk) {
@@ -547,8 +528,7 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     CopyInColsF32S(A_, qG_, (uint64_t) n * C * q_s2_, c0_, C, q_s2_);
     CopyInColsF32S(B_, kG_, (uint64_t) n * C * k_s2_, c0_, C, k_s2_);
 
-    // scalar prefix sum (64 iterations), 8 values preloaded per step so the UB read latency is
-    // pipelined instead of exposed on the serial accumulator chain
+    // scalar prefix sum (64 iterations), 8 values preloaded per step so the UB read latency is pipelined instead of exposed on the serial accumulator chain
     SetFlag<HardEvent::MTE2_S>(0);
     WaitFlag<HardEvent::MTE2_S>(0);
     if (gate_blk) {
@@ -592,8 +572,7 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     SplitHiLo(Hi_, Lo_, A_, T_, E_CH);
     SyncVtoMte3(0);
     CopyOutRow3(qOpG_, Hi_, Lo_, c0_, true, false, true);
-    // second q layout, row-scaled by exp(c_t): the projection GEMM reads this and emits
-    // exp(c_t)*Pq straight into the O scratch tile
+    // second q layout, row-scaled by exp(c_t): the projection GEMM reads this and emits exp(c_t)*Pq straight into the O scratch tile
     SyncMte3toV(0);   // Hi_/Lo_ are still being read by the qOp copy-out above
     SyncVtoS(0);      // SA_ (exp(c_t)) is vector-written
     for (uint32_t t = 0; t < C; t += 8) {
@@ -682,8 +661,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
             Sub(SRow_, SRow_, SC_, C);
             Mins(SRow_, SRow_, 0.0f, C);
             Exp(SRow_, SRow_, C);
-            // inclusive-lower mask, built here instead of loaded from GM. Both writes start at the
-            // buffer base: a vector destination address must be 32-byte aligned.
+            // inclusive-lower mask, built here instead of loaded from GM. Both writes start at the buffer base: a vector destination address must be 32-byte aligned.
             Duplicate(SRow2_, 0.0f, C);
             Duplicate(SRow2_, 1.0f, tt + 1);
             Mul(SRow_, SRow_, SRow2_, C);
@@ -691,8 +669,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
         }
     }
     SplitHiLo(Hi_, Lo_, Q_, T_, E_CC / 2);
-    // chunk n-1's intra reads gqkIh/gqkIl/dIh/dIl until flag 14; by the time the AIV gets here the
-    // intra is long done (it was signalled ~8 us earlier), so this never stalls.
+    // chunk n-1's intra reads gqkIh/gqkIl/dIh/dIl until flag 14; by the time the AIV gets here the intra is long done (it was signalled ~8 us earlier), so this never stalls.
     if (n > 0) CrossCoreWaitFlag<0x2>(14);
     SyncVtoMte3(0);
     DataCopy(gqkIhG_[r0 * C], Hi_, E_CC / 2);   // rows [r0, r0+32) of [C,C]
@@ -717,8 +694,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
         }
     }
 
-    // 4-block solve: 16-row blocks, 4 x 120 = 480 Axpy, with three correction rounds on the Cube in
-    // f32 (one IterateAll each, no hi/lo split, no bf16 copy-out).
+    // 4-block solve: 16-row blocks, 4 x 120 = 480 Axpy, with three correction rounds on the Cube in f32 (one IterateAll each, no hi/lo split, no bf16 copy-out).
     // dAll rows 16..63 must be zero before round 0 (they are rewritten every chunk)
     SyncMte3toV(0);
     Duplicate(T_, 0.0f, (C - C / 4) * H_D);
@@ -752,14 +728,10 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     SyncVtoMte3(0);
 }
 
-// V2: M <- exp(c_C) M + U2 in UB (this AIV's rows). O is produced entirely on the Cube, so this is
-// the only vector work left in the chunk; it waits on the state GEMM flag, not on the intra.
+// V2: M <- exp(c_C) M + U2 in UB (this AIV's rows). O is produced entirely on the Cube, so this is the only vector work left in the chunk; it waits on the state GEMM flag, not on the intra.
 __aicore__ inline void GdnVec::Phase2(uint32_t n)
 {
-    // Flush chunk n-1's O tile. The tile is final: phase 1 of this chunk waited for flag 8, which
-    // the Cube sets only after chunk n-1's intra. Its parity differs from chunk n's, and the next
-    // Cube write to that parity (chunk n+1) happens after flag 7 of n+1, which is behind this
-    // chunk's full-pipe barrier. Issued before the state-GEMM wait, so it costs nothing.
+    // Flush chunk n-1's O tile. The tile is final: phase 1 of this chunk waited for flag 8, which the Cube sets only after chunk n-1's intra. Its parity differs from chunk n's, and the next Cube write to that parity (chunk n+1) happens after flag 7 of n+1, which is behind this chunk's full-pipe barrier. Issued before the state-GEMM wait, so it costs nothing.
     if (n >= 1) {
         SyncVtoMte2(0);   // T_ was read by the vector unit in phase 1
         FlushO(n - 1);
@@ -777,8 +749,7 @@ __aicore__ inline void GdnVec::Phase2(uint32_t n)
 
 __aicore__ inline void GdnVec::Finish()
 {
-    // The last chunk's O tile was not flushed by a successor. Flag 14 is pending for it (every
-    // earlier chunk's was consumed in phase 1), and it implies every earlier intra finished.
+    // The last chunk's O tile was not flushed by a successor. Flag 14 is pending for it (every earlier chunk's was consumed in phase 1), and it implies every earlier intra finished.
     if (nChunks_ > 0) {
         CrossCoreWaitFlag<0x2>(14);
         SyncVtoMte2(0);   // T_ was read by the vector unit in phase 1/2
@@ -832,9 +803,7 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
         GM_ADDR qb = qGm + (uint64_t) (seq * p.q_s3 + qh * p.q_s1) * sizeof(float);
         GM_ADDR kb = kGm + (uint64_t) (seq * p.k_s3 + qh * p.k_s1) * sizeof(float);
         GM_ADDR vb = vGm + (uint64_t) (seq * p.v_s3 + h * p.v_s1) * sizeof(float);
-        // g/beta bases stay at the sequence start (no head offset): the [C, H] gate block is copied
-        // with a 1-D DataCopy, which needs a 32-byte aligned global address. The fallback scalar
-        // reads add the head offset themselves.
+        // g/beta bases stay at the sequence start (no head offset): the [C, H] gate block is copied with a 1-D DataCopy, which needs a 32-byte aligned global address. The fallback scalar reads add the head offset themselves.
         GM_ADDR gb = gGm + (uint64_t) (seq * p.g_s3) * sizeof(float);
         GM_ADDR bb = betaGm + (uint64_t) (seq * p.b_s3) * sizeof(float);
         GM_ADDR mb = stateGm + (uint64_t) (seq * p.s_s3 + h * D * D) * sizeof(float);
@@ -857,8 +826,7 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
             PipeBarrier<PIPE_ALL>();
             CrossCoreSetFlag<0x2, PIPE_MTE3>(7);
             vec.Phase1(n);
-            // flag 9 is set on PIPE_MTE3 and every D operand copy-out above is preceded by a
-            // V->MTE3 sync, so the full-pipe drain is not needed (the flag-7 one is).
+            // flag 9 is set on PIPE_MTE3 and every D operand copy-out above is preceded by a V->MTE3 sync, so the full-pipe drain is not needed (the flag-7 one is).
             CrossCoreSetFlag<0x2, PIPE_MTE3>(9);
             vec.Phase2(n);
         }
