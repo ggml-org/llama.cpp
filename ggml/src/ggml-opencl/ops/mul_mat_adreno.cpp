@@ -9121,7 +9121,7 @@ static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend
     const int min_n = min_n_env > 0 ? min_n_env : min_n_default;
 
     if (N < min_n || N > 8 || M % 64 != 0 || K % 256 != 0 ||
-        (int64_t) M * K / 16 > INT_MAX || src1->ne[0] != K || src1->ne[1] != N ||
+        (int64_t) M * K / 8 > INT_MAX || src1->ne[0] != K || src1->ne[1] != N ||
         src0->ne[2] != 1 || src0->ne[3] != 1 || src0->view_src != nullptr ||
         src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
         !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
