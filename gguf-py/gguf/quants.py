@@ -6,7 +6,7 @@ from math import log2, ceil
 from numpy.typing import DTypeLike
 
 from .constants import GGML_QUANT_SIZES, GGMLQuantizationType, QK_K
-from .lazy import LazyNumpyTensor
+from .lazy import LazyChunkedTensor, LazyNumpyTensor
 
 import numpy as np
 
@@ -75,6 +75,54 @@ def dequantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
         return q.dequantize(data)
     else:
         raise NotImplementedError(f"Dequantization for {qtype.name} is not yet implemented")
+
+
+# byte offset and type of the multi-byte fields in each block, all other fields are single bytes
+# use the width ggml reads the field with, e.g. Q5_0 qh is uint8_t[4] but read as uint32_t
+BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedinteger]], ...]] = {
+    GGMLQuantizationType.BF16:   ((0,   np.uint16),),                                 # value
+    GGMLQuantizationType.Q1_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q2_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_1:   ((0,   np.uint16), (2, np.uint16)),                  # d, m
+    GGMLQuantizationType.Q5_0:   ((0,   np.uint16), (2, np.uint32)),                  # d, qh
+    GGMLQuantizationType.Q5_1:   ((0,   np.uint16), (2, np.uint16), (4, np.uint32)),  # d, m, qh
+    GGMLQuantizationType.Q8_0:   ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.Q2_K:   ((80,  np.uint16), (82, np.uint16)),                 # d, dmin
+    GGMLQuantizationType.Q3_K:   ((108, np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
+    GGMLQuantizationType.Q5_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
+    GGMLQuantizationType.Q6_K:   ((208, np.uint16),),                                 # d
+    GGMLQuantizationType.IQ4_NL: ((0,   np.uint16),),                                 # d
+    GGMLQuantizationType.IQ4_XS: ((0,   np.uint16), (2, np.uint16)),                  # d, scales_h
+    GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
+    GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
+    GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
+    GGMLQuantizationType.MXFP4:  (),                                                  # noop
+    GGMLQuantizationType.NVFP4:  (),                                                  # noop
+    GGMLQuantizationType.F8_E4M3: (),                                                 # noop
+    GGMLQuantizationType.I8:      (),                                                 # noop
+}
+
+
+def _byteswap_blocks(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
+    if qtype not in BYTESWAP_FIELDS:
+        raise NotImplementedError(f"Byteswap for {qtype.name} is not yet implemented")
+    out = data.copy()
+    blocks = out.reshape(-1, GGML_QUANT_SIZES[qtype][1])
+    for offs, dtype in BYTESWAP_FIELDS[qtype]:
+        size = np.dtype(dtype).itemsize
+        blocks[:, offs:offs + size].view(dtype)[:, 0].byteswap(inplace=True)
+    return out
+
+
+# raw quantized bytes are uint8, so a plain byteswap would leave the multi-byte block fields as they are
+def byteswap(data: np.ndarray, qtype: GGMLQuantizationType | None = None) -> np.ndarray:
+    if isinstance(data, LazyChunkedTensor) or qtype is None or data.dtype != np.uint8:
+        return data.byteswap(inplace=False)
+    if isinstance(data, LazyNumpyTensor):
+        return LazyNumpyTensor._wrap_fn(_byteswap_blocks, meta_noop=True)(data, qtype)
+    return _byteswap_blocks(data, qtype)
 
 
 class __Quant(ABC):
@@ -615,6 +663,54 @@ class TQ1_0(__Quant, qtype=GGMLQuantizationType.TQ1_0):
         qs1 = qs1.reshape((n_blocks, -1, 1, 16)) * np.array([1, 3, 9, 27, 81], dtype=np.uint8).reshape((1, 1, 5, 1))
         qs1 = qs1.reshape((n_blocks, -1))
         qh = qh.reshape((n_blocks, -1, 1, 4)) * np.array([1, 3, 9, 27], dtype=np.uint8).reshape((1, 1, 4, 1))
+        qh = qh.reshape((n_blocks, -1))
+        qs = np.concatenate([qs0, qs1, qh], axis=-1)
+        qs = ((qs.astype(np.uint16) * 3) >> 8).astype(np.int8) - np.int8(1)
+
+        return (d * qs.astype(np.float32))
+
+
+class PTQ1_0(__Quant, qtype=GGMLQuantizationType.PTQ1_0):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d = abs(blocks).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            id = np.where(d == 0, 0, 1 / d)
+        qs = np_roundf(blocks * id)
+        qs = (qs.astype(np.int8) + np.int8(1)).astype(np.uint8)
+
+        qs0, qs1, qh = qs[..., :(16 * 5)], qs[..., (16 * 5):(24 * 5)], qs[..., (24 * 5):]
+        qs0 = qs0.reshape((n_blocks, -1, 5, 16)) * np.array([81, 27, 9, 3, 1], dtype=np.uint8).reshape((1, 1, 5, 1))
+        qs0 = np.sum(qs0, axis=-2).reshape((n_blocks, -1))
+        qs1 = qs1.reshape((n_blocks, -1, 5, 8)) * np.array([81, 27, 9, 3, 1], dtype=np.uint8).reshape((1, 1, 5, 1))
+        qs1 = np.sum(qs1, axis=-2).reshape((n_blocks, -1))
+        qh = qh.reshape((n_blocks, -1, 4, 2)) * np.array([81, 27, 9, 3], dtype=np.uint8).reshape((1, 1, 4, 1))
+        qh = np.sum(qh, axis=-2).reshape((n_blocks, -1))
+        qs = np.concatenate([qs0, qs1, qh], axis=-1)
+        qs = (qs.astype(np.uint16) * 256 + (243 - 1)) // 243
+
+        qs = qs.astype(np.uint8)
+        d = d.astype(np.float16).view(np.uint8)
+
+        return np.concatenate([qs, d], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        qs, rest = np.hsplit(blocks, [(128 - 4 * 128 // 64) // 5])
+        qh, d = np.hsplit(rest, [128 // 64])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        qs0, qs1 = qs[..., :16], qs[..., 16:]
+        qs0 = qs0.reshape((n_blocks, -1, 1, 16)) * np.array([1, 3, 9, 27, 81], dtype=np.uint8).reshape((1, 1, 5, 1))
+        qs0 = qs0.reshape((n_blocks, -1))
+        qs1 = qs1.reshape((n_blocks, -1, 1, 8)) * np.array([1, 3, 9, 27, 81], dtype=np.uint8).reshape((1, 1, 5, 1))
+        qs1 = qs1.reshape((n_blocks, -1))
+        qh = qh.reshape((n_blocks, -1, 1, 2)) * np.array([1, 3, 9, 27], dtype=np.uint8).reshape((1, 1, 4, 1))
         qh = qh.reshape((n_blocks, -1))
         qs = np.concatenate([qs0, qs1, qh], axis=-1)
         qs = ((qs.astype(np.uint16) * 3) >> 8).astype(np.int8) - np.int8(1)

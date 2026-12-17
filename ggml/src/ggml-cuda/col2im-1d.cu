@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "col2im-1d.cuh"
 #include "convert.cuh"
 

@@ -249,6 +249,9 @@ private:
     // GEN_WAV input longer than the reserved graph: n_piece input values per graph
     bool encode_gen_wav_pieces(mtmd_subctx_encode_params * params, size_t n_piece);
 
+    // streaming audio encoders: a clip longer than max_frames is encoded in pieces, the encoder state carried between them
+    bool encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames);
+
     // only initialize backend buffers, but do not allocate them yet
     support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);
 

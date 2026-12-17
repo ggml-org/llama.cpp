@@ -66,7 +66,7 @@
      files). The status slot is always there, the affordances fade in on hover,
      so the list never reflows. The repo's on-disk sidecars hang off the item as
      compact sub-lines instead of rows of their own. -->
-<div class="group relative rounded-sm transition-colors hover:bg-accent/50">
+<div class="group relative rounded-sm hover:bg-accent/50">
 	<div
 		class="flex items-center gap-2 p-2 text-left text-body-sm max-md:gap-2.5 max-md:px-2.5 max-md:py-2.5"
 	>

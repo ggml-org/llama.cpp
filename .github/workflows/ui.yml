@@ -57,7 +57,7 @@ jobs:
   ui-checks:
     name: Checks
     needs: ui-build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -128,7 +128,7 @@ jobs:
 
   lib-checks:
     name: Library checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -164,7 +164,7 @@ jobs:
 
   voice-checks:
     name: Voice checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -195,7 +195,7 @@ jobs:
 
   harness-checks:
     name: Harness checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -226,7 +226,7 @@ jobs:
 
   demo-checks:
     name: Demo harness checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -249,7 +249,7 @@ jobs:
 
   chat-only-build:
     name: Chat-only build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -281,7 +281,7 @@ jobs:
 
   huggingface-lib-bundle:
     name: Hugging Face lib in the bundle
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -318,7 +318,7 @@ jobs:
 
   huggingface-lib-checks:
     name: Hugging Face lib checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -346,7 +346,7 @@ jobs:
 
   mcp-lib-checks:
     name: MCP lib checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -374,7 +374,7 @@ jobs:
   e2e-tests:
     name: E2E Tests
     needs: ui-build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6

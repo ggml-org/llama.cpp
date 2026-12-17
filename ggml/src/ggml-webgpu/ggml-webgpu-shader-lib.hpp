@@ -1215,9 +1215,11 @@ struct ggml_webgpu_rope_pipeline_key {
     ggml_type type;
     bool      inplace;
     bool      has_ff;
+    bool      src_overlap;
 
     bool operator==(const ggml_webgpu_rope_pipeline_key & other) const {
-        return type == other.type && inplace == other.inplace && has_ff == other.has_ff;
+        return type == other.type && inplace == other.inplace && has_ff == other.has_ff &&
+               src_overlap == other.src_overlap;
     }
 };
 
@@ -1227,6 +1229,7 @@ struct ggml_webgpu_rope_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.type);
         ggml_webgpu_hash_combine(seed, key.inplace);
         ggml_webgpu_hash_combine(seed, key.has_ff);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -2773,6 +2776,7 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
                 defines.push_back("TYPE_BF16");
+                defines.push_back("SHMEM_F32");  // for the test `test_mul_mat_id_wide_range`
                 variant += "_bf16";
                 break;
             default:
@@ -3626,11 +3630,12 @@ class ggml_webgpu_shader_lib {
         return glu_pipelines[key];
     }
 
-    webgpu_pipeline get_rope_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_rope_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
         ggml_webgpu_rope_pipeline_key key = {};
         key.type                          = context.dst->type;
         key.inplace                       = ggml_webgpu_tensor_equal(context.src0, context.dst);
         key.has_ff                        = (context.src2 != nullptr);
+        key.src_overlap                   = src_overlap;
 
         auto it = rope_pipelines.find(key);
         if (it != rope_pipelines.end()) {
@@ -3661,6 +3666,11 @@ class ggml_webgpu_shader_lib {
         if (key.has_ff) {
             defines.push_back("FF_FUNC");
             variant += "_ff";
+        }
+
+        if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
         }
 
         defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
