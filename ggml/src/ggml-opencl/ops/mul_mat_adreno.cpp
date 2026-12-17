@@ -4720,9 +4720,14 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
         // extra launch loses (gemma-4 12B splitting its 3840/4096-row weights:
         // -5.8% tg on the X2-90, against +1.2% with the 2048 cap).
         //
-        // X2E only by default, like those two: split-K adds a launch per GEMV, and
-        // the q4_K split-K measured a loss on the 840, 850 and X1-85 where launches
-        // cost more. GGML_OPENCL_Q4_0_GEMV_SPLITK=0/1 forces it either way.
+        // X2E and the Adreno 850 (the A8X that builds the q4_0 coopmat GEMM) by default:
+        // split-K adds a launch per GEMV, and the q4_K split-K measured a loss on the 840
+        // and X1-85 where launches cost more. On the 850 the 32b_trans GEMV is grid-bound
+        // up to 2560 rows (Qwen3-4B: K/V 1024 rows ~36 GB/s, 2560 rows ~72 GB/s, 9728 rows
+        // ~88 GB/s), so it splits up to 2560 rows into ~160 workgroups.
+        // GGML_OPENCL_Q4_0_GEMV_SPLITK=0/1 forces it either way.
+        const bool q4_0_splitk_850 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X &&
+                                     backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat != nullptr;
         static const bool q4_0_splitk_env_set = []{
             const char * e = std::getenv("GGML_OPENCL_Q4_0_GEMV_SPLITK");
             return e && e[0] != '\0';
@@ -4733,20 +4738,22 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
         }();
         static const int q4_0_splitk_max_m = []{
             const char * e = std::getenv("GGML_OPENCL_Q4_0_GEMV_SPLITK_MAXM");
-            return (e && e[0] != '\0') ? atoi(e) : 2048;
+            return (e && e[0] != '\0') ? atoi(e) : 0;
         }();
         static const int q4_0_splitk_wgs = []{
             const char * e = std::getenv("GGML_OPENCL_Q4_0_GEMV_SPLITK_WGS");
-            return (e && e[0] != '\0') ? atoi(e) : 32;
+            return (e && e[0] != '\0') ? atoi(e) : 0;
         }();
+        const int q4_0_splitk_max_m_eff = q4_0_splitk_max_m > 0 ? q4_0_splitk_max_m : (q4_0_splitk_850 ? 2560 : 2048);
+        const int q4_0_splitk_wgs_eff   = q4_0_splitk_wgs   > 0 ? q4_0_splitk_wgs   : (q4_0_splitk_850 ? 160 : 32);
         const bool q4_0_splitk_on = q4_0_splitk_env_set
             ? q4_0_splitk_env_on
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || q4_0_splitk_850);
         if (q4_0_splitk_on && backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_32b_trans_splitk &&
-            backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 && M <= q4_0_splitk_max_m) {
+            backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 && M <= q4_0_splitk_max_m_eff) {
             // aim for ~q4_0_splitk_wgs workgroups in all
             const int base_wg = CEIL_DIV(M, 64);
-            const int ksplit  = std::max(2, std::min(8, CEIL_DIV(q4_0_splitk_wgs, base_wg)));
+            const int ksplit  = std::max(2, std::min(8, CEIL_DIV(q4_0_splitk_wgs_eff, base_wg)));
 
             backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
             cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
