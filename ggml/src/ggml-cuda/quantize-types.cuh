@@ -85,6 +85,54 @@ struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ2> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq2);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ2_G32> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq2_g32);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ2_G16> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq2_g16);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ1> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq1);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ3> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq3);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PRQ3_G16> {
+    static constexpr int qk = QK_PRQ;
+    static constexpr int qr = QR_PRQ;
+    static constexpr int qi = QI_PRQ;
+    static constexpr int bs = sizeof(block_prq3_g16);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_K;
@@ -195,6 +243,34 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int qi = QI3_S;
     static constexpr int bs = sizeof(block_iq3_s);
 };
+
+static constexpr __host__ __device__ bool ggml_cuda_is_prq(ggml_type type) {
+    return type == GGML_TYPE_PRQ2 || type == GGML_TYPE_PRQ2_G32 || type == GGML_TYPE_PRQ2_G16 ||
+        type == GGML_TYPE_PRQ1 || type == GGML_TYPE_PRQ3 || type == GGML_TYPE_PRQ3_G16;
+}
+
+// PRQ: seed bits per weight and the signed E4M3 scales at the start of a block
+static constexpr __host__ __device__ int ggml_cuda_prq_bits(ggml_type type) {
+    return type == GGML_TYPE_PRQ1 ? 1 : type == GGML_TYPE_PRQ3 || type == GGML_TYPE_PRQ3_G16 ? 3 : 2;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_prq_n_scales(ggml_type type) {
+    return type == GGML_TYPE_PRQ2_G32 ? QK_PRQ/32 : type == GGML_TYPE_PRQ2_G16 || type == GGML_TYPE_PRQ3_G16 ? QK_PRQ/16 : 1;
+}
+
+// the E2M1 codes of weights 8*l .. 8*l + 7 of a PRQ block, the first in the lowest nibble
+template <ggml_type type>
+static __device__ __forceinline__ uint32_t ggml_cuda_prq_word(const uint8_t * __restrict__ qs, const int l) {
+    if constexpr (ggml_cuda_prq_bits(type) == 1) {
+        const uint32_t s = qs[2*(l/2)] | (qs[2*(l/2) + 1] << 8);
+        return l % 2 ? PRQ1_LCG_A*s + PRQ1_LCG_C : PRQ_LCG_A*s + PRQ_LCG_C;
+    } else if constexpr (ggml_cuda_prq_bits(type) == 3) {
+        const uint32_t s = qs[3*l] | (qs[3*l + 1] << 8) | (qs[3*l + 2] << 16);
+        return ((PRQ_LCG_A*(s & 0xFFF) + PRQ_LCG_C) & 0xFFFF) | ((PRQ_LCG_A*(s >> 12) + PRQ_LCG_C) << 16);
+    } else {
+        return PRQ_LCG_A*(qs[2*l] | (qs[2*l + 1] << 8)) + PRQ_LCG_C;
+    }
+}
 
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,

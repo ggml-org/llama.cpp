@@ -101,6 +101,12 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
+    GGMLQuantizationType.PRQ2:   (),                                                  # noop, seeds are read as little-endian bytes
+    GGMLQuantizationType.PRQ2_G32: (),                                                # noop
+    GGMLQuantizationType.PRQ2_G16: (),                                                # noop
+    GGMLQuantizationType.PRQ1:   (),                                                  # noop
+    GGMLQuantizationType.PRQ3:   (),                                                  # noop
+    GGMLQuantizationType.PRQ3_G16: (),                                                # noop
     GGMLQuantizationType.I8:      (),                                                 # noop
 }
 
@@ -929,6 +935,85 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         )
         values = np.where(magnitude == 0x7F, np.nan, sign * values)
         return values.astype(np.float32, copy=False)
+
+
+class PRQ2(__Quant, qtype=GGMLQuantizationType.PRQ2):
+    n_scales = 1
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, qs = np.hsplit(blocks, [cls.n_scales])
+
+        d = F8_E4M3.dequantize_blocks(d).reshape((n_blocks, cls.n_scales, 1))
+        seeds = qs.view("<u2").astype(np.uint32).reshape((n_blocks, cls.block_size // 8, 1))
+
+        # weight j of a seed is the E2M1 code in nibble j of the word
+        words = seeds * np.uint32(1664525) + np.uint32(1013904223)
+        codes = (words >> (4 * np.arange(8, dtype=np.uint32)).reshape((1, 1, 8))) & np.uint32(0x0F)
+
+        kvalues = np.array(NVFP4.kvalues, dtype=np.float32)
+
+        return (np.float32(0.5) * d * kvalues[codes].reshape((n_blocks, cls.n_scales, -1))).reshape((n_blocks, cls.block_size))
+
+
+class PRQ2_G32(PRQ2, qtype=GGMLQuantizationType.PRQ2_G32):
+    n_scales = 4
+
+
+class PRQ2_G16(PRQ2, qtype=GGMLQuantizationType.PRQ2_G16):
+    n_scales = 8
+
+
+class PRQ1(__Quant, qtype=GGMLQuantizationType.PRQ1):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, qs = np.hsplit(blocks, [1])
+
+        d = F8_E4M3.dequantize_blocks(d).reshape((n_blocks, 1))
+        seeds = qs.view("<u2").astype(np.uint32).reshape((n_blocks, cls.block_size // 16, 1))
+
+        # weights 0-7 of a seed are the E2M1 codes in the nibbles of the first word, weights 8-15 of the second
+        lcg_a = np.array([1664525, 1103515245], dtype=np.uint32).reshape((1, 1, 2))
+        lcg_c = np.array([1013904223, 12345], dtype=np.uint32).reshape((1, 1, 2))
+        words = (seeds * lcg_a + lcg_c).reshape((n_blocks, cls.block_size // 8, 1))
+        codes = (words >> (4 * np.arange(8, dtype=np.uint32)).reshape((1, 1, 8))) & np.uint32(0x0F)
+
+        kvalues = np.array(NVFP4.kvalues, dtype=np.float32)
+
+        return np.float32(0.5) * d * kvalues[codes].reshape((n_blocks, cls.block_size))
+
+
+class PRQ3(__Quant, qtype=GGMLQuantizationType.PRQ3):
+    n_scales = 1
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, qs = np.hsplit(blocks, [cls.n_scales])
+
+        d = F8_E4M3.dequantize_blocks(d).reshape((n_blocks, cls.n_scales, 1))
+
+        # two 12-bit seeds in 3 little-endian bytes
+        qs = qs.astype(np.uint32).reshape((n_blocks, -1, 3))
+        pairs = qs[..., 0] | (qs[..., 1] << np.uint32(8)) | (qs[..., 2] << np.uint32(16))
+        seeds = np.stack((pairs & np.uint32(0xFFF), pairs >> np.uint32(12)), axis=-1).reshape((n_blocks, cls.block_size // 4, 1))
+
+        # weight j of a seed is the E2M1 code in nibble j of the word
+        words = seeds * np.uint32(1664525) + np.uint32(1013904223)
+        codes = (words >> (4 * np.arange(4, dtype=np.uint32)).reshape((1, 1, 4))) & np.uint32(0x0F)
+
+        kvalues = np.array(NVFP4.kvalues, dtype=np.float32)
+
+        return (np.float32(0.5) * d * kvalues[codes].reshape((n_blocks, cls.n_scales, -1))).reshape((n_blocks, cls.block_size))
+
+
+class PRQ3_G16(PRQ3, qtype=GGMLQuantizationType.PRQ3_G16):
+    n_scales = 8
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):

@@ -260,6 +260,12 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_PRQ2    = 44,
+        GGML_TYPE_PRQ2_G32 = 45,
+        GGML_TYPE_PRQ2_G16 = 46,
+        GGML_TYPE_PRQ1    = 47,
+        GGML_TYPE_PRQ3    = 48,
+        GGML_TYPE_PRQ3_G16 = 49,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -318,6 +324,12 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2    = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2_G32 = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2_G16 = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ1    = 33, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ3    = 34, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ3_G16 = 35, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
