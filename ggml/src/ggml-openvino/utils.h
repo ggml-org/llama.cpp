@@ -6,8 +6,10 @@
 #include "ggml-openvino.h"
 #include "model-cache.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <map>
@@ -46,6 +48,9 @@ struct graph_key {
             last_node_name = cgraph->nodes[n_nodes - 1]->name;
         }
 
+        std::vector<const ggml_tensor *> graph_nodes(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
+        std::sort(graph_nodes.begin(), graph_nodes.end());
+
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
@@ -68,6 +73,18 @@ struct graph_key {
                     if (id != 0) {
                         weight_buffer_ids.push_back(id);
                     }
+                }
+                // An input that another graph of the split model computes, such as the output of MoE experts on
+                // the CPU, or the scheduler copies ("<backend>#<name>#<n>"), keeps its static shape in the graph,
+                // so the shape is part of the key.
+                if ((src->op != GGML_OP_NONE || strchr(src->name, '#') != nullptr) &&
+                    !std::binary_search(graph_nodes.begin(), graph_nodes.end(), src) &&
+                    !(buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                    std::string shape = std::string("split_input_") + src->name;
+                    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                        shape += ":" + std::to_string(src->ne[dim]);
+                    }
+                    input_srcs.push_back(std::move(shape));
                 }
             }
             if (GgmlOvDecoder::is_sampling_view(node)) {
