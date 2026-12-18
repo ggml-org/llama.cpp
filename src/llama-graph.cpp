@@ -1946,6 +1946,22 @@ ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
     return x;
 }
 
+static void llm_graph_bf16_first(ggml_tensor *& a, ggml_tensor *& b) {
+    if (a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_BF16 && ggml_are_same_shape(a, b)) {
+        std::swap(a, b);
+    }
+}
+
+ggml_tensor * llm_graph_context::build_add_act(ggml_tensor * a, ggml_tensor * b) const {
+    llm_graph_bf16_first(a, b);
+    return ggml_add(ctx0, a, b);
+}
+
+ggml_tensor * llm_graph_context::build_mul_act(ggml_tensor * a, ggml_tensor * b) const {
+    llm_graph_bf16_first(a, b);
+    return ggml_mul(ctx0, a, b);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {

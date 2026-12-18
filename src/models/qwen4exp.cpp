@@ -801,11 +801,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
 
-    // a BF16 gate goes first: CUDA multiplies BF16 by F32, not F32 by BF16
-    if (gated->type == GGML_TYPE_BF16 && normalized->type == GGML_TYPE_F32) {
-        return ggml_mul(ctx0, gated, normalized);
-    }
-    return ggml_mul(ctx0, normalized, gated);
+    return build_mul_act(normalized, gated);
 }
 
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
@@ -1648,10 +1644,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        // float experts (the BF16 MTP layer of NVFP4 files) write F32, also with BF16 activations
-        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
-        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
-            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (the BF16 MTP layer of NVFP4 files) and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;

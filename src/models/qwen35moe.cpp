@@ -315,11 +315,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
 
-    // a BF16 gate goes first: CUDA multiplies BF16 by F32, not F32 by BF16
-    if (gated_silu->type == GGML_TYPE_BF16 && normalized->type == GGML_TYPE_F32) {
-        return ggml_mul(ctx0, gated_silu, normalized);
-    }
-    return ggml_mul(ctx0, normalized, gated_silu);
+    return build_mul_act(normalized, gated_silu);
 }
 
 ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
@@ -588,10 +584,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        // float experts (e.g. a BF16 MTP layer) write F32, also with BF16 activations
-        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
-        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
-            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (e.g. a BF16 MTP layer) and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
@@ -755,10 +749,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
 
-        // float experts (e.g. a BF16 MTP layer) write F32, also with BF16 activations
-        // CUDA adds BF16 + F32 but not F32 + BF16, so the BF16 operand goes first
-        cur = moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_BF16 ?
-            ggml_add(ctx0, ffn_shexp, moe_out) : ggml_add(ctx0, moe_out, ffn_shexp);
+        // float experts (e.g. a BF16 MTP layer) and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
     } else {
         cur = moe_out;
     }
