@@ -1983,8 +1983,8 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
-#elif defined(TURING_MMA_AVAILABLE)
-    // with an indexed bias only tiles of 64 columns are launched on Ampere and newer
+#elif defined(TURING_MMA_AVAILABLE) || defined(VOLTA_MMA_AVAILABLE)
+    // with an indexed bias only tiles of 64 columns are launched on Volta, Ampere and newer
     if (bias_indexed && ncols1*ncols2 < 64) {
         NO_DEVICE_CODE;
         return;
