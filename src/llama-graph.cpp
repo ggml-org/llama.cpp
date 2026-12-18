@@ -3023,6 +3023,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
 
+    // keep the CPU -> GPU split for token lookup even when the batch only has embeddings
+    if (backend_embd && tok_no_mm && tok_embd->buffer && !ggml_backend_supports_buft(backend_embd, ggml_backend_buffer_get_type(tok_embd->buffer))) {
+        auto * tok = ggml_dup(ctx0, inps[0]);
+        ggml_backend_sched_set_tensor_backend(sched, tok, backend_embd);
+        ggml_build_forward_order(gf, tok);
+    }
+
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
     }
@@ -3061,13 +3068,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // make sure the produced embeddings are immediately materialized in the ggml graph
     // ref: https://github.com/ggml-org/llama.cpp/pull/18599
     ggml_build_forward_expand(gf, cur);
-
-    // keep the CPU -> GPU split for token lookup even when the batch only has embeddings
-    if (backend_embd && tok_no_mm && tok_embd->buffer && !ggml_backend_supports_buft(backend_embd, ggml_backend_buffer_get_type(tok_embd->buffer))) {
-        auto * tok = ggml_dup(ctx0, inps[0]);
-        ggml_backend_sched_set_tensor_backend(sched, tok, backend_embd);
-        ggml_build_forward_order(gf, tok);
-    }
 
     return cur;
 }

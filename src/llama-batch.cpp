@@ -1348,11 +1348,6 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
     const auto * model = llama_get_model(ctx);
     if (model->hparams.n_layer() > 0) {
         embd_dev = model->dev_layer(0);
-        // Metal reorders the per-layer projection differently for mixed batches
-        const auto reg = embd_dev && model->per_layer_tok_embd ? ggml_backend_dev_backend_reg(embd_dev) : nullptr;
-        if (reg && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-            embd_dev = nullptr;
-        }
     }
     clear();
 }

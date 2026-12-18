@@ -199,6 +199,7 @@ struct mtmd_helper_embd_batch {
 };
 
 typedef int32_t (*mtmd_helper_post_decode_callback)(const struct mtmd_helper_embd_batch * batch, void * user_data);
+typedef int32_t (*mtmd_helper_post_decode_range_callback)(int32_t offset, int32_t n_tokens, void * user_data);
 
 // decode one chunk from an encoded mtmd batch
 MTMD_API int32_t mtmd_helper_decode_batch_chunk(mtmd_context * ctx,
@@ -208,7 +209,9 @@ MTMD_API int32_t mtmd_helper_decode_batch_chunk(mtmd_context * ctx,
                                                 llama_pos n_past,
                                                 llama_seq_id seq_id,
                                                 int32_t n_batch,
-                                                llama_pos * new_n_past);
+                                                llama_pos * new_n_past,
+                                                mtmd_helper_post_decode_range_callback callback,
+                                                void * user_data);
 
 // helper function to decode an image whose embeddings have already been calculated
 // this helper will handle batching and pre/post decoding setup (for ex. gemma 3 requires non-causal attention)

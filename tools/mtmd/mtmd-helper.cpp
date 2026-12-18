@@ -119,6 +119,7 @@ static int32_t decode_chunk(
         int32_t n_batch,
         llama_pos * new_n_past,
         mtmd_helper_post_decode_callback callback,
+        mtmd_helper_post_decode_range_callback range_callback,
         void * user_data) {
     GGML_ASSERT(n_batch > 0);
     auto chunk_type = mtmd_input_chunk_get_type(chunk);
@@ -203,10 +204,12 @@ static int32_t decode_chunk(
         if (callback != nullptr) {
             const mtmd_helper_embd_batch view = batch_embd->get_view(pos_offset, n_tokens_batch);
             ret = callback(&view, user_data);
-            if (ret != 0) {
-                LOG_ERR("post-decode callback failed\n");
-                return ret;
-            }
+        } else if (range_callback) {
+            ret = range_callback(pos_offset, n_tokens_batch, user_data);
+        }
+        if (ret != 0) {
+            LOG_ERR("post-decode callback failed\n");
+            return ret;
         }
 
         LOG_INF("%s decoded (batch %d/%d) in %" PRId64 " ms\n", name, i_batch+1, n_img_batches, ggml_time_ms() - t1);
@@ -226,12 +229,13 @@ int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx, llama_context * lctx,
     if (!encoded_embd) {
         return -1;
     }
-    return decode_chunk(ctx, lctx, chunk, nullptr, encoded_embd, n_past, seq_id, n_batch, new_n_past, callback, user_data);
+    return decode_chunk(ctx, lctx, chunk, nullptr, encoded_embd, n_past, seq_id, n_batch, new_n_past, callback, nullptr, user_data);
 }
 
 int32_t mtmd_helper_decode_batch_chunk(mtmd_context * ctx, llama_context * lctx, const mtmd_input_chunk * chunk,
-        mtmd_batch * batch, llama_pos n_past, llama_seq_id seq_id, int32_t n_batch, llama_pos * new_n_past) {
-    return decode_chunk(ctx, lctx, chunk, batch, nullptr, n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
+        mtmd_batch * batch, llama_pos n_past, llama_seq_id seq_id, int32_t n_batch, llama_pos * new_n_past,
+        mtmd_helper_post_decode_range_callback callback, void * user_data) {
+    return decode_chunk(ctx, lctx, chunk, batch, nullptr, n_past, seq_id, n_batch, new_n_past, nullptr, callback, user_data);
 }
 
 int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
@@ -293,7 +297,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
 
         LOG_INF("%s slice encoded in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
 
-        ret = mtmd_helper_decode_batch_chunk(ctx, lctx, chunk, batch.get(), n_past, seq_id, n_batch, new_n_past);
+        ret = mtmd_helper_decode_batch_chunk(ctx, lctx, chunk, batch.get(), n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             return ret;

@@ -492,7 +492,8 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
                         ctx.n_past,
                         0, // seq_id
                         ctx.n_batch,
-                        &new_n_past
+                        &new_n_past,
+                        nullptr, nullptr
                     );
             if (res != 0) {
                 LOG_ERR("Unable to decode media chunk %zu\n", i);

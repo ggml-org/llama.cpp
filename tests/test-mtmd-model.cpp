@@ -4873,7 +4873,7 @@ static bool check_decode(run_ctx & rc, const test_model & tm, const mtmd_input_c
         llama_memory_clear(llama_get_memory(lctx.get()), true);
         llama_pos next = 0;
         const int ret = i == 0
-            ? mtmd_helper_decode_batch_chunk(rc.ctx, lctx.get(), chunk, batch.get(), 1, 0, n_batch, &next)
+            ? mtmd_helper_decode_batch_chunk(rc.ctx, lctx.get(), chunk, batch.get(), 1, 0, n_batch, &next, nullptr, nullptr)
             : mtmd_helper_decode_image_chunk(rc.ctx, lctx.get(), chunk, mtmd_batch_get_output_embd(batch.get(), chunk), 1, 0, n_batch, &next, nullptr, nullptr);
         if (ret != 0 || next != 1 + mtmd_input_chunk_get_n_pos(chunk)) {
             return false;
