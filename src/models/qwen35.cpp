@@ -200,7 +200,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         }
 
         // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
+        cur = build_add_act(cur, inpSA);
         cb(cur, "attn_residual", il);
 
         // Save the tensor before post-attention norm for residual connection
@@ -215,7 +215,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
+        cur = build_add_act(cur, ffn_residual);
         cb(cur, "post_ffn", il);
 
         cur = build_cvec(cur, il);
@@ -660,7 +660,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
 
-    cur = ggml_add(ctx0, cur, inpSA);
+    cur = build_add_act(cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
 
     ggml_tensor * ffn_residual = cur;
@@ -675,7 +675,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(cur, "mtp_ffn_out", il);
 
-    cur = ggml_add(ctx0, cur, ffn_residual);
+    cur = build_add_act(cur, ffn_residual);
     cb(cur, "mtp_post_ffn", il);
 
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
