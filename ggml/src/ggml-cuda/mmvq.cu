@@ -706,13 +706,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         }
         switch (type) { // tuned on MI50 (gfx906)
             case GGML_TYPE_Q3_K:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q4_K:
                 return 2;
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q4_0:
                 return has_fusion ? 2 : 4;
             case GGML_TYPE_Q5_K:
-            case GGML_TYPE_IQ4_NL:
-            case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_0:
             case GGML_TYPE_IQ2_XXS:
                 return has_fusion ? 1 : 2;
