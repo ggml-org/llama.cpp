@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mtmd-helper.h"
 #include "mtmd.h"
 
 #include <algorithm>
@@ -27,3 +28,7 @@ bool mtmd_helper_fish_dac_decode(mtmd_gen_audio_type type, size_t n_frames, size
     }
     return true;
 }
+
+// Decode a still image using opt.video_params.decoder directly (skipping the built-in decoder preference) for testing.
+mtmd_bitmap * mtmd_helper_decode_still_image(const unsigned char * buf, size_t len, bool placeholder,
+                                             const mtmd_helper_init_opt & opt);
