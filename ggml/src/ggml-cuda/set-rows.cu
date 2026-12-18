@@ -1,13 +1,36 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
+static constexpr int q8_0_lanes = QK8_0 / 4;
+
+static __device__ void quantize_f32_q8_0_block_vec(const float * __restrict__ x, block_q8_0 * __restrict__ y) {
+    const int lane = threadIdx.x % q8_0_lanes;
+    const float4 v = reinterpret_cast<const float4 *>(x)[lane];
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = warp_reduce_max<q8_0_lanes>(fmaxf(0.0f, amax));
+
+    const float d  = amax / 127.0f;
+    const float id = d ? 1.0f/d : 0.0f;
+    if (lane == 0) {
+        y->d = d;
+    }
+
+    // The 34-byte block stride does not guarantee 4-byte alignment for qs.
+    int8_t * qs = y->qs + 4*lane;
+    qs[0] = roundf(v.x*id);
+    qs[1] = roundf(v.y*id);
+    qs[2] = roundf(v.z*id);
+    qs[3] = roundf(v.w*id);
+}
+
 // Generic quantized set_rows kernel template
-template <typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
+template <typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *), int lanes>
 static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
                                         const idx_t * __restrict__ src1,
                                         block_type * __restrict__ dst,
@@ -30,7 +53,7 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
                                         const uint3   ne02,
                                         const uint3   ne11_fd,
                                         const uint3   ne12_fd) {
-    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    const int64_t i = (int64_t(blockDim.x) * blockIdx.x + threadIdx.x) / lanes;
 
     if (i >= ne_total) {
         return;
@@ -84,7 +107,7 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
 }
 
 // Template dispatch function for quantized set_rows
-template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
+template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*), int lanes = 1>
 static void set_rows_cuda_quant(
         const src_t * src0_d, const idx_t * src1_d, block_type * dst_d,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -96,7 +119,9 @@ static void set_rows_cuda_quant(
 
     GGML_ASSERT(ne00 % qk == 0);
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
-    const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
+    static_assert(CUDA_SET_ROWS_BLOCK_SIZE % lanes == 0);
+    constexpr int blocks_per_cta = CUDA_SET_ROWS_BLOCK_SIZE / lanes;
+    const int num_blocks = (ne_total + blocks_per_cta - 1) / blocks_per_cta;
     const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
     const dim3 grid_size(num_blocks);
 
@@ -117,7 +142,7 @@ static void set_rows_cuda_quant(
         const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
         const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
 
-        k_set_rows_quant<src_t, idx_t, block_type, qk, quantize_func><<<grid_size, block_size, 0, stream>>>(
+        k_set_rows_quant<src_t, idx_t, block_type, qk, quantize_func, lanes><<<grid_size, block_size, 0, stream>>>(
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01, s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd,
             ne01_fd, ne02_fd, ne11_fd, ne12_fd);
     }
@@ -321,6 +346,22 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             stream
         );
     } else if (dst->type == GGML_TYPE_Q8_0) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if constexpr (std::is_same_v<src_t, float>) {
+            if (ggml_cuda_is_aligned(src0, alignof(float4))) {
+                set_rows_cuda_quant<src_t, idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block_vec, q8_0_lanes>(
+                    src0_d, src1_d, (block_q8_0 *) dst->data,
+                    ne00, ne01, ne02, ne03,
+                    ne10, ne11, ne12, ne13,
+                    nb01, nb02, nb03,
+                    nb10, nb11, nb12,
+                    nb1, nb2, nb3,
+                    stream
+                );
+                return;
+            }
+        }
+#endif
         set_rows_cuda_quant<src_t, idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block>(
             src0_d, src1_d, (block_q8_0*)dst->data,
             ne00, ne01, ne02, ne03,
