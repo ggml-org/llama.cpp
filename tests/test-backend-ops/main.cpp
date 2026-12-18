@@ -230,6 +230,7 @@ static test_cases_t make_test_cases_eval() {
     add_group_cases(test_cases, TEST_GROUP_CONV,      add_eval_cases_conv);
     add_group_cases(test_cases, TEST_GROUP_ATTENTION, add_eval_cases_attention);
     add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_eval_cases_recurrent);
+    add_group_cases(test_cases, TEST_GROUP_FUSION,    add_eval_cases_fusion);
     add_group_cases(test_cases, TEST_GROUP_OTHER,     add_eval_cases_other);
     return test_cases;
 }
@@ -241,6 +242,7 @@ static test_cases_t make_test_cases_perf() {
     add_group_cases(test_cases, TEST_GROUP_CONV,      add_perf_cases_conv);
     add_group_cases(test_cases, TEST_GROUP_ATTENTION, add_perf_cases_attention);
     add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_perf_cases_recurrent);
+    add_group_cases(test_cases, TEST_GROUP_FUSION,    add_perf_cases_fusion);
     add_group_cases(test_cases, TEST_GROUP_OTHER,     add_perf_cases_other);
     return test_cases;
 }
@@ -632,7 +634,7 @@ static bool check_test_groups() {
     check("perf", make_test_cases_perf());
 
     if (n_wrong > 0) {
-        printf("%zu/%zu test cases are in the wrong file: move them, or override test_case::group() for a fusion test\n", n_wrong, n_cases);
+        printf("%zu/%zu test cases are in the wrong file: move them, or override test_case::group() for a test whose cases span groups\n", n_wrong, n_cases);
         return false;
     }
     printf("all %zu test cases are in the file of their group\n", n_cases);

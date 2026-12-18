@@ -1228,15 +1228,16 @@ static inline bool op_filter_entry_matches(std::string_view entry, std::string_v
 }
 
 // Test groups: every test case lives in the file of its group, tests/test-backend-ops/<group>.cpp.
-// The group of a test is the group of the op of its output tensor (the op that -o matches),
-// unless the test overrides test_case::group(), as fusion tests whose output op belongs
-// elsewhere do. `test-backend-ops --check-groups` (a ctest) fails when a test is registered
-// from the wrong file.
+// A test that checks a fused graph (run_whole_graph()) belongs in fusion.cpp. Any other test
+// belongs in the group of the op of its output tensor (the op that -o matches). A test whose
+// cases do not all fall in one group overrides test_case::group(). `test-backend-ops
+// --check-groups` (a ctest) fails when a test is registered from the wrong file.
 enum test_group {
     TEST_GROUP_GEMM,
     TEST_GROUP_CONV,
     TEST_GROUP_ATTENTION,
     TEST_GROUP_RECURRENT,
+    TEST_GROUP_FUSION,
     TEST_GROUP_OTHER,
     TEST_GROUP_COUNT,
 };
@@ -1247,6 +1248,7 @@ static inline const char * test_group_name(test_group group) {
         case TEST_GROUP_CONV:      return "conv";
         case TEST_GROUP_ATTENTION: return "attention";
         case TEST_GROUP_RECURRENT: return "recurrent";
+        case TEST_GROUP_FUSION:    return "fusion";
         case TEST_GROUP_OTHER:     return "other";
         default:                   return "none";
     }
@@ -1420,7 +1422,7 @@ struct test_case {
 
     // the group, and so the file, this test belongs to: see test_group
     virtual test_group group(ggml_tensor * out) {
-        return test_op_group(out->op);
+        return run_whole_graph() ? TEST_GROUP_FUSION : test_op_group(out->op);
     }
 
     static const int sentinel_size = 1024;
@@ -2158,12 +2160,14 @@ void add_eval_cases_gemm     (test_cases_t & test_cases);
 void add_eval_cases_conv     (test_cases_t & test_cases);
 void add_eval_cases_attention(test_cases_t & test_cases);
 void add_eval_cases_recurrent(test_cases_t & test_cases);
+void add_eval_cases_fusion   (test_cases_t & test_cases);
 void add_eval_cases_other    (test_cases_t & test_cases);
 
 void add_perf_cases_gemm     (test_cases_t & test_cases);
 void add_perf_cases_conv     (test_cases_t & test_cases);
 void add_perf_cases_attention(test_cases_t & test_cases);
 void add_perf_cases_recurrent(test_cases_t & test_cases);
+void add_perf_cases_fusion   (test_cases_t & test_cases);
 void add_perf_cases_other    (test_cases_t & test_cases);
 
 // FA vec (Q,NE) forced-config slice on Metal, in attention.cpp
@@ -2207,6 +2211,217 @@ static inline void mask_skipped_ids(std::vector<int32_t> & ids, int64_t row) {
     }
 }
 
+static inline int32_t test_get_op_params_i32(const ggml_tensor * tensor, uint32_t i) {
+    GGML_ASSERT(i < GGML_MAX_OP_PARAMS / sizeof(int32_t));
+    return tensor->op_params[i];
+}
+
+// true if any node of the given op requests 8-bit src1 (GGML_PREC_Q8)
+static inline bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
+    if (gf == nullptr) {
+        return false;
+    }
+
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        if (nodes[i]->op == op && test_get_op_params_i32(nodes[i], 3) == GGML_PREC_Q8) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static inline void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
+
+    std::random_device rd;
+    std::default_random_engine rng(rd());
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+            continue;
+        }
+        for (int64_t r = 0; r < ggml_nrows(t); r++) {
+            std::vector<int32_t> data(t->ne[0]);
+            for (int i = 0; i < t->ne[0]; i++) {
+                data[i] = i % n_mats;
+            }
+            std::shuffle(data.begin(), data.end(), rng);
+            if (skip) {
+                mask_skipped_ids(data, r);
+            }
+            ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+        }
+    }
+}
+
+static inline void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = false) {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        if (skip && t->op != GGML_OP_NONE && !ggml_is_view_op(t->op) && t->type == GGML_TYPE_F32) {
+            // a result row of a skipped slot that is not written stays NaN
+            std::vector<float> data(ggml_nelements(t), NAN);
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        } else if (skip && t->op != GGML_OP_NONE && !ggml_is_view_op(t->op) && t->type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> data(ggml_nelements(t), ggml_fp32_to_bf16(NAN));
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        } else if (t->type != GGML_TYPE_I32) {
+            init_tensor_uniform(t);
+        }
+    }
+    init_mul_mat_id_ids(ctx, n_mats, skip);
+}
+
+// GGML_OP_TOP_K
+struct test_top_k : public test_case {
+    // lives in other.cpp, its fused cases too
+    test_group group(ggml_tensor *) override { return TEST_GROUP_OTHER; }
+
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const int k;
+    const bool ties;
+    ggml_tensor * input {};
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, ne, k, ties);
+    }
+
+    test_top_k(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {16, 10, 10, 10},
+            int k = 4, bool ties = false)
+        : type(type), ne(ne), k(k), ties(ties) {}
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    // When there are ties, only validate the final result.
+    // The logic in err can't handle the sentinel tensors.
+    bool run_whole_graph() override { return ties; }
+
+    // the backends may break ties in different ways, but each backend must break them in the same way in each run
+    bool deterministic(ggml_backend_t backend) override {
+        // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
+        if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
+            return ties;
+        }
+        if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
+            return false;
+        }
+        // CUDA uses cub::DeviceTopK for 1 or 2 rows, which does not guarantee deterministic ties (CCCL <= 3.5)
+        return ties && ne[1]*ne[2]*ne[3] > 2;
+    }
+
+    // the order in a row is not specified, so compare the sets
+    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
+        std::vector<int32_t> i1(ggml_nelements(t1));
+        std::vector<int32_t> i2(ggml_nelements(t2));
+        ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
+        ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
+        for (size_t r = 0; r < i1.size(); r += k) {
+            std::sort(i1.begin() + r, i1.begin() + r + k);
+            std::sort(i2.begin() + r, i2.begin() + r + k);
+        }
+        return i1 == i2;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // When there are no ties, we expect the exact same set of indices,
+        // but possibly in a different order. When there are ties, the indices
+        // can be different but the input values they correspond to should be
+        // the same. The logic for ties could work for non-ties, but only for
+        // the output tensor, not for the sentinel tensors.
+        if (ties) {
+            std::vector<float> src(ggml_nelements(input));
+
+            ggml_backend_tensor_get(input, src.data(), 0, ggml_nelements(input) * ggml_type_size(type));
+
+            double diff = 0.0f;
+
+            GGML_ASSERT(n == (size_t)(ggml_nrows(input) * k));
+            int64_t cols = input->ne[0];
+            std::vector<int32_t> ia(k);
+            std::vector<int32_t> ib(k);
+            std::vector<float> asrc(k);
+            std::vector<float> bsrc(k);
+            for (int64_t r = 0; r < ggml_nrows(input); r++) {
+                // Convert indices for the row back to integer
+                for (int64_t c = 0; c < k; c++) {
+                    ia[c] = (int32_t)a[r * k + c];
+                    ib[c] = (int32_t)b[r * k + c];
+                }
+                // The src values for each row should match.
+                for (int64_t c = 0; c < k; c++) {
+                    asrc[c] = src[r * cols + ia[c]];
+                    bsrc[c] = src[r * cols + ib[c]];
+                }
+                diff += jdst(asrc.data(), bsrc.data(), k);
+                // There should be no duplicate indices
+                std::sort(ia.begin(), ia.end());
+                std::sort(ib.begin(), ib.end());
+                if (std::adjacent_find(ia.begin(), ia.end()) != ia.end()) {
+                    diff += 1;
+                }
+                if (std::adjacent_find(ib.begin(), ib.end()) != ib.end()) {
+                    diff += 1;
+                }
+            }
+            return diff;
+        } else {
+            std::vector<int32_t> ia(n);
+            std::vector<int32_t> ib(n);
+
+            double diff = 0.0f;
+
+            for (size_t i = 0; i < n; i++) {
+                ia[i] = (int32_t) a[i];
+                ib[i] = (int32_t) b[i];
+
+                // penalize the result if the data is not integer valued
+                diff += std::fabs(a[i] - ia[i]);
+                diff += std::fabs(b[i] - ib[i]);
+            }
+
+            return diff + jdst(ia.data(), ib.data(), n);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        // Save 'a' for err()
+        input = a;
+
+        ggml_tensor * out = ggml_top_k(ctx, a, k);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            int tie_denom = std::max(1, std::min(10, k / 2));
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    if (ties) {
+                        // integer division to introduce duplicates
+                        data[i] = i / tie_denom;
+                    } else {
+                        data[i] = i;
+                    }
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 static inline std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int32_t)>& params) {
     std::ostringstream oss;
     oss << "[";
@@ -2244,4 +2459,17 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+};
+
+static const ggml_type base_types[] = {
+    GGML_TYPE_F32, GGML_TYPE_F16,
+    GGML_TYPE_Q8_0, // for I8MM tests
+    GGML_TYPE_Q1_0,
+    GGML_TYPE_Q2_0,
+    GGML_TYPE_Q4_0,
+    GGML_TYPE_Q4_1, // for I8MM tests
+    GGML_TYPE_Q4_K,
+    GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_F8_E4M3,
+    GGML_TYPE_IQ2_XXS
 };

@@ -377,6 +377,7 @@ llama_build(test-backend-ops/main.cpp
             test-backend-ops/conv.cpp
             test-backend-ops/attention.cpp
             test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
             test-backend-ops/other.cpp
             LINK ggml Threads::Threads)
 # every test case must be registered from the file of its group

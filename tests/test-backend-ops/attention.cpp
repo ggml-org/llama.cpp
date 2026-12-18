@@ -101,7 +101,7 @@ struct test_soft_max_back : public test_case {
 
 // GGML_OP_ROPE + GGML_OP_ROPE_BACK
 struct test_rope : public test_case {
-    // lives in attention.cpp, also when the output op belongs to another group
+    // lives in attention.cpp, its fused cases too
     test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
 
     const ggml_type type;
@@ -1077,7 +1077,7 @@ struct test_top_k_mask : public test_case {
 // GGML_OP_CUSTOM: the internal op "ggml_internal_top_k_rows" (qwen4exp QSA), the inputs of test_top_k_mask,
 // the result is a list of cells per group of n_group rows or the mask of each row over its group's list
 struct test_top_k_rows : public test_top_k_mask {
-    // lives in attention.cpp, also when the output op belongs to another group
+    // lives in attention.cpp, also when its output op belongs to another group
     test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
 
     const ggml_type type_res;
