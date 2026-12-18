@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <vector>
 
 // A prebuilt graph replicated to amortize dispatch and synchronization overhead.
@@ -24,6 +25,9 @@ perf_cell build_perf_cell(ggml_backend_t          backend,
                           const build_graph_fn &  build,
                           const init_tensors_fn & init,
                           const op_flops_fn &     flops);
+
+// Fills t with uniform values in [min, max), quantized for quantized types (with a unit imatrix where one is required).
+void init_tensor_uniform(ggml_tensor * t, std::mt19937 & rng, float min, float max);
 
 double time_cell_median(ggml_backend_t backend, const perf_cell & cell, int reps);
 

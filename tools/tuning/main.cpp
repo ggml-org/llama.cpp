@@ -1,4 +1,5 @@
 #include "fa-vec.h"
+#include "mma-rows.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 
@@ -13,6 +14,7 @@ struct tuner_def {
 
 static const tuner_def k_tuners[] = {
     { "fa-vec", tuner_fa_vec_run },
+    { "mma-rows", tuner_mma_rows_run },
 };
 
 static void usage(const char * argv0) {
@@ -23,11 +25,12 @@ static void usage(const char * argv0) {
     printf("\n");
     printf("  tuners:\n");
     printf("    fa-vec            flash-attn vec (Q,NE) for ggml-metal-tuning.cpp\n");
+    printf("    mma-rows          few-row MMA mat-mul row cap for ggml-metal-tuning.cpp\n");
     printf("\n");
     printf("  options:\n");
     printf("    -b <name>         backend device (default: first Metal device)\n");
-    printf("    --dtype <list>    restrict KV dtypes, e.g. f16,q4_0 (default: all)\n");
-    printf("    --dk <list>       restrict head sizes, e.g. 128,192 (default: all)\n");
+    printf("    --dtype <list>    restrict dtypes (fa-vec: KV, mma-rows: src0), e.g. f16,q4_0 (default: all)\n");
+    printf("    --dk <list>       restrict head sizes, e.g. 128,192 (default: all; fa-vec only)\n");
     printf("    --reps <n>        timed reps per candidate, odd for an exact median (default: 7)\n");
     printf("    --seed <n>        RNG seed; per-cell seeds mix it with the shape (default: 1234)\n");
     printf("    --no-cooldown     do not pause/re-measure on thermal drift, only warn\n");
