@@ -131,9 +131,63 @@ static bool category_is_attn_v(const tensor_category cat) {
     return cat == TENSOR_CATEGORY_ATTENTION_V || cat == TENSOR_CATEGORY_ATTENTION_QKV || cat == TENSOR_CATEGORY_ATTENTION_KV_B;
 }
 
+quant_model_attributes quant_attributes_from_model(const llama_model * model, const llama_model_kv_override * kv_overrides) {
+    auto meta = [model](const std::string & key) {
+        char buf[256];
+        return llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) < 0 ? std::string() : std::string(buf);
+    };
+
+    auto find_override = [kv_overrides](const std::string & key, llama_model_kv_override_type tag) -> const llama_model_kv_override * {
+        for (const llama_model_kv_override * o = kv_overrides; o != nullptr && o->key[0] != 0; ++o) {
+            if (key == o->key) { return o->tag == tag ? o : nullptr; }
+        }
+        return nullptr;
+    };
+
+    quant_model_attributes attr;
+    const llama_model_kv_override * o_arch = find_override("general.architecture", LLAMA_KV_OVERRIDE_TYPE_STR);
+    attr.arch_name     = o_arch ? std::string(o_arch->val_str) : meta("general.architecture");
+    attr.arch          = llm_arch_from_string(attr.arch_name);
+    attr.n_layer       = llama_model_n_layer(model);
+    attr.n_layer_nextn = llama_model_n_layer_nextn(model);
+    // the head getters abort on a model without layers
+    if (attr.n_layer + attr.n_layer_nextn > 0) {
+        attr.n_head    = llama_model_n_head(model);
+        attr.n_head_kv = llama_model_n_head_kv(model);
+    }
+
+    const std::string key_expert = attr.arch_name + ".expert_count";
+    const llama_model_kv_override * o_expert = find_override(key_expert, LLAMA_KV_OVERRIDE_TYPE_INT);
+    attr.n_expert = o_expert ? (uint32_t)o_expert->val_i64 : (uint32_t)std::strtoul(meta(key_expert).c_str(), nullptr, 10);
+
+    return attr;
+}
+
+static uint32_t attr_n_gqa(const quant_model_attributes & attr) {
+    return attr.n_head_kv == 0 ? 0 : attr.n_head / attr.n_head_kv;
+}
+
+// check for the models that libllama classes as 70B in load_arch_hparams
+static bool attr_is_70b(const quant_model_attributes & attr) {
+    switch (attr.arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_LLAMA_EMBED:
+            return attr.n_expert != 8 && attr.n_layer == 80 && attr.n_head != attr.n_head_kv;
+        case LLM_ARCH_DECI:
+        case LLM_ARCH_QWEN2:
+        case LLM_ARCH_OLMO:
+        case LLM_ARCH_APERTUS:
+            return attr.n_layer == 80;
+        case LLM_ARCH_JAIS2:
+            return attr.n_layer == 68;
+        default:
+            return false;
+    }
+}
+
 // quantization state
 struct quantize_state_impl {
-    const llama_model                 & model;
+    const quant_model_attributes      & attr;
     const llama_model_quantize_params * params;
 
     int n_attention_wv = 0;
@@ -162,7 +216,7 @@ struct quantize_state_impl {
     std::array<bool, GGML_TYPE_COUNT> ignored_types{};
     bool has_ignored_types = false;
 
-    quantize_state_impl(const llama_model & model, const llama_model_quantize_params * params) : model(model), params(params) {
+    quantize_state_impl(const quant_model_attributes & attr, const llama_model_quantize_params * params) : attr(attr), params(params) {
         // compile regex patterns once - they are expensive
         if (params->tt_overrides) {
             for (const auto * o = params->tt_overrides; o->pattern != nullptr; o++) {
@@ -508,13 +562,12 @@ static double bits_per_weight(ggml_type t) {
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
 
-    // TODO: avoid hardcoded tensor names - use the TN_* constants
-    const llm_arch arch = qs.model.arch;
+    const llm_arch arch = qs.attr.arch;
     auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
         return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
     };
 
-    const int n_expert = std::max(1, (int)qs.model.hparams.n_expert);
+    const int n_expert = std::max(1, (int)qs.attr.n_expert);
     auto layer_info = [n_expert] (int i_layer, int n_layer, const char * tname) {
         if (n_expert > 1) {
             // Experts may not be consecutive and simply dividing i_ffn_down by n_expert does not work,
@@ -617,12 +670,12 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
                ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M    || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
         if (category_is_attn_v(category)) {
-            if (qs.model.hparams.n_gqa() >= 4 || qs.model.hparams.n_expert >= 4) { new_type = GGML_TYPE_Q4_K; }
+            if (attr_n_gqa(qs.attr) >= 4 || qs.attr.n_expert >= 4) { new_type = GGML_TYPE_Q4_K; }
             else { new_type = ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M ? GGML_TYPE_IQ3_S : GGML_TYPE_Q2_K; }
 
             ++qs.i_attention_wv;
         }
-        else if (qs.model.hparams.n_expert == 8 && category == TENSOR_CATEGORY_ATTENTION_K) { new_type = GGML_TYPE_Q4_K; }
+        else if (qs.attr.n_expert == 8 && category == TENSOR_CATEGORY_ATTENTION_K) { new_type = GGML_TYPE_Q4_K; }
         else if (category == TENSOR_CATEGORY_FFN_DOWN) {
             if (qs.i_ffn_down < qs.n_ffn_down/8) {
                 new_type = ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M ? GGML_TYPE_IQ3_S : GGML_TYPE_Q2_K;
@@ -631,33 +684,33 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             ++qs.i_ffn_down;
         }
         else if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
-            if (qs.model.hparams.n_expert == 8) { new_type = GGML_TYPE_Q5_K; }
+            if (qs.attr.n_expert == 8) { new_type = GGML_TYPE_Q5_K; }
             else {
                 if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_S || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) { new_type = GGML_TYPE_IQ2_XXS; }
                 else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M) { new_type = GGML_TYPE_IQ3_S; }
             }
         }
     } else if (category_is_attn_v(category)) {
-        if      (ftype == LLAMA_FTYPE_MOSTLY_Q2_K) { new_type = qs.model.hparams.n_gqa() >= 4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q4_K; }
+        if      (ftype == LLAMA_FTYPE_MOSTLY_Q2_K) { new_type = attr_n_gqa(qs.attr) >= 4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S && attr_n_gqa(qs.attr) >= 4) { new_type = GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
-            new_type = qs.model.hparams.n_gqa() >= 4 ? GGML_TYPE_Q4_K : !qs.has_imatrix ? GGML_TYPE_IQ3_S : GGML_TYPE_IQ3_XXS;
+            new_type = attr_n_gqa(qs.attr) >= 4 ? GGML_TYPE_Q4_K : !qs.has_imatrix ? GGML_TYPE_IQ3_S : GGML_TYPE_IQ3_XXS;
         }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S) && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q4_K; }
+        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S) && attr_n_gqa(qs.attr) >= 4) { new_type = GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M) { new_type = GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) { new_type = qs.i_attention_wv < 2 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = GGML_TYPE_Q5_K; }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q5_K; }
+        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) && attr_n_gqa(qs.attr) >= 4) { new_type = GGML_TYPE_Q5_K; }
         else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M) &&
                 use_more_bits(qs.i_attention_wv, qs.n_attention_wv)) { new_type = GGML_TYPE_Q6_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S && qs.i_attention_wv < 4) { new_type = GGML_TYPE_Q5_K; }
-        if (qs.model.type == LLM_TYPE_70B) {
+        if (attr_is_70b(qs.attr)) {
             // In the 70B model we have 8 heads sharing the same attn_v weights. As a result, the attn_v.weight tensor is
             // 8x smaller compared to attn_q.weight. Hence, we can get a nice boost in quantization accuracy with
             // nearly negligible increase in model size by quantizing this tensor with more bits:
             if (new_type == GGML_TYPE_Q3_K || new_type == GGML_TYPE_Q4_K) { new_type = GGML_TYPE_Q5_K; }
         }
-        if (qs.model.hparams.n_expert == 8) {
+        if (qs.attr.n_expert == 8) {
             // for the 8-expert model, bumping this to Q8_0 trades just ~128MB
             // TODO: explore better strategies
             new_type = GGML_TYPE_Q8_0;
@@ -665,7 +718,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
         ++qs.i_attention_wv;
     } else if (category == TENSOR_CATEGORY_ATTENTION_K) {
-        if (qs.model.hparams.n_expert == 8) {
+        if (qs.attr.n_expert == 8) {
             // TODO: explore better strategies
             new_type = GGML_TYPE_Q8_0;
         }
@@ -685,7 +738,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                      : arch != LLM_ARCH_FALCON || use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q4_K
                      : GGML_TYPE_Q3_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M && (i_layer < n_layer / 8 || (qs.model.hparams.n_expert == 8 && use_more_bits(i_layer, n_layer)))) {
+        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M && (i_layer < n_layer / 8 || (qs.attr.n_expert == 8 && use_more_bits(i_layer, n_layer)))) {
             new_type = GGML_TYPE_Q4_K;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = arch == LLM_ARCH_FALCON ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K; }
@@ -709,7 +762,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         ++qs.i_ffn_down;
     } else if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
         if (arch != LLM_ARCH_FALCON) {
-            if (qs.model.hparams.n_expert == 8) {
+            if (qs.attr.n_expert == 8) {
                 if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL  ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S  ||
@@ -782,7 +835,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
+    if (!tensor_allows_quantization(params, qs.attr.arch, tensor)) { return tensor->type; }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -1047,7 +1100,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     // Check if tensor can be quantized
     auto can_quantize = [&](const ggml_tensor * gt) -> bool {
         if (ggml_n_dims(gt) < 2 || ggml_n_dims(gt) > 3) { return false; } // skip 1D & 4D+ tensors
-        return tensor_allows_quantization(qs.params, qs.model.arch, gt);
+        return tensor_allows_quantization(qs.params, qs.attr.arch, gt);
     };
 
     // DJB2 hashing algorithm
@@ -1125,7 +1178,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         ml.get_key(LLM_KV_GENERAL_NAME, name, false);
         name.erase(0, name.find_last_of('/') + 1);
         std::replace(name.begin(), name.end(), ' ', '_');
-        name.empty() ? checkpoint_file = ml.arch_name : checkpoint_file = name;
+        name.empty() ? checkpoint_file = qs.attr.arch_name : checkpoint_file = name;
         checkpoint_file += "-" + std::string(hex) + ".bpw_state";
 
         if (qs.params->state_file) {
@@ -3362,7 +3415,7 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
         if (tm.category == TENSOR_CATEGORY_OUTPUT) { qs.has_tied_embeddings = false; }
     }
 
-    qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
+    qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)(qs.attr.n_layer + qs.attr.n_layer_nextn);
 }
 
 // main quantization driver
@@ -3388,18 +3441,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
     ml.init_mappings(false); // no prefetching
 
-    auto mparams = llama_model_default_params();
-    std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mparams));
-
-    auto * model = dynamic_cast<llama_model_base *>(model_ptr.get());
-    if (model == nullptr) {
-        GGML_ABORT("fatal error: model does not implement llama_model_base");
+    llama_model_params mparams = llama_model_default_params();
+    mparams.load_mode    = load_mode;
+    mparams.kv_overrides = kv_overrides;
+    mparams.hparams_only = true;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(fname_inp.c_str(), mparams), llama_model_free);
+    if (!model) {
+        throw std::runtime_error(format("failed to load the hyperparameters of %s", fname_inp.c_str()));
     }
 
-    model->load_hparams(ml);
-    model->load_stats  (ml);
-
-    quantize_state_impl qs(*model, params);
+    const quant_model_attributes attr = quant_attributes_from_model(model.get(), kv_overrides);
+    quantize_state_impl qs(attr, params);
 
     if (params->only_copy) { ftype = ml.ftype; }
     const std::unordered_map<std::string, std::vector<float>> * values_data = nullptr;
@@ -3566,7 +3618,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        metadata[i].allows_quantization = tensor_allows_quantization(params, attr.arch, tensor);
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
@@ -3977,8 +4029,8 @@ uint32_t model_quantize(const char * fname_inp, const char * fname_out, const ll
 }
 
 // Helper functions for external tools exposed in llama-ext.h
-quantize_state_impl * quant_init(const llama_model * model, const llama_model_quantize_params * params) {
-    return new quantize_state_impl(*model, params);
+quantize_state_impl * quant_init(const quant_model_attributes * attr, const llama_model_quantize_params * params) {
+    return new quantize_state_impl(*attr, params);
 }
 
 void quant_free(const quantize_state_impl * qs) {
@@ -4011,7 +4063,7 @@ llama_model * quant_model_from_metadata(const llama_quant_model_desc * desc) {
 }
 
 bool quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
-    return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
+    return tensor_allows_quantization(qs->params, qs->attr.arch, tensor);
 }
 
 ggml_type quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type) {
