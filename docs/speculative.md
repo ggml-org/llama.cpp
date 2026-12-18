@@ -177,6 +177,23 @@ See:
 
 - #30506
 
+### TiDAR (`draft-tidar`, `draft-tidar-sf`)
+
+TiDAR self-speculative decoding uses a built-in diffusion and Markov draft head on the target model (such as Zaya 1.5), requiring no separate draft model:
+
+- `draft-tidar` (two-forward): runs a bidirectional full-block (`block_size`) draft canvas pass, evicts the canvas from the KV cache, then verifies causally.
+- `draft-tidar-sf` (single-forward): appends a bidirectional mask canvas to the verify batch and runs the Markov draft head post-decode (`llama-server`).
+
+Pass `--spec-draft-n-max 7` for standard 16-token TiDAR blocks (the default is 3):
+
+```sh
+# two-forward (works in llama-server and llama-speculative-simple)
+llama-server -m Zaya1.5-8B.gguf --spec-type draft-tidar --spec-draft-n-max 7
+
+# single-forward (llama-server)
+llama-server -m Zaya1.5-8B.gguf --spec-type draft-tidar-sf --spec-draft-n-max 7
+```
+
 ### n-gram Cache (`ngram-cache`)
 
 An n-gram is a sequence of n tokens. The n-gram cache implementation maintains statistics about short n-gram sequences.
@@ -287,7 +304,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|draft-tidar|draft-tidar-sf|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -435,6 +452,8 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
+| `draft-tidar` | Use TiDAR two-forward self-speculative decoding with the target model's built-in diffusion/Markov draft head |
+| `draft-tidar-sf` | Use TiDAR single-forward self-speculative decoding (appends a bidirectional mask canvas to the verify batch) |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |

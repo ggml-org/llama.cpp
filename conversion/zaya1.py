@@ -4,7 +4,7 @@ import json
 
 import torch
 
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import Iterable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -75,14 +75,11 @@ class ZayaModel(TextModel):
         self.gguf_writer.add_ssm_conv_kernel(hparams["cca_time0"])
         self.gguf_writer.add_router_hidden_size(hparams["router_hidden_size"])
 
-    @classmethod
-    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        name, _ = item
-        # skip the draft head tensors now, they will be added as part of the TiDAR changes
-        if name.startswith(("diffusion_output_layer.", "diffusion_markov_head.")):
-            return None
-
-        return super().filter_tensors(item)
+        if (tidar := hparams.get("single_forward") or hparams.get("tidar")) is not None:
+            if (head_type := tidar["draft_head_type"]) != "dspark_markov":
+                raise ValueError(f"Zaya 1.5: unsupported TiDAR draft head {head_type!r}")
+            self.gguf_writer.add_block_size(tidar["block_size"])
+            self.gguf_writer.add_mask_token_id(tidar["mask_token_id"])
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         # the router picks one expert, so its matmuls stay F32 like ffn_gate_inp
@@ -131,8 +128,11 @@ class ZayaModel(TextModel):
             # through the base class, which fuses q, k and v with --fuse-qkv
             yield from super().modify_tensors(data_torch, name, bid)
             return
-        if is_tensor(gguf.MODEL_TENSOR.TOKEN_EMBD):
+        if is_tensor(gguf.MODEL_TENSOR.TOKEN_EMBD) or is_tensor(gguf.MODEL_TENSOR.TIDAR_OUTPUT) or is_tensor(gguf.MODEL_TENSOR.DSPARK_MARKOV_W1):
             data_torch = data_torch[:self._n_vocab]
+        elif is_tensor(gguf.MODEL_TENSOR.DSPARK_MARKOV_W2):
+            # [rank, n_vocab] -> [n_vocab, rank], same layout as DSpark
+            data_torch = data_torch.T[:self._n_vocab].contiguous()
         elif is_tensor(gguf.MODEL_TENSOR.SSM_CONV1D):
             data_torch = data_torch.squeeze(1)
         elif is_tensor(gguf.MODEL_TENSOR.CCA_CONV_GRP):

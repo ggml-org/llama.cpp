@@ -1,3 +1,4 @@
+#include "llama-ext.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
@@ -269,6 +270,114 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // ephemeral bidirectional draft canvas scope (LLAMA_ATTN_SCOPE_SPEC_BIDIR):
+    // - canvas queries see normal cells strictly before the canvas start plus all canvas cells bidirectionally
+    // - normal queries never see canvas cells
+    // - tail rollback (p1 < 0) evicts canvas cells; bounded range removal leaves them untouched
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        // API edge cases for models without a TiDAR draft head and null handles
+        {
+            int32_t row = 0;
+            llama_token prev = 0, out = 0;
+            GGML_ASSERT(llama_model_tidar_block_size(nullptr) == 0);
+            GGML_ASSERT(llama_model_tidar_block_size(model.get()) == 0);
+            GGML_ASSERT(llama_tidar_draft(nullptr, 1, 1, &row, &prev, &out) == -1);
+        }
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto add_scoped = [&](llama_seq_id seq_id, const std::vector<llama_pos> & pos, const std::vector<int32_t> & scopes,
+                              std::vector<float> * mask_out = nullptr) {
+            const uint32_t n = (uint32_t) pos.size();
+            std::vector<llama_token>    token(n, 1);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::vector<llama_pos>      pos_mut = pos;
+            std::vector<int32_t>        scopes_mut = scopes;
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos_mut.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+            ubatch.attn_scope   = scopes_mut.data();
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            if (mask_out) {
+                const uint32_t n_kv = kv.get_size();
+                ggml_context_ptr ctx_m(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+                ggml_tensor * mask_t = ggml_new_tensor_2d(ctx_m.get(), GGML_TYPE_F32, n_kv, n);
+                ggml_backend_buffer_ptr buf_m(ggml_backend_alloc_ctx_tensors_from_buft(ctx_m.get(), ggml_backend_cpu_buffer_type()));
+                GGML_ASSERT(buf_m != nullptr);
+
+                llm_attn_mask mask;
+                mask.raw  = mask_t;
+                mask.n_kv = n_kv;
+                kv.set_input_attn_mask(mask, &ubatch, true);
+
+                const float * data = static_cast<const float *>(mask_t->data);
+                mask_out->assign(data, data + (size_t) n_kv * n);
+            }
+
+            return sinfo.head();
+        };
+
+        auto is_open = [&](const std::vector<float> & mask, uint32_t q, uint32_t cell) {
+            return mask[(size_t) q * kv.get_size() + cell] == 0.0f;
+        };
+
+        // prefix [0..3], anchor 4, 2 verify drafts [5, 6] (all DEFAULT), 3 canvas [5, 6, 7] (SPEC_BIDIR)
+        GGML_ASSERT(add_scoped(0, { 0, 1, 2, 3 }, { 0, 0, 0, 0 }) == 0);
+        std::vector<float> mask;
+        GGML_ASSERT(add_scoped(0,
+                { 4, 5, 6, 5, 6, 7 },
+                { LLAMA_ATTN_SCOPE_DEFAULT, LLAMA_ATTN_SCOPE_DEFAULT, LLAMA_ATTN_SCOPE_DEFAULT,
+                  LLAMA_ATTN_SCOPE_SPEC_BIDIR, LLAMA_ATTN_SCOPE_SPEC_BIDIR, LLAMA_ATTN_SCOPE_SPEC_BIDIR },
+                &mask) == 4);
+
+        // cells: 0..3 prefix, 4 anchor, 5..6 verify drafts, 7..9 canvas(B)
+        for (uint32_t cell = 0; cell < 10; ++cell) {
+            // q=0: anchor sees 0..4
+            GGML_ASSERT(is_open(mask, 0, cell) == (cell <= 4));
+            // q=1: draft0 (pos 5) sees 0..5, masked from draft1 and all canvas(B)
+            GGML_ASSERT(is_open(mask, 1, cell) == (cell <= 5));
+            // q=2: draft1 (pos 6) sees 0..6, masked from all canvas(B)
+            GGML_ASSERT(is_open(mask, 2, cell) == (cell <= 6));
+            // q=3..5: canvas(B, pos 5..7) sees 0..4 (pos < 5) and 7..9 (all BIDIR), masked from 5..6 (pos >= 5)
+            for (uint32_t q = 3; q < 6; ++q) {
+                GGML_ASSERT(is_open(mask, q, cell) == (cell <= 4 || cell >= 7));
+            }
+        }
+
+        // bounded range removal must not evict BIDIR cells outside [p0, p1)
+        GGML_ASSERT(kv.seq_rm(0, 0, 2));
+        GGML_ASSERT(kv.seq_pos_min(0) == 2 && kv.seq_pos_max(0) == 7);
+
+        // tail rollback at pos 6 accepts draft at pos 5, rejects draft at pos 6, and evicts all BIDIR cells (including pos 5)
+        GGML_ASSERT(kv.seq_rm(0, 6, -1));
+        GGML_ASSERT(kv.seq_pos_min(0) == 2 && kv.seq_pos_max(0) == 5);
+        // accepted cell 5 (pos 5 < 6) is visible to a subsequent SPEC_BIDIR canvas at pos 6
+        GGML_ASSERT(add_scoped(0, { 6 }, { LLAMA_ATTN_SCOPE_SPEC_BIDIR }, &mask) == 0);
+        GGML_ASSERT(is_open(mask, 0, 5));
+        GGML_ASSERT(kv.seq_rm(0, 6, -1));
+        // cells 0, 1 (from [0, 2)) and cells 6, 7, 8, 9 (rejected draft + 3 BIDIR) are all free; next 4 tokens reuse 0..1 and 6..7
+        GGML_ASSERT(add_scoped(0, { 6, 7 }, { 0, 0 }) == 0);
+        GGML_ASSERT(add_scoped(0, { 8, 9, 10, 11 }, { 0, 0, 0, 0 }) == 6);
     }
 
     llama_backend_free();

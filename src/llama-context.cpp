@@ -999,6 +999,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    tidar_draft_st.reset();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1825,6 +1826,7 @@ bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
     auto reset = [&]() {
+        tidar_draft_st.reset();
         h_nextn_dev     = nullptr;
         h_nextn_dev_dev = nullptr;
         h_nextn_backend = nullptr;
@@ -3438,7 +3440,8 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
-                   bool   batched) {
+                   bool   batched,
+   ggml_backend_sched_t   s) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3460,13 +3463,15 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    ggml_backend_sched_t s_use = s ? s : sched.get();
+
+    auto status = ggml_backend_sched_graph_compute_async(s_use, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // stop polling while the other backends wrap up
-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(s_use) > 1) {
         pause_fn(tp);
     }
 
@@ -4559,6 +4564,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (tidar_draft_st && tidar_draft_st->sched) {
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(tidar_draft_st->sched.get(), backend);
+            }
         }
     }
     return ret;
@@ -5614,4 +5622,238 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int32_t llama_context::tidar_draft(
+              int32_t   n_seq,
+              int32_t   n_steps,
+        const int32_t * h_row_idxs,
+  const llama_token   * prev_tokens,
+        llama_token   * draft_out) {
+    static_assert(sizeof(llama_token) == sizeof(int32_t));
+
+    if (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) {
+        LLAMA_LOG_ERROR("%s: requires unmasked embeddings_nextn\n", __func__);
+        return -1;
+    }
+
+    const int64_t n_embd  = model.hparams.n_embd_out();
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    ggml_tensor * w_diff = model.tidar_output;
+    ggml_tensor * w_m1   = model.dspark_markov_w1;
+    ggml_tensor * w_m2   = model.dspark_markov_w2;
+    if (!w_diff || !w_m1 || !w_m2 || n_embd <= 0 || n_vocab <= 0 ||
+            w_diff->ne[0] != n_embd || w_diff->ne[1] != n_vocab ||
+            w_m1->ne[1] != n_vocab || w_m2->ne[1] != n_vocab ||
+            w_m1->ne[0] != w_m2->ne[0] || w_m1->ne[0] <= 0) {
+        LLAMA_LOG_ERROR("%s: missing or invalid TiDAR draft head tensors\n", __func__);
+        return -1;
+    }
+
+    const int32_t max_steps = (int32_t) model.hparams.dflash_block_size;
+    if (n_seq <= 0 || n_steps <= 0 ||
+            n_seq > (int32_t) cparams.n_seq_max ||
+            n_steps > max_steps ||
+            !h_row_idxs || !prev_tokens || !draft_out) {
+        LLAMA_LOG_ERROR("%s: invalid arguments\n", __func__);
+        return -1;
+    }
+
+    ggml_tensor * h_dev = (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr) ? h_nextn_dev : nullptr;
+    const int64_t n_rows = (int64_t) n_seq * n_steps;
+
+    if (!tidar_draft_st) {
+        tidar_draft_st = std::make_unique<tidar_draft_state>();
+    }
+
+    int64_t n_max_rows = 0;
+    std::vector<int32_t> rows_step_major;
+    if (h_dev) {
+        if (ev_h_nextn_written_recorded) {
+            ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        } else {
+            synchronize();
+        }
+        n_max_rows = h_dev->ne[1];
+        rows_step_major.resize((size_t) n_rows);
+    } else {
+        synchronize();
+        output_reorder();
+        if (embd_nextn.data == nullptr) {
+            LLAMA_LOG_ERROR("%s: embd_nextn buffer is empty\n", __func__);
+            return -1;
+        }
+        n_max_rows = (int64_t) (embd_nextn.size / (uint64_t) n_embd);
+        tidar_draft_st->h_sel.resize((size_t) n_rows * (size_t) n_embd);
+    }
+
+    for (int32_t s = 0; s < n_seq; ++s) {
+        if (prev_tokens[s] < 0 || prev_tokens[s] >= n_vocab) {
+            LLAMA_LOG_ERROR("%s: prev_tokens[%d] = %d out of range\n", __func__, s, prev_tokens[s]);
+            return -1;
+        }
+        for (int32_t step = 0; step < n_steps; ++step) {
+            const int32_t row_idx = h_row_idxs[(size_t) s * n_steps + step];
+            if (row_idx < 0 || row_idx >= n_max_rows) {
+                LLAMA_LOG_ERROR("%s: h_nextn row %d out of range [0, %" PRId64 ")\n", __func__, row_idx, n_max_rows);
+                return -1;
+            }
+            const size_t dst_idx = (size_t) step * n_seq + s;
+            if (h_dev) {
+                rows_step_major[dst_idx] = row_idx;
+            } else {
+                const float * src = embd_nextn.data + (size_t) row_idx * (size_t) n_embd;
+                float       * dst = tidar_draft_st->h_sel.data() + dst_idx * (size_t) n_embd;
+                std::memcpy(dst, src, (size_t) n_embd * sizeof(float));
+            }
+        }
+    }
+
+    const size_t graph_size = std::max<size_t>(512, (size_t) n_steps * 32u + 64u);
+    const size_t ctx_size   = ggml_tensor_overhead() * (64u + (size_t) n_steps * 32u)
+                            + ggml_graph_overhead_custom(graph_size, false);
+
+    struct draft_graph {
+        ggml_cgraph * gf       = nullptr;
+        ggml_tensor * inp_h    = nullptr;
+        ggml_tensor * inp_prev = nullptr;
+        ggml_tensor * out_ids  = nullptr;
+    };
+
+    auto build_draft_graph = [&](ggml_context * ctx0, int32_t g_n_seq, int32_t g_n_steps) -> draft_graph {
+        draft_graph g;
+        g.gf = ggml_new_graph_custom(ctx0, graph_size, false);
+
+        ggml_tensor * h_step = nullptr;
+        if (h_dev) {
+            g.inp_h = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) g_n_seq * g_n_steps);
+            ggml_set_input(g.inp_h);
+            h_step = ggml_get_rows(ctx0, h_dev, g.inp_h);
+        } else {
+            g.inp_h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, (int64_t) g_n_seq * g_n_steps);
+            ggml_set_input(g.inp_h);
+            h_step = g.inp_h;
+        }
+
+        g.inp_prev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, g_n_seq);
+        ggml_set_input(g.inp_prev);
+
+        ggml_tensor * s_diff     = model.w_scales.get(w_diff);
+        ggml_tensor * s_diff_inp = model.w_scales.get_input(w_diff);
+
+        ggml_tensor * base = ggml_mul_mat_ext(ctx0, w_diff, h_step, s_diff, s_diff_inp);
+
+        g.out_ids = llm_build_tidar_markov_chain(
+                ctx0, base, w_m1, w_m2, g.inp_prev, g_n_seq, g_n_steps);
+        ggml_set_output(g.out_ids);
+        ggml_build_forward_expand(g.gf, g.out_ids);
+
+        return g;
+    };
+
+    // reserve once for (n_seq_max, n_steps) so fluctuating n_seq never recreates the scheduler or reallocs
+    if (!tidar_draft_st->sched || tidar_draft_st->sched_n_steps != n_steps || tidar_draft_st->sched_h_dev != h_dev) {
+        tidar_draft_st->gf            = nullptr;
+        tidar_draft_st->sched_n_steps = 0;
+        tidar_draft_st->sched_h_dev   = nullptr;
+        tidar_draft_st->sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(),
+                backend_buft.data(),
+                backend_ptrs.size(),
+                graph_size,
+                /* parallel   = */ false,
+                /* op_offload = */ cparams.op_offload));
+        if (!tidar_draft_st->sched) {
+            LLAMA_LOG_ERROR("%s: failed to create TiDAR draft scheduler\n", __func__);
+            return -2;
+        }
+
+        ggml_context_ptr ctx_res(ggml_init({ ctx_size, nullptr, true }));
+        if (!ctx_res) {
+            tidar_draft_st->sched.reset();
+            LLAMA_LOG_ERROR("%s: failed to create TiDAR reserve context\n", __func__);
+            return -2;
+        }
+        const draft_graph g_res = build_draft_graph(ctx_res.get(), (int32_t) cparams.n_seq_max, n_steps);
+        if (!ggml_backend_sched_reserve(tidar_draft_st->sched.get(), g_res.gf)) {
+            tidar_draft_st->sched.reset();
+            LLAMA_LOG_ERROR("%s: failed to reserve TiDAR draft scheduler\n", __func__);
+            return -2;
+        }
+        tidar_draft_st->sched_n_steps = n_steps;
+        tidar_draft_st->sched_h_dev   = h_dev;
+    }
+
+    ggml_backend_sched_t dsched = tidar_draft_st->sched.get();
+
+    if (!tidar_draft_st->gf || tidar_draft_st->n_seq != n_seq || tidar_draft_st->n_steps != n_steps) {
+        tidar_draft_st->gf       = nullptr;
+        tidar_draft_st->inp_h    = nullptr;
+        tidar_draft_st->inp_prev = nullptr;
+        tidar_draft_st->out_ids  = nullptr;
+
+        ggml_backend_sched_reset(dsched);
+        ggml_backend_sched_set_eval_callback(dsched, cparams.cb_eval, cparams.cb_eval_user_data);
+
+        tidar_draft_st->ctx_gf.reset(ggml_init({ ctx_size, nullptr, true }));
+        if (!tidar_draft_st->ctx_gf) {
+            LLAMA_LOG_ERROR("%s: failed to create TiDAR graph context\n", __func__);
+            return -2;
+        }
+        const draft_graph g = build_draft_graph(tidar_draft_st->ctx_gf.get(), n_seq, n_steps);
+
+        if (!ggml_backend_sched_alloc_graph(dsched, g.gf)) {
+            ggml_backend_sched_reset(dsched);
+            tidar_draft_st->ctx_gf.reset();
+            LLAMA_LOG_ERROR("%s: failed to allocate TiDAR draft graph\n", __func__);
+            return -2;
+        }
+
+        tidar_draft_st->gf       = g.gf;
+        tidar_draft_st->inp_h    = g.inp_h;
+        tidar_draft_st->inp_prev = g.inp_prev;
+        tidar_draft_st->out_ids  = g.out_ids;
+        tidar_draft_st->n_seq    = n_seq;
+        tidar_draft_st->n_steps  = n_steps;
+    }
+
+    if (h_dev) {
+        ggml_backend_tensor_set(tidar_draft_st->inp_h, rows_step_major.data(), 0, rows_step_major.size() * sizeof(int32_t));
+    } else {
+        ggml_backend_tensor_set(tidar_draft_st->inp_h, tidar_draft_st->h_sel.data(), 0, tidar_draft_st->h_sel.size() * sizeof(float));
+    }
+    if (tidar_draft_st->inp_prev) {
+        ggml_backend_tensor_set(tidar_draft_st->inp_prev, prev_tokens, 0, (size_t) n_seq * sizeof(llama_token));
+    }
+
+    const ggml_status status = graph_compute(tidar_draft_st->gf, n_rows > 1, dsched);
+    ggml_backend_sched_synchronize(dsched);
+    if (status != GGML_STATUS_SUCCESS) {
+        return -2;
+    }
+
+    std::vector<int32_t> ids_step_major((size_t) n_rows);
+    ggml_backend_tensor_get(tidar_draft_st->out_ids, ids_step_major.data(), 0, ids_step_major.size() * sizeof(int32_t));
+
+    for (int32_t s = 0; s < n_seq; ++s) {
+        for (int32_t step = 0; step < n_steps; ++step) {
+            draft_out[(size_t) s * n_steps + step] = (llama_token) ids_step_major[(size_t) step * n_seq + s];
+        }
+    }
+
+    return 0;
+}
+
+int32_t llama_tidar_draft(
+        llama_context     * ctx,
+        int32_t             n_seq,
+        int32_t             n_steps,
+        const int32_t     * h_row_idxs,
+        const llama_token * prev_tokens,
+        llama_token       * draft_out) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+    return ctx->tidar_draft(n_seq, n_steps, h_row_idxs, prev_tokens, draft_out);
 }
