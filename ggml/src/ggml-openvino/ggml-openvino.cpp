@@ -2412,11 +2412,25 @@ static bool has_overlapping_rows(const ggml_tensor * t) {
     return false;
 }
 
+// ggml_is_permuted also compares the strides of dims with one or zero elements, which can have any value
+static bool has_permuted_axes(const ggml_tensor * t) {
+    size_t prev_nb = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        if (t->ne[d] > 1) {
+            if (t->nb[d] < prev_nb) {
+                return true;
+            }
+            prev_nb = t->nb[d];
+        }
+    }
+    return false;
+}
+
 // OV keeps the result of an op in logical order, also when ggml writes it in place into a permuted tensor. A VIEW of
 // such a result whose axes are not axes of the result reads ggml's memory order, which OV does not have.
 static bool is_view_of_permuted_memory(const ggml_tensor * t) {
     const ggml_tensor * src = t->op == GGML_OP_VIEW ? t->src[0] : nullptr;
-    if (src == nullptr || !ggml_is_permuted(src)) {
+    if (src == nullptr || !has_permuted_axes(src)) {
         return false;
     }
     for (int d = 0; d < GGML_MAX_DIMS; d++) {
@@ -3382,7 +3396,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     }
     // OV writes a result in logical order, so it can't run an op that ggml computes in place into a permuted tensor.
     // CPY and SET_ROWS have their own destination view checks.
-    if (op->view_src != nullptr && ggml_is_permuted(op) && !ggml_op_is_empty(op->op) && op->op != GGML_OP_CPY &&
+    if (op->view_src != nullptr && has_permuted_axes(op) && !ggml_op_is_empty(op->op) && op->op != GGML_OP_CPY &&
         op->op != GGML_OP_SET_ROWS) {
         return {false, "an in-place write into a permuted tensor is not supported"};
     }
