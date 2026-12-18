@@ -2980,9 +2980,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (!cpy_output_view_is_supported(op)) {
             return {false, "CPY with non-contiguous output view is not supported"};
         }
-        // The GPU plugin computes an f32 MatMul in f16, so a mat-vec of f32 activations copied into a plain buffer at an
-        // offset exceeds the 1e-7 NMSE threshold of the op test about half of the time
-        if (ggml_openvino_is_gpu() && op->src[0]->op == GGML_OP_MUL_MAT && op->src[0]->src[0]->type == GGML_TYPE_F32 &&
+        // The GPU plugin computes an f32 MatMul in f16 unless it asks for F32 precision, so a mat-vec of f32 activations
+        // copied into a plain buffer at an offset exceeds the 1e-7 NMSE threshold of the op test about half of the time
+        if (ggml_openvino_is_gpu() && op->src[0]->op == GGML_OP_MUL_MAT && op->src[0]->ne[1] == 1 &&
+            op->src[0]->src[0]->type == GGML_TYPE_F32 && ggml_prec_get_src(op->src[0], 1) != GGML_PREC_F32 &&
             op->view_src != nullptr && op->view_src->op == GGML_OP_NONE && op->view_offs != 0 &&
             strncmp(op->view_src->name, "cache_", strlen("cache_")) != 0) {
             return {false, "CPY of an f32 mat-vec into an offset view of a plain buffer is not supported on GPU"};
@@ -3378,6 +3379,12 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
 
     if (supported_types.find(op->type) == supported_types.end()) {
         return {false, "tensor type " + std::string(ggml_type_name(op->type)) + " is not supported"};
+    }
+    // OV writes a result in logical order, so it can't run an op that ggml computes in place into a permuted tensor.
+    // CPY and SET_ROWS have their own destination view checks.
+    if (op->view_src != nullptr && ggml_is_permuted(op) && !ggml_op_is_empty(op->op) && op->op != GGML_OP_CPY &&
+        op->op != GGML_OP_SET_ROWS) {
+        return {false, "an in-place write into a permuted tensor is not supported"};
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         auto * src = op->src[i];

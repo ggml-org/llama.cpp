@@ -1063,8 +1063,10 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                 }
             } else if (node->src[1]->view_src == node->view_src && node->view_src->op == GGML_OP_NONE &&
                        ggml_is_contiguous(node->src[1]) && !is_recurrent_cache(node->view_src) &&
-                       strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0) {
-                // A contiguous block of a plain tensor at a static offset, as op_case 4 above
+                       strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0 &&
+                       get_tensor_used_op(node) == nullptr) {
+                // A contiguous block of a plain tensor at a static offset, as op_case 4 above. op_case 4 gives the
+                // whole updated tensor as the CPY result, so it fits only a CPY result that no node reads.
                 op_case = 4;
             }
         }
