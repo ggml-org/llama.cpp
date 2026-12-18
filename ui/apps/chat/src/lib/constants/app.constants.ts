@@ -9,6 +9,9 @@ export const APP_NAME = import.meta.env?.VITE_PUBLIC_APP_NAME || 'Llama Chat';
  */
 export const AGENT_ENABLED = import.meta.env?.VITE_PUBLIC_AGENTIC !== 'false';
 
+/** The models manager is off for now: its entry points and its setting stay hidden. */
+export const MODELS_MANAGER_ENABLED = false;
+
 /**
  * Whether this build can share conversations to Hugging Face: a build has the
  * sharing and its sign-in unless made with VITE_PUBLIC_HUGGING_FACE=false

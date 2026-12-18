@@ -254,6 +254,39 @@ def test_systemone_prompt_cache_child_slots(tmp_path):
         assert f.read().count("__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__") == n_restored + len(states)
 
 
+@pytest.mark.parametrize("decision_type", ["clef", "clef-omni", "lfm3-d1"])
+def test_systemone_images_then_text_no_realloc(decision_type: str, monkeypatch):
+    global server
+    # abort on realloc, the reserved graph must fit both text and mixed batches
+    monkeypatch.setenv("GGML_SCHED_DEBUG_REALLOC", "1")
+    server = ServerPreset.tinydecision(decision_type)
+    server.start()
+    image = get_img_url("IMG_BASE64_URI_0")
+    for data in [
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS, "images": [image]},
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS},
+        {"state": TEST_STATE * 20, "questions": TEST_QUESTIONS},
+    ]:
+        res = server.make_request("POST", "/v1/systemone", data=data)
+        assert res.status_code == 200
+
+
+@pytest.mark.parametrize("decision_type", ["clef-omni", "lfm2-d1-omni", "lfm3-d1-omni"])
+def test_systemone_audio_then_text_no_realloc(decision_type: str, monkeypatch):
+    global server
+    monkeypatch.setenv("GGML_SCHED_DEBUG_REALLOC", "1")
+    server = ServerPreset.tinydecision(decision_type)
+    server.start()
+    audio = "data:audio/wav;base64," + get_wav_base64()
+    for data in [
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS, "audio": [audio]},
+        {"state": TEST_STATE, "questions": TEST_QUESTIONS},
+        {"state": TEST_STATE * 20, "questions": TEST_QUESTIONS},
+    ]:
+        res = server.make_request("POST", "/v1/systemone", data=data)
+        assert res.status_code == 200
+
+
 def test_systemone_images():
     global server
     server = ServerPreset.tinyopenjev()

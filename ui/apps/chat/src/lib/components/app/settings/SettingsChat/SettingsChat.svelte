@@ -24,7 +24,6 @@
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
-		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
@@ -165,14 +164,10 @@
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
 
-		// Data is a subsection of General now, so its slug opens General
-		const target =
-			slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT ? SETTINGS_SECTION_SLUGS.GENERAL : slug;
-
 		// an advanced section opens by listing it in the menu
-		if (!menuSections.some((section) => section.slug === target)) revealAdvanced();
+		if (!menuSections.some((section) => section.slug === slug)) revealAdvanced();
 
-		activeSlug = target;
+		activeSlug = slug;
 		void tick().then(() => (key ? revealSetting(key) : scrollToTop()));
 	}
 
@@ -223,12 +218,10 @@
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
-	// the feature switches, for any server: MCP works in a plain chat too, the models manager
-	// opens an app surface of its own, and the switch that lists the advanced sections is on
-	// offer wherever there are any
+	// the feature switches, for any server: MCP works in a plain chat too
 	let featureFields = $derived(
-		[...(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []), ...SETTINGS_MODELS_MANAGER_FIELDS].filter(
-			(field) => isSettingShownOn(field, deviceStore.isMobile)
+		(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []).filter((field) =>
+			isSettingShownOn(field, deviceStore.isMobile)
 		)
 	);
 
@@ -448,20 +441,17 @@
 
 				{@render essentials([...featureFields, ...textFields])}
 
-				<SettingsChatImportExportTab parts={['export', 'import']} />
-
 				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
 				     a line so it does not read as part of the list -->
 				<div class="border-t border-divider pt-5">
 					{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
 				</div>
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
+				<SettingsChatImportExportTab />
 			{:else}
 				{@render groups(activeGroups, activeSection)}
 
 				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
-					<!-- the action that cannot be undone waits behind the advanced switch -->
-					<SettingsChatImportExportTab parts={['delete']} />
-
 					<div class="flex justify-end gap-2">
 						<Button onclick={() => window.location.reload()} variant="outline">
 							<RefreshCw class="size-icon-md" />
@@ -482,6 +472,7 @@
 					fields={group.fields}
 					{localConfig}
 					onConfigChange={handleConfigChange}
+					withPicker
 				/>
 			{:else}
 				<SettingsChatFields
