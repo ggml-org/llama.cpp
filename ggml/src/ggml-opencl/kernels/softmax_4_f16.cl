@@ -243,7 +243,8 @@ kernel void kernel_fa_p8_fixup(
         int has_sinks,
         int nblk,
         int row_blk,                // blocks per row of bmax/bsum/dp (the padded pitch), >= nblk
-        int N
+        int N,
+        int use_quantized_v         // mark mixed blocks in dp for the S8 V kernel
 ) {
     const int n    = get_group_id(0);
     const int head = get_group_id(1);
@@ -264,12 +265,36 @@ kernel void kernel_fa_p8_fixup(
     }
 
     float lsum = 0.0f;
+    int first_partial = nblk;
+    int last_partial = -1;
+    int n_partial = 0;
     for (int b = get_local_id(0); b < nblk; b += get_local_size(0)) {
         const float m = bm[b];
+        const float s = bs[b];
         // Use a finite sentinel: -cl-finite-math-only can remove infinity checks.
         const float f = (m > -1.0e30f && rowmax > -1.0e30f) ? exp(m - rowmax) : 0.0f;
-        dr[b] = f / 255.0f;
-        lsum += bs[b]*f;
+        float sc = f / 255.0f;
+        // The KQ kernel negates the sum of blocks with both visible and masked entries.
+        // Their masked V could set the S8 scale, so the KQV kernel uses the F16 V there.
+        if (use_quantized_v && s < 0.0f && sc > 0.0f) {
+            sc = -sc;
+            first_partial = min(first_partial, b);
+            last_partial = b;
+            n_partial++;
+        }
+        dr[b] = sc;
+        lsum += fabs(s)*f;
+    }
+    if (use_quantized_v) {
+        first_partial = sub_group_reduce_min(first_partial);
+        last_partial = sub_group_reduce_max(last_partial);
+        n_partial = sub_group_reduce_add(n_partial);
+        if (get_local_id(0) == 0) {
+            // The KV pitch reserves at least two extra block scales per row.
+            // A negative first block (-1 - first) means more mixed blocks lie between first and last.
+            const int first = n_partial > 2 ? -1 - first_partial : first_partial;
+            vstore2((int2)(first, last_partial), 0, (global int *)(dr + nblk));
+        }
     }
     float sum = sub_group_reduce_add(lsum);
     if (has_sinks && rowmax > -1.0e30f) {

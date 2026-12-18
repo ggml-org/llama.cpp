@@ -6,9 +6,10 @@ import {
 	encodeFileLinkPath,
 	fileMentionLinkRe,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	MENTION_BADGE_FILE_ICON_PATHS,
-	MENTION_BADGE_FOLDER_ICON_PATHS
+	MENTION_BADGE_FOLDER_ICON_PATHS,
+	splitMentionSegments
 } from '#lib/utils/index.ts';
 import { describe, expect, it } from 'vitest';
 
@@ -28,7 +29,7 @@ describe('encodeFileLinkPath', () => {
 	});
 
 	it('encodes parentheses in macOS screenshot names', () => {
-		expect(encodeFileLinkPath('/Users/foo/Pic (1).png')).toBe('/Users/foo/Pic%20(1).png');
+		expect(encodeFileLinkPath('/Users/foo/Pic (1).png')).toBe('/Users/foo/Pic%20%281%29.png');
 	});
 });
 
@@ -62,6 +63,17 @@ describe('fileMentionLinkRe', () => {
 	it('stops at the closing paren of an adjacent badge', () => {
 		expect(fileMentionLinkRe().exec('[a](file:///p)[b](file:///q)')?.[0]).toBe('[a](file:///p)');
 	});
+
+	it('stops at the closing paren when punctuation follows the link', () => {
+		const value = '[a](file:///p), then [b](file:///q)';
+
+		expect(fileMentionLinkRe().exec(value)?.[0]).toBe('[a](file:///p)');
+		expect(splitMentionSegments(value).map((segment) => segment.text)).toEqual([
+			'[a](file:///p)',
+			', then ',
+			'[b](file:///q)'
+		]);
+	});
 });
 
 describe('getMentionBadgeIconPaths', () => {
@@ -74,26 +86,20 @@ describe('getMentionBadgeIconPaths', () => {
 	});
 });
 
-describe('getMentionBadgeLabel', () => {
-	it('returns the name by default', () => {
-		expect(getMentionBadgeLabel('bar', '/Users/foo/bar/', false)).toBe('bar');
-	});
-
-	it('renders the decoded full path without the trailing separator', () => {
-		expect(getMentionBadgeLabel('bar', '/Users/foo/bar/', true)).toBe('/Users/foo/bar');
-		expect(getMentionBadgeLabel('shot', '/Users/foo/Screenshot%20(1).png', true)).toBe(
+describe('getMentionBadgeTitle', () => {
+	it('gives the decoded full path without the trailing separator', () => {
+		expect(getMentionBadgeTitle('/Users/foo/bar/')).toBe('/Users/foo/bar');
+		expect(getMentionBadgeTitle('/Users/foo/Screenshot%20(1).png')).toBe(
 			'/Users/foo/Screenshot (1).png'
 		);
 	});
 
 	it('abbreviates a known home prefix to a tilde', () => {
-		expect(getMentionBadgeLabel('main.rs', '/home/user/src/main.rs', true, '/home/user')).toBe(
-			'~/src/main.rs'
-		);
+		expect(getMentionBadgeTitle('/home/user/src/main.rs', '/home/user')).toBe('~/src/main.rs');
 	});
 
-	it('falls back to the name when the decoded path is empty', () => {
-		expect(getMentionBadgeLabel('root', '/', true)).toBe('root');
+	it('keeps the path when the decoded one is empty', () => {
+		expect(getMentionBadgeTitle('/')).toBe('/');
 	});
 });
 
@@ -164,7 +170,7 @@ describe('buildMentionInsertion', () => {
 			{ end: 4, start: 0 }
 		)!;
 
-		expect(newValue).toBe('[Pic (1).png](file:///Users/foo/Desktop/Pic%20(1).png) ');
+		expect(newValue).toBe('[Pic (1).png](file:///Users/foo/Desktop/Pic%20%281%29.png) ');
 	});
 
 	it('re-adds the directory marker when the cleaned path empties', () => {

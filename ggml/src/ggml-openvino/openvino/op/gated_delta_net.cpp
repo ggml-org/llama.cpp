@@ -1,12 +1,11 @@
 #include "gated_delta_net.hpp"
 
 #include "../node_context.h"
+#include "recurrent_replay_graph.hpp"
 #include "../op_table.h"
 #include "../utils.h"
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-#include "recurrent_cache_update.hpp"
-#endif
 #include "ggml-openvino/ggml-openvino-extra.h"
+#include "paged_gated_delta_net.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -30,6 +29,7 @@
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/minimum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/normalize_l2.hpp>
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/range.hpp>
 #include <openvino/op/reduce_mean.hpp>
@@ -44,6 +44,7 @@
 #include <openvino/op/tile.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/util/precision_sensitive_attribute.hpp>
 #include <utility>
 #include <vector>
 
@@ -402,7 +403,9 @@ static OutputVector translate_gdn_snapshots(const Output<Node> & q,
     return {attention, states};
 }
 
-static OutputVector translate_gdn(const NodeContext & context, const OutputVector * cache_inputs) {
+static OutputVector translate_gated_delta_net_impl(const NodeContext & context, const PagedGdnRows * paged) {
+    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[1] == 0,
+                                  "GATED_DELTA_NET replay requires a complete recurrent cache group");
     auto v_shape = context.get_input_shape(2).to_shape();  // [B, T, H_v, S_v]
     auto q_shape = context.get_input_shape(0).to_shape();  // [B, T, H_k, S_k]
 
@@ -411,7 +414,7 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
     const bool kda = context.get_input_shape(3)[3] != 1;
     if (kda && !gdn_per_key_gate_supported()) {
         // the reference loop reads and writes the state in the ggml layout, one state per call
-        FRONT_END_OP_CONVERSION_CHECK(!cache_inputs && context.get_output_op_params()[0] == 1 &&
+        FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[0] == 1 &&
                                           !ggml_openvino_gdn_native_state_enabled(),
                                       "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 "
                                       "gate for recurrent caches, state snapshots or the native state layout");
@@ -479,7 +482,7 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
     // resets and slot copies move whole states, and supports_op aborts instead of falling back to CPU.
     const bool native_state = ggml_openvino_gdn_native_state_enabled();
     auto state_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 1, 3, 2});
-    if (!native_state && !cache_inputs && snapshot_count == 1) {
+    if (!native_state && snapshot_count == 1) {
         state = std::make_shared<ov::op::v1::Transpose>(state, state_perm);
     }
 
@@ -514,21 +517,50 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
         g = std::make_shared<ov::op::v1::Multiply>(g, mask);
     }
 
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-    if (cache_inputs) {
-        OutputVector args{q, k, v, (*cache_inputs)[0], g, beta};
-        args.insert(args.end(), cache_inputs->begin() + 1, cache_inputs->end());
-        auto fused = std::make_shared<ov::op::internal::RecurrentGatedDeltaNetUpdate>(
-            args, fuse_qk_l2norm, q_eps, k_eps, snapshot_count);
-        fused->set_friendly_name(context.get_name() + "/RecurrentGatedDeltaNetUpdate");
-        // The matched state VIEW is consumed only by the overridden full-cache
-        // writeback. Route that cache directly instead of materializing snapshots.
-        if (context.get_output_names().size() == 3) {
-            return {fused->output(0), fused->output(0), (*cache_inputs)[0]};
-        }
-        return {fused->output(0), (*cache_inputs)[0]};
+    if (paged) {
+        FRONT_END_OP_CONVERSION_CHECK(snapshot_count == 1 && !kda && context.get_output_names().size() == 2,
+                                      "Paged GATED_DELTA_NET needs one state, a scalar gate and split outputs");
+        auto i64c = [](const std::vector<int64_t> & values) {
+            return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+        };
+        auto i32s = [](int32_t value) {
+            return ov::op::v0::Constant::create(ov::element::i32, {}, {value});
+        };
+        auto flat = [&](const Output<Node> & x, const std::vector<int64_t> & dims) -> Output<Node> {
+            return std::make_shared<ov::op::v1::Reshape>(x, i64c(dims), false);
+        };
+        const int64_t S_k = q_shape[3];
+        // [B, T, H, S] -> [B * T, H, S]: one subsequence of T tokens per sequence
+        auto shape = std::make_shared<ov::op::v3::ShapeOf>(v, ov::element::i32);
+        auto dim = [&](int64_t axis) {
+            return std::make_shared<ov::op::v8::Gather>(shape, i32s((int32_t) axis), i32s(0));
+        };
+        auto seqs = std::make_shared<ov::op::v4::Range>(i32s(0), dim(0), i32s(1), ov::element::i32);
+        auto bounds = std::make_shared<ov::op::v4::Range>(i32s(0), std::make_shared<ov::op::v1::Add>(dim(0), i32s(1)),
+                                                          i32s(1), ov::element::i32);
+        auto begins = std::make_shared<ov::op::v1::Multiply>(bounds, dim(1));
+        auto unsq = [&](const Output<Node> & x) {
+            return std::make_shared<ov::op::v0::Unsqueeze>(x, i32s(1));
+        };
+        // each sequence s reads and writes cell head + s: prepare_paged_gdn_banks has moved its state there
+        Output<Node> rows = std::make_shared<ov::op::v1::Add>(
+            seqs, flat(std::make_shared<ov::op::v0::Convert>(paged->head, ov::element::i32), {1}));
+        auto blocks = flat(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{unsq(rows), unsq(rows)}, 1), {-1});
+        auto block_begins = std::make_shared<ov::op::v1::Multiply>(bounds, i32s(2));
+        auto zeros = std::make_shared<ov::op::v1::Multiply>(seqs, i32s(0));
+        // ggml rows hold [H_v, S_v, S_k] with S_k contiguous, the table layout of the op
+        auto table = flat(paged->table, {-1, H_v, S_v, S_k});
+        auto pgdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
+            flat(q, {-1, H_v, S_k}), flat(k, {-1, H_v, S_k}), flat(v, {-1, H_v, S_v}), table, flat(g, {-1, H_v}),
+            flat(beta, {-1, H_v}), begins, blocks, block_begins, zeros, zeros, fuse_qk_l2norm, q_eps, k_eps);
+        // the op writes the f32 table in place: keep it f32, a converted copy would drop the update
+        ov::disable_conversion(pgdn, ov::element::f16);
+        ov::mark_as_precision_sensitive(pgdn->input(3));
+        Output<Node> attn = std::make_shared<ov::op::v1::Reshape>(
+            pgdn, std::make_shared<ov::op::v3::ShapeOf>(v, ov::element::i64), false);
+        // the state output is unused: the write-back CPY maps to the updated table
+        return rename_outputs_with_suffix({attn, table}, context.get_name());
     }
-#endif
 
     Output<Node> attn_4d, states;
     if (snapshot_count > 1) {
@@ -571,14 +603,49 @@ static OutputVector translate_gdn(const NodeContext & context, const OutputVecto
 }
 
 OutputVector translate_gated_delta_net(const NodeContext & context) {
-    return translate_gdn(context, nullptr);
+    return translate_gated_delta_net_impl(context, nullptr);
 }
 
-#ifdef GGML_OPENVINO_HAS_CACHE_UPDATE
-OutputVector translate_recurrent_gated_delta_net(const NodeContext & context, const OutputVector & cache_inputs) {
-    return translate_gdn(context, &cache_inputs);
+OutputVector translate_paged_gated_delta_net(const NodeContext & context, const PagedGdnRows & rows) {
+    return translate_gated_delta_net_impl(context, &rows);
 }
-#endif
+
+OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context, const OutputVector & banks) {
+    auto q = context.get_input(0), k = context.get_input(1);
+    const auto shape = context.get_input_shape(2);
+    auto v = process_view_input(context, 2, shape[2].get_length() * shape[3].get_length(), 3);
+    if (context.get_view_input_size(2)) {
+        v = std::make_shared<ov::op::v0::Squeeze>(v, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+        v = std::make_shared<ov::op::v1::Reshape>(v, ov::op::v0::Constant::create(ov::element::i64, {4},
+            std::vector<int64_t>{0, 0, shape[2].get_length(), shape[3].get_length()}), true);
+    }
+    if (context.get_op_case() == 1 && ggml_openvino_gdn_prescale_enabled()) {
+        q = std::make_shared<ov::op::v1::Multiply>(q,
+            ov::op::v0::Constant::create(ov::element::f32, {1}, {ggml_openvino_gdn_q_scale()}));
+    } else {
+        Output<Node> raw_q, raw_k;
+        float q_eps, k_eps;
+        if (match_gdn_l2_norm(q, raw_q, q_eps) && match_gdn_l2_norm(k, raw_k, k_eps)) {
+            auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+            q = std::make_shared<ov::op::v0::NormalizeL2>(raw_q, axis, q_eps, ov::op::EpsMode::ADD);
+            k = std::make_shared<ov::op::v0::NormalizeL2>(raw_k, axis, k_eps, ov::op::EpsMode::ADD);
+        }
+    }
+    // The replay graph reads the head count and the width of the gate and beta from their shapes, which the
+    // translation of their producers can leave dynamic. Take them from the GGML shapes.
+    auto static_heads = [&](int index) -> Output<Node> {
+        const auto ggml_shape = context.get_input_shape(index);
+        return std::make_shared<ov::op::v1::Reshape>(
+            context.get_input(index),
+            ov::op::v0::Constant::create(
+                ov::element::i64, {4},
+                std::vector<int64_t>{0, 0, ggml_shape[2].get_length(), ggml_shape[3].get_length()}),
+            true);
+    };
+    return ov::recurrent_replay::build({q, k, v, banks[0], static_heads(3), static_heads(4), banks[1], banks[2],
+                                        banks[3], banks[4], banks[5], banks[6]},
+                                       false);
+}
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {
     num_inputs_check(context, 6, 6);

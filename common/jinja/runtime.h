@@ -825,7 +825,7 @@ struct runtime {
         }
         size_t w = 0;
         for (size_t r = 1; r < p.size(); r++) {
-            if (p[w].is_input == p[r].is_input) {
+            if (p[w].mark == p[r].mark) {
                 p[w].val += p[r].val;
             } else {
                 w++;

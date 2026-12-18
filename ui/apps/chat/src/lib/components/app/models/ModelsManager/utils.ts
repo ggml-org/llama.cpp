@@ -4,7 +4,7 @@ import { HuggingFaceService, ModelsService } from '#lib/services/index.ts';
 import { modelsStore } from '#lib/stores/index.ts';
 import type {
 	ModelDownloadEntry,
-	ModelDownloadProgress,
+	ModelDownloadFilesProgress,
 	ModelOption,
 	ModelSidecarBadge
 } from '#lib/types/models.js';
@@ -30,7 +30,7 @@ export function hasActiveFilters(
 }
 
 /** Byte counts of a tracked download: live while it runs, frozen while paused. */
-export function downloadProgressFor(repoWithTag: string): ModelDownloadProgress | null {
+export function downloadProgressFor(repoWithTag: string): ModelDownloadFilesProgress | null {
 	return (
 		modelsStore.status.getDownloadProgress(repoWithTag) ??
 		modelsStore.status.getPausedDownloadProgress(repoWithTag)

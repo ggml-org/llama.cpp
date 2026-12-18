@@ -130,6 +130,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled)"));
 
     add((new field_num("repeat_penalty", params.sampling.penalty_repeat))
+        ->add_alias("repetition_penalty")
         ->set_desc("Control the repetition of token sequences in the generated text (1.0 = disabled)"));
 
     add((new field_num("frequency_penalty", params.sampling.penalty_freq))
@@ -574,6 +575,7 @@ std::vector<std::unique_ptr<field>> make_tts_schema(server_task & task) {
         ->set_desc("Max number of audio frames to generate"));
 
     add((new field_num("repeat_penalty", task.params.sampling.penalty_repeat))
+        ->add_alias("repetition_penalty")
         ->set_desc("Repetition penalty applied to the backbone sampler over the whole generation"));
 
     add((new field_bool("stream", task.params.stream))

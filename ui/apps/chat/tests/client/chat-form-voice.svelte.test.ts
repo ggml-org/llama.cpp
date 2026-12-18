@@ -32,7 +32,6 @@ function seed(
 	restore = seedStores({
 		config: {
 			...config,
-			autoMicOnEmpty: true,
 			[SETTINGS_KEYS.VOICE_INPUT_MODE]: inputMode,
 			[SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES]: true
 		},
@@ -117,7 +116,7 @@ describe('the microphone', () => {
 		expect(state.value).toContain('Hello');
 	});
 
-	it('stays after the stop button while a reply streams, looking like it', async () => {
+	it('stays in its place while a reply streams, with stop where send was', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
 		const { recorder, screen } = await renderForm({ isLoading: true });
@@ -128,12 +127,12 @@ describe('the microphone', () => {
 
 		await expect.element(mic).toBeEnabled();
 
-		// the last button of the row, filled like the stop button before it
+		// stop takes the send button's place at the end of the row, after the microphone
 		const stop = screen.getByRole('button', { exact: true, name: 'Stop' }).element();
 		const micButton = mic.element();
 
-		expect(stop.compareDocumentPosition(micButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		expect(micButton.getAttribute('data-variant')).toBe(stop.getAttribute('data-variant'));
+		expect(micButton.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(stop.parentElement?.lastElementChild).toBe(stop);
 
 		await mic.click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
@@ -247,13 +246,18 @@ describe('while a reply streams', () => {
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 
-		// nothing said yet: nothing to send
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		// nothing said yet: nothing to send, the reply's stop button stays
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Stop' }))
+			.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('And one more thing');
 		await expect.poll(() => state.value).toBe('And one more thing');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 	});
 
@@ -264,10 +268,12 @@ describe('while a reply streams', () => {
 
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('What about tomorrow');
-		await expect.element(screen.getByRole('button', { name: 'Stop and send' })).toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { exact: true, name: 'Send' })).toBeEnabled();
 	});
 
 	it('keeps the microphone beside the send button once a voice message is attached', async () => {
@@ -482,7 +488,8 @@ describe('dictation', () => {
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		recorder.say('Hello there');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		// the form's own send button stops the recording and sends
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 		expect(state.value).toBe('Hello there');
 	});

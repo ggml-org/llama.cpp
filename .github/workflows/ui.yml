@@ -33,6 +33,10 @@ permissions:
   contents: read
 
 env:
+  # Vitest collects Chromium garbage after each browser test file only once the temp disk has less
+  # free space than this; set above any disk, it always does. Without it a tab keeps every finished
+  # file in memory until it runs out and closes, and the files still queued for it never run.
+  VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: 1048576
   LLAMA_ARG_LOG_COLORS: 1
   LLAMA_ARG_LOG_PREFIX: 1
   LLAMA_ARG_LOG_TIMESTAMPS: 1
@@ -53,7 +57,7 @@ jobs:
   ui-checks:
     name: Checks
     needs: ui-build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -124,7 +128,7 @@ jobs:
 
   lib-checks:
     name: Library checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -160,7 +164,7 @@ jobs:
 
   voice-checks:
     name: Voice checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -191,7 +195,7 @@ jobs:
 
   harness-checks:
     name: Harness checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -222,7 +226,7 @@ jobs:
 
   demo-checks:
     name: Demo harness checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -245,7 +249,7 @@ jobs:
 
   chat-only-build:
     name: Chat-only build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -277,7 +281,7 @@ jobs:
 
   huggingface-lib-bundle:
     name: Hugging Face lib in the bundle
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -297,24 +301,24 @@ jobs:
       - name: Build with and without the Hugging Face lib
         run: |
           npm run build
-          VITE_PUBLIC_HUGGING_FACE=true LLAMA_UI_OUT_DIR=dist-with-sharing npm run build
+          VITE_PUBLIC_HUGGING_FACE=false LLAMA_UI_OUT_DIR=dist-without-sharing npm run build
         working-directory: ui/apps/chat
 
       # a text of the lib's sign-in: it is in the bundle only when the lib is
-      - name: Check the Hugging Face lib is only in the bundle built with it
+      - name: Check the Hugging Face lib is in the default bundle and not in the one built without it
         run: |
           marker="Hugging Face sent no access token back"
-          if ! grep -rlq "$marker" dist-with-sharing; then
-            echo "The bundle built with the Hugging Face lib does not contain it" && exit 1
+          if ! grep -rlq "$marker" dist; then
+            echo "The default bundle does not contain the Hugging Face lib" && exit 1
           fi
-          if grep -rlq "$marker" dist; then
-            echo "The default bundle contains the Hugging Face lib" && exit 1
+          if grep -rlq "$marker" dist-without-sharing; then
+            echo "The bundle built without the Hugging Face lib contains it" && exit 1
           fi
         working-directory: ui/apps/chat
 
   huggingface-lib-checks:
     name: Hugging Face lib checks
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -340,10 +344,37 @@ jobs:
         run: npm test
         working-directory: ui/lib/huggingface
 
+  mcp-lib-checks:
+    name: MCP lib checks
+    runs-on: hf-jobs-cpu-performance
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: ui/lib/mcp
+
+      - name: Run type checking
+        run: npm run check
+        working-directory: ui/lib/mcp
+
+      - name: Run tests
+        run: npm test
+        working-directory: ui/lib/mcp
+
   e2e-tests:
     name: E2E Tests
     needs: ui-build
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-performance
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -382,9 +413,6 @@ jobs:
         if: ${{ always() && steps.playwright.conclusion == 'success' }}
         run: npm run build-storybook
         working-directory: ui/apps/chat
-        env:
-          # its stories show the Hugging Face lib
-          VITE_PUBLIC_HUGGING_FACE: "true"
 
       - name: Run UI tests
         if: ${{ always() && steps.playwright.conclusion == 'success' }}

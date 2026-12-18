@@ -190,6 +190,7 @@ Get a list of tools, each tool has these fields:
 - `tool` (string): the ID name of the tool, to be used in POST call. Example: `read_file`
 - `display_name` (string): the name to be displayed on UI. Example: `Read file`
 - `type` (string): `"server"` for a server tool, or `"mcp"` for a tool exposed by an MCP server
+- `mcp_server` (string, only when `type` is `"mcp"`): the name of the MCP server the tool comes from, as declared in `--mcp-servers-config`. Example: `imcp`
 - `permissions` (object): a mapping string --> boolean that indicates the permission required by this tool. This is useful for the UI to ask the user before calling the tool. For now, the only permission supported is `"write"`
 - `definition` (object): the OAI-compat definition of this tool
 
@@ -264,6 +265,23 @@ or, if `invoke()` threw:
 
 There is no `[DONE]` sentinel (unlike `/chat/completions`), the stream ends after the `done`
 
+**Background tasks**
+
+`exec_shell_command` runs every command as a task. With an `X-Conversation-Id` header, set by the client and never by the model, a task can move to the background: owned by that conversation, it keeps running after its call returns. Without the header, commands run and block as before.
+
+- `params.background: true` runs the command with no timeout: if it still runs after `params.background_after_seconds` (default 1), it moves to the background and the call returns with the output so far and a `task_id`; a command that ends before returns like any other
+- a command moved to the background, by `background` or by `POST /tools/tasks`, loses its timeout
+- task ids are random, so a client can not guess the tasks of another conversation
+- with `stream: true`, the first event carries the id of the command: `{"chunk": "", "exec_id": 3}`
+
+Routes, all scoped to the conversation the request names:
+- `POST /tools/tasks` with `{"conv_id": "c", "from_exec_id": 3}`: move a running command to the background, its call returns at once and the task keeps the same id
+- `GET /tools/tasks/events?conv_ids=a,b`: SSE, a `snapshot` of the background tasks of these conversations, then `task_started`, `task_output` (`id` and `offset`, at most one every 500 ms per task) and `task_exited`
+- `GET /tools/tasks/output?conv_id=c&id=3&from=0`: the task, its `output` since `from`, `next` for the next read, and `skipped` when older output was dropped (256 KB kept per task)
+- `DELETE /tools/tasks?conv_id=c&id=3`: stop a task and everything it started
+
+The model gets the `background_task` tool (`list`, `output`, `stop`) for the tasks of its conversation. Everything still running is stopped when the server exits.
+
 ### Router mode: how child <--> router communicates
 
 Upon spawning a new child process using `subprocess`, both child and router listen to the stdout/stderr (combined)
@@ -292,6 +310,26 @@ The flow for downloading a new model:
 - Child process runs the download and report status back to router via stdin/out
 - If a stop request comes in, the router asks the child process to stop (same mechanism as running a model in child process)
 - Otherwise, upon completion, we call `load_models()` to refresh the list of models
+
+### Service socket (`llama service`)
+
+The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file inherits the permissions of the config directory.
+
+`POST /service/spawn` goes to `server_models::spawn()`:
+- the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
+- the model is registered with `SERVER_MODEL_SOURCE_SPAWNED` and is evicted like any other model. A reload keeps it while it runs, and after an eviction too: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow
+- if an entry of that name exists (for ex. the cached model), it is kept in `instance_t::shadow` and restored by `on_child_exit()`
+- the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and applied by `load()`, so a later autoload of the same entry runs it the same way
+
+Each child's stderr lines go through `server_models::on_child_log()` into a `server_log_ring` (one per instance, 2000 lines), which `GET /service/logs` drains.
+
+`llama serve` (`llama_serve()` in `app/service.cpp`) runs `llama_server()` when it has no model, when `-hf` names a preset repo, or for an option that prints something and exits (`--help`, ...). A router started by the `llama` binary starts its children with the hidden `llama serve-child`, which always runs `llama_server()`, so a child never goes through the service. With a model, `llama serve` starts the service if needed, posts the args, the cwd and `server_models_spawn_env()` to `/service/spawn`, and follows `/service/logs` until the model exits.
+
+That stream is opened with `lease=1` and counted per model in `server_service_leases`. Ctrl+C only exits the process: the service sees the stream end, whatever the reason (Ctrl+C, closed terminal, crash), and unloads the model when no other stream holds it.
+
+`llama serve` passes router options to the service it starts. It sets `check_router_options` on `/service/spawn` so the router compares the requested options with its effective settings, including defaults and environment variables. `/service/status` reports support for this check without exposing the settings.
+
+`llama service start` spawns `llama service run --detached` with `common_subproc` and waits until `/service/status` answers with the pid of the lock file. The detached process calls `setsid()` (POSIX) and redirects its stdio to `service.log` before running `llama_server()`; on Windows `subprocess_option_no_window` keeps it off the console. `service.lock` is held with `common_file_lock` for the life of the process: it decides which process is the service before anything binds, and the OS releases it when the process dies, so a crash or a reused pid never blocks the next start. `server_service_running()` probes it by taking it for an instant, hence the retries before telling that it is held. The lock file `service.json` (pid, port, url, sock, build, args) only describes the running service: it is written once the listeners are up and removed by `clean_up()`; `llama service stop` posts `/service/stop`, waits for `service.lock` to be released and kills the pid after 30 s.
 
 ### Sleep mode
 

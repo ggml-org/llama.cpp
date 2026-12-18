@@ -31,6 +31,7 @@ struct server_context_meta {
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
+    int n_ubatch;
     enum llama_pooling_type pooling_type;
 
     // chat params
@@ -75,7 +76,7 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
-    // terminate main loop (will unblock start_loop)
+    // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
     // get the underlaying llama_context, can return nullptr if sleeping

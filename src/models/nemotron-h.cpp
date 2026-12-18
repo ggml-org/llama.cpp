@@ -186,6 +186,15 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_model::memory_layers llama_model_nemotron_h::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.attn = [this](uint32_t il) { return !hparams.is_recr(il) && hparams.n_ff(il) == 0; };
+    res.recr = [this](uint32_t il) { return  hparams.is_recr(il) && hparams.n_ff(il) == 0; };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_nemotron_h::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

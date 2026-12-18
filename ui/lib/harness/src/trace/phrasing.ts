@@ -6,6 +6,7 @@
 // built-in tools, then a phrasing table, and any other tool reads as
 // "Used <tool>" with its main argument.
 
+import { emptyToolActivity, mergeToolActivity, pathUnder, type ToolActivity } from "./activity.js";
 import { extractToolArgString, fileNameFromPath, memoizeBounded, parsePartialJsonArgs } from "./args.js";
 import {
   type ResolvedToolCall,
@@ -228,6 +229,16 @@ export function isToolCallRunning(step: TraceStep, isStreaming: boolean): boolea
   );
 }
 
+/** A tool call by name and its arguments as JSON, as an assistant message stores it. */
+export interface ToolCallArgs {
+  name: string;
+  arguments: string;
+  /** The working directory the call ran in: paths under it are listed relative to it. */
+  cwd?: string;
+  /** The home folder a leading `~` in its paths stands for. */
+  home?: string;
+}
+
 export interface TracePhraserOptions {
   /** The app's own tools, tried in order before llama-server's built-in ones. */
   resolvers?: readonly ToolCallResolver[];
@@ -249,6 +260,8 @@ export interface TracePhraser {
   ): ToolCallDescription;
   /** A run of calls in one line, e.g. "Ran 3 commands, read 2 files". */
   summarizeToolCalls(steps: readonly TraceStep[]): string;
+  /** What calls acted on, after what `earlier` calls did: the files read and modified, searches, commands and tools. */
+  collectToolActivity(calls: readonly ToolCallArgs[], earlier?: ToolActivity): ToolActivity;
   /**
    * What a run of calls is doing now ("Running a command", "Thinking"): the
    * model thinking at its end, or the last call still running; null when neither.
@@ -266,15 +279,17 @@ export function createTracePhraser(options: TracePhraserOptions = {}): TracePhra
   const resolvers = [...(options.resolvers ?? []), llamaServerToolResolver];
   const phrasings = options.phrasings ?? {};
 
-  function resolveCall(name: string, rawArgs: string): ResolvedToolCall {
+  function callInput(name: string, rawArgs: string): ToolCallInput {
     let parsed: Record<string, unknown> | null | undefined;
 
-    const call: ToolCallInput = {
+    return {
       args: () => (parsed === undefined ? (parsed = rawArgs ? parsePartialJsonArgs(rawArgs) : null) : parsed),
       name,
       rawArgs,
     };
+  }
 
+  function resolveCall(name: string, rawArgs: string, call = callInput(name, rawArgs)): ResolvedToolCall {
     for (const resolve of resolvers) {
       const resolved = resolve(call);
 
@@ -343,6 +358,54 @@ export function createTracePhraser(options: TracePhraserOptions = {}): TracePhra
   ) => describeCached(toolName || "a tool", toolArgs ?? "", running, shownArg ?? "");
 
   return {
+    collectToolActivity(calls, earlier = emptyToolActivity()) {
+      const activity = emptyToolActivity();
+
+      for (const { arguments: rawArgs, cwd, home, name } of calls) {
+        const call = callInput(name, rawArgs);
+        const { phrasing, target } = resolveCall(name, rawArgs, call);
+        const rawPath = toolCallPath(call);
+        const path = rawPath && pathUnder(rawPath, cwd, home);
+
+        switch (phrasing.summary) {
+          case ToolCallSummaryKind.READ:
+          case ToolCallSummaryKind.VIEW:
+            if (path) activity.read.push(path);
+
+            break;
+
+          case ToolCallSummaryKind.WRITE:
+          case ToolCallSummaryKind.EDIT:
+            if (path) activity.modified.push(path);
+
+            break;
+
+          case ToolCallSummaryKind.SEARCH:
+            // a search of the working directory itself needs no "in"
+            if (target) activity.searched.push(path && path !== "." ? `'${target}' in ${path}` : `'${target}'`);
+
+            break;
+
+          case ToolCallSummaryKind.COMMAND:
+          case ToolCallSummaryKind.SCRIPT:
+            activity.commandCount++;
+
+            if (target) activity.commands.push(target);
+
+            break;
+
+          // loading tools only makes others callable
+          case ToolCallSummaryKind.LOAD_TOOLS:
+            break;
+
+          default:
+            activity.tools[name] = (activity.tools[name] ?? 0) + 1;
+        }
+      }
+
+      return mergeToolActivity(earlier, activity);
+    },
+
     describeToolActivity(steps, isStreaming, executingToolCallId, shownArgFor = () => TOOL_CALL_SHOWN_ARG_DEFAULT) {
       // the model thinking at the end of the run, between calls or before its answer
       if (isStreaming && steps.at(-1)?.type === TraceStepType.REASONING_PENDING) {

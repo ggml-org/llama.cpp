@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 #include <initializer_list>

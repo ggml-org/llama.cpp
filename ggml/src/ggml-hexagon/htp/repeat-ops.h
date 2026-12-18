@@ -39,9 +39,6 @@ static inline void htp_repeat_vtcm_layout_build(
 struct htp_repeat_kernel_params {
     uint32_t n_hvx;
     uint32_t nr0;
-    uint32_t nr1;
-    uint32_t nr2;
-    uint32_t nr3;
     uint32_t tile_elems;
     uint32_t dst_reps;
     uint32_t pipelined;
