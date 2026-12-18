@@ -2910,6 +2910,12 @@ static void test_object_methods(testing & t) {
         "1 2 "
     );
 
+    test_template(t, "dictsort sanity check",
+        "{% set o_s = obj|dictsort %}{{ o_s.0[1] }}{{ obj.a }}",
+        {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
+        "33"
+    );
+
     test_template(t, "dictsort ascending by key",
         "{% for k, v in obj|dictsort %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
