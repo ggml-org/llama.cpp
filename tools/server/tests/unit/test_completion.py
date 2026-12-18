@@ -784,7 +784,8 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
 @pytest.mark.fresh_server
-def test_completion_checkpoint_kept_after_restore():
+@pytest.mark.parametrize("pin_prefix", [False, True])
+def test_completion_checkpoint_kept_after_restore(pin_prefix):
     global server
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
@@ -804,6 +805,7 @@ def test_completion_checkpoint_kept_after_restore():
             "prompt": prompt,
             "n_predict": 1,
             "cache_prompt": True,
+            **({"prefix_checkpoint": len(prefix)} if pin_prefix else {}),
         })
         assert res.status_code == 200
         return res.body["timings"]["cache_n"]
@@ -815,8 +817,8 @@ def test_completion_checkpoint_kept_after_restore():
         "Green apples rolled down the hill toward the river, where a curious otter collected them one by one and stacked them on a flat stone",
     ]]
 
-    # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
-    cache_n(prefix + suffixes[0][:4])
+    # Automatic placement needs a four-token suffix. Explicit placement also works with a long suffix.
+    cache_n(prefix + (suffixes[0] if pin_prefix else suffixes[0][:4]))
 
     # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
     for suffix in suffixes[1:]:

@@ -4644,7 +4644,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.task->params.prefix_checkpoint >= 0;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4714,6 +4714,9 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const int32_t prefix = slot.task->params.prefix_checkpoint;
+                    const bool pin_prefix = do_checkpoint && !input_tokens.has_mtmd && slot.task->params.cache_prompt &&
+                            prefix > 0 && prefix < slot.task->n_tokens() && slot.task->n_tokens_shared == 0;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4760,6 +4763,12 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                        if (pin_prefix) {
+                            if (slot.prompt.n_tokens() == prefix) {
+                                break;
+                            }
+                            continue;
+                        }
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
@@ -4798,8 +4807,13 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_user_start = pin_prefix ? n_tokens_start == prefix : spans.is_user_start(n_tokens_start);
+                    const bool is_last_user_message = pin_prefix ? is_user_start : n_tokens_start == last_user_pos;
+                    if (pin_prefix) {
+                        // Do not save the same recurrent and draft state again on a hit.
+                        do_checkpoint = is_user_start && (slot.prompt.checkpoints.empty() ||
+                                slot.prompt.checkpoints.back()->n_tokens != prefix);
+                    }
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
