@@ -144,7 +144,7 @@ describe('agent mode', { timeout: 30_000 }, () => {
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.AGENTIC_MAX_TURNS);
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH);
 
-		// MCP works in a plain chat too: its section, with the switch on top, is there for any server
+		// MCP works in a plain chat too: its section, with its switch, is there for any server
 		expect(slugs(false)).toContain(c.SETTINGS_SECTION_SLUGS.EXTENSIONS);
 		expect(keys(false)).toContain(c.SETTINGS_KEYS.ENABLE_MCP);
 
