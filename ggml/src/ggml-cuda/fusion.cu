@@ -2853,7 +2853,7 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         const bool adjacent = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
         // only checks that do not depend on the batch size, ggml_cuda_mul_mat_q checks the rest
         if (!adjacent || up == nullptr || (up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || gate->op != up->op ||
-                gate->src[2] != up->src[2] || !ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) ||
+                (up->op == GGML_OP_MUL_MAT_ID && gate->src[2] != up->src[2]) || !ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) ||
                 !ggml_is_contiguous(glu) || glu->ne[0] % MATRIX_ROW_PADDING != 0 || glu->ne[3] != 1 ||
                 (up->op == GGML_OP_MUL_MAT && glu->ne[2] != 1)) {
             continue;
