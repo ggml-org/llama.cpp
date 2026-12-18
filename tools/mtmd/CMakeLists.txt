@@ -138,6 +138,9 @@ target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
 if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
+    if (TARGET test-mtmd-impl)
+        target_compile_definitions(test-mtmd-impl PRIVATE MTMD_VIDEO)
+    endif()
 endif()
 
 if (BUILD_SHARED_LIBS)

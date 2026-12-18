@@ -133,6 +133,15 @@ std::string resolve_bin(const char * bin_dir, const char * name) {
     return result;
 }
 
+void log_video_launch_error(ggml_log_level level, const std::string & binary, int error) {
+    const char * reason = error == subprocess_error_not_found ? "executable not found"
+                        : error == subprocess_error_permission_denied ? "permission denied"
+                        : "process creation failed";
+    g_logger.log(level, "could not launch '%s': %s (subprocess error %d); "
+                       "install ffmpeg and ffprobe in PATH or set --video-ffmpeg-dir DIR\n",
+                 binary.c_str(), reason, error);
+}
+
 float parse_rational(const char * s) {
     int num = 0, den = 1;
     if (sscanf(s, "%d/%d", &num, &den) == 2 && den > 0) {
@@ -191,10 +200,11 @@ struct ffmpeg_video {
         LOG_DBG("\n");
 
         subprocess_handle probe_sp;
-        if (subprocess_create(cmd.data(),
+        const int ret = subprocess_create(cmd.data(),
                 subprocess_option_search_user_path | subprocess_option_inherit_environment,
-                &probe_sp.proc) != 0) {
-            LOG_ERR("%s: failed to launch ffprobe\n", __func__);
+                &probe_sp.proc);
+        if (ret != 0) {
+            log_video_launch_error(GGML_LOG_LEVEL_ERROR, ffprobe_bin, ret);
             return false;
         }
         probe_sp.created = true;
@@ -258,7 +268,12 @@ struct ffmpeg_video {
         }
         info.stored_width  = src_width;
         info.stored_height = src_height;
-        return info.width > 0 && info.height > 0 && info.fps > 0.0f;
+        if (info.width > 0 && info.height > 0 && info.fps > 0.0f) {
+            return true;
+        }
+        LOG_ERR("%s: '%s' did not return valid video dimensions and frame rate; check the input media\n",
+                __func__, ffprobe_bin.c_str());
+        return false;
     }
 
     void load_soundtrack(int rate) {
@@ -271,9 +286,11 @@ struct ffmpeg_video {
         cmd.insert(cmd.end(), {"-i", is_buf_input() ? "cache:pipe:0" : path.c_str(), "-map", "0:a:0", "-vn", "-ac", "1",
                                "-ar", rate_str.c_str(), "-f", "f32le", "pipe:1", "-loglevel", "error", nullptr});
         subprocess_handle audio_sp;
-        if (subprocess_create(cmd.data(), subprocess_option_search_user_path | subprocess_option_inherit_environment,
-                              &audio_sp.proc) != 0) {
-            LOG_WRN("%s: failed to launch ffmpeg for the soundtrack\n", __func__);
+        const int ret = subprocess_create(cmd.data(),
+                subprocess_option_search_user_path | subprocess_option_inherit_environment,
+                &audio_sp.proc);
+        if (ret != 0) {
+            log_video_launch_error(GGML_LOG_LEVEL_WARN, ffmpeg_bin, ret);
             return;
         }
         audio_sp.created = true;
@@ -355,7 +372,7 @@ struct ffmpeg_video {
         sp.alive   = (ret == 0);
         LOG_DBG("%s: subprocess_create ret=%d proc_alive=%d\n", __func__, ret, (int)sp.alive);
         if (!sp.alive) {
-            LOG_ERR("%s: failed to start ffmpeg (is ffmpeg in PATH?)\n", __func__);
+            log_video_launch_error(GGML_LOG_LEVEL_ERROR, ffmpeg_bin, ret);
             return false;
         }
 
@@ -399,7 +416,6 @@ void * ffmpeg_open(void * user_data, const char * path, const unsigned char * bu
         v->path = path;
     }
     if (!v->probe(*info)) {
-        LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, v->is_buf_input() ? "<buffer>" : v->path.c_str());
         return nullptr;
     }
     return v.release();
