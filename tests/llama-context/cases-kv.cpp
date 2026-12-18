@@ -890,8 +890,7 @@ struct case_swa_type : ctx_test {
         llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
         const llm_arch arch = llama_arch_from_string(arch_name);
 
-        const bool has_swa_cache = llama_model_n_swa(mr.model) > 0 &&
-            arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41 && arch != LLM_ARCH_MOSHI;
+        const bool has_swa_cache = (llama_model_n_swa(mr.model) > 0 && arch != LLM_ARCH_MOSHI) || arch == LLM_ARCH_DEEPSEEK41;
 
         const size_t n_base = n_ctx_mem(ctx_base.get());
         const size_t n_swa  = n_ctx_mem(ctx_swa.get());
