@@ -4627,8 +4627,8 @@ struct test_unary_mul : public test_case {
         switch (type) {
             case GGML_TYPE_F16:  return 5e-5;
             case GGML_TYPE_BF16: return 1e-4;
-            // The CPU reference uses an FP16 GELU table.
-            default:             return op == GGML_UNARY_OP_GELU ? 1e-6 : 1e-7;
+            // gelu shader uses exp form, CPU uses tanhf
+            default:             return op == GGML_UNARY_OP_GELU ? 5e-7 : 1e-7;
         }
     }
 
