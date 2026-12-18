@@ -11956,7 +11956,7 @@ struct test_flash_attn_ext_kv_rows_padding : public test_flash_attn_ext_kv_rows 
     const bool poison_k;
 
     std::string vars() override {
-        return test_flash_attn_ext_kv_rows::vars() + ",kv_padding=1" + VARS_TO_STR1(poison_k);
+        return test_flash_attn_ext_kv_rows::vars() + ",kv_padding=1," + VARS_TO_STR1(poison_k);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
