@@ -277,3 +277,11 @@ static __device__ int no_device_code(
 #else
 #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
 #endif // __CUDA_ARCH__
+
+static __device__ __forceinline__ int iq2_nl_value(const uint8_t * qs, int j, int g) {
+    return kvalues_iq2nl[(qs[j] >> (2*g)) & 3];
+}
+
+static __device__ __forceinline__ int iq3_nl_value(const uint8_t * qs, const uint8_t * qh, int j, int g) {
+    return kvalues_iq3nl[((qs[j] >> (2*g)) & 3) | (((qh[g] >> j) & 1) << 2)];
+}
