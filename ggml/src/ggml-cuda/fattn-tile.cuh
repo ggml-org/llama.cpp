@@ -14,9 +14,9 @@
 // TODO optimize kernel parameters for FP16 NVIDIA (P100)
 // TODO optimize kernel parameters for head sizes 40, 72, 80, 96, 112
 
-// Turing and newer use the mma kernel, except for head sizes 40 and 72 and the indexed bias (see ggml_cuda_get_best_fattn_kernel)
+// Turing and newer use the mma kernel, except for head sizes 40 and 72, the indexed bias and DKQ=576 with a V that is not a view of K (see ggml_cuda_get_best_fattn_kernel)
 static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_may_use(const bool has_turing_mma, const int DKQ, const bool bias_indexed) {
-    return !has_turing_mma || bias_indexed || DKQ == 40 || DKQ == 72;
+    return !has_turing_mma || bias_indexed || DKQ == 40 || DKQ == 72 || DKQ == 576;
 }
 
 // The ROCm compiler cannot handle templating in __launch_bounds__.
