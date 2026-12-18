@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -257,7 +256,6 @@ ggml_backend_dev_t ggml_backend_meta_device(
 struct ggml_backend_meta_buffer_type_context {
     std::vector<ggml_backend_buffer_type_t> simple_bufts;
 
-    bool distinct_rpc_endpoints;
     std::string name;
 
     ggml_backend_meta_buffer_type_context(std::vector<ggml_backend_buffer_type_t> simple_bufts) : simple_bufts(std::move(simple_bufts)) {
@@ -269,18 +267,6 @@ struct ggml_backend_meta_buffer_type_context {
             name += ggml_backend_buft_name(simple_bufts[i]);
         }
         name += ")";
-
-        // RPC devices on the same endpoint share a dispatcher.
-        std::set<std::string> endpoints;
-        distinct_rpc_endpoints = this->simple_bufts.size() > 1;
-        for (auto * buft : this->simple_bufts) {
-            auto * dev = ggml_backend_buft_get_device(buft);
-            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            if (!reg || strcmp(ggml_backend_reg_name(reg), "RPC") != 0 || !endpoints.emplace(ggml_backend_dev_description(dev)).second) {
-                distinct_rpc_endpoints = false;
-                break;
-            }
-        }
     }
 
     bool operator<(const ggml_backend_meta_buffer_type_context & other) const {
@@ -1709,9 +1695,6 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
-            const auto * ctx = (const ggml_backend_meta_buffer_type_context *) ggml_backend_buffer_get_type(buffer)->context;
-            const bool parallel = ctx->distinct_rpc_endpoints && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && size >= 16*1024*1024;
-            std::vector<std::future<void>> uploads;
             size_t offset_j = 0;
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -1720,19 +1703,8 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     continue;
                 }
                 const size_t simple_offset = i_start * chunk_size_j;
-                auto upload = [=] {
-                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
-                };
-                if (parallel && j + 1 < n_bufs) {
-                    uploads.emplace_back(std::async(std::launch::async | std::launch::deferred, upload));
-                } else {
-                    upload();
-                }
+                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
                 offset_j += chunk_size_j;
-            }
-            // Finish all sends before the caller can reuse the source.
-            for (auto & upload : uploads) {
-                upload.get();
             }
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
@@ -2058,28 +2030,39 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    bool                                 comm_initialized = false;
+    void *                               comm_ctx         = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_allreduce   = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
         name = "Meta(";
-        std::vector<ggml_backend_t> simple_backends;
         backend_configs.reserve(n_devs);
-        simple_backends.reserve(n_devs);
         for (size_t i = 0; i < n_devs; i++) {
             ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(meta_dev, i);
             if (i > 0) {
                 name += ",";
             }
             name += ggml_backend_dev_name(simple_dev);
-            simple_backends.push_back(ggml_backend_dev_init(simple_dev, params));
-            backend_configs.emplace_back(simple_backends.back(), n_reduce_steps);
+            ggml_backend_t backend = ggml_backend_dev_init(simple_dev, params);
+            if (!backend) {
+                return;
+            }
+            backend_configs.emplace_back(backend, n_reduce_steps);
         }
         name += ")";
+    }
 
-        if (n_devs > 1) {
+    // Upload-only backends do not need an all-reduce communicator.
+    void init_comm() {
+        comm_initialized = true;
+        std::vector<ggml_backend_t> simple_backends;
+        simple_backends.reserve(backend_configs.size());
+        for (const auto & bc : backend_configs) {
+            simple_backends.push_back(bc.backend);
+        }
+        if (simple_backends.size() > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
             if (comm_init != nullptr) {
@@ -2122,12 +2105,13 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(ggml_is_contiguous(tensor));
-
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    GGML_ASSERT(split_state.n_segments == 1);
-    GGML_ASSERT(split_state.nr[0]      == 1);
+    if (offset != 0 || !ggml_is_contiguous(tensor) || split_state.n_segments != 1 || split_state.nr[0] != 1 ||
+            split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
 
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -2239,6 +2223,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+
+    if (!backend_ctx->comm_initialized) {
+        backend_ctx->init_comm();
+    }
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
@@ -2773,6 +2761,10 @@ bool ggml_backend_is_meta(ggml_backend_t backend) {
 
 static ggml_backend_t ggml_backend_meta_device_init_backend(ggml_backend_dev_t dev, const char * params) {
     ggml_backend_meta_context * backend_ctx = new ggml_backend_meta_context(dev, params);
+    if (backend_ctx->backend_configs.size() != ggml_backend_meta_dev_n_devs(dev)) {
+        delete backend_ctx;
+        return nullptr;
+    }
 
     ggml_backend_t backend = new struct ggml_backend;
     backend->guid    = ggml_backend_meta_guid();
