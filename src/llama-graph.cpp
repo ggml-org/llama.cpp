@@ -431,6 +431,12 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf) {
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_dev_supports_buft(dev, buft);
+}
+
 bool llm_graph_pools_spans(const llama_cparams & cparams) {
     return cparams.embeddings && (
         cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
@@ -1921,10 +1927,13 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
-// with BF16 activations, matmuls with F16 and F32 weights and with float experts keep F32 activations
+// with BF16 activations, these matmuls keep F32 activations: F16 and F32 weights, float experts, and weights in host memory
 // on CUDA, MMVF writes BF16 only for BF16 and FP8 weights, and MMF reads only F32 (float experts would take the slow sorted path)
+// weights in host memory can be in a CPU extra buffer (repack, AMX, KleidiAI), which supports only an F32 result
 static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
-    return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || (experts && w->type == GGML_TYPE_BF16);
+    const ggml_tensor * w_data = w->view_src ? w->view_src : w;
+    return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || (experts && w->type == GGML_TYPE_BF16) ||
+           (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
 }
 
 ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
@@ -2300,6 +2309,11 @@ ggml_tensor * llm_graph_context::build_ffn(
             cb(cur, "ffn_gate_b", il);
         }
 
+        // the GLU ops need one type for gate and up, F32 if one of the two matmuls keeps F32 activations
+        if (type_gate == LLM_FFN_PAR && cur->type != tmp->type) {
+            cur = build_f32_input(cur);
+            tmp = build_f32_input(tmp);
+        }
     } else {
         cur = tmp;
     }
@@ -2722,6 +2736,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             if (gate_exps_b) {
                 cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
                 cb(cur, "ffn_moe_gate_biased", il);
+            }
+
+            // the GLU ops need one type for gate and up, F32 if one of the two matmuls keeps F32 activations
+            if (cur->type != up->type) {
+                cur = build_f32_input(cur);
+                up  = build_f32_input(up);
             }
         }
 
@@ -3652,6 +3672,7 @@ ggml_tensor * llm_graph_context::build_attn(
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
     // the attention reads Q as F32: cast it right after the rope, so that the backend can fuse the two
+    // the other build_attn overloads do not cast Q, an arch that uses them needs the same cast before it can use BF16
     if (q_cur->type == GGML_TYPE_BF16) {
         q_cur = ggml_cast(ctx0, q_cur, GGML_TYPE_F32);
     }
@@ -4700,10 +4721,12 @@ void llm_graph_context::build_out_f32() const {
         return t != nullptr && t->type != GGML_TYPE_F32 ? ggml_cast(ctx0, t, GGML_TYPE_F32) : t;
     };
 
+    ggml_tensor * t_embd = res->t_embd;
     res->t_embd = to_f32(res->t_embd);
 
     if (cparams.embeddings_nextn || h_nextn_dev != nullptr) {
-        res->t_h_nextn = to_f32(res->t_h_nextn);
+        // the models can use one tensor for both
+        res->t_h_nextn = res->t_h_nextn == t_embd ? res->t_embd : to_f32(res->t_h_nextn);
         if (res->t_h_nextn != nullptr) {
             ggml_build_forward_expand(gf, res->t_h_nextn);
         }

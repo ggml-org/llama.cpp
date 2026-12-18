@@ -820,10 +820,6 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
 
     const ggml_type act_type = cparams.act_type_req;
 
-    auto is_cuda = [](ggml_backend_dev_t dev) {
-        return dev != nullptr && ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) == std::string("CUDA");
-    };
-
     std::string reason;
     std::set<ggml_backend_dev_t> devs;
 
@@ -841,10 +837,11 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
     } else if (cparams.moe_cache_size > 0) {
         reason = "the MoE cache is not supported";
     } else {
+        // the CPU backend accepts most ops with any type in supports_op, so the check below cannot test the layers on the CPU
         for (int il = 0; il <= (int) model.hparams.n_layer_all; ++il) {
             ggml_backend_dev_t dev = il < (int) model.hparams.n_layer_all ? model.dev_layer(il) : model.dev_output();
-            if (!is_cuda(dev)) {
-                reason = il < (int) model.hparams.n_layer_all ? "layer " + std::to_string(il) + " is not on a CUDA device" : "the output layer is not on a CUDA device";
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                reason = il < (int) model.hparams.n_layer_all ? "layer " + std::to_string(il) + " is on the CPU" : "the output layer is on the CPU";
                 break;
             }
             devs.insert(dev);
@@ -854,14 +851,13 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
     // every op of the prompt and token graphs that reads or writes the activation type must be supported by the device that runs it
     // the graphs are checked before they reach the scheduler, which aborts on an op that no backend supports
     if (reason.empty()) {
-        // the device of a weight or KV tensor in a layer device buffer, else nullptr
-        auto buffer_dev = [&](const ggml_tensor * t) -> ggml_backend_dev_t {
+        // the device of a weight or KV tensor that a GPU uses in place, else nullptr
+        auto buffer_dev = [](const ggml_tensor * t) -> ggml_backend_dev_t {
             t = t->view_src ? t->view_src : t;
-            if (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+            if (t->buffer == nullptr || llm_graph_buffer_cpu_only(t->buffer)) {
                 return nullptr;
             }
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-            return devs.count(dev) ? dev : nullptr;
+            return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
         };
 
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
@@ -873,6 +869,10 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
         }
 
         cparams.act_type = act_type;
+
+        // the backends check the result type of a matmul, but not always the types of the other ops
+        // so at least one matmul must write the activation type
+        bool mm_writes_act = false;
 
         for (const auto & [n_tokens_probe, n_seqs_probe] : shapes) {
             ggml_cgraph * gf = graph_build_reserve(n_tokens_probe, n_seqs_probe, std::min(n_tokens_probe, cparams.n_outputs_max), mctx);
@@ -896,27 +896,31 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
                     continue;
                 }
 
-                // a matmul whose weights are not in a layer device buffer runs on the CPU, where the weights can be in an extra buffer (repack, AMX, KleidiAI) that supports only an F32 result, as the loader picks the weight buffers with an F32 op
+                // a matmul with weights in host memory must read and write F32, see llm_graph_f32_act()
+                // build_lora_mm() and build_lora_mm_id() do this, this check catches the other matmuls
                 const bool is_mm = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
                 const ggml_tensor * w = is_mm ? (node->src[0]->view_src ? node->src[0]->view_src : node->src[0]) : nullptr;
-                if (w && w->buffer != nullptr && buffer_dev(w) == nullptr) {
+                if (w && w->buffer != nullptr && buffer_dev(w) == nullptr && (node->type == act_type || node->src[1]->type == act_type)) {
                     reason = format("the weights of %s (%s) are in host memory", ggml_op_desc(node), node->name);
                     break;
                 }
 
-                // a node with a weight or KV source runs on the device of that source, the others on any layer device
-                bool supported = false;
+                // a node with a weight or KV source runs on the device of that source, the others can run on any layer device
+                ggml_backend_dev_t dev_bad = nullptr;
                 if (dev_node) {
-                    supported = ggml_backend_dev_supports_op(dev_node, node);
+                    dev_bad = ggml_backend_dev_supports_op(dev_node, node) ? nullptr : dev_node;
                 } else {
                     for (ggml_backend_dev_t dev : devs) {
-                        supported = supported || ggml_backend_dev_supports_op(dev, node);
+                        if (!ggml_backend_dev_supports_op(dev, node)) {
+                            dev_bad = dev;
+                            break;
+                        }
                     }
                 }
-                if (!supported) {
-                    reason = format("%s (%s) is not supported on %s", ggml_op_desc(node), node->name,
-                            dev_node ? ggml_backend_dev_name(dev_node) : "the layer devices");
+                if (dev_bad) {
+                    reason = format("%s (%s) is not supported on %s", ggml_op_desc(node), node->name, ggml_backend_dev_name(dev_bad));
                 }
+                mm_writes_act = mm_writes_act || (is_mm && node->type == act_type);
             }
 
             if (!reason.empty()) {
@@ -924,14 +928,28 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
             }
         }
 
+        if (reason.empty() && !mm_writes_act) {
+            reason = format("no matmul writes a %s result", ggml_type_name(act_type));
+        }
+
         cparams.act_type = GGML_TYPE_F32;
     }
 
     if (reason.empty()) {
         cparams.act_type = act_type;
-        LLAMA_LOG_INFO("%s: act_type = %s\n", __func__, ggml_type_name(act_type));
-    } else {
-        LLAMA_LOG_WARN("%s: act_type = %s is not used, %s - using f32\n", __func__, ggml_type_name(act_type), reason.c_str());
+    }
+
+    // sched_reserve() runs again after setting changes, log only a new result
+    const std::string msg = reason.empty() ?
+        format("act_type = %s", ggml_type_name(act_type)) :
+        format("act_type = %s is not used, %s - using f32", ggml_type_name(act_type), reason.c_str());
+    if (msg != act_type_msg) {
+        act_type_msg = msg;
+        if (reason.empty()) {
+            LLAMA_LOG_INFO("%s: %s\n", __func__, msg.c_str());
+        } else {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, msg.c_str());
+        }
     }
 }
 
@@ -1160,6 +1178,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
     // the fused-op probes use F32 activations, the activation type is resolved after them
+    // a fused op without a BF16 version on its device makes the whole context use F32, the op is not unfused
     cparams.act_type = GGML_TYPE_F32;
     resolve_fused_ops(mctx.get(), n_seqs);
     resolve_act_type(mctx.get(), n_seqs);
@@ -5121,7 +5140,7 @@ llama_context * llama_init_from_model(
     }
 
     if (params.type_act != GGML_TYPE_F32 && params.type_act != GGML_TYPE_BF16) {
-        LLAMA_LOG_ERROR("%s: activation type %s is not supported, use f32 or bf16\n", __func__, ggml_type_name(params.type_act));
+        LLAMA_LOG_ERROR("%s: activation type %d is not supported, use f32 or bf16\n", __func__, (int) params.type_act);
         return nullptr;
     }
 
