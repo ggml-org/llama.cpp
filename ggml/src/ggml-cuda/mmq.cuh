@@ -476,7 +476,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // ---------------------------------------------------------------------------------------------
 
-// [TAG_CONVERT_SCRATCH] Quantize the GLU tile like quantize_mmq_q8_1 or (with tile scales) quantize_mmq_nvfp4, see ggml_cuda_mmq_q_out.
+// [TAG_CONVERT_SCRATCH] Quantize the GLU tile like quantize_mmq_q8_1 or quantize_mmq_nvfp4 (static input scale), see ggml_cuda_mmq_q_out.
 // The GLU values are staged in shared memory over the x and y tiles; the K loop ended with __syncthreads.
 // With a BF16 dst the values are rounded to BF16 first, as quantize_mmq_q8_1 reads them from dst.
 template<ggml_type type, int J, ggml_prec prec_src1>
@@ -540,19 +540,19 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
 
     if (q_out.nvfp4) {
 #if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
-        constexpr int nsub = I_dst/QK_NVFP4_SUB; // sub-blocks in a column of the tile, adjacent threads
-        static_assert(warp_size % nsub == 0 && (J*nsub) % warp_size == 0, "a column must not span warps");
+        constexpr int nsub = I_dst/QK_NVFP4_SUB; // sub-blocks in a column of the tile
+        static_assert(I_dst % QK_NVFP4_SUB == 0, "a sub-block must not span tiles");
+        const float col_scale = *q_out.input_scale;
 #pragma unroll
         for (int l0 = 0; l0 < J*nsub; l0 += nthreads) {
             const int l = l0 + tid;
             if (l0 + nthreads > J*nsub && l >= J*nsub) {
-                break; // warp-uniform
+                break;
             }
             const int j   = l / nsub;
             const int sub = l % nsub;
 
             float vals[QK_NVFP4_SUB];
-            float amax = 0.0f;
 #pragma unroll
             for (int k = 0; k < QK_NVFP4_SUB; k += 4) {
                 const float4 v = *(const float4 *) (stage + j*stage_stride + sub*QK_NVFP4_SUB + k);
@@ -560,24 +560,11 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
                 vals[k + 1] = v.y;
                 vals[k + 2] = v.z;
                 vals[k + 3] = v.w;
-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            }
-#pragma unroll
-            for (int offset = nsub/2; offset > 0; offset >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, warp_size));
-            }
-
-            // e of the smallest power of two >= amax/(6*448), -127 if the column of the tile is all zeros
-            int e = -127;
-            const float col_scale = amax / (6.0f * 448.0f);
-            if (col_scale > 0.0f) {
-                const float m = frexpf(col_scale, &e);
-                e = min(max(m == 0.5f ? e - 1 : e, -126), 126);
             }
 
             uint32_t q0;
             uint32_t q1;
-            const uint8_t fp8_code = quantize_nvfp4_subblock(vals, e == -127 ? 0.0f : ldexpf(1.0f, e), q0, q1);
+            const uint8_t fp8_code = quantize_nvfp4_subblock(vals, col_scale, q0, q1);
 
             if (j < j_sup) {
                 const int k  = row0 + sub*QK_NVFP4_SUB;
@@ -587,9 +574,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
                 yqs[2*sb + 0] = q0;
                 yqs[2*sb + 1] = q1;
                 reinterpret_cast<uint8_t *>(yb->d4)[sb] = fp8_code;
-                if (sub == 0) {
-                    q_out.exp[(int64_t) (row0/I_dst)*q_out.ncols + col0 + j] = (int8_t) e;
-                    atomicMax(q_out.exp_max + col0 + j, e);
+                if (k == 0) {
+                    q_out.scale[col0 + j] = col_scale;
                 }
             }
         }

@@ -170,7 +170,19 @@ enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS  = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_FORMAT = 1, // ggml_type of the rows, or GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1 + mmq_q8_1_ds_layout
     GGML_CUDA_CONVERT_PARAM_MMQ    = 2, // set by graph_optimize for a GLU producer: 1 + the format of the reader - GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1, kept by the clear
+    GGML_CUDA_CONVERT_PARAM_INPUT_SCALE = 4, // set by graph_optimize for a GLU producer with NVFP4 readers: a pointer to their scale_b tensor (2 slots), kept by the clear
 };
+
+static inline void ggml_cuda_convert_set_input_scale(ggml_tensor * scratch, const ggml_tensor * input_scale) {
+    static_assert(GGML_CUDA_CONVERT_PARAM_INPUT_SCALE*sizeof(int32_t) + sizeof(input_scale) <= GGML_MAX_OP_PARAMS, "op_params too small");
+    memcpy(scratch->op_params + GGML_CUDA_CONVERT_PARAM_INPUT_SCALE, &input_scale, sizeof(input_scale));
+}
+
+static inline const ggml_tensor * ggml_cuda_convert_get_input_scale(const ggml_tensor * scratch) {
+    const ggml_tensor * input_scale;
+    memcpy(&input_scale, scratch->op_params + GGML_CUDA_CONVERT_PARAM_INPUT_SCALE, sizeof(input_scale));
+    return input_scale;
+}
 
 // formats of the MMQ src1 of a quantized matmul, above all ggml types: q8_1 offset by its mmq_q8_1_ds_layout, or NVFP4 (W4A4)
 static constexpr int32_t GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1  = 1 << 16;

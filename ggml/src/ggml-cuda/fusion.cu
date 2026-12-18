@@ -2455,6 +2455,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
+                fusion_data.src1_scale = ggml_get_src_scale(up, 1);
 
                 cuda_ctx->convert_glu_skip_for = ggml_cuda_convert_glu_skip_target(cuda_ctx, cgraph, i + 2);
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
@@ -2832,6 +2833,8 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         int     last;   // the last node that may read the converted rows, -1 if none
         int32_t format; // MMQ src1 format of the readers
         const ggml_tensor * ids; // MUL_MAT_ID: the ids of the gate/up, nullptr for MUL_MAT
+        const ggml_tensor * input_scale = nullptr; // NVFP4: the static input scale of the readers
+        bool    invalid = false; // NVFP4 readers with different input scales
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2858,7 +2861,7 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
                 (up->op == GGML_OP_MUL_MAT && glu->ne[2] != 1)) {
             continue;
         }
-        producers[glu] = { i, -1, -1, up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr };
+        producers[glu] = { i, -1, -1, up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr, nullptr, false };
     }
 
     if (producers.empty()) {
@@ -2879,12 +2882,20 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         if (format < 0 || (it->second.format >= 0 && it->second.format != format)) {
             continue;
         }
+        if (format == GGML_CUDA_CONVERT_FORMAT_MMQ_NVFP4) {
+            // the producer quantizes with one scale for all readers
+            const ggml_tensor * input_scale = ggml_cuda_nvfp4_input_scale(node, nullptr);
+            if (it->second.input_scale != nullptr && it->second.input_scale != input_scale) {
+                it->second.invalid = true;
+            }
+            it->second.input_scale = input_scale;
+        }
         it->second.format = format;
         it->second.last   = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
     }
 
     for (auto & [producer, info] : producers) {
-        if (info.last < 0) {
+        if (info.last < 0 || info.invalid) {
             continue;
         }
         // MUL_MAT_ID: a column per token slot (ne1 slots of ne2 tokens), MUL_MAT: ne2 == 1
@@ -2893,6 +2904,7 @@ static void ggml_cuda_convert_add_scratch_glu(ggml_cgraph * cgraph, ggml_backend
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_MMQ, 1 + info.format - GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1);
+        ggml_cuda_convert_set_input_scale(scratch, info.input_scale);
     }
 }
 

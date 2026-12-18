@@ -42,7 +42,8 @@ int32_t ggml_cuda_mmq_convert_format(const ggml_tensor * mm, const int cc) {
         return -1;
     }
     if (ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc) == GGML_PREC_Q4) {
-        return type == GGML_TYPE_NVFP4 ? GGML_CUDA_CONVERT_FORMAT_MMQ_NVFP4 : -1;
+        // NVFP4 needs the static input scale, see ggml_cuda_mmq_q_out
+        return type == GGML_TYPE_NVFP4 && ggml_cuda_nvfp4_input_scale(mm, nullptr) ? GGML_CUDA_CONVERT_FORMAT_MMQ_NVFP4 : -1;
     }
     return GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1 + mmq_get_q8_1_ds_layout(type);
 }
@@ -57,53 +58,9 @@ ggml_cuda_mmq_convert_layout ggml_cuda_mmq_convert_get_layout(const int32_t form
         layout.nbytes = ncols*ne10/QK8_1_MMQ*sizeof(block_q8_1_mmq) + padding;
         return layout;
     }
-    layout.scale   = GGML_PAD(ncols*ne10/QK_FP4_MMQ*sizeof(block_fp4_mmq) + padding, 256);
-    layout.exp     = GGML_PAD(layout.scale + (ncols + 128)*sizeof(float), 256); // the scales are padded for any tile width
-    layout.exp_max = GGML_PAD(layout.exp + ncols*(ne10/GGML_CUDA_MMQ_CONVERT_MIN_I_DST), 256);
-    layout.nbytes  = layout.exp_max + ncols*sizeof(int);
+    layout.scale  = GGML_PAD(ncols*ne10/QK_FP4_MMQ*sizeof(block_fp4_mmq) + padding, 256);
+    layout.nbytes = layout.scale + (ncols + 128)*sizeof(float); // the scales are padded for any tile width
     return layout;
-}
-
-// The fused gate/up MMQ quantized the NVFP4 src1 of the down projection with a power-of-two scale 2^e per tile and column,
-// see ggml_cuda_mmq_q_out. Rescale the UE4M3 sub-block scales of each column to the largest e of the column,
-// 2^e_max becomes the per-column scale of the down projection. One thread per column and block_fp4_mmq.
-static __global__ void ggml_cuda_mmq_nvfp4_fixup(
-        block_fp4_mmq * __restrict__ y, const int8_t * __restrict__ exp, const int * __restrict__ exp_max, float * __restrict__ scale,
-        const int ncols, const int nblocks, const int I_dst) {
-#if defined(BLACKWELL_MMA_AVAILABLE)
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= ncols*nblocks) {
-        return;
-    }
-    const int col = i % ncols;
-    const int kb  = i / ncols;
-
-    const int e = exp_max[col]; // -127: the column is all zeros
-    if (kb == 0) {
-        scale[col] = e <= -127 ? 0.0f : ldexpf(1.0f, e);
-    }
-    if (e <= -127) {
-        return;
-    }
-
-    constexpr int nsub = QK_FP4_MMQ/QK_NVFP4_SUB;
-    uint4 * d4 = (uint4 *) y[(int64_t) kb*ncols + col].d4;
-    uint4 codes4 = *d4;
-    uint8_t * codes = (uint8_t *) &codes4;
-#pragma unroll
-    for (int sub = 0; sub < nsub; ++sub) {
-        const int tile  = (kb*QK_FP4_MMQ + sub*QK_NVFP4_SUB) / I_dst;
-        const int shift = e - exp[(int64_t) tile*ncols + col];
-        if (shift != 0) {
-            // ggml_cuda_ue4m3_to_fp32 returns half of the UE4M3 value
-            codes[sub] = ggml_cuda_fp32_to_ue4m3(ldexpf(ggml_cuda_ue4m3_to_fp32(codes[sub]), 1 - shift));
-        }
-    }
-    *d4 = codes4;
-#else
-    GGML_UNUSED_VARS(y, exp, exp_max, scale, ncols, nblocks, I_dst);
-    NO_DEVICE_CODE;
-#endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 
 // [TAG_CONVERT_SCRATCH] The quantized GLU output that a fused gate/up MMQ (dst) writes for the down projection linked by graph_optimize:
@@ -112,12 +69,10 @@ struct ggml_cuda_mmq_q_out_host {
     ggml_cuda_mmq_q_out q_out;
     ggml_tensor * scratch = nullptr;
     int32_t       format  = 0;
-    int           I_dst   = 0;
-    float       * scale   = nullptr; // NVFP4: the per-column scales
 };
 
 static ggml_cuda_mmq_q_out_host ggml_cuda_mmq_q_out_begin(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const int64_t ncols, const int I_dst, const int cc, cudaStream_t stream) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const int64_t ncols, const int I_dst, const int cc) {
     ggml_cuda_mmq_q_out_host r;
     ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
     const int64_t ne0 = dst->ne[0];
@@ -127,10 +82,12 @@ static ggml_cuda_mmq_q_out_host ggml_cuda_mmq_q_out_begin(
     const int  param  = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_MMQ);
     const int32_t format = GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1 + param - 1;
     const bool nvfp4  = format == GGML_CUDA_CONVERT_FORMAT_MMQ_NVFP4;
-    // a quantization group must not span tiles
-    const int  group    = nvfp4 ? GGML_CUDA_MMQ_CONVERT_MIN_I_DST : param - 1 == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    const bool tiles_ok = I_dst % group == 0 && I_dst <= (nvfp4 ? QK_NVFP4_SUB : 4)*WARP_SIZE;
-    if (param <= 0 || !tiles_ok || (nvfp4 && !blackwell_mma_available(cc))) {
+    // a quantization group must not span tiles, a q8_1 group must not span warps
+    const int  group    = nvfp4 ? QK_NVFP4_SUB : param - 1 == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    const bool tiles_ok = I_dst % group == 0 && (nvfp4 || I_dst <= 4*WARP_SIZE);
+    // NVFP4: graph_optimize put the static input scale of the down projection in the scratch
+    const ggml_tensor * input_scale = nvfp4 ? ggml_cuda_convert_get_input_scale(scratch) : nullptr;
+    if (param <= 0 || !tiles_ok || (nvfp4 && (!blackwell_mma_available(cc) || input_scale == nullptr))) {
         return r;
     }
     const ggml_cuda_mmq_convert_layout layout = ggml_cuda_mmq_convert_get_layout(format, ne0, ncols);
@@ -141,7 +98,6 @@ static ggml_cuda_mmq_q_out_host ggml_cuda_mmq_q_out_begin(
     char * data = (char *) scratch->data;
     r.scratch         = scratch;
     r.format          = format;
-    r.I_dst           = I_dst;
     r.q_out.q         = data;
     r.q_out.ds_layout = nvfp4 ? 0 : param - 1;
     r.q_out.nvfp4     = nvfp4;
@@ -153,28 +109,18 @@ static ggml_cuda_mmq_q_out_host ggml_cuda_mmq_q_out_begin(
         ctx.convert_glu_pending = ctx.convert_glu_skip_for;
     }
     if (nvfp4) {
-        r.scale         = (float  *) (data + layout.scale);
-        r.q_out.exp     = (int8_t *) (data + layout.exp);
-        r.q_out.exp_max = (int    *) (data + layout.exp_max);
-        CUDA_CHECK(cudaMemsetAsync(r.q_out.exp_max, 0x81, ncols*sizeof(int), stream)); // < -127 as int
+        r.q_out.input_scale = (const float *) input_scale->data;
+        r.q_out.scale       = (float *) (data + layout.scale);
     }
     return r;
 }
 
-// after the fused gate/up MMQ: the per-column NVFP4 scales, then the scratch holds ncols columns for the down projection
-static void ggml_cuda_mmq_q_out_end(ggml_backend_cuda_context & ctx, const ggml_cuda_mmq_q_out_host & r, const int64_t ne0, cudaStream_t stream) {
+// after the fused gate/up MMQ: the scratch holds ncols columns for the down projection
+static void ggml_cuda_mmq_q_out_end(ggml_backend_cuda_context & ctx, const ggml_cuda_mmq_q_out_host & r) {
     if (r.q_out.q == nullptr) {
         return;
     }
-    const int64_t ncols = r.q_out.ncols;
-    if (r.q_out.nvfp4) {
-        const int nblocks  = ne0 / QK_FP4_MMQ;
-        const int nthreads = 256;
-        ggml_cuda_mmq_nvfp4_fixup<<<(ncols*nblocks + nthreads - 1)/nthreads, nthreads, 0, stream>>>(
-            (block_fp4_mmq *) r.q_out.q, r.q_out.exp, r.q_out.exp_max, r.scale, ncols, nblocks, r.I_dst);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    ctx.convert_scratch_set(r.scratch, ncols, r.format);
+    ctx.convert_scratch_set(r.scratch, r.q_out.ncols, r.format);
 }
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -424,6 +370,8 @@ void ggml_cuda_mul_mat_q(
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
+    const ggml_tensor * input_scale   = use_native_fp4 && src0->type == GGML_TYPE_NVFP4 ? ggml_cuda_nvfp4_input_scale(dst, fusion) : nullptr;
+    const float       * input_scale_d = input_scale ? (const float *) input_scale->data : nullptr;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
@@ -488,7 +436,7 @@ void ggml_cuda_mul_mat_q(
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, input_scale_d, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else {
@@ -506,7 +454,7 @@ void ggml_cuda_mul_mat_q(
 
         // [TAG_CONVERT_SCRATCH] fused gate/up/GLU: also write the MMQ src1 of the down projection linked by graph_optimize
         const ggml_cuda_mmq_q_out_host q_out = gate && ne2 == 1 ?
-            ggml_cuda_mmq_q_out_begin(ctx, dst, ne1, ggml_cuda_mmq_get_I(src0->type, J_best, fallback, cc, prec_src1) / 2, cc, stream) :
+            ggml_cuda_mmq_q_out_begin(ctx, dst, ne1, ggml_cuda_mmq_get_I(src0->type, J_best, fallback, cc, prec_src1) / 2, cc) :
             ggml_cuda_mmq_q_out_host{};
 
         const mmq_args args = {
@@ -517,7 +465,7 @@ void ggml_cuda_mul_mat_q(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device, q_out.q_out};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
-        ggml_cuda_mmq_q_out_end(ctx, q_out, ne0, stream);
+        ggml_cuda_mmq_q_out_end(ctx, q_out);
         return;
     }
 
@@ -587,10 +535,10 @@ void ggml_cuda_mul_mat_q(
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
+                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, input_scale_d, src0->type, use_aligned_float8, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, input_scale_d, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
@@ -611,7 +559,7 @@ void ggml_cuda_mul_mat_q(
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     // [TAG_CONVERT_SCRATCH] fused gate/up/GLU: also write the MMQ src1 of the down projection, one column per token slot
     const ggml_cuda_mmq_q_out_host q_out = gate ?
-        ggml_cuda_mmq_q_out_begin(ctx, dst, ne_get_rows, ggml_cuda_mmq_get_I(src0->type, J_best, fallback, cc, prec_src1) / 2, cc, stream) :
+        ggml_cuda_mmq_q_out_begin(ctx, dst, ne_get_rows, ggml_cuda_mmq_get_I(src0->type, J_best, fallback, cc, prec_src1) / 2, cc) :
         ggml_cuda_mmq_q_out_host{};
 
     const mmq_args args = {
@@ -623,7 +571,7 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device, q_out.q_out};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
-    ggml_cuda_mmq_q_out_end(ctx, q_out, ne0, stream);
+    ggml_cuda_mmq_q_out_end(ctx, q_out);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

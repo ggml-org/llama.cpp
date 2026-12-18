@@ -11,10 +11,22 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
+    const ggml_tensor * src1_scale = nullptr; // scale_b of the fused MUL_MATs, when dst is not a MUL_MAT (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
 };
+
+// The static input scale of NVFP4 activations (W4A4): the scale_b of ggml_mul_mat_ext, if it is one value for all columns
+// (the checkpoint's input_scale, amax/(6*448) of a calibration). The activations are quantized with it instead of the amax of each column.
+// nullptr: no static scale. With fusion dst can be the GLU output; then the scale is in the fusion args.
+static inline const ggml_tensor * ggml_cuda_nvfp4_input_scale(const ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    const ggml_tensor * s = (dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_MUL_MAT_ID) ? ggml_get_src_scale(dst, 1) : nullptr;
+    if (s == nullptr && fusion) {
+        s = fusion->src1_scale;
+    }
+    return s && s->type == GGML_TYPE_F32 && ggml_nelements(s) == 1 ? s : nullptr;
+}
 
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -69,12 +81,9 @@ bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested,
 int32_t ggml_cuda_mmq_convert_format(const ggml_tensor * mm, int cc);
 
 // [TAG_CONVERT_SCRATCH] layout of a converted MMQ src1 with ne10 values per column, ne10 % MATRIX_ROW_PADDING == 0, padded for any tile width
-// NVFP4: the per-column scales and the tile exponents of ggml_cuda_mmq_q_out follow the blocks
+// NVFP4: the per-column scales follow the blocks
 struct ggml_cuda_mmq_convert_layout {
-    size_t scale   = 0; // offsets in bytes
-    size_t exp     = 0;
-    size_t exp_max = 0;
-    size_t nbytes  = 0;
+    size_t scale  = 0; // offset in bytes
+    size_t nbytes = 0;
 };
-static constexpr int GGML_CUDA_MMQ_CONVERT_MIN_I_DST = 32; // NVFP4: the smallest tile height of the producer that the exponents have room for
 ggml_cuda_mmq_convert_layout ggml_cuda_mmq_convert_get_layout(int32_t format, int64_t ne10, int64_t ncols);
