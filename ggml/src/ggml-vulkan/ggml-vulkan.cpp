@@ -11349,6 +11349,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
         return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
     };
+    const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     const bool use_dequant_kv = (!fa_fp8_qk || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
@@ -11359,9 +11360,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel / pack_div) && pack_fits(pack_v, v_nel / pack_div))) &&
                                 // Intel Xe1 regresses, see PR 25494. F8 has no int8 FA path to lose.
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-                                 (k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3) ||
+                                 kv_f8 ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact));
+                                // the F8 copy beats the cm2 decode callback at any reuse
+                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8));
     if (kv_rows && !use_dequant_kv) {
         fa_fp8_qk = false;
         fa_fp8_pv = false;
