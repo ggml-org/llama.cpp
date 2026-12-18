@@ -416,6 +416,11 @@ struct ggml_opencl_conv_2d_dw_kernels {
     cl_kernel kernel_conv2d_dwf16_f32;
 };
 
+struct ggml_opencl_conv_3d_kernels {
+    cl_kernel kernel_conv_3d_f32;
+    cl_kernel kernel_conv_3d_f16_f32;
+};
+
 struct ggml_opencl_ssm_conv_kernels {
     cl_kernel kernel_ssm_conv_f32_f32;
     cl_kernel kernel_ssm_conv_f32_f32_4;
@@ -975,6 +980,7 @@ void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml
 void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_conv_2d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_conv2_dw(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_conv_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_ext(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
@@ -1088,6 +1094,7 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_conv_2d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_conv_2d_dw(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_conv_3d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_scale(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_cpy(ggml_backend_opencl_context * backend_ctx);

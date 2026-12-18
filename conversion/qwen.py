@@ -889,6 +889,11 @@ class OpenJevModel(Qwen3_5TextModel):
 class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
+    _SHARED_INPUT_MERGES = (
+        (gguf.MODEL_TENSOR.ATTN_QKV_GATE,      (gguf.MODEL_TENSOR.ATTN_QKV, gguf.MODEL_TENSOR.ATTN_GATE), True),
+        (gguf.MODEL_TENSOR.SSM_BETA_ALPHA_CAT, (gguf.MODEL_TENSOR.SSM_BETA, gguf.MODEL_TENSOR.SSM_ALPHA), True),
+    )
+
 
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
@@ -898,9 +903,15 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
+        self._target_is_qwen4_moe = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            from . import get_model_class
+            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
+            self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -941,6 +952,12 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if self._target_is_qwen4:
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -995,6 +1012,18 @@ class DFlashModel(Qwen3Model):
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
+
+        # which target hidden state the draft was trained on: the layer input (default) or the attention input.
+        # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
+        # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self._target_is_qwen4_moe:
+            tap_mode = "attn_mix"
+        if tap_mode is not None:
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            if tap_mode not in taps:
+                raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
+            self.gguf_writer.add_target_feature_tap(taps[tap_mode])
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")

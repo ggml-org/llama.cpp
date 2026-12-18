@@ -283,10 +283,16 @@ struct llm_bigram_bpe {
 };
 
 struct llm_tokenizer_bpe : llm_tokenizer {
-    llm_tokenizer_bpe(const llama_vocab & vocab) {
+    llm_tokenizer_bpe(const llama_vocab & vocab) : pre(get_pre(vocab.get_pre_type())) {
         GGML_ASSERT(vocab.get_type() == LLAMA_VOCAB_TYPE_BPE);
+    }
+
+    static llama_vocab_bpe_pre get_pre(enum llama_vocab_pre_type type) {
+        llama_vocab_bpe_pre res;
+        auto & regex_exprs = res.regex_exprs;
+        auto & byte_encode = res.byte_encode;
         // regex_exprs handled by unicode_regex_split_custom() must match its dispatch keys byte for byte
-        switch (vocab.get_pre_type()) {
+        switch (type) {
             case LLAMA_VOCAB_PRE_TYPE_FLINT:
                 regex_exprs = {
                     "\\p{N}{1,3}",
@@ -641,11 +647,15 @@ struct llm_tokenizer_bpe : llm_tokenizer {
                 };
                 break;
         }
+        return res;
     }
 
-    std::vector<std::string> regex_exprs;
-    bool byte_encode = true; // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
+    const llama_vocab_bpe_pre pre;
 };
+
+llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
+    return llm_tokenizer_bpe::get_pre(type);
+}
 
 struct llm_tokenizer_bpe_session {
     llm_tokenizer_bpe_session(const llama_vocab & vocab, const llm_tokenizer_bpe & tokenizer) : vocab(vocab), tokenizer(tokenizer) {}
@@ -698,7 +708,7 @@ struct llm_tokenizer_bpe_session {
             std::string normalized_text = text;
             replace_all(normalized_text, "[" + zwnj, "[");
             replace_all(normalized_text, "<" + zwnj, "<");
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
             std::string normalized_text;
             bool space = false;
@@ -714,7 +724,7 @@ struct llm_tokenizer_bpe_session {
                     space = false;
                 }
             }
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
             // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
@@ -722,9 +732,9 @@ struct llm_tokenizer_bpe_session {
             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
                 normalized_text += unicode_cpt_to_utf8(cpt);
             }
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else {
-            word_collection = unicode_regex_split(text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         }
 
         int final_prev_index = -1;
@@ -845,7 +855,7 @@ struct llm_tokenizer_bpe_session {
                 } else if (token == LLAMA_TOKEN_NULL) {
                     for (auto j = str.begin(); j != str.end(); ++j) {
                         llama_token token_multibyte = LLAMA_TOKEN_NULL;
-                        if (tokenizer.byte_encode) {
+                        if (tokenizer.pre.byte_encode) {
                             std::string byte_str(1, *j);
                             token_multibyte = vocab.text_to_token(byte_str);
                         } else {
@@ -1046,6 +1056,8 @@ struct llm_tokenizer_ugm : llm_tokenizer {
             prefix_replacements_size = precompiled_charsmap.size() - charsmap_offset;
         }
 
+        uint32_t n_byte_tokens = 0;
+
         for (uint32_t id = 0; id < vocab.n_tokens(); ++id) {
             const auto & token_data = vocab.get_token_data(id);
 
@@ -1063,7 +1075,14 @@ struct llm_tokenizer_ugm : llm_tokenizer {
             if (vocab.is_user_defined(id)) {
                 user_defined_token_matcher.insert(token_data.text.data(), token_data.text.size());
             }
+
+            if (vocab.is_byte(id)) {
+                n_byte_tokens++;
+            }
         }
+
+        // require the full <0x00>..<0xFF> set so byte_to_token() never misses
+        has_byte_fallback = n_byte_tokens == 256;
 
         unknown_token_score = min_score - unknown_token_score_penalty;
     }
@@ -1081,6 +1100,8 @@ struct llm_tokenizer_ugm : llm_tokenizer {
 
     float unknown_token_score_penalty = 10.0;
     float unknown_token_score;
+
+    bool has_byte_fallback = false;
 
     struct naive_trie token_matcher;
 };
@@ -1183,17 +1204,24 @@ struct llm_tokenizer_ugm_session {
         }
 
         // now backtrack from the end to gather token ids of the best tokenization
-        // merge sequences of consecutive unknown tokens into single unknown tokens
+        // with byte fallback, emit byte tokens for unknown spans,
+        // otherwise merge sequences of consecutive unknown tokens into single unknown tokens
+        size_t span_end = input_len;
         bool is_prev_unknown = false;
         for (struct best_tokenization & tokenization = tokenization_results[input_len]; ; tokenization = tokenization_results[tokenization.input_offset]) {
             bool is_unknown = tokenization.token_id == vocab.token_unk();
-            if (!(is_prev_unknown && is_unknown)) {
+            if (is_unknown && tokenizer.has_byte_fallback) {
+                for (size_t i = span_end; i > tokenization.input_offset; --i) {
+                    output.push_back(vocab.byte_to_token((uint8_t) normalized[i - 1]));
+                }
+            } else if (!(is_prev_unknown && is_unknown)) {
                 output.push_back(tokenization.token_id);
             }
             if (tokenization.input_offset == 0) {
                 break;
             }
             is_prev_unknown = is_unknown;
+            span_end = tokenization.input_offset;
         }
 
         // reverse the output since we added tokens starting from the end of the input
@@ -2686,6 +2714,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             } else if (
                 tokenizer_pre == "exaone-moe") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE;
+                clean_spaces = false;
             } else if (
                 tokenizer_pre == "chameleon") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_CHAMELEON;
@@ -3548,6 +3577,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
             for (const auto * token : {"<unk>", "<s>", "<|endoftext|>"}) {
                 _set_token_attr(token, LLAMA_TOKEN_ATTR_RSTRIP, false);
+            }
+        } else if (general_arch == "aion") {
+            for (const auto * token : {"<|assistant|>", "<|end|>", "<|user|>", "<|system|>", "<|tool|>", "<|/tool|>", "<|tool_call|>", "<|/tool_call|>", "<|tool_response|>", "<|tag|>"}) {
+                if (token_to_id.count(token) > 0) {
+                    _set_token_attr(token, LLAMA_TOKEN_ATTR_RSTRIP, true);
+                }
             }
         } else if (_contains_any(model_name, {"modern-bert"})) {
             if (token_to_id.count("[MASK]") == 0 ) {

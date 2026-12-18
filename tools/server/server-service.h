@@ -6,7 +6,9 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -27,8 +29,8 @@ std::filesystem::path server_service_log_path();
 
 struct server_service_lock {
     int         pid  = 0;
-    std::string host;
     int         port = 0;
+    std::string url; // of the TCP listener, as the server logs it
     std::string sock;
     std::string build;
     std::vector<std::string> args; // the service was started with these, for a restart
@@ -53,6 +55,18 @@ struct server_service_response {
 };
 server_service_response server_service_request(const std::string & sock, const std::string & method, const std::string & path, const std::string & body = "");
 
+// a GET over the service socket that passes the body to on_data as it comes, until the service ends it;
+// throws when the socket is unreachable or the status is not 200
+void server_service_stream(const std::string & sock, const std::string & path, const std::map<std::string, std::string> & params,
+                           const std::function<void(const char *, size_t)> & on_data);
+
+// a terminal holds a lease on its model while it follows the logs with lease=1: the model is unloaded
+// when its last lease ends, the service keeps running
+struct server_service_leases {
+    std::mutex                 mutex;
+    std::map<std::string, int> per_model;
+};
+
 // the socket listener of a router, see server_run_router()
 struct server_service {
     using wrap_t = std::function<server_http_context::handler_t(server_http_context::handler_t)>;
@@ -67,15 +81,16 @@ struct server_service {
 
     bool start();
     void stop(); // from the shutdown handler
-    void write_lock(int port, int argc, char ** argv); // throws when the lock file cannot be written
+    void write_lock(const server_http_context & ctx_http, int argc, char ** argv); // throws when the lock file cannot be written
     void shutdown(); // join, remove the socket file and the lock
 
 private:
     common_params params_service; // the listener keeps a reference to it
     std::unique_ptr<common_file_lock> mutex; // held until the process exits
-    std::string host; // of the TCP listener, for the lock file
     std::string sock;
     std::optional<server_http_context> ctx;
+
+    std::shared_ptr<server_service_leases> leases = std::make_shared<server_service_leases>();
 
     server_http_context::handler_t get_status;
     server_http_context::handler_t post_spawn;

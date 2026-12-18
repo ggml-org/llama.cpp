@@ -24,6 +24,10 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    uint32_t stride_a_k = 0;
+    uint32_t stride_a_3 = 0;
+    uint32_t stride_scale = 0;
+    uint32_t a_index_size = 0;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -55,6 +59,7 @@ struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne_012mp; uint32_t ne_012L;
     uint32_t ne_01mp;  uint32_t ne_01L;
     uint32_t ne_0mp;   uint32_t ne_0L;
+    uint32_t activation_stride;
 };
 
 struct vk_mat_vec_push_constants {
@@ -106,6 +111,29 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t stride_a_k = 0;
+    uint32_t stride_scale = 0;
+    uint32_t stride_scale_expert = 0;
+    uint32_t a_index_size = 0;
+};
+
+struct vk_quantize_fp8_push_constants {
+    uint32_t K;
+    uint32_t base_row;
+    uint32_t scale_count;
+    uint32_t ne11;
+    uint32_t ids_slots;
+    uint32_t ids_stride_slot;
+    uint32_t ids_stride_token;
+    uint32_t ids_offset;
+    uint32_t ne12;
+    uint32_t contiguous;
+    uint32_t stride_k;
+    uint32_t stride_row;
+    uint32_t stride_2;
+    uint32_t stride_3;
+    uint32_t stride_scale;
+    uint32_t dst_stride;
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -120,7 +148,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t nei0;
     uint32_t ne11;
     uint32_t expert_i1;
-    uint32_t nbi1;
+    uint32_t ids_row_offset;
 };
 
 struct vk_flash_attn_push_constants {
@@ -281,6 +309,32 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t nbd1; uint32_t nbd2; uint32_t nbd3;
 
     uint32_t m_offset;
+    uint32_t k_offset;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+};
+
+struct vk_op_top_k_rows_push_constants {
+    uint32_t n_res;
+    uint32_t n_kv;
+    uint32_t n_group;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t has_blocks;
+    uint32_t n_extra;
+    uint32_t has_score;
+    uint32_t ninf;
+
+    uint32_t ne1; uint32_t ne2; uint32_t n_grp1;
+
+    uint32_t nbk1; uint32_t nbk2; uint32_t nbk3;
+    uint32_t nbs1; uint32_t nbs2; uint32_t nbs3;
+    uint32_t nbe1; uint32_t nbe2; uint32_t nbe3;
+    uint32_t nbd1; uint32_t nbd2; uint32_t nbd3;
+
     uint32_t k_offset;
     uint32_t s_offset;
     uint32_t b_offset;
@@ -737,8 +791,10 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 };
 
 struct vk_op_pool1d_push_constants {
@@ -1105,6 +1161,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.s_offset = src2  ? get_misalign_bytes(ctx, src2)  / ggml_type_size(src2->type)  : 0;
     p.b_offset = src3  ? get_misalign_bytes(ctx, src3)  / ggml_type_size(src3->type)  : 0;
     p.e_offset = extra ? get_misalign_bytes(ctx, extra) / ggml_type_size(extra->type) : 0;
+    p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_top_k_rows_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.k_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.s_offset = src1 ? get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type) : 0;
+    p.b_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
+    p.e_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
     p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
 }
 

@@ -1,3 +1,6 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 

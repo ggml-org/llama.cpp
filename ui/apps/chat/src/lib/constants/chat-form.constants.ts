@@ -69,12 +69,6 @@ export const CHAT_FORM_MOVE_OUT_EASING = 'cubic-bezier(0.33, 1, 0.68, 1)';
 export const CHAT_FORM_MOVE_IN_EASING = 'cubic-bezier(0.23, 1, 0.32, 1)';
 
 /**
- * The new-chat greeting fades in as the form settles: it starts
- * halfway through the form's fade-in so both read as one motion.
- */
-export const CHAT_GREETING_ENTER_DELAY_MS = CHAT_FORM_MOVE_IN_MS / 2;
-
-/**
  * The main chat form growing into its expanded editor and back (the
  * `duration-400` of its height and position transitions). After a collapse
  * the greeting waits for it, so it fades in over a form that has settled.
@@ -98,6 +92,9 @@ export const CHAT_FORM_CONTROLS_FADE_MS = 200;
 
 /** The room under the form opening for the agent controls, or closing after them. */
 export const CHAT_FORM_CONTROLS_GROW_MS = 320;
+
+/** The form's height easing to a new state: recording, streaming or back to writing. */
+export const CHAT_FORM_HEIGHT_TRANSITION_MS = 200;
 
 /** A whole swap: the fade out of one place, the room changing, the fade in of the other. */
 export const CHAT_FORM_CONTROLS_SWAP_MS =

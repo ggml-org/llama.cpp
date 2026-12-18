@@ -72,7 +72,12 @@ export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './
 export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
-export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
+export {
+	extractRootDomain,
+	sanitizeExternalUrl,
+	canonicalizeServerUrl,
+	urlWithoutScheme
+} from '#lib/utils/url.ts';
 
 // Model list helpers
 export {
@@ -286,7 +291,7 @@ export {
 	MENTION_BADGE_FILE_ICON_PATHS,
 	MENTION_BADGE_FOLDER_ICON_PATHS,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	splitMentionSegments,
 	stripMentionLinks,
 	buildMentionInsertion
@@ -400,7 +405,7 @@ export { type GgufMetadata, type GgufValue, readGgufMetadata } from './gguf-meta
 export { uuid } from './uuid';
 
 // CSS utilities
-export { remToPx } from './css';
+export { remToPx, removeThemeColor, syncThemeColor } from './css';
 
 // Menus opened from the chat form, or from the row under it
 export {
