@@ -2507,8 +2507,15 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
 #ifndef ASCEND_310P
                     case GGML_TYPE_BF16:
 #endif
-                    case GGML_TYPE_Q8_0:
                         return true;
+                    case GGML_TYPE_Q8_0:
+                        {
+                            const ggml_tensor * src = op->src[0];
+                            const size_t block_size = ggml_type_size(src->type);
+                            return src->nb[0] == block_size && src->view_offs % block_size == 0 &&
+                                   src->nb[1] % block_size == 0 && src->nb[2] % block_size == 0 &&
+                                   src->nb[3] % block_size == 0;
+                        }
                     default:
                         return false;
                 }

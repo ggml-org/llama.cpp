@@ -2011,52 +2011,56 @@ void ggml_cann_get_rows(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_TYPE_Q8_0:
             {
-                // Dequantize Q8_0 to dst type, then gather.
-                size_t  weight_nb[GGML_MAX_DIMS + 1], scale_nb[GGML_MAX_DIMS + 1], dequant_nb[GGML_MAX_DIMS + 1];
-                int64_t weight_ne[GGML_MAX_DIMS + 1], scale_ne[GGML_MAX_DIMS + 1], *dequant_ne;
-                weight_ne[0] = QK8_0;
-                weight_ne[1] = src0->ne[0] / QK8_0;
-                weight_nb[0] = sizeof(int8_t);
-                weight_nb[1] = weight_nb[0] * weight_ne[0];
-                for (int i = 2; i < GGML_MAX_DIMS + 1; i++) {
-                    weight_ne[i] = src0->ne[i - 1];
-                    weight_nb[i] = weight_nb[i - 1] * weight_ne[i - 1];
-                }
-                scale_ne[0] = 1;
-                scale_ne[1] = src0->ne[0] / QK8_0;
-                scale_nb[0] = sizeof(uint16_t);
-                scale_nb[1] = scale_nb[0] * scale_ne[0];
-                for (int i = 2; i < GGML_MAX_DIMS + 1; i++) {
-                    scale_ne[i] = src0->ne[i - 1];
-                    scale_nb[i] = scale_nb[i - 1] * scale_ne[i - 1];
-                }
-                dequant_ne    = weight_ne;
-                dequant_nb[0] = ggml_type_size(dst->type);
-                for (int i = 1; i < GGML_MAX_DIMS + 1; i++) {
-                    dequant_nb[i] = dequant_nb[i - 1] * dequant_ne[i - 1];
-                }
-                const int64_t scale_offset = ggml_nelements(src0) * sizeof(int8_t);
-                ggml_cann_pool_alloc dequant_allocator(ctx.pool(),
-                                                       ggml_nelements(src0) * ggml_type_size(dst->type));
-                acl_tensor_ptr acl_weight = ggml_cann_create_tensor(src0->data, ACL_INT8, sizeof(int8_t),
-                                                                     weight_ne, weight_nb, GGML_MAX_DIMS + 1);
-                acl_tensor_ptr acl_scale  = ggml_cann_create_tensor(
-                    src0->data, ACL_FLOAT16, sizeof(uint16_t), scale_ne, scale_nb,
-                    GGML_MAX_DIMS + 1, ACL_FORMAT_ND, scale_offset);
-                acl_tensor_ptr acl_dequant = ggml_cann_create_tensor(
-                    dequant_allocator.get(), ggml_cann_type_mapping(dst->type),
-                    ggml_type_size(dst->type), dequant_ne, dequant_nb, GGML_MAX_DIMS + 1);
-                aclnn_mul(ctx, acl_weight.get(), acl_scale.get(), acl_dequant.get());
+                // CANN stores all codes before all scales. GGML view offsets and strides are in bytes of the packed Q8_0 layout.
+                const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
+                const size_t  block_size = ggml_type_size(src0->type);
+                const size_t  row_blocks = src0->nb[1] / block_size;
+                const int64_t n_blocks   = n_idx * (src0->ne[0] / QK8_0);
+                auto * codes  = (int8_t *) root->data;
+                auto * scales = (ggml_fp16_t *) (codes + ggml_nelements(root));
 
-                // Reinterpret dequant buffer as 4D [src0->ne] with contiguous strides.
-                dequant_ne    = src0->ne;
-                dequant_nb[0] = ggml_type_size(dst->type);
-                for (int i = 1; i < GGML_MAX_DIMS; i++) {
-                    dequant_nb[i] = dequant_nb[i - 1] * src0->ne[i - 1];
+                ggml_cann_pool_alloc q(ctx.pool(), n_blocks * QK8_0 * sizeof(int8_t));
+                ggml_cann_pool_alloc d(ctx.pool(), n_blocks * sizeof(ggml_fp16_t));
+                ggml_cann_pool_alloc d_f32(ctx.pool(), n_blocks * sizeof(float));
+
+                int64_t q_ne[] = { QK8_0, n_blocks };
+                int64_t d_ne[] = { 1, n_blocks };
+                size_t  q_nb[] = { sizeof(int8_t), QK8_0 * sizeof(int8_t) };
+                size_t  d_nb[] = { sizeof(ggml_fp16_t), sizeof(ggml_fp16_t) };
+                size_t  f_nb[] = { sizeof(float), sizeof(float) };
+                size_t  y_nb[] = { dst->nb[0], QK8_0 * dst->nb[0] };
+                auto acl_q = ggml_cann_create_tensor(q.get(), ACL_INT8, sizeof(int8_t), q_ne, q_nb, 2);
+                auto acl_d = ggml_cann_create_tensor(d.get(), ACL_FLOAT16, sizeof(ggml_fp16_t), d_ne, d_nb, 2);
+                auto acl_f = ggml_cann_create_tensor(d_f32.get(), ACL_FLOAT, sizeof(float), d_ne, f_nb, 2);
+
+                for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
+                    for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
+                        const size_t block = (src0->view_offs + i3 * src0->nb[3] + i2 * src0->nb[2]) / block_size;
+                        auto acl_idx = ggml_cann_create_tensor(
+                            (char *) src1->data + i3 * src1->nb[2] + i2 * src1->nb[1],
+                            ACL_INT32, sizeof(int32_t), src1->ne, src1->nb, 1);
+
+                        auto gather = [&](void * src, void * out, aclDataType type, size_t size, int64_t per_block) {
+                            const int64_t width = src0->ne[0] / QK8_0 * per_block;
+                            int64_t in_ne[]  = { width, src0->ne[1] };
+                            int64_t out_ne[] = { width, n_idx };
+                            size_t  in_nb[]  = { size, size * row_blocks * per_block };
+                            size_t  out_nb[] = { size, size * width };
+                            auto in   = ggml_cann_create_tensor(src, type, size, in_ne, in_nb, 2);
+                            auto rows = ggml_cann_create_tensor(out, type, size, out_ne, out_nb, 2);
+                            GGML_CANN_CALL_ACLNN_OP(ctx, GatherV2, in.get(), 0, acl_idx.get(), rows.get());
+                        };
+                        gather(codes + block * QK8_0, q.get(), ACL_INT8, sizeof(int8_t), QK8_0);
+                        gather(scales + block, d.get(), ACL_FLOAT16, sizeof(ggml_fp16_t), 1);
+
+                        // INT8 * FP16 can round the product to FP16 even with an FP32 output.
+                        auto acl_y = ggml_cann_create_tensor(
+                            (char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2],
+                            ggml_cann_type_mapping(dst->type), dst->nb[0], q_ne, y_nb, 2);
+                        aclnn_cast(ctx, acl_d.get(), acl_f.get(), ACL_FLOAT);
+                        aclnn_mul(ctx, acl_q.get(), acl_f.get(), acl_y.get());
+                    }
                 }
-                gather_batched(dequant_allocator.get(),
-                               ggml_cann_type_mapping(dst->type), ggml_type_size(dst->type),
-                               dequant_nb);
                 break;
             }
         default:
