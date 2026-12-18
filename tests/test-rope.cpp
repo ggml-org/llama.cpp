@@ -201,6 +201,116 @@ static void test_yarn(ggml_type type, int mode, bool truncate, bool forward, boo
     ggml_free(ctx);
 }
 
+static void test_long_context(int mode, float freq_base, bool yarn) {
+    const int n_dims = 128;
+    const int32_t positions[] = {65536, 262144, 1048576};
+    const int n_pos = sizeof(positions)/sizeof(positions[0]);
+    const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    int sections[4] = {16, 24, 24, 0};
+
+    const double factor = yarn ? 4.0 : 1.0;
+    const float freq_scale = yarn ? (float)(1.0 / factor) : 1.0f;
+    const float ext_factor = yarn ? 1.0f : 0.0f;
+    const int n_ctx_orig = yarn ? 262144 : 0;
+    const float beta_fast = yarn ? 32.0f : 1.0f;
+
+    float corr_dims[2] = {0.0f, 0.0f};
+    if (yarn) {
+        const double pi = std::acos(-1.0);
+        corr_dims[0] = (float) std::max(0.0, std::floor(n_dims * std::log((double) n_ctx_orig / (beta_fast * 2.0 * pi)) / (2.0 * std::log((double) freq_base))));
+        corr_dims[1] = (float) std::min((double) (n_dims - 1), std::ceil(n_dims * std::log((double) n_ctx_orig / (1.0 * 2.0 * pi)) / (2.0 * std::log((double) freq_base))));
+    }
+    const double mscale = yarn ? (1.0 + 0.1 * std::log(factor)) : 1.0;
+
+    ggml_init_params params = {1024*1024, nullptr, false};
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_dims, 2, n_pos);
+    ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, is_mrope ? n_pos * 4 : n_pos);
+
+    std::vector<float> input(ggml_nelements(x));
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = (int(i % 31) - 15) / 16.0f;
+        ((float *) x->data)[i] = input[i];
+    }
+    if (is_mrope) {
+        for (int i = 0; i < n_pos; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                ((int32_t *) pos->data)[i + n_pos * j] = positions[i] + j * 13;
+            }
+        }
+    } else {
+        for (int i = 0; i < n_pos; ++i) {
+            ((int32_t *) pos->data)[i] = positions[i];
+        }
+    }
+
+    ggml_tensor * out = is_mrope
+        ? ggml_rope_multi(ctx, x, pos, nullptr, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, beta_fast, 1.0f)
+        : ggml_rope_ext(ctx, x, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, beta_fast, 1.0f);
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    std::vector<uint8_t> work;
+    ggml_graph_compute_helper(work, graph, 2);
+
+    float max_error = 0.0f;
+    for (int p = 0; p < n_pos; ++p) {
+        for (int h = 0; h < 2; ++h) {
+            const int row = (p * 2 + h) * n_dims;
+            for (int i = 0; i < n_dims / 2; ++i) {
+                int32_t pos_val = positions[p];
+                if (is_mrope) {
+                    const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+                    const int sec_w = sections[0] + sections[1];
+                    const int sector = i % sect_dims;
+                    int axis = 0;
+                    if (is_imrope) {
+                        if (sector % 3 == 1 && sector < 3 * sections[1]) {
+                            axis = 1;
+                        } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
+                            axis = 2;
+                        } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
+                            axis = 0;
+                        } else {
+                            axis = 3;
+                        }
+                    } else {
+                        if (sector < sections[0]) {
+                            axis = 0;
+                        } else if (sector < sec_w) {
+                            axis = 1;
+                        } else if (sector < sec_w + sections[2]) {
+                            axis = 2;
+                        } else {
+                            axis = 3;
+                        }
+                    }
+                    pos_val = ((int32_t *) pos->data)[p + n_pos * axis];
+                }
+                const double theta_extrap = (double) pos_val * std::pow((double) freq_base, -2.0 * i / n_dims);
+                double theta = (double) freq_scale * theta_extrap;
+                if (yarn) {
+                    const double y = ((double) i - (double) corr_dims[0]) / std::max(0.001, (double) corr_dims[1] - (double) corr_dims[0]);
+                    const double ramp = 1.0 - std::min(1.0, std::max(0.0, y));
+                    theta = theta * (1.0 - ramp) + theta_extrap * ramp;
+                }
+                const double c = std::cos(theta) * mscale;
+                const double s = std::sin(theta) * mscale;
+                const int i0 = row + (mode == GGML_ROPE_TYPE_NORMAL ? 2 * i : i);
+                const int i1 = i0 + (mode == GGML_ROPE_TYPE_NORMAL ? 1 : n_dims / 2);
+                const float exp0 = (float) (input[i0] * c - input[i1] * s);
+                const float exp1 = (float) (input[i0] * s + input[i1] * c);
+                max_error = MAX(max_error, std::fabs(((float *) out->data)[i0] - exp0));
+                max_error = MAX(max_error, std::fabs(((float *) out->data)[i1] - exp1));
+            }
+        }
+    }
+    printf("long_ctx mode=%d freq_base=%.0f yarn=%d max_error=%g\n", mode, freq_base, yarn, max_error);
+    GGML_ASSERT(max_error < 1e-5f);
+    ggml_free(ctx);
+}
+
 int main(int /*argc*/, const char ** /*argv*/) {
     struct ggml_init_params params = {
         /* .mem_size   = */ 128*1024*1024,
@@ -344,6 +454,13 @@ int main(int /*argc*/, const char ** /*argv*/) {
                 test_yarn(type, mode, truncate, false, false);
             }
         }
+    }
+
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+        for (float freq_base : {10000.0f, 1000000.0f, 10000000.0f}) {
+            test_long_context(mode, freq_base, false);
+        }
+        test_long_context(mode, 1000000.0f, true);
     }
 
     return 0;
