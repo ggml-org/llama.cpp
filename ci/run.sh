@@ -38,7 +38,7 @@
 # GG_BUILD_OPENVINO=1 GG_BUILD_LOW_PERF=1 GGML_OPENVINO_DEVICE=CPU bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 # with HRX support
-# GG_BUILD_HRX=1 HRX_SDK_PATH=/path/to/hrx-sdk bash ./ci/run.sh ./tmp/results ./tmp/mnt
+# GG_BUILD_HRX=1 bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 
 if [ -z "$2" ]; then
@@ -104,10 +104,6 @@ fi
 
 if [ ! -z ${GG_BUILD_HRX} ]; then
     CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_HRX=ON"
-
-    if [ ! -z "${HRX_SDK_PATH}" ]; then
-        export CMAKE_PREFIX_PATH="${HRX_SDK_PATH}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-    fi
 
     # TODO: HRX has no quantized KV cache yet (SET_ROWS into q8_0)
     # TODO: HRX cannot run the sampling ops of test-backend-sampler yet
