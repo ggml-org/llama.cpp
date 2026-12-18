@@ -3500,6 +3500,12 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    // with kv_rows, the non-vec path dequantizes only the referenced rows in rows_gather
+    // and the vec path dequantizes inline
+    if (op->src[5] != nullptr) {
+        return false;
+    }
+
     return ggml_is_quantized(op->src[1]->type) &&
         ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16;
 }
@@ -3533,7 +3539,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     const bool has_rows = op->src[5] != nullptr;
     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
-    const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
+    const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
 
     // note: when V is a view of K, the compact V is read from the compact K with K's row stride
     const bool v_is_view_of_k = (rows_gather || dequant_kv) && ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
@@ -3648,6 +3654,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (!ggml_is_quantized(op->src[1]->type)) {
+        return 0;
+    }
+
+    // the kv_rows path never needs a full-cache F16 scratch buffer
+    if (op->src[5] != nullptr) {
         return 0;
     }
 
@@ -3823,12 +3834,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const bool use_vec = ggml_metal_op_flash_attn_ext_use_vec(op);
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
-    // attention type - quantized KV is first dequantized with the F16 pass
+    // attention type - quantized KV is dequantized directly to F16 during the gather
     const bool rows_gather = has_rows && !use_vec;
 
-    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
+    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse or kv_rows paths
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
-    const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
+    const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
 
     ggml_metal_buffer_id bid_idx = bid_kv_f16;
     bid_idx.offs += ggml_metal_op_flash_attn_ext_extra_kv_f16(op);
@@ -3943,6 +3954,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
         GGML_ASSERT(ne20 % 4 == 0);
+        if (ggml_is_quantized(op->src[1]->type)) {
+            GGML_ASSERT(ne10 % ggml_blck_size(op->src[1]->type) == 0);
+            GGML_ASSERT(ne20 % ggml_blck_size(op->src[2]->type) == 0);
+            GGML_ASSERT(nb10 == ggml_type_size(op->src[1]->type));
+            GGML_ASSERT(nb20 == ggml_type_size(op->src[2]->type));
+        }
 
         const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) ne11_attn*ne12*ne03, 16);
 
@@ -3958,7 +3975,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb22    =*/ nb22_attn,
         };
 
-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, kv_type);
+        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, op->src[1]->type);
         const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 64);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline0);
