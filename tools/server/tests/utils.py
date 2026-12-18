@@ -90,6 +90,7 @@ class ServerProcess:
     model_draft_hf_repo: str | None = None
     n_threads: int | None = None
     n_gpu_layer: int | None = None
+    no_op_offload: bool = False
     n_batch: int | None = None
     n_ubatch: int | None = None
     n_ctx: int | None = None
@@ -251,6 +252,8 @@ class ServerProcess:
             server_args.extend(["--threads", self.n_threads])
         if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
+        if self.no_op_offload:
+            server_args.append("--no-op-offload")
         if self.server_continuous_batching:
             server_args.append("--cont-batching")
         if self.server_embeddings:

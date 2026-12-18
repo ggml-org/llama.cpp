@@ -29,6 +29,7 @@ def create_server():
     global server
     server = ServerPreset.tinyllama2()
     server.n_gpu_layer = 0
+    server.no_op_offload = True
     server.n_slots = 3
     server.n_ctx = 2048
     server.n_predict = 8
