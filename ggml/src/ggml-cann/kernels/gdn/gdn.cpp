@@ -49,16 +49,14 @@ static bool gdn_chunk_enabled() {
     return enabled;
 }
 
-static void gdn_set_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
+template <typename Params>
+static void gdn_set_strides(Params & p, const ggml_tensor * dst) {
     const ggml_tensor * q       = dst->src[0];
     const ggml_tensor * k       = dst->src[1];
     const ggml_tensor * v       = dst->src[2];
     const ggml_tensor * g       = dst->src[3];
     const ggml_tensor * beta    = dst->src[4];
     const ggml_tensor * state   = dst->src[5];
-    const ggml_tensor * pend_k  = dst->src[6];
-    const ggml_tensor * pend_v  = dst->src[7];
-    const ggml_tensor * pend_gb = dst->src[8];
 
     p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
     p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
@@ -76,7 +74,12 @@ static void gdn_set_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
     p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
     p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
     p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
+}
 
+static void gdn_set_pending_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
+    const ggml_tensor * pend_k  = dst->src[6];
+    const ggml_tensor * pend_v  = dst->src[7];
+    const ggml_tensor * pend_gb = dst->src[8];
     if (pend_k != nullptr) {
         p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
         p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
@@ -90,29 +93,49 @@ static void gdn_set_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
     }
 }
 
-#if CANN_ARCH_910B
+// AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
+extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
+        void * q, void * k, void * v, void * g, void * beta, void * state,
+        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
+        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
+        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
+        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
+        uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
+        uint64_t p24, uint64_t p25, uint64_t p26);
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 #include <map>
 #include <mutex>
 
 #include "kernels/gdn/gdn_chunk_kernel.h"
-
-
 #include "tiling/platform/platform_ascendc.h"
+#if CANN_ARCH_910B
 #include "tiling/tiling_api.h"
+#else
+#include "tiling/matrix/matmul_tiling.h"
+#endif
 
 namespace {
 
-// UB capacity of the device: the bound the vector kernel tiling plan fits itself into
 uint64_t gdn_ub_bytes() {
-    platform_ascendc::PlatformAscendC * plat = platform_ascendc::PlatformAscendCManager::GetInstance();
-    uint64_t ub = 0;
-    if (plat != nullptr) {
-        plat->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    }
-    return ub;
+    static const uint64_t bytes = [] {
+        uint64_t ub = 0;
+        if (auto * plat = platform_ascendc::PlatformAscendCManager::GetInstance()) {
+            plat->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
+        }
+#if CANN_ARCH_310P
+        if (ub == 0) {
+            ub = 248 * 1024;
+        }
+#endif
+        return ub;
+    }();
+    return bytes;
 }
+
+#if CANN_ARCH_910B
 
 uint32_t gdn_round_up(uint32_t v, uint32_t align) {
     return (v + align - 1) / align * align;
@@ -192,24 +215,6 @@ bool gdn_vec_tiling(uint32_t s, uint32_t pairs, uint32_t tokens, uint32_t cores,
     return false;
 }
 
-} // namespace
-
-// AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
-extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
-        void * q, void * k, void * v, void * g, void * beta, void * state,
-        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
-        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
-        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
-        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
-        uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
-        uint64_t p24, uint64_t p25, uint64_t p26);
-
-
-namespace {
-
-// Chunked prefill kernel (kernels/gdn/gdn_chunk_kernel.cpp): one block per (head, sequence), 64-token chunks, any head size up to GDN_CHUNK_MAX_DP, any token count (the tail chunk is masked), scalar gate (kda=0), one snapshot slot, no replay. Only the 910B branch compiles there, and every other shape keeps the value kernel below. The shape and budget constants come from the kernel header.
-
-// AscendC launch stub of the chunk kernel, same convention as gdn_kernel above.
 extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state, void * dst,
         void * ws, void * tiling, void * sys_ws,
@@ -217,7 +222,8 @@ extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclr
         uint64_t w6, uint64_t w7, uint64_t w8, uint64_t w9, uint64_t w10, uint64_t w11);
 
 struct gdn_chunk_host_tiling {
-    uint8_t slots[5 * GDN_CHUNK_TILING_SLOT];   // four TCubeTilings + the gdn_chunk_rt plan slot
+    uint8_t slots[4 * GDN_CHUNK_TILING_SLOT + sizeof(gdn_chunk_rt)] = {};
+    uint32_t ws_bytes = 0;
     size_t  lib_ws_bytes = 0;
     bool    ok = false;
 };
@@ -242,45 +248,6 @@ bool gdn_chunk_gen_tiling(platform_ascendc::PlatformAscendC * plat, int32_t M, i
         return false;
     }
     return true;
-}
-
-// The four cube tilings are a function of the padded head size only, so they are generated once per process and
-// cached per dp. A shape whose real dims the tiling API cannot handle reports no tiling and keeps the value kernel.
-const gdn_chunk_host_tiling * gdn_chunk_get_tiling(uint32_t dp) {
-    // the cache is shared by every context of the process, and the tiling API is not reentrant
-    static std::mutex cache_mutex;
-    static std::map<uint32_t, gdn_chunk_host_tiling> cache;
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    auto it = cache.find(dp);
-    if (it != cache.end()) {
-        return it->second.ok ? &it->second : nullptr;
-    }
-    gdn_chunk_host_tiling out;
-    auto * plat = platform_ascendc::PlatformAscendCManager::GetInstance();
-    AscendC::tiling::TCubeTiling t_gp, t_intra, t_state, t_corr;
-    const int32_t c = (int32_t) GDN_CHUNK_C;
-    const int32_t d = (int32_t) dp;
-    // gram (C,C,3dp) and the two projections (C,dp,3dp)
-    out.ok = gdn_chunk_gen_tiling(plat, c, c, 3 * d, false, true, 64, 64, t_gp, false) &&
-             gdn_chunk_gen_tiling(plat, c, d, c, false, false, 64, 128, t_intra, false) &&
-             gdn_chunk_gen_tiling(plat, d, d, 3 * c, true, false, 128, 128, t_state, false) &&
-             // 4-block solve correction: f32 operands, M = C/4
-             gdn_chunk_gen_tiling(plat, c / 4, d, c, false, false, 16, 128, t_corr, true);
-    if (out.ok) {
-        memcpy(out.slots + 0 * GDN_CHUNK_TILING_SLOT, &t_gp, sizeof(t_gp));
-        memcpy(out.slots + 1 * GDN_CHUNK_TILING_SLOT, &t_intra, sizeof(t_intra));
-        memcpy(out.slots + 2 * GDN_CHUNK_TILING_SLOT, &t_state, sizeof(t_state));
-        memcpy(out.slots + 3 * GDN_CHUNK_TILING_SLOT, &t_corr, sizeof(t_corr));
-        out.lib_ws_bytes = plat->GetLibApiWorkSpaceSize();
-    }
-    it = cache.emplace(dp, out).first;
-    return it->second.ok ? &it->second : nullptr;
-}
-
-// Layout helpers of the chunk kernel, host side only: the workspace offsets and the UB budget are a
-// function of (c, dp) and are shipped to the device in gdn_chunk_rt.
-uint32_t gdn_chunk_round_up(uint32_t v, uint32_t m) {
-    return ((v + m - 1) / m) * m;
 }
 
 gdn_chunk_ws gdn_chunk_ws_make(uint32_t c, uint32_t dp) {
@@ -319,86 +286,64 @@ gdn_chunk_ws gdn_chunk_ws_make(uint32_t c, uint32_t dp) {
     return o;
 }
 
-// UB budget of the vector side, one AIV, in bytes. The state tile is the O(dp^2) term; it sets the
-// largest head size the chunk kernel can carry in UB.
-struct gdn_chunk_ub {
-    uint32_t m, a, b, t, g, q, hi, lo, s, acc, total;
-};
-
-gdn_chunk_ub gdn_chunk_ub_make(uint32_t c, uint32_t dp) {
-    const uint32_t hd = dp / 2;   // value columns per AIV
-    gdn_chunk_ub u;
-    u.m   = hd * dp * 4;          // persistent f32 state, its half
-    u.a   = c * hd * 4;
-    u.b   = u.a;
-    u.t   = u.a;
-    u.g   = c * c * 4;            // full L / masked Gqk
-    u.q   = c * c / 2 * 4;        // masked Gqk rows of this AIV
-    u.hi  = c * hd * 2;
-    u.lo  = u.hi;
-    u.s   = 4096;                 // scalar area (C-only)
-    u.acc = 16 * hd * 4;          // solve accumulators
-    u.total = u.m + u.a + u.b + u.t + u.g + u.q + u.hi + u.lo + u.s + u.acc;
-    return u;
-}
-
-// Shape plan of one chunk-kernel launch.
-// The kernel works on dp = round_up(s, 32) and masks everything beyond the real s, so the only shape-derived limits are the Cube tile width (dp <= GDN_CHUNK_MAX_DP), the UB budget (the persistent state tile is dp^2/2 floats per AIV) and the 32-byte alignment of the strided row copies (s % 8 == 0 keeps every op tensor row, state block and output row aligned).
-// Shapes outside those limits keep the value kernel.
-//
-// The 32 (not 16) comes from the bf16 operand copies: a DataCopy blockLen/stride is counted in 32-byte blocks, and the per-AIV value width h_d*2 = dp bytes must be a whole number of them, i.e. dp % 32 == 0.
-// The f32 copies only need dp % 16 == 0, so the bf16 side is the binding constraint.
-struct gdn_chunk_plan {
-    bool         ok = false;
-    uint32_t     dp = 0;
-    uint32_t     n_chunks = 0;
+// Cache the Cube tilings and the vector memory layout together. Only the padded width affects them.
+const gdn_chunk_host_tiling * gdn_chunk_get_tiling(uint32_t dp) {
+    // the cache is shared by every context of the process, and the tiling API is not reentrant
+    static std::mutex cache_mutex;
+    static std::map<uint32_t, gdn_chunk_host_tiling> cache;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto it = cache.find(dp);
+    if (it != cache.end()) {
+        return it->second.ok ? &it->second : nullptr;
+    }
+    static_assert(sizeof(AscendC::tiling::TCubeTiling) <= GDN_CHUNK_TILING_SLOT, "Cube tiling exceeds slot size");
+    gdn_chunk_host_tiling out;
+    auto * plat = platform_ascendc::PlatformAscendCManager::GetInstance();
+    if (!plat) {
+        return nullptr;
+    }
+    AscendC::tiling::TCubeTiling t_gp, t_intra, t_state, t_corr;
+    const int32_t c = (int32_t) GDN_CHUNK_C;
+    const int32_t d = (int32_t) dp;
+    // gram (C,C,3dp) and the two projections (C,dp,3dp)
     gdn_chunk_rt rt = {};
-    gdn_chunk_ws ws = {};
-};
+    rt.dp = dp;
+    rt.ws = gdn_chunk_ws_make(c, dp);
+    GGML_ASSERT(rt.ws.end <= GDN_CHUNK_WS_END);
+    rt.ws_bytes = gdn_round_up(rt.ws.end, 32);
 
-gdn_chunk_plan gdn_chunk_plan_make(int64_t s, int64_t n_tokens) {
-    gdn_chunk_plan pl;
-    // dp = round_up(s, 32) runs in 32 bits, so bound s before the pad can wrap; a shape outside
-    // every limit falls back to the value kernel through the empty plan
-    if (s <= 0 || n_tokens <= 0 || (s % 8) != 0 || s > (int64_t) UINT32_MAX - 32 ||
-        n_tokens > (int64_t) UINT32_MAX) {
-        return pl;
+    // Each AIV holds half the state and processes half the value columns.
+    const uint32_t hd = dp / 2;
+    rt.ub_m   = hd * dp * 4;
+    rt.ub_a   = c * hd * 4;
+    rt.ub_b   = rt.ub_a;
+    rt.ub_t   = rt.ub_a;
+    rt.ub_g   = c * c * 4;
+    rt.ub_q   = c * c / 2 * 4;
+    rt.ub_hi  = c * hd * 2;
+    rt.ub_lo  = rt.ub_hi;
+    rt.ub_s   = 4096;
+    rt.ub_acc = 16 * hd * 4;
+    const uint32_t ub = rt.ub_m + rt.ub_a + rt.ub_b + rt.ub_t + rt.ub_g + rt.ub_q +
+                        rt.ub_hi + rt.ub_lo + rt.ub_s + rt.ub_acc;
+
+    out.ok = ub + 8192 <= gdn_ub_bytes() &&
+             gdn_chunk_gen_tiling(plat, c, c, 3 * d, false, true, 64, 64, t_gp, false) &&
+             gdn_chunk_gen_tiling(plat, c, d, c, false, false, 64, 128, t_intra, false) &&
+             gdn_chunk_gen_tiling(plat, d, d, 3 * c, true, false, 128, 128, t_state, false) &&
+             // 4-block solve correction: f32 operands, M = C/4
+             gdn_chunk_gen_tiling(plat, c / 4, d, c, false, false, 16, 128, t_corr, true);
+    if (out.ok) {
+        memcpy(out.slots + 0 * GDN_CHUNK_TILING_SLOT, &t_gp, sizeof(t_gp));
+        memcpy(out.slots + 1 * GDN_CHUNK_TILING_SLOT, &t_intra, sizeof(t_intra));
+        memcpy(out.slots + 2 * GDN_CHUNK_TILING_SLOT, &t_state, sizeof(t_state));
+        memcpy(out.slots + 3 * GDN_CHUNK_TILING_SLOT, &t_corr, sizeof(t_corr));
+        memcpy(out.slots + 4 * GDN_CHUNK_TILING_SLOT, &rt, sizeof(rt));
+        out.ws_bytes = rt.ws_bytes;
+        out.lib_ws_bytes = plat->GetLibApiWorkSpaceSize();
     }
-    const uint32_t dp = gdn_chunk_round_up((uint32_t) s, 32);
-    // One Cube tile wide: dp <= 128 keeps every GEMM of the kernel inside a single baseM x baseN tile.
-    // The state update is the only [dp,dp] GEMM and the only one with a transposed A operand; above one tile (dp > 128, i.e. s > 128) its M tail rows are computed wrongly (nondeterministic, 1e-2 .. 1e-1 NMSE on 910B4 / CANN 9.2.3) and a launch with a tail chunk can hang.
-    // Forcing that GEMM to a single tile (SetFixSplit(dp,dp,-1)) repairs the state but degrades the other three Matmul objects, which share the same L1/L0 budget, and single-buffering L0C does not help either; UB pressure was ruled out (padding the dp=128 plan by 50 KB of UB leaves it exact).
-    // Larger head sizes therefore keep the value kernel, which is correct for any s.
-    if (dp > GDN_CHUNK_MAX_DP) {
-        return pl;
-    }
-    const gdn_chunk_ub ub = gdn_chunk_ub_make(GDN_CHUNK_C, dp);
-    const uint64_t budget = gdn_ub_bytes();
-    if (budget <= 8192 || (uint64_t) ub.total > budget - 8192) {
-        return pl;
-    }
-    pl.dp = dp;
-    pl.n_chunks   = (uint32_t) (((uint64_t) n_tokens + GDN_CHUNK_C - 1) / GDN_CHUNK_C);
-    pl.ws         = gdn_chunk_ws_make(GDN_CHUNK_C, dp);
-    GGML_ASSERT(pl.ws.end <= GDN_CHUNK_WS_END);   // the header documents this layout bound
-    pl.rt.dp          = dp;
-    pl.rt.s           = (uint32_t) s;
-    pl.rt.n_tokens    = (uint32_t) n_tokens;
-    pl.rt.valid_last  = (uint32_t) ((uint64_t) n_tokens - (uint64_t) (pl.n_chunks - 1) * GDN_CHUNK_C);
-    pl.rt.ws_bytes    = gdn_chunk_round_up(pl.ws.end, 32);
-    pl.rt.ws          = pl.ws;
-    pl.rt.ub_m   = ub.m;
-    pl.rt.ub_a   = ub.a;
-    pl.rt.ub_b   = ub.b;
-    pl.rt.ub_t   = ub.t;
-    pl.rt.ub_g   = ub.g;
-    pl.rt.ub_q   = ub.q;
-    pl.rt.ub_hi  = ub.hi;
-    pl.rt.ub_lo  = ub.lo;
-    pl.rt.ub_s   = ub.s;
-    pl.rt.ub_acc = ub.acc;
-    pl.ok = true;
-    return pl;
+    it = cache.emplace(dp, out).first;
+    return it->second.ok ? &it->second : nullptr;
 }
 
 // A row copy of the chunk kernel moves whole 32-byte blocks per row, so every per-row stride must be a 32-byte multiple.
@@ -409,15 +354,14 @@ bool gdn_chunk_stride_ok(const ggml_tensor * t, int dim) {
 // The chunk kernel serves any prefill whose *features* it implements (scalar gate, one snapshot slot, no replay)
 // and whose shape fits the device: the UB budget of the persistent state and the 32-byte row alignment of the
 // strided copies. Every other shape, and decode, keeps the value kernel.
-bool gdn_chunk_launch(ggml_backend_cann_context & ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
-        const ggml_tensor * g, const ggml_tensor * beta, const ggml_tensor * state,
-        const ggml_tensor * dst, const ggml_tensor * pend_k, uint32_t k_snap) {
-    if (pend_k != nullptr || k_snap != 1) {
-        return false;
-    }
-    if (g->ne[0] != 1) {   // kda
-        return false;
-    }
+bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * g     = dst->src[3];
+    const ggml_tensor * beta  = dst->src[4];
+    const ggml_tensor * state = dst->src[5];
+
     const int64_t s        = v->ne[0];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
@@ -440,13 +384,11 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, const ggml_tensor * q, co
     if (n_tokens <= 1024 && (s <= 64 || (s <= 96 && pairs >= 32))) {
         return false;
     }
-    // resource feasibility: the padded head size must fit the UB budget and the cube tiling API must be able to
-    // tile the four real GEMM shapes
-    const gdn_chunk_plan pl = gdn_chunk_plan_make(s, n_tokens);
-    if (!pl.ok) {
+    // Keep the state GEMM in one Cube tile. Each AIV copies whole 32-byte blocks of BF16.
+    if (s > GDN_CHUNK_MAX_DP || s % 8 != 0 || n_tokens > UINT32_MAX) {
         return false;
     }
-    const gdn_chunk_host_tiling * tiling_p = gdn_chunk_get_tiling(pl.dp);
+    const gdn_chunk_host_tiling * tiling_p = gdn_chunk_get_tiling(gdn_round_up((uint32_t) s, 32));
     if (tiling_p == nullptr) {
         return false;
     }
@@ -483,38 +425,20 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, const ggml_tensor * q, co
     p.n_heads   = (uint32_t) v->ne[1];
     p.n_k_heads = (uint32_t) q->ne[1];
     p.n_seqs    = (uint32_t) v->ne[3];
-    p.n_chunks  = pl.n_chunks;
+    p.s         = (uint32_t) s;
+    p.n_tokens  = (uint32_t) n_tokens;
+    p.n_chunks  = (p.n_tokens - 1) / GDN_CHUNK_C + 1;
     p.scale     = 1.0f / sqrtf((float) v->ne[0]);
-    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
-    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
-    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
-    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
-    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
-    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
-    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
-    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
-    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
-    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
-    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
-    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
-    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
-    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
-    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
-    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
+    gdn_set_strides(p, dst);
     p.out_tok_stride = (uint32_t) (dst->nb[1] / sizeof(float));
 
     const uint32_t n_blocks = p.n_heads * p.n_seqs;
 
-    ggml_cann_pool_alloc ws_alloc(ctx.pool(), (size_t) n_blocks * pl.rt.ws_bytes);
+    ggml_cann_pool_alloc ws_alloc(ctx.pool(), (size_t) n_blocks * tiling.ws_bytes);
     ggml_cann_pool_alloc tiling_alloc(ctx.pool(), sizeof(tiling.slots));
     ggml_cann_pool_alloc sys_alloc(ctx.pool(), tiling.lib_ws_bytes > 0 ? tiling.lib_ws_bytes : 1024);
 
-    // the per-launch plan rides in the fifth tiling slot, behind the four cached TCubeTilings
-    uint8_t slots[sizeof(tiling.slots)];
-    memcpy(slots, tiling.slots, sizeof(slots));
-    memcpy(slots + 4 * GDN_CHUNK_TILING_SLOT, &pl.rt, sizeof(pl.rt));
-
-    ACL_CHECK(aclrtMemcpyAsync(tiling_alloc.get(), sizeof(slots), slots, sizeof(slots),
+    ACL_CHECK(aclrtMemcpyAsync(tiling_alloc.get(), sizeof(tiling.slots), tiling.slots, sizeof(tiling.slots),
             ACL_MEMCPY_HOST_TO_DEVICE, ctx.stream()));
 
     uint64_t words[GDN_CHUNK_PARAM_WORDS] = {};
@@ -532,137 +456,20 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, const ggml_tensor * q, co
     return true;
 }
 
-} // namespace
-
-static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * q     = dst->src[0];
-    const ggml_tensor * k     = dst->src[1];
-    const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * g     = dst->src[3];
-    const ggml_tensor * beta  = dst->src[4];
-    const ggml_tensor * state = dst->src[5];
-
-    const ggml_tensor * pend_k  = dst->src[6];
-    const ggml_tensor * pend_v  = dst->src[7];
-    const ggml_tensor * pend_gb = dst->src[8];
-    const ggml_tensor * n_rep   = dst->src[9];
-
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
-    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
-
-
-    const int64_t s = v->ne[0];
-
-    gdn_kernel_params p = {};
-
-    p.s        = (uint32_t) s;
-    p.h        = (uint32_t) v->ne[1];
-    p.hk       = (uint32_t) q->ne[1];
-    p.n_tokens = (uint32_t) v->ne[2];
-    p.n_seqs   = (uint32_t) v->ne[3];
-    p.g0       = (uint32_t) g->ne[0];
-    p.k_snap   = (uint32_t) ggml_get_op_params_i32(dst, 0);
-
-    // Prefill on the chunked Cube kernel; every other shape keeps the value kernel below.
-    if (gdn_chunk_enabled() && gdn_chunk_launch(ctx, q, k, v, g, beta, state, dst, pend_k, p.k_snap)) {
-        return;
-    }
-    const int32_t n_pend = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
-    p.n_pend   = n_pend > 0 ? (uint32_t) n_pend : 0;
-    p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
-    p.scale    = 1.0f / sqrtf((float) s);
-
-    // The recurrence is independent per state row, so the rows of a pair can be split over more blocks when there are fewer pairs than vector cores. The plan starts from that historic split and then shrinks the split and the vector tile until the UB holds the state block. Splitting duplicates the small row loads, so it only pays off with enough per-token work; decode (one token) is dominated by the state copy and runs better unsplit.
-    const int32_t  cores          = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_VECTOR_CORE_NUM, 1);
-    const uint32_t n_tokens_total = p.n_tokens + p.n_pend;
-    const uint64_t ub_bytes = gdn_ub_bytes();
-    const bool fits = gdn_vec_tiling(p.s, p.h * p.n_seqs, n_tokens_total, (uint32_t) cores, ub_bytes, p);
-    GGML_ASSERT(fits);
-
-    gdn_set_strides(p, dst);
-
-    const uint32_t n_blocks = p.h * p.n_seqs * p.row_split;
-
-    uint64_t words[GDN_KERNEL_PARAM_WORDS] = {};
-    memcpy(words, &p, sizeof(p));
-
-    const uint32_t ret = gdn_kernel(
-            n_blocks, 0, ctx.stream(),
-            q->data, k->data, v->data, g->data, beta->data, state->data,
-            pend_k  != nullptr ? pend_k->data  : nullptr,
-            pend_v  != nullptr ? pend_v->data  : nullptr,
-            pend_gb != nullptr ? pend_gb->data : nullptr,
-            n_rep   != nullptr ? n_rep->data   : nullptr,
-            dst->data,
-            words[0], words[1], words[2], words[3], words[4], words[5],
-            words[6], words[7], words[8], words[9], words[10], words[11],
-            words[12], words[13], words[14], words[15], words[16], words[17], words[18],
-            words[19], words[20], words[21], words[22], words[23], words[24], words[25], words[26]);
-
-    if (ret != 0) {
-        GGML_ABORT("CANN: failed to launch gdn_kernel, ret = %u", ret);
-    }
-}
-
 #elif CANN_ARCH_310P
 
-#include <algorithm>
-#include <cmath>
-#include <map>
-#include <vector>
-
-#include "kernels/gdn/gdn_chunk_kernel.h"
-
-#include "tiling/matrix/matmul_tiling.h"
-#include "tiling/platform/platform_ascendc.h"
-
-#include <mutex>
-
-
-// AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. On 310P the
-// gdn_kernel_params block travels as scalar arguments (no per-launch H2D copy, no scalar GM reads in
-// the kernel); 910B keeps the host-built GM block.
-extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
-        void * q, void * k, void * v, void * g, void * beta, void * state,
-        void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
-        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
-        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
-        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
-        uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
-        uint64_t p24, uint64_t p25, uint64_t p26, uint64_t p27, uint64_t p28);
-
-namespace {
-
-// Usable UB bytes of the target. Both kernels' host tilings must fit their buffers here.
-uint64_t gdn_ub_bytes() {
-    static uint64_t cached = 0;
-    if (cached == 0) {
-        uint64_t sz = 0;
-        platform_ascendc::PlatformAscendC * plat = platform_ascendc::PlatformAscendCManager::GetInstance();
-        if (plat != nullptr) {
-            plat->GetCoreMemSize(platform_ascendc::CoreMemType::UB, sz);
-        }
-        cached = sz > 0 ? sz : (uint64_t) 248 * 1024;
-    }
-    return cached;
+uint64_t gdn_ub_budget() {
+    const uint64_t ub = gdn_ub_bytes();
+    return ub > 16384 ? ub - 16384 : ub / 2;
 }
 
 uint32_t gdn_align8(uint32_t v) {
     return (v + 7u) & ~7u;
 }
 
-} // namespace
-
-// Launch stub of the 310P chunked prefill kernel (kernels/gdn/gdn_chunk_kernel.cpp).
 extern "C" uint32_t gdn_chunk_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state_in,
         void * out, void * ws, void * params);
-
-namespace {
-
-// UB bytes kept free for the framework's reserved region.
-constexpr uint32_t GDN_CHUNK_UB_RESERVE = 16384;
 
 // The three Cube tilings only depend on (c, s16), so they are built once per shape with the host
 // matmul tiling API. The device reads the TCubeTiling structs from the params block.
@@ -726,7 +533,6 @@ struct gdn_chunk_plan {
     gdn_chunk_params p = {};
     const gdn_chunk_tiling_set * tiling = nullptr;
     uint64_t out_rows = 0;
-    bool     padded_out = false;
 };
 
 // Layer the per-pair workspace out of the real (c, s16) operand sizes and hand the byte offsets to
@@ -763,18 +569,13 @@ void gdn_chunk_layout_ws(gdn_chunk_params & p) {
 
 bool gdn_chunk_plan_shape(const ggml_tensor * dst, gdn_chunk_plan & plan) {
     const ggml_tensor * q     = dst->src[0];
-    const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * g     = dst->src[3];
-    const ggml_tensor * beta  = dst->src[4];
-    const ggml_tensor * state = dst->src[5];
 
     const int64_t s      = v->ne[0];
     const int64_t h      = v->ne[1];
     const int64_t hk     = q->ne[1];
     const int64_t T      = v->ne[2];
     const int64_t B      = v->ne[3];
-    const int64_t K      = ggml_get_op_params_i32(dst, 0);
 
     const uint64_t pairs = (uint64_t) h * B;
     if (pairs == 0 || pairs > 0xffffffffull) {
@@ -788,12 +589,8 @@ bool gdn_chunk_plan_shape(const ggml_tensor * dst, gdn_chunk_plan & plan) {
     }
     const uint32_t s16 = s <= 64 ? 64u : 128u;
 
-    const uint64_t ub = gdn_ub_bytes();
-    const uint64_t budget = ub > GDN_CHUNK_UB_RESERVE ? ub - GDN_CHUNK_UB_RESERVE : ub / 2;
-
-    const uint32_t c_candidates[3] = { 64u, 32u, 16u };
-    for (uint32_t ci = 0; ci < 3; ++ci) {
-        const uint32_t c = c_candidates[ci];
+    const uint64_t budget = gdn_ub_budget();
+    for (uint32_t c : { 64u, 32u, 16u }) {
         const gdn_chunk_tiling_set & t = gdn_chunk_get_tiling(c, s16);
         if (!t.ok) {
             continue;
@@ -809,78 +606,51 @@ bool gdn_chunk_plan_shape(const ggml_tensor * dst, gdn_chunk_plan & plan) {
         p.n_chunks = (uint32_t) ((T + c - 1) / c);
         p.pairs    = (uint32_t) pairs;
         p.scale    = 1.0f / sqrtf((float) s);
-        p.s_s3     = ggml_cann_stride(state, 3, sizeof(float));
-        p.q_s1     = ggml_cann_stride(q, 1, sizeof(float));
-        p.q_s2     = ggml_cann_stride(q, 2, sizeof(float));
-        p.q_s3     = ggml_cann_stride(q, 3, sizeof(float));
-        p.k_s1     = ggml_cann_stride(k, 1, sizeof(float));
-        p.k_s2     = ggml_cann_stride(k, 2, sizeof(float));
-        p.k_s3     = ggml_cann_stride(k, 3, sizeof(float));
-        p.v_s1     = ggml_cann_stride(v, 1, sizeof(float));
-        p.v_s2     = ggml_cann_stride(v, 2, sizeof(float));
-        p.v_s3     = ggml_cann_stride(v, 3, sizeof(float));
-        p.g_s1     = ggml_cann_stride(g, 1, sizeof(float));
-        p.g_s2     = ggml_cann_stride(g, 2, sizeof(float));
-        p.g_s3     = ggml_cann_stride(g, 3, sizeof(float));
-        p.b_s1     = ggml_cann_stride(beta, 1, sizeof(float));
-        p.b_s2     = ggml_cann_stride(beta, 2, sizeof(float));
-        p.b_s3     = ggml_cann_stride(beta, 3, sizeof(float));
+        gdn_set_strides(p, dst);
 
-        const bool     padded_out     = (s % 8) != 0;
-        const uint32_t out_row_stride = padded_out ? (uint32_t) ((s + 7) & ~7ll) : (uint32_t) s;
-        const uint64_t attn_rows      = (uint64_t) h * T * B;
-        const uint32_t slot_rows      = (uint32_t) (h * B * s);
-
-        p.out_row_stride  = out_row_stride;
-        p.attn_rows       = (uint32_t) attn_rows;
-        p.state_padded    = padded_out ? 1u : 0u;
-        p.state_base      = padded_out ? (uint32_t) (attn_rows * out_row_stride) : (uint32_t) (attn_rows * s);
-        if (attn_rows > 0xffffffffull || slot_rows > 0xffffffffull ||
-            (uint64_t) attn_rows * out_row_stride > 0xffffffffull) {
+        const uint64_t attn_rows = pairs * T;
+        p.out_row_stride = gdn_align8(p.s);
+        if (attn_rows > UINT32_MAX / p.out_row_stride || pairs * s > UINT32_MAX) {
             return false;
         }
+        p.attn_rows = (uint32_t) attn_rows;
+        p.state_padded = p.out_row_stride != p.s;
+        p.state_base = (uint32_t) (attn_rows * p.out_row_stride);
 
         gdn_chunk_layout_ws(p);
 
-        const uint64_t ub_d  = ((uint64_t) (c * s16 > c * c ? c * s16 : c * c)) * 4;
-        const uint64_t ub_cc = (uint64_t) c * c * 4;
-        // fF holds up to 32-row f32 slices; fH holds one 4096-half split slice
-        const uint64_t ub_f  = std::max<uint64_t>((uint64_t) 32 * s16 * 4, 4096 * 2);
-        // tF holds the c x c mask and one 4096-float split scratch; tH holds a [s16, 16] transpose
-        const uint64_t ub_t  = std::max<uint64_t>(std::max<uint64_t>((uint64_t) c * c, 4096) * 4,
-                                                  (uint64_t) s16 * 16 * 2);
-        const uint64_t ub_s  = ((uint64_t) 24 * c + 2 * s16 + 64) * 4;
-        const uint64_t total = ub_d + ub_cc + ub_f + ub_t + ub_s +
-                               t.lib_ws[0] + t.lib_ws[1] + t.lib_ws[2];
-        if (total > budget) {
-            continue;
-        }
-        // every UB buffer starts on a 512B boundary: dav-m200's Matmul workspace is addressed by
-        // byte offset from its base and misbehaves when that base is not 512B aligned
+        // Matmul workspaces must start on a 512-byte boundary on dav-m200.
         auto pad512 = [](uint64_t v) { return (uint32_t) ((v + 511u) & ~511ull); };
-        p.ub_d  = pad512(ub_d);
-        p.ub_cc = pad512(ub_cc);
-        p.ub_f  = pad512(ub_f);
-        p.ub_t  = pad512(ub_t);
-        p.ub_s  = pad512(ub_s);
+        p.ub_d     = c * s16 * sizeof(float);
+        p.ub_cc    = c * c * sizeof(float);
+        p.ub_f     = 32 * s16 * sizeof(float);  // 32 rows or a 4096-half split slice
+        p.ub_t     = 4096 * sizeof(float);      // split scratch, mask or transpose
+        p.ub_s     = pad512((24 * c + 2 * s16 + 64) * sizeof(float));
         p.mws_gram = pad512(t.lib_ws[0]);
         p.mws_proj = pad512(t.lib_ws[1]);
         p.mws_out  = pad512(t.lib_ws[2]);
+        const uint64_t total = (uint64_t) p.ub_d + p.ub_cc + p.ub_f + p.ub_t + p.ub_s +
+                               p.mws_gram + p.mws_proj + p.mws_out;
+        if (total > budget) {
+            continue;
+        }
 
-        const uint64_t written_slots = K == 1 ? 1u : (T < K ? T : K);
         plan.p          = p;
         plan.tiling     = &t;
-        plan.padded_out = padded_out;
-        plan.out_rows   = attn_rows + written_slots * slot_rows;
+        plan.out_rows   = attn_rows + pairs * s;
         return true;
     }
     return false;
 }
 
+// Attention and state rows share the same pitch. Compact only the slots written by this launch.
+void gdn_compact_output(ggml_backend_cann_context & ctx, ggml_tensor * dst, void * src, uint64_t rows) {
+    const size_t width = dst->src[2]->ne[0] * sizeof(float);
+    const size_t pitch = gdn_align8(dst->src[2]->ne[0]) * sizeof(float);
+    ACL_CHECK(aclrtMemcpy2dAsync(dst->data, width, src, pitch, width, rows, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+}
+
 bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
-    if (!gdn_chunk_enabled()) {
-        return false;
-    }
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -888,15 +658,6 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * beta  = dst->src[4];
     const ggml_tensor * state = dst->src[5];
 
-    if (dst->src[6] != nullptr || dst->src[9] != nullptr) {
-        return false;   // replay of pending tokens
-    }
-    if (ggml_get_op_params_i32(dst, 0) != 1) {
-        return false;   // the kernel writes the newest state slot only (k_snap == 1)
-    }
-    if (g->ne[0] != 1) {
-        return false;   // kda = 1 (per-key-dimension gate) is not in the chunk formulation
-    }
     const int64_t s = v->ne[0];
     const int64_t tokens = v->ne[2];
     if (s < 1 || s > 128 || tokens < 64 || v->ne[1] <= 0 || v->ne[3] <= 0) {
@@ -958,7 +719,7 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 
     ggml_cann_pool_alloc out_alloc(ctx.pool());
     void * out_ptr = dst->data;
-    if (plan.padded_out) {
+    if (p.out_row_stride != p.s) {
         const size_t bytes = (size_t) plan.out_rows * p.out_row_stride * sizeof(float) + 512;
         out_ptr = out_alloc.alloc(bytes);
         GGML_ASSERT(out_ptr != nullptr);
@@ -971,26 +732,11 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("CANN: failed to launch gdn_chunk_kernel, ret = %u", ret);
     }
 
-    if (plan.padded_out) {
-        const size_t row_bytes = (size_t) p.s * sizeof(float);
-        const size_t src_pitch = (size_t) p.out_row_stride * sizeof(float);
-        const uint64_t attn_rows = p.attn_rows;
-        const uint64_t state_rows = plan.out_rows - attn_rows;
-        if (attn_rows > 0) {
-            ACL_CHECK(aclrtMemcpy2dAsync(dst->data, row_bytes, out_ptr, src_pitch, row_bytes,
-                    (size_t) attn_rows, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-        }
-        if (state_rows > 0) {
-            uint8_t * dst_state = (uint8_t *) dst->data + (size_t) attn_rows * row_bytes;
-            const uint8_t * src_state = (const uint8_t *) out_ptr + (size_t) attn_rows * src_pitch;
-            ACL_CHECK(aclrtMemcpy2dAsync(dst_state, row_bytes, src_state, src_pitch, row_bytes,
-                    (size_t) state_rows, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-        }
+    if (out_ptr != dst->data) {
+        gdn_compact_output(ctx, dst, out_ptr, plan.out_rows);
     }
     return true;
 }
-
-} // namespace
 
 // Tiling of the vector kernel: rows_per/chunk_rows and every UB buffer size, computed from the real
 // shapes. Returns false when no row split fits the UB; the support check calls it so that a launch
@@ -1071,7 +817,20 @@ static bool gdn_vec_tiling(uint32_t s, uint32_t s_pad, uint32_t pairs, uint32_t 
     }
 }
 
-static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+static bool gdn_vec_fits(uint32_t s, uint32_t h, uint32_t n_seqs, uint32_t n_tokens,
+        uint32_t n_pend) {
+    const uint64_t ub_budget = gdn_ub_budget();
+    gdn_kernel_params p = {};
+    uint64_t ub_used = 0;
+    // the core count only picks the starting split; the search reaches the same minimum footprint
+    return gdn_vec_tiling(s, gdn_align8(s), h * n_seqs, n_tokens + n_pend, 1, ub_budget, p, ub_used);
+}
+
+#endif
+
+} // namespace
+
+void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -1089,99 +848,70 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     const uint32_t k_snap = (uint32_t) ggml_get_op_params_i32(dst, 0);
-
-    // Prefill with a full chunk count and the scalar gate runs 2.7x faster on the chunked kernel; the
-    // sequential vector kernel keeps everything else (decode, replay, snapshots, kda=1, short/tail
-    // shapes and views).
-    if (gdn_chunk_launch(ctx, dst)) {
+    if (gdn_chunk_enabled() && !pend_k && !n_rep && k_snap == 1 && g->ne[0] == 1 && gdn_chunk_launch(ctx, dst)) {
         return;
     }
 
-    const int32_t n_pend_raw = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
-
     gdn_kernel_params p = {};
 
-    const uint32_t s_u    = (uint32_t) v->ne[0];
-    const uint32_t h_u    = (uint32_t) v->ne[1];
-    const uint32_t hk_u   = (uint32_t) q->ne[1];
-    const uint32_t T_u    = (uint32_t) v->ne[2];
-    const uint32_t B_u    = (uint32_t) v->ne[3];
-    const uint32_t s_pad  = gdn_align8(s_u);
-    const uint32_t pairs  = h_u * B_u;
-
-    p.s        = s_u;
-    p.s_pad    = s_pad;
-    p.h        = h_u;
-    p.hk       = hk_u;
-    p.n_tokens = T_u;
-    p.n_seqs   = B_u;
-    p.n_pend   = n_pend_raw > 0 ? (uint32_t) n_pend_raw : 0;
-    p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
-    p.k_snap   = k_snap;
+    p.s        = (uint32_t) v->ne[0];
+    p.h        = (uint32_t) v->ne[1];
+    p.hk       = (uint32_t) q->ne[1];
+    p.n_tokens = (uint32_t) v->ne[2];
+    p.n_seqs   = (uint32_t) v->ne[3];
     p.g0       = (uint32_t) g->ne[0];
-    p.scale    = 1.0f / sqrtf((float) s_u);
+    p.k_snap   = k_snap;
+    const int32_t n_pend = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
+    p.n_pend   = n_pend > 0 ? (uint32_t) n_pend : 0;
+    p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
+    p.scale    = 1.0f / sqrtf((float) p.s);
 
     gdn_set_strides(p, dst);
+    gdn_set_pending_strides(p, dst);
 
-    // Output rows: the gdn output is a concatenation of rows of s floats, attention rows first and
-    // one row per (slot, sequence, head, state row) after them. A row stride of s writes the tensor
-    // directly; a padded stride needs a workspace plus one aclrtMemcpy2d compaction at the end.
-    const bool     padded_out     = (s_u % 8u) != 0;
-    const uint32_t out_row_stride = padded_out ? s_pad : s_u;
-    const uint64_t attn_rows      = (uint64_t) h_u * T_u * B_u;
-    const uint32_t slot_rows      = h_u * B_u * s_u;
-    const uint64_t written_slots  = k_snap == 1 ? 1u : (T_u < k_snap ? T_u : k_snap);
-    const uint64_t out_rows       = attn_rows + written_slots * slot_rows;
-    GGML_ASSERT(attn_rows <= UINT32_MAX && slot_rows <= (uint64_t) UINT32_MAX &&
-                out_rows <= (uint64_t) UINT32_MAX);
+    void * out_ptr = dst->data;
+    const uint32_t pairs = p.h * p.n_seqs;
+    const uint32_t cores = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_VECTOR_CORE_NUM, 1);
+    const uint32_t tokens = p.n_tokens + p.n_pend;
+#if CANN_ARCH_910B
+    GGML_ASSERT(gdn_vec_tiling(p.s, pairs, tokens, cores, gdn_ub_bytes(), p));
+    const uint32_t n_launch = pairs * p.row_split;
+#else
+    p.s_pad = gdn_align8(p.s);
+    const uint64_t attn_rows = (uint64_t) pairs * p.n_tokens;
+    const uint64_t slot_rows = (uint64_t) pairs * p.s;
+    const uint64_t out_rows = attn_rows + std::min(p.n_tokens, k_snap) * slot_rows;
+    GGML_ASSERT(out_rows <= UINT32_MAX);
+    p.attn_rows = (uint32_t) attn_rows;
+    p.state_slot_rows = (uint32_t) slot_rows;
 
-    p.out_row_stride   = out_row_stride;
-    p.attn_rows        = (uint32_t) attn_rows;
-    p.state_slot_rows  = slot_rows;
-    p.state_padded     = padded_out ? 1u : 0u;
-    if (padded_out) {
-        p.state_base       = (uint32_t) (attn_rows * out_row_stride);
-        p.state_slot_elems = slot_rows * out_row_stride;
-    } else {
-        p.state_base       = (uint32_t) (attn_rows * s_u);
-        p.state_slot_elems = s_u * s_u * h_u * B_u;
-    }
-
-    // Tiling: rows_per rows per block, chunk_rows rows per vector pass, and every UB buffer size.
-    // The state tile of one block must fit the UB, so large head sizes are split over more blocks.
-    const int32_t  cores      = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_VECTOR_CORE_NUM, 1);
-    const uint32_t n_tok_all  = p.n_tokens + p.n_pend;
-    const uint64_t ub_budget  = gdn_ub_bytes() > 16384 ? gdn_ub_bytes() - 16384 : gdn_ub_bytes() / 2;
+    const uint64_t ub_budget  = gdn_ub_budget();
 
     uint64_t ub_used = 0;
-    if (!gdn_vec_tiling(s_u, s_pad, (uint32_t) pairs, n_tok_all, cores, ub_budget, p, ub_used)) {
+    if (!gdn_vec_tiling(p.s, p.s_pad, pairs, tokens, cores, ub_budget, p, ub_used)) {
         GGML_ABORT("CANN: gdn vector kernel tiling does not fit the UB (%llu > %llu bytes)",
                 (unsigned long long) ub_used, (unsigned long long) ub_budget);
     }
 
     // Padded output workspace: the kernel writes rows of s_pad, the host compacts them into dst.
     ggml_cann_pool_alloc out_alloc(ctx.pool());
-    void * out_ptr = dst->data;
-    if (padded_out) {
-        const size_t bytes = (size_t) out_rows * out_row_stride * sizeof(float) + 512;
+    if (p.s_pad != p.s) {
+        const size_t bytes = (size_t) out_rows * p.s_pad * sizeof(float) + 512;
         out_ptr = out_alloc.alloc(bytes);
         GGML_ASSERT(out_ptr != nullptr);
     }
 
-    const uint32_t n_blocks = p.h * p.n_seqs * p.row_split;
+    const uint32_t n_blocks = pairs * p.row_split;
 
-    // The runtime re-runs the kernel entry, Init included, once per scheduled block wave. With four
-    // or more waves one block per core amortizes that Init (measured on 310P at T=1: 32 pair
-    // blocks 39.6 us uncapped vs 34.2 us at one block per core); with fewer waves the per-pair
-    // work of one block outweighs it (16 pair blocks 13.9 us uncapped). multi_pair tells the kernel
-    // to drain the previous pair between pairs, which only a capped launch needs.
+    // Cap the launch at one block per core when four or more waves would repeat Init.
     const int32_t  ai_cores  = ggml_cann_core_count(ctx.device, ACL_DEV_ATTR_AICORE_CORE_NUM, 8);
     const uint32_t n_launch  = n_blocks > (uint32_t) (3 * ai_cores) ? (uint32_t) ai_cores : n_blocks;
     p.multi_pair = n_launch < n_blocks ? 1u : 0u;
+#endif
 
-    GGML_ASSERT(sizeof(p) == GDN_KERNEL_PARAM_WORDS * sizeof(uint64_t));
     uint64_t words[GDN_KERNEL_PARAM_WORDS] = {};
     memcpy(words, &p, sizeof(p));
+
     const uint32_t ret = gdn_kernel(
             n_launch, 0, ctx.stream(),
             q->data, k->data, v->data, g->data, beta->data, state->data,
@@ -1192,44 +922,18 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             out_ptr,
             words[0], words[1], words[2], words[3], words[4], words[5],
             words[6], words[7], words[8], words[9], words[10], words[11],
-            words[12], words[13], words[14], words[15], words[16], words[17],
-            words[18], words[19], words[20], words[21], words[22], words[23],
-            words[24], words[25], words[26], words[27], words[28]);
+            words[12], words[13], words[14], words[15], words[16], words[17], words[18],
+            words[19], words[20], words[21], words[22], words[23], words[24], words[25], words[26]);
 
     if (ret != 0) {
         GGML_ABORT("CANN: failed to launch gdn_kernel, ret = %u", ret);
     }
 
-    if (padded_out) {
-        // Compact the padded rows of the workspace into rows of s floats. The attention rows go to
-        // the gdn output, the state rows to its snapshot tail.
-        const size_t row_bytes = (size_t) s_u * sizeof(float);
-        const size_t src_pitch = (size_t) out_row_stride * sizeof(float);
-        if (attn_rows > 0) {
-            ACL_CHECK(aclrtMemcpy2dAsync(dst->data, row_bytes, out_ptr, src_pitch, row_bytes,
-                    (size_t) attn_rows, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
-        }
-        const uint8_t * state_src = (const uint8_t *) out_ptr + (size_t) attn_rows * src_pitch;
-        uint8_t * dst_state = (uint8_t *) dst->data + (size_t) attn_rows * row_bytes;
-        ACL_CHECK(aclrtMemcpy2dAsync(dst_state, row_bytes, state_src, src_pitch, row_bytes,
-                (size_t) (written_slots * slot_rows), ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+#if CANN_ARCH_310P
+    if (out_ptr != dst->data) {
+        gdn_compact_output(ctx, dst, out_ptr, out_rows);
     }
-}
-
-
-static bool gdn_vec_fits(uint32_t s, uint32_t h, uint32_t n_seqs, uint32_t n_tokens,
-        uint32_t n_pend) {
-    const uint64_t ub_budget = gdn_ub_bytes() > 16384 ? gdn_ub_bytes() - 16384 : gdn_ub_bytes() / 2;
-    gdn_kernel_params p = {};
-    uint64_t ub_used = 0;
-    // the core count only picks the starting split; the search reaches the same minimum footprint
-    return gdn_vec_tiling(s, gdn_align8(s), h * n_seqs, n_tokens + n_pend, 1, ub_budget, p, ub_used);
-}
-
 #endif
-
-void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
-    gdn_op(ctx, dst);
 }
 
 bool ggml_cann_gdn_supported(const ggml_tensor * op) {

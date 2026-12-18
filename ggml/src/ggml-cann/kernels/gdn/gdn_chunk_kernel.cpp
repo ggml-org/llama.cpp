@@ -124,7 +124,7 @@ __aicore__ inline void Gemm(MM & mm, int32_t m, int32_t n, int32_t k,
     mm.IterateAll(c, accumulate);
 }
 
-__aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uint32_t nChunks,
+__aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uint32_t nChunks, uint32_t valid_last,
                                const gdn_chunk_rt& rt, AscendC::TPipe* pipe)
 {
     TCubeTiling tGP, tIntra, tState, tCorr;
@@ -185,7 +185,7 @@ __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uin
         Gemm(mmGP, C, dp, k3d, kOp, mOp, pk, true);
         Gemm(mmGP, C, dp, k3d, qsOp, mOp, oT, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(13);  // projections done: Delta can start
-        const uint32_t rows = n + 1 == nChunks ? rt.valid_last : C;
+        const uint32_t rows = n + 1 == nChunks ? valid_last : C;
         for (uint32_t row = C / 4; row < rows; row += C / 4) {
             CrossCoreWaitFlag<0x2>(11);
             Gemm(mmCorr, C / 4, dp, C, lf[row * C], dAll, c1, false);
@@ -258,7 +258,6 @@ private:
         const uint32_t left = s_ - c0;
         return left < h_d_ ? left : h_d_;
     }
-    __aicore__ inline uint32_t ColsHere() const { return ColsAt(c0_); }
     // valid token rows of chunk n: the last chunk may be shorter than the C-row tile
     __aicore__ inline uint32_t RowsHere(uint32_t n) const
     {
@@ -305,94 +304,36 @@ private:
         p.dstStride  = (uint16_t) ((row_stride - vc) * 4 / 32);
         DataCopy(gm[row_off + c0], ub, p);
     }
-    // [C,dp] f32 workspace tile -> [C,h_d] UB, columns [c0, c0+h_d) (workspace tiles are fully valid)
-    __aicore__ inline void CopyInColsF32(const LocalTensor<float>& ub, const GlobalTensor<float>& gm,
-                                         uint64_t row_off, uint32_t c0)
+    // Each AIV owns h_d_ consecutive columns of the workspace.
+    __aicore__ inline void LoadColumns(const LocalTensor<float> & ub, const GlobalTensor<float> & gm,
+                                       uint32_t row, uint32_t rows)
     {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) C;
-        p.blockLen   = (uint16_t) (h_d_ * 4 / 32);
-        p.srcStride  = (uint16_t) ((dp_ - h_d_) * 4 / 32);
-        p.dstStride  = 0;
-        DataCopy(ub, gm[row_off + c0], p);
+        DataCopyParams p((uint16_t) rows, (uint16_t) (h_d_ / 8), (uint16_t) ((dp_ - h_d_) / 8), 0);
+        DataCopy(ub, gm[(uint64_t) row * dp_ + c0_], p);
     }
-    __aicore__ inline void CopyOutColsF32(const GlobalTensor<float>& gm, const LocalTensor<float>& ub,
-                                          uint64_t row_off, uint32_t c0)
+
+    __aicore__ inline void StoreColumns(const GlobalTensor<float> & gm, const LocalTensor<float> & ub,
+                                        uint32_t row, uint32_t rows)
     {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) C;
-        p.blockLen   = (uint16_t) (h_d_ * 4 / 32);
-        p.srcStride  = 0;
-        p.dstStride  = (uint16_t) ((dp_ - h_d_) * 4 / 32);
-        DataCopy(gm[row_off + c0], ub, p);
+        DataCopyParams p((uint16_t) rows, (uint16_t) (h_d_ / 8), 0, (uint16_t) ((dp_ - h_d_) / 8));
+        DataCopy(gm[(uint64_t) row * dp_ + c0_], ub, p);
     }
-    // [rows,h_d] UB f32 -> [C,dp] f32 workspace rows [r0,r0+rows), columns [c0, c0+h_d)
-    __aicore__ inline void CopyOutColsF32N(const GlobalTensor<float>& gm, const LocalTensor<float>& ub,
-                                           uint32_t c0, uint32_t r0, uint32_t rows)
+
+    // The three products retain hi*hi, lo*hi and hi*lo.
+    __aicore__ inline void StoreOperand(const GlobalTensor<bfloat16_t> & gm, uint32_t stride, uint32_t step,
+                                        const LocalTensor<bfloat16_t> & second, const LocalTensor<bfloat16_t> & third)
     {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) rows;
-        p.blockLen   = (uint16_t) (h_d_ * 4 / 32);
-        p.srcStride  = 0;
-        p.dstStride  = (uint16_t) ((dp_ - h_d_) * 4 / 32);
-        DataCopy(gm[(uint64_t) r0 * dp_ + c0], ub, p);
+        DataCopyParams p(C, (uint16_t) (h_d_ / 16), 0, (uint16_t) ((stride - h_d_) / 16));
+        DataCopy(gm[c0_], Hi_, p);
+        DataCopy(gm[step + c0_], second, p);
+        DataCopy(gm[2 * step + c0_], third, p);
     }
-    // [C,dp] f32 workspace rows [r0,r0+rows), columns [c0,c0+h_d) -> [rows,h_d] UB
-    __aicore__ inline void CopyInColsF32N(const LocalTensor<float>& ub, const GlobalTensor<float>& gm,
-                                          uint32_t c0, uint32_t r0, uint32_t rows)
-    {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) rows;
-        p.blockLen   = (uint16_t) (h_d_ * 4 / 32);
-        p.srcStride  = (uint16_t) ((dp_ - h_d_) * 4 / 32);
-        p.dstStride  = 0;
-        DataCopy(ub, gm[(uint64_t) r0 * dp_ + c0], p);
-    }
-    // [C,h_d] UB bf16 -> [C,dp] bf16 workspace, columns [c0, c0+h_d)
-    __aicore__ inline void CopyOutColsBf(const GlobalTensor<bfloat16_t>& gm, const LocalTensor<bfloat16_t>& ub,
-                                         uint32_t c0)
-    {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) C;
-        p.blockLen   = (uint16_t) (h_d_ * 2 / 32);
-        p.srcStride  = 0;
-        p.dstStride  = (uint16_t) ((dp_ - h_d_) * 2 / 32);
-        DataCopy(gm[c0], ub, p);
-    }
-    // [C,h_d] UB bf16 -> K-concatenated [C,3dp] workspace, columns [c0,c0+h_d) of each segment.
-    // A operands are [hi|lo|hi], B operands [hi|hi|lo]: position i multiplies A_i*B_i, so the three products are hi*hi, lo*hi, hi*lo.
-    __aicore__ inline void CopyOutRow3(const GlobalTensor<bfloat16_t>& gm, const LocalTensor<bfloat16_t>& hi,
-                                       const LocalTensor<bfloat16_t>& lo, uint32_t c0, bool seg0Hi, bool seg1Hi,
-                                       bool seg2Hi)
-    {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) C;
-        p.blockLen   = (uint16_t) (h_d_ * 2 / 32);
-        p.srcStride  = 0;
-        p.dstStride  = (uint16_t) ((k3d_ - h_d_) * 2 / 32);
-        DataCopy(gm[c0], seg0Hi ? hi : lo, p);
-        DataCopy(gm[dp_ + c0], seg1Hi ? hi : lo, p);
-        DataCopy(gm[2 * dp_ + c0], seg2Hi ? hi : lo, p);
-    }
-    // [C,h_d] UB bf16 -> [3C,dp] workspace (row blocks), columns [c0,c0+h_d)
-    __aicore__ inline void CopyOutBlock3(const GlobalTensor<bfloat16_t>& gm, const LocalTensor<bfloat16_t>& hi,
-                                         const LocalTensor<bfloat16_t>& lo, uint32_t c0, bool seg0Hi, bool seg1Hi,
-                                         bool seg2Hi)
-    {
-        DataCopyParams p;
-        p.blockCount = (uint16_t) C;
-        p.blockLen   = (uint16_t) (h_d_ * 2 / 32);
-        p.srcStride  = 0;
-        p.dstStride  = (uint16_t) ((dp_ - h_d_) * 2 / 32);
-        DataCopy(gm[c0], seg0Hi ? hi : lo, p);
-        DataCopy(gm[(uint64_t) C * dp_ + c0], seg1Hi ? hi : lo, p);
-        DataCopy(gm[(uint64_t) 2 * C * dp_ + c0], seg2Hi ? hi : lo, p);
-    }
+
     // copy this AIV's columns of chunk m's O scratch tile into the packed gdn output rows.
     // The caller guarantees chunk m's intra is done and that the Cube will not reuse the tile before the flush (the scratch is double buffered by chunk parity).
     __aicore__ inline void FlushO(uint32_t m)
     {
-        CopyInColsF32(T_, oScrG_, (uint64_t) (m & 1u) * e_cd_, c0_);
+        LoadColumns(T_, oScrG_, (m & 1u) * C, C);
         SyncMte2toV(0);
         SyncVtoMte3(0);
         CopyOutColsF32S(oG_, T_, (uint64_t) m * C * out_tok_stride_, c0_, RowsHere(m), out_tok_stride_);
@@ -446,13 +387,13 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
                                     const gdn_chunk_params& p, const gdn_chunk_rt& rt, AscendC::TPipe* pipe)
 {
     sub_ = sub;
-    s_ = rt.s;
+    s_ = p.s;
     dp_ = rt.dp;
     h_d_ = dp_ / 2;
     k3d_ = 3 * dp_;
     e_cd_ = C * dp_;
     e_ch_ = C * h_d_;
-    valid_last_ = rt.valid_last;
+    valid_last_ = p.n_tokens - (p.n_chunks - 1) * C;
     scale_ = p.scale;
     ws_ = rt.ws;
     c0_  = sub * h_d_;
@@ -601,14 +542,14 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     SyncMte3toV(0);   // T_ was the O staging buffer (FlushO above)
     SplitHiLo(Hi_, Lo_, B_, T_, e_ch_);
     SyncVtoMte3(0);
-    CopyOutRow3(kOpG_, Hi_, Lo_, c0_, true, false, true);    // gram/proj A
-    CopyOutRow3(kOpBG_, Hi_, Lo_, c0_, true, true, false);   // gram B
+    StoreOperand(kOpG_, k3d_, dp_, Lo_, Hi_);    // gram/proj A
+    StoreOperand(kOpBG_, k3d_, dp_, Hi_, Lo_);   // gram B
     // q (pre-scaled) -> hi/lo, from A_
     SyncMte3toV(0);
     Muls(A_, A_, scale_, e_ch_);
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);
     SyncVtoMte3(0);
-    CopyOutRow3(qOpG_, Hi_, Lo_, c0_, true, false, true);
+    StoreOperand(qOpG_, k3d_, dp_, Lo_, Hi_);
     // second q layout, row-scaled by exp(c_t): the projection GEMM reads this and emits exp(c_t)*Pq straight into the O scratch tile
     SyncMte3toV(0);   // Hi_/Lo_ are still being read by the qOp copy-out above
     SyncVtoS(0);      // SA_ (exp(c_t)) is vector-written
@@ -621,7 +562,7 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     }
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);   // T_ is free here (k already split, A_ is the source)
     SyncVtoMte3(0);
-    CopyOutRow3(qsOpG_, Hi_, Lo_, c0_, true, false, true);
+    StoreOperand(qsOpG_, k3d_, dp_, Lo_, Hi_);
     // ks = k * exp(c_C - c_t) -> hi/lo ; B_ still holds k
     SyncMte3toV(0);
     SyncVtoS(0);   // SF_ was written by the vector Exp above
@@ -634,7 +575,7 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     }
     SplitHiLo(Hi_, Lo_, T_, A_, e_ch_);
     SyncVtoMte3(0);
-    CopyOutBlock3(ksOpG_, Hi_, Lo_, c0_, true, true, false);
+    StoreOperand(ksOpG_, dp_, e_cd_, Hi_, Lo_);
 
     // state -> hi/lo. Mf_ is this AIV's [h_d_, dp_] tile, written row by row into the [dp_,3dp_] operand. The
     // staging pass is 32 rows (the largest tile that fits in Hi_/Lo_), so every h_d_ is covered.
@@ -724,7 +665,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
 
     // Delta = beta_t * (v_t - exp(c_t) Pk_t)  -> A_ ; B_ holds Pk (freed after)
     CrossCoreWaitFlag<0x2>(13);                // projections done on the Cube
-    CopyInColsF32(B_, pkG_, 0, c0_);           // Pk columns
+    LoadColumns(B_, pkG_, 0, C);           // Pk columns
     SyncMte2toV(0);
     SyncVtoS(0);   // SA_ (exp(c_t)) is vector-written
     for (uint32_t t = 0; t < rows8; t += 8) {
@@ -746,7 +687,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
         SyncMte3toV(0);
         Duplicate(T_, 0.0f, (C - solve_rows) * h_d_);
         SyncVtoMte3(0);
-        CopyOutColsF32N(dAllG_, T_, c0_, solve_rows, C - solve_rows);
+        StoreColumns(dAllG_, T_, solve_rows, C - solve_rows);
         if (sub_ == 1) DataCopy(lfG_, G_, E_CC);
     }
     SyncVtoS(1);
@@ -755,10 +696,10 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
         SolveRows(row, next < rows ? next : rows);
         if (next < rows) {
             SyncVtoMte3(0);
-            CopyOutColsF32N(dAllG_, A_[row * h_d_], c0_, row, solve_rows);
+            StoreColumns(dAllG_, A_[row * h_d_], row, solve_rows);
             CrossCoreSetFlag<0x2, PIPE_MTE3>(11);
             CrossCoreWaitFlag<0x2>(12);
-            CopyInColsF32N(T_, c1G_, c0_, 0, solve_rows);
+            LoadColumns(T_, c1G_, 0, solve_rows);
             SyncMte2toV(0);
             Sub(A_[next * h_d_], A_[next * h_d_], T_, solve_rows * h_d_);
             SyncVtoS(1);
@@ -772,9 +713,10 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     SyncMte3toV(0);
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);
     SyncVtoMte3(0);
-    CopyOutColsBf(dIhG_, Hi_, c0_);                                   // intra B hi
-    CopyOutColsBf(dIlG_, Lo_, c0_);                                   // intra B lo
-    CopyOutBlock3(dOpSG_, Hi_, Lo_, c0_, true, false, true);          // state A: [hi|lo|hi]
+    DataCopyParams p(C, (uint16_t) (h_d_ / 16), 0, (uint16_t) ((dp_ - h_d_) / 16));
+    DataCopy(dIhG_[c0_], Hi_, p);
+    DataCopy(dIlG_[c0_], Lo_, p);
+    StoreOperand(dOpSG_, dp_, e_cd_, Lo_, Hi_);          // state A: [hi|lo|hi]
     SyncVtoMte3(0);
 
 }
@@ -866,12 +808,12 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
 
     AscendC::TPipe pipe;
     if ASCEND_IS_AIC {
-        RunCube(wsBlock, tilingGm, p.n_chunks, rt, &pipe);
+        RunCube(wsBlock, tilingGm, p.n_chunks, p.n_tokens - (p.n_chunks - 1) * C, rt, &pipe);
         return;
     }
     if ASCEND_IS_AIV {
-        const uint32_t ss = rt.s;            // real head size
-        const uint32_t T  = rt.n_tokens;     // real tokens per sequence (n_chunks covers them)
+        const uint32_t ss = p.s;            // real head size
+        const uint32_t T  = p.n_tokens;     // real tokens per sequence (n_chunks covers them)
         GM_ADDR qb = qGm + (uint64_t) (seq * p.q_s3 + qh * p.q_s1) * sizeof(float);
         GM_ADDR kb = kGm + (uint64_t) (seq * p.k_s3 + qh * p.k_s1) * sizeof(float);
         GM_ADDR vb = vGm + (uint64_t) (seq * p.v_s3 + h * p.v_s1) * sizeof(float);

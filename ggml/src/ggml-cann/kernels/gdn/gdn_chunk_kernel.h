@@ -34,7 +34,7 @@
 // Fixed chunk shape shared by both branches.
 #define GDN_CHUNK_C 64u
 
-// Largest padded head size (dp) the 910B branch carries: one Cube tile in M and N, see gdn_chunk_plan_make.
+// Largest padded head size (dp) the 910B branch carries: one Cube tile in M and N.
 #define GDN_CHUNK_MAX_DP 128u
 
 struct gdn_chunk_params {
@@ -62,8 +62,8 @@ struct gdn_chunk_params {
     // 1/sqrt(S), the q pre-scale of the projections
     float    scale;
 
-    uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t s;
+    uint32_t n_tokens;
 };
 
 #define GDN_CHUNK_PARAM_WORDS 12
@@ -75,13 +75,9 @@ struct gdn_chunk_ws {
     uint32_t end;
 };
 
-// What the device needs to know about one launch. Lives in the tiling block, one 1024-byte slot
-// behind the four TCubeTilings, and is copied to the scalar unit before any pipe is initialised.
+// What the device needs to know about one launch. Lives in the tiling block, directly behind the four TCubeTilings, and is copied to the scalar unit before any pipe is initialised.
 struct gdn_chunk_rt {
     uint32_t dp;          // padded head size, multiple of 32
-    uint32_t s;           // real head size (value and key dim)
-    uint32_t n_tokens;    // real tokens per sequence
-    uint32_t valid_last;  // valid rows in the last chunk, 1..c
     uint32_t ws_bytes;    // per-block GM workspace bytes
     uint32_t ub_m, ub_a, ub_b, ub_t, ub_g, ub_q, ub_hi, ub_lo, ub_s, ub_acc;
     gdn_chunk_ws ws;      // workspace offsets of this launch

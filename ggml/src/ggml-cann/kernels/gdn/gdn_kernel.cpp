@@ -27,20 +27,14 @@
 
 #include "../../cann_arch.h"
 
-#if CANN_ARCH_910B
-// Gated delta net kernel: the recurrence is independent per state row, so a (head, sequence) pair is split over row_split blocks and each block keeps its rows in the UB for the whole sequence.
-
 #include "kernel_operator.h"
-#include "pad/broadcast.h"
-
-#include "../../cann_arch.h"
-
-// The high level row reduction has no implementation for dav-m200 (310P).
-#include "reduce/reduce.h"
-
 #include "gdn_kernel.h"
 
 using namespace AscendC;
+
+#if CANN_ARCH_910B
+#include "pad/broadcast.h"
+#include "reduce/reduce.h"
 
 namespace {
 
@@ -494,56 +488,11 @@ private:
     uint32_t n_blocks    = 0;
 };
 
-extern "C" __global__ __aicore__ void gdn_kernel(
-        GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
-        GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
-        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
-        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
-        uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
-        uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
-        uint64_t p24, uint64_t p25, uint64_t p26) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-
-    const uint64_t words[GDN_KERNEL_PARAM_WORDS] = {
-        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13,
-        p14, p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26
-    };
-    gdn_kernel_params params;
-    __builtin_memcpy(&params, words, sizeof(params));
-
-    KernelGdn op;
-    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
-    op.Process();
-}
-
 #elif CANN_ARCH_310P
-// Gated delta net kernel: the recurrence is independent per state row, so a (head, sequence) pair is
-// split over row_split blocks and each block keeps its rows in the UB for the whole sequence.
-//
-// The kernel takes no shape constants: the host computes the tiling (rows_per, chunk_rows and every
-// UB buffer size) and passes it in gdn_kernel_params. Rows are kept in the UB at stride s_pad, i.e.
-// s rounded up to 8, so all block-strided vector instructions stay valid for any head size. Every
-// element-wise op carries the real column count as its mask (count mode), therefore the padding
-// lanes are never read or written and may contain garbage.
-
-#include "kernel_operator.h"
-
-#include "../../cann_arch.h"
-
-// The high level row reduction has no implementation for dav-m200 (310P).
-
-#include "gdn_kernel.h"
-
-using namespace AscendC;
-
 namespace {
 
 constexpr uint32_t QUEUE_DEPTH    = 2;
 constexpr uint32_t VEC_F32_REPEAT = 64;   // fp32 elements per vector repeat
-
-__aicore__ inline uint32_t AlignUp8(uint32_t v) {
-    return (v + 7u) & ~7u;
-}
 
 // Copy count floats of one row from GM to a 32B aligned UB slot. The plain continuous DataCopy
 // rounds the transfer down to 32 bytes, and DataCopyPad does not exist on dav-m200, so a partial
@@ -584,10 +533,10 @@ public:
         dst_gm.SetGlobalBuffer((__gm__ float *) dst);
 
         s           = params.s;
-        s_pad       = params.s_pad > 0 ? params.s_pad : AlignUp8(params.s);
-        row_split   = params.row_split > 0 ? params.row_split : 1;
-        rows_per    = params.rows_per > 0 ? params.rows_per : s;
-        chunk_rows  = params.chunk_rows > 0 ? params.chunk_rows : rows_per;
+        s_pad       = params.s_pad;
+        row_split   = params.row_split;
+        rows_per    = params.rows_per;
+        chunk_rows  = params.chunk_rows;
         n_pairs     = params.h * params.n_seqs;
         n_blocks    = n_pairs * row_split;
 
@@ -677,20 +626,8 @@ private:
     __aicore__ inline void WriteState(uint32_t slot, uint32_t pair, uint32_t row0, uint32_t rows_here) {
         PipeBarrier<PIPE_ALL>();
         LocalTensor<float> src = state_buf.Get<float>();
-        if (params.state_padded) {
-            const uint32_t row_index = params.attn_rows + slot * params.state_slot_rows + pair * s + row0;
-            const uint16_t blocks    = (uint16_t) (s_pad / 8u);
-            for (uint32_t r = 0; r < rows_here; ++r) {
-                DataCopyParams p((uint16_t) 1, blocks, (uint16_t) 0, (uint16_t) 0);
-                DataCopy(dst_gm[(uint64_t) row_index * params.out_row_stride + (uint64_t) r * s_pad],
-                        src[r * s_pad], p);
-            }
-        } else {
-            // packed rows: one flat, 32B aligned copy
-            const uint64_t off = params.state_base + (uint64_t) slot * params.state_slot_elems +
-                (uint64_t) pair * s * s + (uint64_t) row0 * s;
-            DataCopy(dst_gm[off], src, rows_here * s);
-        }
+        const uint64_t row = params.attn_rows + (uint64_t) slot * params.state_slot_rows + (uint64_t) pair * s + row0;
+        DataCopy(dst_gm[row * s_pad], src, rows_here * s_pad);
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -860,15 +797,8 @@ private:
                 que_out.EnQue(out);
                 out = que_out.DeQue<float>();
                 const uint32_t col = row0 + jl;
-                if (params.out_row_stride == s) {
-                    DataCopy(dst_gm[(uint64_t) out_row * s + col], out, cr);
-                } else {
-                    // padded workspace row: round the copy up to whole blocks, the tail lands in the
-                    // row padding because the host keeps rows_per a multiple of 8 otherwise
-                    const uint16_t blocks = (uint16_t) ((cr + 7u) / 8u);
-                    DataCopyParams p((uint16_t) 1, blocks, (uint16_t) 0, (uint16_t) 0);
-                    DataCopy(dst_gm[(uint64_t) out_row * params.out_row_stride + col], out, p);
-                }
+                // Only the last split can extend into the row padding.
+                DataCopy(dst_gm[(uint64_t) out_row * s_pad + col], out, (cr + 7u) & ~7u);
                 que_out.FreeTensor(out);
             }
         }
@@ -924,6 +854,9 @@ private:
     uint32_t n_blocks   = 0;
 };
 
+#endif
+
+#if CANN_ARCH_910B || CANN_ARCH_310P
 extern "C" __global__ __aicore__ void gdn_kernel(
         GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
         GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
@@ -931,21 +864,22 @@ extern "C" __global__ __aicore__ void gdn_kernel(
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
-        uint64_t p24, uint64_t p25, uint64_t p26, uint64_t p27, uint64_t p28
-        ) {
-    // 310P only accepts the combined AI Core task type
+        uint64_t p24, uint64_t p25, uint64_t p26) {
+#if CANN_ARCH_910B
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
+#endif
 
-    gdn_kernel_params params;
     const uint64_t words[GDN_KERNEL_PARAM_WORDS] = {
-        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14,
-        p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26, p27, p28
+        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13,
+        p14, p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26
     };
+    gdn_kernel_params params;
     __builtin_memcpy(&params, words, sizeof(params));
 
     KernelGdn op;
     op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
     op.Process();
 }
-
 #endif
