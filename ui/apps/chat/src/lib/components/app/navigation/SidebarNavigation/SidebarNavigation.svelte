@@ -21,7 +21,6 @@
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
-		SETTINGS_SECTION_SLUGS,
 		SIDEBAR_COLLAPSE_WIDTH,
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
@@ -591,10 +590,6 @@
 				break;
 			case SidebarAction.MANAGE_MODELS:
 				openDialog(() => uiStore.openModelsManager());
-
-				break;
-			case SidebarAction.MCP_SERVERS:
-				openSettingsAt({ slug: SETTINGS_SECTION_SLUGS.EXTENSIONS });
 
 				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet

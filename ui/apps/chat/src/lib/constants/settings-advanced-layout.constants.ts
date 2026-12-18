@@ -32,6 +32,8 @@ interface SettingsLayoutGroup {
 	title: string;
 	/** Rarely changed: where the sections show at once, it waits folded under Advanced. */
 	isAdvanced?: boolean;
+	/** Its fields side by side, one per column, where there is room. */
+	inColumns?: boolean;
 	keys?: string[];
 	/** Settings listed after them, only on a server that runs agents. */
 	agentKeys?: string[];
@@ -55,6 +57,7 @@ interface SettingsLayoutSection {
 export interface SettingsFieldGroup {
 	title: string;
 	isAdvanced?: boolean;
+	inColumns?: boolean;
 	fields: SettingsFieldConfig[];
 }
 
@@ -96,15 +99,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			{
 				keys: [SETTINGS_KEYS.PDF_AS_IMAGE, SETTINGS_KEYS.PDF_DPI],
 				title: 'Attachments'
-			},
-			{
-				keys: [
-					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-					SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-					SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
-					SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS
-				],
-				title: 'Rendering'
 			},
 			{
 				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
@@ -198,6 +192,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Requests'
 			},
 			{
+				inColumns: true,
 				isAdvanced: true,
 				keys: [SETTINGS_KEYS.CUSTOM_JSON, SETTINGS_KEYS.CUSTOM_CSS],
 				title: 'Custom JSON and CSS'
@@ -260,13 +255,14 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 					.map((field) => field.key)
 			: [];
 		const groups = [
-			...section.groups.map((group) =>
-				resolve(
+			...section.groups.map((group) => ({
+				...resolve(
 					group.title,
 					[...(group.keys ?? []), ...(offersAgent ? (group.agentKeys ?? []) : [])],
 					group.isAdvanced
-				)
-			),
+				),
+				inColumns: group.inColumns
+			})),
 			resolve(section.title, own)
 		].filter(hasFields);
 

@@ -440,12 +440,19 @@
 				</div>
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 				<SettingsChatImportExportTab />
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+				{@const section = activeSection}
+
+				<!-- the switch closes the servers' list, and steps aside in a server's details or the add form -->
+				<SettingsChatMcpServersTab>
+					{#snippet footer()}
+						{@render groups(activeGroups, section)}
+					{/snippet}
+				</SettingsChatMcpServersTab>
 			{:else}
 				{@render groups(activeGroups, activeSection)}
 
-				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-					<SettingsChatMcpServersTab />
-				{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
+				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 					<div class="flex justify-end gap-2">
 						<Button onclick={() => window.location.reload()} variant="outline">
 							<RefreshCw class="size-icon-md" />
@@ -468,6 +475,14 @@
 					onConfigChange={handleConfigChange}
 					withPicker
 				/>
+			{:else if group.inColumns}
+				<div class="grid gap-5 md:grid-cols-2">
+					<SettingsChatFields
+						fields={group.fields}
+						{localConfig}
+						onConfigChange={handleConfigChange}
+					/>
+				</div>
 			{:else}
 				<SettingsChatFields
 					fields={group.fields}

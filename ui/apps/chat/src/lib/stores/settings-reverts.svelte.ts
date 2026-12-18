@@ -3,6 +3,7 @@
  * itself for a little while: this holds what each key was before its first commit in the
  * window, for how long the field's Revert button stays on offer. A second commit inside the
  * window keeps the first one's value, so reverting gives way to what stood before any of them.
+ * A switch shows no Revert: flipping it back undoes it.
  */
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';

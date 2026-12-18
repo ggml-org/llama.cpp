@@ -9,23 +9,25 @@
 		enabled?: boolean;
 		/** The registry whose pages are listed. The app's own by default; stories and tests pass another. */
 		registry?: ExtensionRegistry;
-		/** The host's heading, handed to each page to draw at the top of its content. */
-		title?: Snippet;
+		/** The host's row, e.g. the MCP switch: handed to each page to draw under its list, drawn alone while MCP is off. */
+		footer?: Snippet;
 	}
 
-	let { enabled, registry = extensions, title }: Props = $props();
+	let { enabled, footer, registry = extensions }: Props = $props();
 
 	// what extensions manage from Settings, e.g. the MCP servers: an empty state until something is added
 	const pages = $derived(registry.contributions('settingsActions'));
 	const isOff = $derived(!(enabled ?? toolsStore.isSourceEnabled(ToolSource.MCP)));
 </script>
 
-<!-- with MCP off, the section shows only its switch, so there is nothing here -->
-{#if !isOff}
+<!-- with MCP off, the section shows only the host's row, its switch -->
+{#if isOff}
+	{@render footer?.()}
+{:else}
 	<div class="flex h-full flex-col gap-6">
 		{#each pages as action (action.id)}
 			<section class="flex flex-1 flex-col" data-slot="settings-action-page">
-				<action.page {title} />
+				<action.page {footer} />
 			</section>
 		{/each}
 	</div>

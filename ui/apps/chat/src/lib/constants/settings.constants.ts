@@ -284,14 +284,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				dependsOn: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				help: 'Keep the generation statistics under every message in view. When off, they show under the latest exchange and appear on earlier messages when you point at them. Message actions always work that way.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS,
-				label: 'Always show message statistics',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Expand the thought process and the tool calls of a reply while it generates, and fold them again once it is done. Sections you expand or collapse by hand keep your choice.',
 				key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
 				label: 'Show work in progress',
@@ -304,27 +296,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				label: 'Tool call argument to show',
 				placeholder: 'None',
 				type: SettingsFieldType.INPUT
-			},
-			{
-				defaultValue: true,
-				help: 'Render user messages using markdown formatting in the chat. Turn this off to keep a message exactly as typed; @-mention badges show either way.',
-				key: SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-				label: 'Render user content as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Render the reasoning/thinking block content as formatted Markdown instead of plain text.',
-				key: SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-				label: 'Render thinking as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display tool call blocks, reasoning and code blocks at their full natural height. Off, they keep a maximum height while generating and once done, scrolling inside it.',
-				key: SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
-				label: 'Full height for tool calls, reasoning and code blocks',
-				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,

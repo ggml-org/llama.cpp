@@ -428,6 +428,18 @@
 	</InsetList>
 {/snippet}
 
+<!-- a group named as its page needs no title, the sheet's header already says it -->
+{#snippet sectionGroups()}
+	{#each section?.groups ?? [] as group (group.title)}
+		<SettingsChatFieldsInset
+			fields={group.fields}
+			localConfig={config}
+			onConfigChange={commit}
+			title={group.title === section?.title ? undefined : group.title}
+		/>
+	{/each}
+{/snippet}
+
 {#snippet sectionPage(slug: string)}
 	{#if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 		<SettingsChatImportExportTab inset />
@@ -439,22 +451,19 @@
 			onConfigChange={commit}
 			withPicker
 		/>
+	{:else if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+		<!-- the list comes from the extension registry, not from settings fields; its cards are the
+		     sheet's groups themselves, so no group surface wraps them. The switch closes the list, and
+		     steps aside in a server's details or the add form -->
+		<SettingsChatMcpServersTab>
+			{#snippet footer()}
+				{@render sectionGroups()}
+			{/snippet}
+		</SettingsChatMcpServersTab>
 	{:else}
-		<!-- a group named as its page needs no title, the sheet's header already says it -->
-		{#each section?.groups ?? [] as group (group.title)}
-			<SettingsChatFieldsInset
-				fields={group.fields}
-				localConfig={config}
-				onConfigChange={commit}
-				title={group.title === section?.title ? undefined : group.title}
-			/>
-		{/each}
+		{@render sectionGroups()}
 
-		{#if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-			<!-- the list comes from the extension registry, not from settings fields; its cards are
-			     the sheet's groups themselves, so no group surface wraps them -->
-			<SettingsChatMcpServersTab />
-		{:else if slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
+		{#if slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 			<InsetList title={SETTINGS_SHEET_TEXT.APP}>
 				<InsetListRow icon={RefreshCw} onclick={() => window.location.reload()}>
 					{SETTINGS_SHEET_TEXT.RELOAD_APP}

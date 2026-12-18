@@ -358,8 +358,6 @@
 					</div>
 
 					<div class="flex items-center gap-2">
-						<SettingsFieldRevert fieldKey={field.key} />
-
 						<Switch
 							checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
 							disabled={fieldDefaults.isLocked(field)}

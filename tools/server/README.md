@@ -2840,10 +2840,10 @@ Apart from error types supported by OAI, we also have custom types that are spec
 
 ### Custom default Llama Chat preferences
 
-You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and enable rendering Markdown in user messages with this command:
+You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and hide the generation statistics with this command:
 
 ```bash
-./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "renderUserContentAsMarkdown": true}'
+./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "showMessageStats": false}'
 ```
 
 You can also set the DPI used when parsing a PDF as images (default 108), e.g. 216 for dense tables:

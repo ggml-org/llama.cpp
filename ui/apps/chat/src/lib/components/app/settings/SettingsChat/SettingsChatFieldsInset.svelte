@@ -269,8 +269,6 @@
 	>
 		{@render rowLabel(field)}
 
-		<SettingsFieldRevert fieldKey={field.key} />
-
 		<Switch
 			checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
 			disabled={locked}
