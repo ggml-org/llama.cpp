@@ -284,14 +284,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
-const float * ggml_cuda_flash_attn_ext_copy_zero_tail(
-        ggml_cuda_pool_alloc<float> & buf, const ggml_tensor * src, const int64_t ne_tail, cudaStream_t stream) {
-    buf.alloc(ggml_nelements(src) + ne_tail);
-    CUDA_CHECK(cudaMemcpyAsync(buf.ptr, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemsetAsync(buf.ptr + ggml_nelements(src), 0, ne_tail*sizeof(float), stream));
-    return buf.ptr;
-}
-
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
