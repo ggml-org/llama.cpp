@@ -1051,6 +1051,43 @@ static void test_server_response_terminate(testing & t) {
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
 }
 
+static void test_server_queue_deferred_order(testing & t) {
+    server_queue queue;
+
+    std::vector<int> order;
+    int n_updates = 0;
+
+    queue.on_new_task([&](server_task && task, bool) {
+        if (n_updates < 2) {
+            queue.defer(std::move(task));
+        } else {
+            order.push_back(task.id);
+        }
+        return true;
+    });
+
+    queue.on_update_slots([&]() {
+        n_updates++;
+        if (n_updates <= 2) {
+            queue.pop_deferred_tasks(0);
+            queue.pop_deferred_tasks(1);
+        } else {
+            queue.terminate();
+        }
+    });
+
+    for (int id = 0; id < 5; id++) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id      = id;
+        task.id_slot = id == 3 ? 0 : -1;
+        queue.post(std::move(task));
+    }
+
+    queue.start_loop();
+
+    t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1865,6 +1902,7 @@ int main(int argc, char ** argv) {
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
