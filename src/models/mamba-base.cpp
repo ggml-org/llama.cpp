@@ -121,7 +121,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
             // Custom operator to optimize the parallel associative scan
             // as described in the Annex D of the Mamba paper.
             // => {d_inner, n_seq_tokens, n_seqs} and {d_state, d_inner, n_seqs}
-            return ggml_ssm_scan(ctx, ssm, x, dt, A, B, C, ids, /*K=*/1);
+            return ggml_ssm_scan_ext(ctx, ssm, x, dt, A, B, C, ids, /*K=*/1, nullptr, nullptr, nullptr, nullptr, false);
         };
 
         ggml_tensor * y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
@@ -167,7 +167,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     const int64_t n_seqs   = ubatch.n_seqs;
 
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-    const int64_t K            = cparams.n_rs_seq > 0 ? (int64_t) cparams.n_rs_seq + 1 : 1;
+    const int64_t K            = inp->has_rep ? 1 : (int64_t) cparams.n_rs_seq + 1;
 
     GGML_ASSERT(n_seqs != 0);
     GGML_ASSERT(ubatch.equal_seqs());
@@ -178,9 +178,6 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
     const int64_t state_slots     = ssm_states_all->ne[1];
-
-    ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
-    conv               = ggml_reshape_3d(ctx0, conv, d_conv - 1, d_inner + 2 * n_group * d_state, n_seqs);
 
     // d_in_proj = 2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads
 
@@ -202,9 +199,16 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     // conv
     {
         // => {d_conv - 1 + n_seq_tokens, d_inner + 2*n_group*d_state, n_seqs}
-        ggml_tensor * conv_x = ggml_concat(ctx0, conv, ggml_transpose(ctx0, xBC), 0);
-
-        build_conv_state_store(inp, conv_states_all, conv_x, d_conv - 1, 0);
+        ggml_tensor * conv_x;
+        const int64_t channels = d_inner + 2*n_group*d_state;
+        if (inp->has_rep) {
+            conv_x = build_conv_state_replay(inp, conv_states_all, xBC, d_conv - 1, channels, il);
+        } else {
+            ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+            conv = ggml_reshape_3d(ctx0, conv, d_conv - 1, channels, n_seqs);
+            conv_x = ggml_concat(ctx0, conv, ggml_transpose(ctx0, xBC), 0);
+            build_conv_state_store(inp, conv_states_all, conv_x, d_conv - 1, 0);
+        }
 
         // 1D convolution
         // The equivalent is to make a self-overlapping view of conv_x
@@ -247,10 +251,29 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
             // TODO: use semistructured matrices to implement state-space duality
             // => {d_inner, n_seq_tokens, n_seqs} and {d_state, d_inner, n_seqs}
             // K > 1 asks the backend to return rollback snapshots in addition to the final state.
-            return ggml_ssm_scan(ctx, ssm, x, dt, A, B, C, ids, K);
+            return ggml_ssm_scan_ext(ctx, ssm, x, dt, A, B, C, ids, K, nullptr, nullptr, nullptr, nullptr, false);
         };
 
-        ggml_tensor * y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
+        ggml_tensor * y_ssm;
+        ggml_tensor * px  = nullptr;
+        ggml_tensor * pdt = nullptr;
+        ggml_tensor * pB  = nullptr;
+        const int64_t n_pend = inp->n_pend;
+        bool keep = false;
+        if (inp->has_rep) {
+            keep = n_seq_tokens >= 2 && n_seq_tokens <= n_pend;
+            auto active = [&](ggml_tensor * t) { return build_rs(inp, t, t->ne[0], n_seqs); };
+            auto * state = ggml_reshape_4d(ctx0, active(ssm_states_all), d_state, head_dim, n_head, n_seqs);
+            px  = ggml_reshape_4d(ctx0, active(mctx_cur->get_spv_l(il)),  head_dim, n_head, n_pend, n_seqs);
+            pdt = ggml_reshape_3d(ctx0, active(mctx_cur->get_spgb_l(il)), n_head, n_pend, n_seqs);
+            pB  = ggml_reshape_4d(ctx0, active(mctx_cur->get_spk_l(il)),  d_state, n_group, n_pend, n_seqs);
+
+            // Consume the previous accepted prefix before overwriting the pending rows.
+            y_ssm = ggml_ssm_scan_ext(ctx0, state, x, dt, A, B, C, nullptr, K, px, pdt, pB, inp->rep_n, keep);
+        } else {
+            y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);
+        }
+
         const int64_t D            = d_state * d_inner;
         const int64_t n_written    = std::min<int64_t>(n_seq_tokens, K);
         const size_t  row_size     = ggml_row_size(ssm_states_all->type, D);
@@ -263,6 +286,19 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
                                       y_row_size, y_row_size * n_seqs, state_offset),
                          ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, n_written,
                                       ssm_states_all->nb[1], (size_t) mem_size * row_size, kv_head * row_size)));
+
+        // Keep the state copy next to the scan so the backend can fuse them.
+        if (keep) {
+            auto store = [&](ggml_tensor * value, ggml_tensor * cache) {
+                auto * dst = ggml_view_4d(ctx0, cache, value->ne[0], value->ne[1], n_seq_tokens, n_seqs,
+                                         cache->nb[1], cache->nb[2], cache->nb[3], 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, value, dst));
+            };
+            store(x, px);
+            store(ggml_reshape_4d(ctx0, dt, 1, n_head, n_seq_tokens, n_seqs),
+                  ggml_reshape_4d(ctx0, pdt, 1, n_head, n_pend, n_seqs));
+            store(B, pB);
+        }
 
         ggml_tensor * y = ggml_view_4d(ctx0, y_ssm, head_dim, n_head, n_seq_tokens, n_seqs, x->nb[1], n_head * x->nb[1],
                                        n_seq_tokens * n_head * x->nb[1], 0);
