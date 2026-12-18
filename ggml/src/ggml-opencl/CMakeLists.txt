@@ -52,6 +52,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
                          ops/conv_2d_dw.cpp
+                         ops/conv_3d.cpp
                          ops/mul_mat_id.cpp
                          ops/scale.cpp
                          ops/cpy.cpp
@@ -517,6 +518,8 @@ set(GGML_OPENCL_KERNELS
     conv2d
     conv2d_f16_f32
     conv2_dw
+    conv3d
+    conv3d_f16_f32
     flash_attn_repack
     flash_attn_pre_f16
     flash_attn_pv_direct
