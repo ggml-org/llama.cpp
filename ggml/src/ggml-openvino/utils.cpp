@@ -1293,6 +1293,8 @@ bool needs_bind(GgmlOvDecoder::ov_port_binding & b, const ov::Tensor & t, uint64
 
 }  // namespace
 
+static bool reads_openvino_weights(const ggml_cgraph * cgraph);
+
 enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
     const auto & config = ggml_openvino_get_compile_config();
@@ -1331,6 +1333,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     }
     if (is_naive(cgraph, is_static)) {
         if (!model_is_splitted) {
+            // naive_compute compiles from the host weights on every call, so they must stay in host memory
+            if (ggml_openvino_release_weights_enabled() && reads_openvino_weights(cgraph)) {
+                ggml_openvino_keep_weight_buffers();
+            }
             return naive_compute(cgraph, core, device, config, *r_ctx->compiled_cache);
         }
     }
