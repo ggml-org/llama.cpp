@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -21,9 +22,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ggml-cpp.h"
+
 #include "../../src/llama-impl.h"
 #include "../../src/llama-model.h"
-#include "../../src/llama-model-loader.h"
 #include "../../src/llama-ext.h"
 
 // the model attributes that the quantizer reads, as plain data that a test can fill without a model file
