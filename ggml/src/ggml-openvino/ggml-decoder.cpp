@@ -2296,7 +2296,7 @@ void GgmlOvDecoder::add_extra_inputs() {
             m_model_extra_inputs["rs_replay_counts"] = {
                 ov::element::i32, ov::Shape{replay.counts.size()}, 0, true, {}, -1, ov::PartialShape{-1}};
             m_model_extra_inputs["rs_replay_commit_live"] = {
-                ov::element::boolean, ov::Shape{}, gdn->op_params[2] == 0, true, {}, -1};
+                ov::element::i32, ov::Shape{}, gdn->op_params[2] == 0, true, {}, -1};
             break;
         }
     }

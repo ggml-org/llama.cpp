@@ -17,12 +17,6 @@ ggml_add_backend_library(ggml-openvino
 
 target_link_libraries(ggml-openvino PRIVATE openvino::runtime openvino::threading OpenCL::OpenCL)
 
-set(GGML_OPENVINO_REPLAY_DEV_HEADERS "" CACHE PATH "Optional OpenVINO core dev API directory for GatedDeltaNet replay")
-if (GGML_OPENVINO_REPLAY_DEV_HEADERS)
-    target_include_directories(ggml-openvino SYSTEM PRIVATE "${GGML_OPENVINO_REPLAY_DEV_HEADERS}")
-    target_compile_definitions(ggml-openvino PRIVATE GGML_OPENVINO_GDN_REPLAY)
-endif()
-
 # the OpenVINO RTTI macros take one argument and leave __VA_ARGS__ empty, which -Wpedantic reports
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     target_compile_options(ggml-openvino PRIVATE -Wno-gnu-zero-variadic-macro-arguments)

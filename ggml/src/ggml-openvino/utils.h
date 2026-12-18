@@ -220,6 +220,7 @@ struct decoder_runtime_ctx {
     // key of ptr's model in ov_compiled_model_cache, to drop it when the graph is converted again
     std::string shared_key;
     ov::frontend::ggml::PagedGdnBanks paged_gdn_banks;
+    bool replay_state_alias_supported = false;
 
     // Dynamic path: the request of ptr's compiled model and the names of its inputs and outputs.
     std::shared_ptr<ov::InferRequest> infer_request;
@@ -246,6 +247,7 @@ struct ov_compiled_graph {
     ov::CompiledModel decode;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
+    bool replay_state_alias_supported = false;
 };
 
 // Only compilation and cache publication use this mutex. Requests, decoders and

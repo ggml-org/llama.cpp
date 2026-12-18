@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "openvino/opsets/opset13.hpp"
+#include "gated_delta_net.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/visibility.hpp"
-#ifdef GGML_OPENVINO_GDN_REPLAY
-#    include "gated_delta_net.hpp"
-#endif
-#include <limits>
+#include "openvino/opsets/opset13.hpp"
+
 #include <cmath>
+#include <limits>
+#include <numeric>
 #include <unordered_set>
 
 namespace ov {
@@ -31,6 +31,11 @@ struct ActiveReplayInputs {
 
 inline Value scalar(int64_t n, const element::Type & type = element::i64) {
     return ops::Constant::create(type, {}, {n});
+}
+
+inline Value commit_enabled(const ActiveReplayInputs & active) {
+    // Use an integer parameter so GPU boolean lowering does not change the bound scalar type.
+    return std::make_shared<ops::NotEqual>(active.commit_live, scalar(0, element::i32));
 }
 inline Value vec(std::vector<int64_t> v) { return ops::Constant::create(element::i64, {v.size()}, v); }
 inline Value fp(float x) { return ops::Constant::create(element::f32, {}, {x}); }
@@ -122,7 +127,8 @@ inline OutputVector build_conv(const Value & history_bank,
     if (current.get_element_type() != element::f32) {
         result = std::make_shared<ops::Convert>(result, current.get_element_type());
     }
-    auto begin = std::make_shared<ops::Select>(active.commit_live, dim(x, 1, element::i32), scalar(0, element::i32));
+    auto begin =
+        std::make_shared<ops::Select>(commit_enabled(active), dim(x, 1, element::i32), scalar(0, element::i32));
     auto next_history = gather(columns, add(begin, offsets), 1);
     auto pending = padded_pending(x, capacity - (taps - 1));
     OutputVector outputs{result, bank_rows(cat({next_history, pending}, 1), history_bank)};
@@ -181,7 +187,7 @@ struct GdnReplayInputs {
     Value pending_gb_bank;
 };
 
-inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplayInputs & active, bool native) {
+inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplayInputs & active, bool use_gdn_pair) {
     const auto & [q, k, v, gate, beta, state_bank, pending_k_bank, pending_v_bank, pending_gb_bank] = inputs;
     const auto qshape = q.get_partial_shape(), kshape = k.get_partial_shape(), vshape = v.get_partial_shape();
     const int64_t Hq = qshape[2].get_length(), Hk = kshape[2].get_length(), Hv = vshape[2].get_length();
@@ -192,21 +198,34 @@ inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplay
     auto pv = reshape(pending_v_bank, {-1, P, Hv, V});
     auto pgb = reshape(pending_gb_bank, {-1, 2 * P, Hv, G});
     Value output, committed;
-#ifdef GGML_OPENVINO_GDN_REPLAY
-    if (native) {
-        auto pg = slice(pgb, scalar(0), scalar(P), 1);
-        auto pb = slice(slice(pgb, scalar(P), slice_end(), 1), scalar(0), scalar(1), 3);
-        auto replay = std::make_shared<op::internal::GatedDeltaNet>(
-            OutputVector{f32(q), f32(k), f32(v), state, f32(gate), f32(beta), pk, pv, pg, pb, active.counts,
-                         active.commit_live},
-            op::internal::GatedDeltaNet::HeadMapping::INTERLEAVED);
-        output = replay->output(0);
-        committed = replay->output(1);
-    } else
-#else
-    (void) native;
-#endif
-    {
+    if (use_gdn_pair && G == 1 && P > 0) {
+        const auto layout = vec({0, 1, 3, 2});
+        auto standard_state = std::make_shared<ops::Transpose>(state, layout);
+        auto batch_shape = gather(std::make_shared<ops::ShapeOf>(state), vec({0}), 0);
+        auto counts = std::make_shared<ops::Reshape>(active.counts, batch_shape, false);
+        std::vector<int32_t> indices(P);
+        std::iota(indices.begin(), indices.end(), 0);
+        auto positions = ops::Constant::create(element::i32, {1, size_t(P)}, indices);
+        auto valid = std::make_shared<ops::Less>(positions, unsqueeze(counts, 1));
+        auto mask = std::make_shared<ops::Unsqueeze>(valid, vec({2, 3}));
+        auto mask_pending = [&](Value x) {
+            auto enabled = std::make_shared<ops::Broadcast>(mask, std::make_shared<ops::ShapeOf>(x));
+            return std::make_shared<ops::Select>(enabled, x, fp(0.0f));
+        };
+
+        auto pending_key = expand_heads(mask_pending(pk), Hk, Hv);
+        auto pending_value = mask_pending(pv);
+        auto pending_gate = squeeze(mask_pending(slice(pgb, scalar(0), scalar(P), 1)), 3);
+        auto pending_beta = squeeze(mask_pending(slice(pgb, scalar(P), slice_end(), 1)), 3);
+        auto replay = std::make_shared<op::internal::GatedDeltaNet>(pending_key, pending_key, pending_value,
+                                                                    standard_state, pending_gate, pending_beta);
+        auto live = std::make_shared<op::internal::GatedDeltaNet>(
+            expand_heads(f32(q), Hq, Hv), expand_heads(f32(k), Hk, Hv), f32(v), replay->output(1),
+            squeeze(f32(gate), 3), squeeze(f32(beta), 3));
+        output = live->output(0);
+        auto selected = std::make_shared<ops::Select>(commit_enabled(active), live->output(1), replay->output(1));
+        committed = std::make_shared<ops::Transpose>(selected, layout);
+    } else {
         pk = expand_heads(pk, Hk, Hv);
         for (int64_t t = 0; t < P; ++t) {
             auto time = scalar(t, element::i32);
@@ -220,7 +239,7 @@ inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplay
         auto computed =
             current_tokens(state, expanded_q, expanded_k, f32(v), f32(gate), f32(beta), 1.0f / std::sqrt(float(K)));
         output = computed[0];
-        committed = std::make_shared<ops::Select>(active.commit_live, computed[1], state);
+        committed = std::make_shared<ops::Select>(commit_enabled(active), computed[1], state);
     }
     if (q.get_element_type() != element::f32) {
         output = std::make_shared<ops::Convert>(output, q.get_element_type());

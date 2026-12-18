@@ -416,17 +416,55 @@ static bool ggml_openvino_cpu_blob_importable(const std::string & device, const 
 
 static std::string_view get_compact_bank_output_prefix(const std::string & name) {
     using namespace ov::frontend::ggml;
-    for (auto prefix : {replay_cache_rows_prefix, replay_state_rows_prefix}) {
-        if (name.compare(0, prefix.size(), prefix) == 0) {
-            return prefix;
-        }
-    }
-    return {};
+    return name.compare(0, replay_cache_rows_prefix.size(), replay_cache_rows_prefix) == 0 ? replay_cache_rows_prefix :
+                                                                                             std::string_view{};
 }
 
 static bool is_compact_bank_input(const std::string & name) {
     const auto prefix = ov::frontend::ggml::replay_bank_input_prefix;
     return name.compare(0, prefix.size(), prefix) == 0;
+}
+
+static bool is_gdn_state_bank(std::string_view name) {
+    constexpr std::string_view prefix = "cache_s_l";
+    return name.substr(0, prefix.size()) == prefix;
+}
+
+static bool compact_replay_state_alias_supported(const ov::CompiledModel & model,
+                                                 const std::vector<std::string> & outputs) {
+    if (ggml_openvino_getenv_str("GGML_OPENVINO_DEBUG_NODE")) {
+        return false;
+    }
+    const size_t expected = std::count_if(outputs.begin(), outputs.end(), [](const std::string & name) {
+        const auto prefix = get_compact_bank_output_prefix(name);
+        return !prefix.empty() && is_gdn_state_bank(std::string_view(name).substr(prefix.size()));
+    });
+    if (expected == 0) {
+        return false;
+    }
+    try {
+        const auto runtime_model = model.get_runtime_model();
+        if (!runtime_model) {
+            return false;
+        }
+        // The replay kernel reads its state slice before writing that same slice.
+        const auto ops = runtime_model->get_ops();
+        const size_t fused = std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node> & op) {
+            if (op->get_input_size() != 12) {
+                return false;
+            }
+            const auto & info = op->get_rt_info();
+            const auto impl = info.find("primitiveType");
+            return impl != info.end() && impl->second.is<std::string>() &&
+                   impl->second.as<std::string>() == "ocl::gated_delta_net::replay___f32";
+        });
+        if (ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_CGRAPH")) {
+            GGML_LOG_INFO("ggml-openvino: %zu/%zu compact GDN replay layers fused\n", fused, expected);
+        }
+        return fused == expected;
+    } catch (const ov::Exception &) {
+        return false;
+    }
 }
 
 static size_t compact_bank_row_count(const GgmlOvDecoder & decoder) {
@@ -830,9 +868,7 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
         auto & cached = ggml_decoder->runtime_input_tensors[param_name];
         if (!cached || cached.get_element_type() != extra_input->second.type ||
             cached.get_shape() != extra_input->second.shape) {
-            // The GPU plugin converts boolean host inputs to u8.
-            if (ggml_openvino_is_gpu() && !ggml_decoder->is_static() && !ggml_decoder->is_stateful() &&
-                extra_input->second.type != ov::element::boolean) {
+            if (ggml_openvino_is_gpu() && !ggml_decoder->is_static() && !ggml_decoder->is_stateful()) {
                 auto context =
                     ggml_openvino_get_remote_context(ggml_decoder->device)->as<ov::intel_gpu::ocl::ClContext>();
                 auto storage = context.create_usm_host_tensor(extra_input->second.type, extra_input->second.shape);
@@ -858,7 +894,7 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
             const auto & values = ggml_decoder->get_compute_params().replay.value().counts;
             std::copy(values.begin(), values.end(), input_tensor.data<int32_t>());
         } else if (param_name == "rs_replay_commit_live") {
-            *input_tensor.data<char>() = extra_input->second.value != 0;
+            *input_tensor.data<int32_t>() = extra_input->second.value != 0;
         } else {
             if (extra_input->second.type == ov::element::i64) {
                 *input_tensor.data<int64_t>() = extra_input->second.value;
@@ -1357,9 +1393,6 @@ bool stageable_size(const ov::Tensor & t) {
 bool stageable_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                      const std::string & name,
                      const ov::Tensor & t) {
-    if (t.get_element_type() == ov::element::boolean) {
-        return false;
-    }
     static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();
     if (host_get_rows && t.get_byte_size() > 0 && ggml_decoder->get_model_extra_inputs().count(name) == 0) {
         const auto * src = ggml_decoder->get_input_ggml_tensor(name);
@@ -1446,7 +1479,6 @@ struct RecurrentRowPlan {
                 if (first + count <= destination || first >= destination + count) {
                     source_view = first;
                 }
-                // Each replay GDN workgroup reads and writes its own state slice with an exact alias.
                 in_place_state = first == destination;
             }
         }
@@ -1961,8 +1993,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 uint64_t extra_cfg =
                     ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
                 if (ggml_decoder->get_compute_params().replay) {
-                    // Separate i32 GDN replay blobs from earlier replay graphs.
-                    extra_cfg = extra_cfg * 131 + (ov::frontend::ggml::gdn_replay_op_supported() ? 14 : 12);
+                    // The paired graph has different replay blob inputs and results.
+                    extra_cfg = extra_cfg * 131 + (ov::frontend::ggml::gdn_replay_pair_supported() ? 15 : 16);
                 } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }
@@ -1979,6 +2011,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 cache_enabled ? (model_fp ? "dynamic:" + std::to_string(model_fp) : exact_key) : "";
             ov::CompiledModel shared_model;
             bool imported = false;
+            bool reused_shared_model = false;
             auto shared_it = shared_cache->graphs.find(shared_key);
             if (!shared_key.empty() && shared_it != shared_cache->graphs.end() &&
                 (model_fp == 0 || compiled_model_matches_graph(shared_it->second.decode, shared_it->second.input_names,
@@ -1988,6 +2021,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 ov_input_names = shared_it->second.input_names;
                 ov_output_names = shared_it->second.output_names;
                 imported = true;
+                reused_shared_model = true;
                 GGML_LOG_DEBUG("ggml-openvino: shared compiled model HIT (dynamic)\n");
             } else if (model_fp && shared_it != shared_cache->graphs.end()) {
                 shared_key = exact_key;
@@ -1998,6 +2032,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     ov_input_names = shared_it->second.input_names;
                     ov_output_names = shared_it->second.output_names;
                     imported = true;
+                    reused_shared_model = true;
                 }
                 model_fp = exact_fp;
                 blob_path = ggml_openvino_model_cache_blob_path(model_cache_dir, model_fp);
@@ -2205,6 +2240,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
 
             entry->paged_gdn_banks =
                 ov::frontend::ggml::get_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
+            entry->replay_state_alias_supported =
+                reused_shared_model ? shared_it->second.replay_state_alias_supported :
+                                      ggml_decoder->get_compute_params().replay.has_value() &&
+                                          compact_replay_state_alias_supported(shared_model, ov_output_names);
             entry->ptr = ggml_decoder;
             entry->shared_key = shared_key;
             if (!shared_key.empty() && shared_it == shared_cache->graphs.end()) {
@@ -2212,6 +2251,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 graph.decode = shared_model;
                 graph.input_names = ov_input_names;
                 graph.output_names = ov_output_names;
+                graph.replay_state_alias_supported = entry->replay_state_alias_supported;
                 shared_cache->graphs.emplace(shared_key, std::move(graph));
             }
             entry->infer_request = infer_request;
@@ -2255,18 +2295,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
 
         const auto bind_start = ggml_time_us();
         std::optional<RecurrentRowPlan> compact_row_plan;
-        std::unordered_set<std::string_view> replay_state_banks;
         auto get_compact_row_plan = [&]() -> const RecurrentRowPlan & {
             if (!compact_row_plan) {
                 compact_row_plan.emplace(make_compact_bank_row_plan(*ggml_decoder));
-                if (compact_row_plan->in_place_state) {
-                    const auto prefix = ov::frontend::ggml::replay_state_rows_prefix;
-                    for (std::string_view name : ov_output_names) {
-                        if (name.substr(0, prefix.size()) == prefix) {
-                            replay_state_banks.insert(name.substr(prefix.size()));
-                        }
-                    }
-                }
             }
             return *compact_row_plan;
         };
@@ -2282,7 +2313,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 const auto * bank = ggml_decoder->get_input_ggml_tensor(name);
                 const auto & plan = get_compact_row_plan();
                 const bool remote = can_bind_remote_recurrent_rows(bank, device);
-                const auto first = replay_state_banks.count(name) ? std::optional{plan.destination} : plan.source_view;
+                const bool alias_state =
+                    remote && entry->replay_state_alias_supported && plan.in_place_state && is_gdn_state_bank(name);
+                const auto first = alias_state ? std::optional{plan.destination} : plan.source_view;
                 input_tensor = bind_recurrent_bank_rows(*ggml_decoder, binding, bank, plan, remote, first);
                 id = binding.staging_id;
                 if (!remote) {

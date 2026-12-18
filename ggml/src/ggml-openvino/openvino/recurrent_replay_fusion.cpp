@@ -20,8 +20,7 @@ const ggml_tensor * cache_root(const ggml_tensor * node) {
 }
 }  // namespace
 
-bool gdn_replay_op_supported() {
-#ifdef GGML_OPENVINO_GDN_REPLAY
+bool gdn_replay_pair_supported() {
     if (!ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1)) {
         return false;
     }
@@ -35,12 +34,8 @@ bool gdn_replay_op_supported() {
         const auto f32 = element::f32;
         try {
             auto node = std::make_shared<ov::op::internal::GatedDeltaNet>(
-                OutputVector{param(f32, {-1, -1, 1, 128}), param(f32, {-1, -1, 1, 128}),
-                             param(f32, {-1, -1, 2, 128}), param(f32, {-1, 2, 128, 128}),
-                             param(f32, {-1, -1, 2, 1}), param(f32, {-1, -1, 2, 1}), param(f32, {-1, 3, 1, 128}),
-                             param(f32, {-1, 3, 2, 128}), param(f32, {-1, 3, 2, 1}), param(f32, {-1, 3, 2, 1}),
-                             param(element::i32, {-1}), param(element::boolean, {})},
-                ov::op::internal::GatedDeltaNet::HeadMapping::INTERLEAVED);
+                param(f32, {-1, -1, 2, 128}), param(f32, {-1, -1, 2, 128}), param(f32, {-1, -1, 2, 128}),
+                param(f32, {-1, 2, 128, 128}), param(f32, {-1, -1, 2}), param(f32, {-1, -1, 2}));
             auto model = std::make_shared<Model>(node->outputs(), parameters);
             auto ops = ov_singleton_core().query_model(model, ggml_openvino_get_device_name());
             return ops.count(node->get_friendly_name()) != 0;
@@ -49,9 +44,6 @@ bool gdn_replay_op_supported() {
         }
     }();
     return supported;
-#else
-    return false;
-#endif
 }
 
 RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> & decoder,
@@ -193,7 +185,7 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
                       m_groups.size() - conv);
         if (!m_groups.empty()) {
             GGML_LOG_INFO("ggml-openvino: compact replay uses standard convolution, %s GDN\n",
-                          gdn_replay_op_supported() ? "12-input" : "standard");
+                          gdn_replay_pair_supported() ? "paired" : "arithmetic");
         }
     }
 }
@@ -247,15 +239,12 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
             v0::Constant::create(element::i64, Shape{4}, std::vector<int64_t>{1, 1, group.current->ne[0], history + 1});
         auto weights = std::make_shared<v1::Reshape>(context.get_input(1), pattern, false);
         auto replay = ov::recurrent_replay::build_conv(banks[0], x, weights, active);
-        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = {replay[1],
-                                                                                    replay_cache_rows_prefix};
+        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = replay[1];
         return {replay[0]};
     }
-    const bool native = gdn_replay_op_supported();
-    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active, native);
+    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active, gdn_replay_pair_supported());
     for (size_t i = 0; i < group.banks.size(); ++i) {
-        const auto prefix = i == 0 && native ? replay_state_rows_prefix : replay_cache_rows_prefix;
-        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[i])] = {outputs[i + 1], prefix};
+        m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[i])] = outputs[i + 1];
     }
     return {outputs[0], outputs[1]};
 }

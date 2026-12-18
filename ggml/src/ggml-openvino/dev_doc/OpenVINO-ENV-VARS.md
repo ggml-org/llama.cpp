@@ -126,7 +126,7 @@ These variables turn off graph transformations and output bindings.
 |---|---|---|---|---|
 | `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK` | CPU, GPU | Boolean | `0` | `1` passes the sequence count and the attended KV length as separate inputs. |
 | `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN` | GPU | Boolean | `0` | By default the operands of an element-wise op get the same rank. `1` turns this off. |
-| `GGML_OPENVINO_STANDALONE_REPLAY` | GPU | Boolean | `1` | Use [standalone replay](QWEN-MTP.md#standalone-gpu-replay) where available. `0` uses the standard calculation with the same compact cache interface. |
+| `GGML_OPENVINO_STANDALONE_REPLAY` | GPU | Boolean | `1` | Use [paired GDN replay](QWEN-MTP.md#paired-gdn-replay) where supported. `0` uses arithmetic with the same compact cache interface. |
 | `GGML_OPENVINO_DISABLE_PAGED_GDN` | GPU | Boolean | `0` | `1` keeps a plain `GATED_DELTA_NET` on the `GatedDeltaNet` op instead of `PagedGatedDeltaNet`. See the notes. |
 | `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS` | GPU | Boolean | `0` | `1` stops the direct binding of output tensors in GPU buffers to the infer request. |
 | `GGML_OPENVINO_MOE_OP` | GPU | Boolean | `1` | `0` keeps the unfused GatherMatmul path for mixture-of-experts layers. |
@@ -135,8 +135,7 @@ Notes:
 
 - `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`: by default the model reads the two values from the KQ mask shape, so the GPU plugin can select its fused attention kernel.
 - `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`: the rank alignment runs on every GPU graph. It works around a GPU plugin defect: an element-wise op with operands of different rank gives wrong results when the plugin fuses it into RMS norm.
-- To test replay with standard OpenVINO arithmetic and compact bindings, set `GGML_OPENVINO_STANDALONE_REPLAY=0`. See [Standalone GPU replay](QWEN-MTP.md#standalone-gpu-replay).
-- `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE`: for an unfused OpenVINO replay graph, keep the value `0` and use a GPU plugin without the replay fusion pass. See [GPU replay fusion](QWEN-MTP.md#gpu-replay-fusion).
+- To test replay with standard OpenVINO arithmetic and compact bindings, set `GGML_OPENVINO_STANDALONE_REPLAY=0`. See [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay).
 - `GGML_OPENVINO_DISABLE_PAGED_GDN`: by default a plain `GATED_DELTA_NET` (no replay) runs as `PagedGatedDeltaNet`, which updates the recurrent cache in place. `1` keeps the cache rows as model outputs. See [Plain GDN on PagedGatedDeltaNet](QWEN-MTP.md#plain-gdn-on-pagedgateddeltanet).
 - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: the direct binding applies to dynamic graphs that are not split. When the shape and the type of the output match, the backend reuses the tensor of the last call. Otherwise it binds the GPU buffer through a new remote tensor.
 

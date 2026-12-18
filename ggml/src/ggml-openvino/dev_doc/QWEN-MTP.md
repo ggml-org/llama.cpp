@@ -15,7 +15,7 @@ Contents:
 - [Replay graph selection](#replay-graph-selection)
 - [Buffer ownership and operation boundaries](#buffer-ownership-and-operation-boundaries)
 - [Replay graph contract](#replay-graph-contract)
-- [Standalone GPU replay](#standalone-gpu-replay)
+- [Paired GDN replay](#paired-gdn-replay)
 - [Plain GDN on PagedGatedDeltaNet](#plain-gdn-on-pagedgateddeltanet)
 - [Stable multi-slot draft sampling](#stable-multi-slot-draft-sampling)
 - [Compiled models and the cache](#compiled-models-and-the-cache)
@@ -54,30 +54,25 @@ The GDN pending banks are `cache_spk`, `cache_spv` and `cache_spgb`. Slot capaci
 
 ## Replay graph contract
 
-The backend recognizes complete GGML replay groups on dynamic stateless GPU graphs. The group must have contiguous FP32 banks and a complete set of readers and writes for each bank. `RecurrentReplayFusion` replaces the bank operations with active-row Parameters and Results. Q/K normalization and packing of the next pending inputs stay in the surrounding graph. Replay state and the standard recurrence loop use FP32.
+The backend recognizes complete GGML replay groups on dynamic stateless GPU graphs. The group must have contiguous FP32 banks and a complete set of readers and writes for each bank. `RecurrentReplayFusion` replaces the bank operations with active-row Parameters and Results. Q/K normalization and packing of the next pending inputs stay in the surrounding graph. Replay state and its computations use FP32.
 
 The backend clears reset rows, stages inputs when required and schedules slot moves before inference. With writable GPU USM, these operations run on the shared in-order queue and the Results bind to GGML cache slices. If a bank cannot use a remote binding, the backend stages and writes back just its active rows and still applies the same ordered row moves.
 
-The standard graph uses a bounded recurrence for the retained GDN prefix and a `Loop` for the live tokens. Convolution gathers the history window selected by the replay counts and uses a standard grouped convolution. Both computations select the next committed state or history and produce the same active-row Results as the standalone ops.
+Convolution gathers the history window selected by the replay counts and uses standard grouped convolution. Its commit flag selects the next history window, and its Result includes the pending columns.
 
 On other devices and on the static or stateful path, `supports_replay_cache_banks()` rejects the replay group for OpenVINO. If the GGML model graph changes, verify that the backend still recognizes every replay group and test both compute paths with a retained prefix and mixed slots.
 
-## Standalone GPU replay
+## Paired GDN replay
 
-Build llama.cpp with `-DGGML_OPENVINO_REPLAY_DEV_HEADERS=<OpenVINO source>/src/core/dev_api` and the matching OpenVINO runtime to enable the optional standalone ops. The backend queries the GPU for each op once. It uses the standard computation for an unavailable op or when `GGML_OPENVINO_STANDALONE_REPLAY=0`. Both compute paths use compact cache bindings.
+The backend queries for the existing six-input OpenVINO `GatedDeltaNet`. Where supported, it emits one GDN to replay the retained prefix and a second GDN to process the live tokens. A per-sequence mask zeros pending K, V, gate and beta after the retained prefix. The first GDN produces the replayed state and the second uses that state to compute attention and the live state. A scalar commit flag selects which state to write back. Transposes adapt the compact cache layout `[B,H,Dv,Dk]` to the standard op layout `[B,H,Dk,Dv]`.
 
-| Op | Inputs | Outputs |
-|---|---|---|
-| `GatedDeltaNetReplay` | Normalized Q/K, V, gate, beta, committed state, pending K/V/gate/beta, replay counts, commit flag | Current attention and next committed state |
-| `CausalConv1DReplay` | Current tokens, weights, history with pending tokens, replay counts, commit flag | Convolution and next history window |
+The Intel GPU pass recognizes this graph and lowers it to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. The two GDN nodes can also execute on an OpenVINO runtime without the fusion. The backend uses arithmetic for pending replay and a `Loop` for live tokens if the runtime lacks six-input GDN, for per-key gates, or with `GGML_OPENVINO_STANDALONE_REPLAY=0`. All paths use the same compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
 
-Each op consumes only the rows for the active batch. The replay count selects the retained prefix for each sequence. The commit flag selects state or history after the live tokens or after the retained prefix. The graph keeps Q/K normalization, pending gate/beta unpacking and pending writes outside the ops. GDN uses the interleaved head mapping for GGML.
-
-Before inference the backend enqueues resets, active input staging and inactive row moves on the shared in-order GPU queue. It binds contiguous input rows directly where the read is safe. Scratch protects overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
+Before inference the backend enqueues resets, active input staging and inactive row moves on the shared in-order GPU queue. It binds contiguous input rows directly where the read is safe. At compilation or blob import, it checks that every compact GDN state Result has a replay kernel and caches the decision with the compiled model. In that case, committed state can use the same contiguous source and destination rows when no preceding move overwrites them. Scratch protects other overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
 
 The graph assembles the updated active rows and binds each bank Result to the destination slice of the GGML USM bank. The GPU plugin can still materialize its internal output and copy it to the bound slice before `infer()` returns. For GDN state the source is output 1. For convolution it is the `Concat` of next history and pending columns. Pending K/V and gate/beta have their own active-row outputs.
 
-The remaining writeback optimization is generic GPU output binding through layout-preserving views, including the actual producer output index. Propagating the user's USM binding to that producer could remove the active-row copy where shape, layout and buffer lifetimes permit it. Exact state input/output alias needs a separate safety check. The convolution kernel reads history across workgroups, so overlapping history must be protected before writing the updated row.
+The remaining writeback optimization is generic GPU output binding through layout-preserving views, including the actual producer output index. Propagating the user's USM binding to that producer could remove the active-row copy where shape, layout and buffer lifetimes permit it. The convolution kernel reads history across workgroups, so overlapping history must be protected before writing the updated row.
 
 ## Plain GDN on PagedGatedDeltaNet
 
@@ -170,7 +165,7 @@ slot 3 -> row 0 -> private scratch, ignored
 - `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key without a cache directory, and for a graph that does not match the dynamic entry. Split graphs get no shared key. Its disk-cache form names the exact disk entry. A change of the active subset hits `graph_key` first.
 - The trunk and other graph stages still have their own entries. Genuinely different graph stages and configurations remain separate.
 - Different sampler configurations, recurrent capacities, rollback modes or incompatible KV layouts can require additional models.
-- The replay cache key distinguishes which standalone ops the graph uses. Prepare blobs with the current backend and the runtime used for inference.
+- The replay cache key distinguishes the paired GDN graph from the arithmetic fallback. Prepare blobs with the current backend and the runtime used for inference.
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).

@@ -620,7 +620,7 @@ OutputVector translate_paged_gated_delta_net(const NodeContext & context, const 
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context,
                                                         const OutputVector & banks,
                                                         const recurrent_replay::ActiveReplayInputs & active,
-                                                        bool native) {
+                                                        bool use_gdn_pair) {
     auto q = context.get_input(0);
     auto k = context.get_input(1);
     const auto v = get_gdn_value_input(context);
@@ -643,7 +643,7 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
             true);
     };
     return ov::recurrent_replay::build_gdn(
-        {q, k, v, static_heads(3), static_heads(4), banks[0], banks[1], banks[2], banks[3]}, active, native);
+        {q, k, v, static_heads(3), static_heads(4), banks[0], banks[1], banks[2], banks[3]}, active, use_gdn_pair);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

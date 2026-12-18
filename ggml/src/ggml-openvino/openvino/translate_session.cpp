@@ -378,7 +378,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     ggml_model_decoder->visit_subgraph(node_visitor);
 
     for (const auto & [name, update] : replay_fusion.updated_banks()) {
-        (*tensor_map)[name] = update.value;
+        (*tensor_map)[name] = update;
     }
     for (const auto & name : ggml_model_decoder->get_model_output_names()) {
         FRONT_END_GENERAL_CHECK(tensor_map->find(name) != tensor_map->end(),
@@ -393,10 +393,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             results.push_back(result);
             continue;
         }
-        const auto bank = replay_fusion.updated_banks().find(name);
         auto result = std::make_shared<v0::Result>(tensor_map->at(name));
-        const auto prefix =
-            bank == replay_fusion.updated_banks().end() ? std::string_view{} : bank->second.result_prefix;
+        const auto prefix = replay_fusion.updated_banks().count(name) ? replay_cache_rows_prefix : std::string_view{};
         result->set_friendly_name(std::string(prefix) + name);
         results.push_back(result);
     }

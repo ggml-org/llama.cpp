@@ -7,7 +7,7 @@ This page covers the internals of the OpenVINO backend on CPU, GPU and NPU. It i
 | [docs/backend/OPENVINO.md](../../../../docs/backend/OPENVINO.md) | Quick start, devices, precisions, validated models, user variables, known limitations |
 | [COOKBOOK.md](COOKBOOK.md) | Commands and scripts for each task: build, Docker, devices, cache, memory, MoE, speculative decoding, profiling |
 | [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md) | Developer variables: debug output, optimization switches, experimental options, memory, plugin properties |
-| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, compact cache transport, standalone GPU replay, multi-slot draft sampling |
+| [QWEN-MTP.md](QWEN-MTP.md) | Qwen MTP and recurrent replay: buffer ownership, compact cache transport, paired GDN replay, multi-slot draft sampling |
 
 Contents:
 
@@ -152,7 +152,7 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
 
-The optional OpenVINO dev API declares `GatedDeltaNetReplay` and `CausalConv1DReplay` in `openvino/op/replay.hpp`. The backend uses them on GPU when the build and plugin support them. [Standalone GPU replay](QWEN-MTP.md#standalone-gpu-replay)
+The backend uses two six-input `GatedDeltaNet` nodes for replay when supported by the runtime. The Intel GPU plugin can fuse them into one kernel. [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay)
 
 ## Weight layouts
 
