@@ -1605,7 +1605,7 @@ static uint32_t fa_block_bytes(ggml_type t) {
         return 16u;
     }
     if (t == GGML_TYPE_F8_E4M3) {
-        // treated as a u8vec4 "block" of 4 elements, like F32's vec4
+        // u8vec4 block of 4 elements
         return 4u;
     }
     return (uint32_t) ggml_type_size(t);
@@ -1631,7 +1631,7 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
         /*15 FaBlockBytesV   */ fa_block_bytes(state.v_type),
         /*16 BiasBins        */ state.bias_bins,
         /*17 GQA_TOK         */ state.gqa_tok,
-        /*18 FP8_K            */ (state.flags & FA_FLAG_FP8_QK) ? device->coopmat_fp8_k : 16u,
+        /*18 FP8_K           */ (state.flags & FA_FLAG_FP8_QK) ? device->coopmat_fp8_k : 16u,
     };
 }
 
@@ -10219,9 +10219,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
-    // Native fp8 stages Q/P as u8vec4 with +4 padding (16-byte coopmat alignment):
-    // Qf8 is byte-identical in size to the f16 Qf estimate above, Psh8 is smaller.
-    // The f16-based sizes below therefore bound the fp8 variants as well.
+    // the f16 sizes also bound the fp8 Q/P staging
     const uint32_t psh_stride = Br / 4 + 2;
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
     const uint32_t Psh = std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
@@ -10389,11 +10387,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    // Native fp8 coopmat FA (cm1): e4m3 K/V feed the QK (and optionally the PV)
-    // MMA directly, skipping the f16 dequant scratch and the pre-pass.
-    // RDNA4 first; other devices keep the dequant-KV path.
-    // GGML_VK_FA_FP8: off / 0 disables, qk = QK only (V still dequantizes to f16),
-    // default or qkpv enables both.
+    // GGML_VK_FA_FP8: off or 0 = no native fp8, qk = native QK only
     static const char * fp8_fa_env = getenv("GGML_VK_FA_FP8");
     bool fa_fp8_qk = false;
     bool fa_fp8_pv = false;
@@ -10407,18 +10401,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
         (HSK % 16) == 0 && (HSV % 16) == 0 &&
         (HSK % ctx->device->coopmat_fp8_k) == 0 &&
-        // 32-byte row alignment keeps the shader's direct coopmat loads in the
-        // aligned path (k_stride / v_stride must stay multiples of 8 elements)
+        // direct coopmat loads need 32-byte rows
         (nbk1 % 32) == 0 && (nbv1 % 32) == 0 &&
         (nbk2 % 16) == 0 && (nbk3 % 16) == 0 &&
         (nbv2 % 16) == 0 && (nbv3 % 16) == 0 &&
         ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 &&
         ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0 &&
         (!fp8_fa_env || (strcmp(fp8_fa_env, "0") != 0 && strcmp(fp8_fa_env, "off") != 0))) {
-        // Finalize eligibility with the parameters the native path will actually
-        // use, before any dispatch decision bypasses the existing paths. For
-        // neq1 >= 64, gqa_ratio stays 1 and the final tuning params come from a
-        // get_fa_tuning_params call with N, so this dry run matches it exactly.
         vk_fa_tuning_params fp8_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2,
                                                               GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3,
                                                               f32acc, qk_ratio, false);
@@ -10426,7 +10415,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         fp8_params.shmem_staging = 0;
         fp8_params.flip = false;
         fp8_params.flip_direct = false;
-        // F8 strides follow F32's vec4 convention (divided by 4 on the host)
+        // F8 strides count u8vec4 blocks
         const uint32_t q_stride_eff_fa = (uint32_t)(nbq1 / ggml_type_size(q->type));
         const uint32_t k_stride_fa = (uint32_t)(nbk1 / 4);
         const uint32_t v_stride_fa = (uint32_t)(nbv1 / 4);
@@ -10440,7 +10429,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             fa_fp8_pv = fp8_fa_env == nullptr || strcmp(fp8_fa_env, "qk") != 0;
             fp8_tuning = fp8_params;
 
-            // Flipped ownership: each subgroup owns 16 Q rows, K tiles are staged per workgroup, V tiles are loaded directly.
             static const bool disable_flip = getenv("GGML_VK_DISABLE_FA_FLIP") != nullptr;
             vk_fa_tuning_params flip_params = fp8_params;
             flip_params.flip = true;
@@ -10458,8 +10446,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
         }
     }
-    // Native fp8 coopmat2 FA: e4m3 QK and PV in flash_attn_cm2 with workgroup size 128.
-    // The driver accepts shapes off the matrix granularity and computes wrong values, so check them here.
+    // the driver accepts shapes off the matrix granularity and computes wrong values
     bool fa_fp8_cm2 = false;
     auto fa_fp8_cm2_tile = [&](vk_fa_tuning_params & tp, bool no_gqa) {
         tp.workgroup_size = 128;
@@ -10689,9 +10676,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (v_type_eff == GGML_TYPE_F32 || v_type_eff == GGML_TYPE_F8_E4M3) {
         v_stride /= 4;
     }
+    const vk_fa_tuning_params base_tuning = tuning_params;
     if (fa_fp8_qk && !fa_fp8_cm2) {
-        // The fp8 variants read K/V straight from the cache with direct coopmat
-        // loads: no q_in_regs, no shmem staging.
         tuning_params = fp8_tuning;
     }
     if (fa_fp8_cm2) {
@@ -10712,11 +10698,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (fa_fp8_qk && (!aligned || tuning_params.path != (fa_fp8_cm2 ? FA_COOPMAT2 : FA_COOPMAT1) ||
                       (fa_fp8_cm2 && (tuning_params.block_rows % fp8_cm2_m) != 0))) {
-        // Defensive only: eligibility was finalized (dry run) before use_dequant_kv,
-        // so this must never fire. Keep the storage-only path as the safety net.
         fa_fp8_qk = false;
         fa_fp8_pv = false;
         fa_fp8_cm2 = false;
+        tuning_params = base_tuning;
+        alignment = tuning_params.block_cols;
+        aligned = fa_aligned(tuning_params);
     }
 
     if (tuning_params.flip) {
@@ -10726,7 +10713,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const bool flip_strides_aligned = (q_stride_eff | k_stride | v_stride) % 8 == 0 && (nbq2 | nbq3) % 16 == 0;
         if (!flip_strides_aligned || use_sparse || (use_kv_rows && tuning_params.flip_direct) || gqa_ratio != 1 || !kv_16b) {
             tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, false);
-            // fp8 eligibility covers these checks, keep the storage-only path as the safety net
             fa_fp8_qk = false;
             fa_fp8_pv = false;
             alignment = tuning_params.block_cols;

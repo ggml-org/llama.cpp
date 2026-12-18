@@ -49,18 +49,14 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 shared float tmpsh[row_split];
 
 #if defined(FA_FP8_PV)
-// P is prescaled by PV_P_SCALE before the e4m3 conversion. exp(S - M) is at most
-// exp(-FATTN_KQ_MAX_OFFSET) ~ 0.125, so 2048 fills most of the e4m3 range without
-// saturating. L keeps the unquantized denominator; the scale is folded back into
-// the output after the KV loop.
+// exp(S - M) <= exp(-FATTN_KQ_MAX_OFFSET) = 0.125, so P * 2048 stays below the e4m3 maximum of 448
 const float PV_P_SCALE  = 2048.0f;
 const float PV_P_RSCALE = 1.0f / 2048.0f;
 #endif
 
 #if defined(FA_FP8_QK)
-// Q staged as e4m3 bytes, quantized per row (amax / 448); qs_sh holds the per-row
-// scale that restores the Q magnitude before the softmax. +4 u8vec4 padding keeps
-// every coopMatLoad base 16-byte aligned (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986).
+// e4m3 Q with a per-row scale (amax / 448) in qs_sh
+// +4 u8vec4 padding keeps every coopMatLoad base 16-byte aligned
 const uint32_t qstride8 = HSK_pad / 4 + 4;
 shared u8vec4 Qf8[Br * qstride8];
 shared float qs_sh[Br];
@@ -156,9 +152,7 @@ void main() {
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> Qreg[Q_IN_REGS ? (d_tiles * q_tiles) : 1];
 
 #if defined(FA_FP8_QK)
-    // One thread owns a Q row and quantizes it to e4m3 with a per-row scale
-    // (amax / 448). Two passes over Q keep registers flat for any head size.
-    // The scale is restored on the accumulated logits before the softmax.
+    // one thread per Q row, two passes keep the register count independent of the head size
     if (tid < Br) {
         const uint32_t r = tid;
         const bool row_ok = GQA_TOK > 1 ? row_valid(r) : (i * Br + r < N);
@@ -487,8 +481,7 @@ void main() {
         }
 
 #if defined(FA_FP8_QK)
-        // K is consumed straight from the e4m3 cache; Q was quantized per row above.
-        // The host guarantees an aligned dense cache, so no staging path is needed.
+        // the host guarantees an aligned dense cache, so K needs no staging
         coopmat<floate4m3_t, gl_ScopeSubgroup, MatBc, FP8_K, gl_MatrixUseA> KMat8;
         coopmat<floate4m3_t, gl_ScopeSubgroup, FP8_K, MatBr, gl_MatrixUseB> QMat8;
         [[unroll]] for (uint32_t dk = 0; dk < HSK_pad / FP8_K; ++dk) {
@@ -743,8 +736,6 @@ void main() {
             // staged through a Bc * MatBr size staging buffer.
             // If V is a quant type, then it is always staged for dequantization.
 #if !defined(FA_FP8_PV)
-            // The fp8 PV path reads V straight from the e4m3 cache; the host
-            // guarantees an aligned dense cache with no bounds check.
             if (SHMEM_STAGING == 0) {
             // For quants we always preload via kvsh. For f16/bf16 we only preload when
             // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
@@ -788,8 +779,7 @@ void main() {
 
             if (hsv_offset < HSV_pad) {
 #if defined(FA_FP8_PV)
-                // The PV MMA shares its K dimension (KV rows per chunk) with the QK MMA,
-                // so both follow the device's fp8 shape (16 or 32).
+                // the PV MMA shares its K dimension with the QK MMA
                 [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / FP8_K; ++bc_chunk) {
                     const uint v_tile_row = j * Bc + bc_chunk * FP8_K;
                     const uint v_tile_offset = v_offset + v_tile_row * v_stride + hsv_offset / 4;

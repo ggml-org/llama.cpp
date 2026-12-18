@@ -443,10 +443,8 @@ void process_shaders() {
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
 
-    // Native fp8 coopmat FA: e4m3 K/V feed the QK (and optionally the PV) MMA directly.
-    // f32 accumulators only; Q is quantized per row in the shader.
-    // f8qk: fp8 QK, V dequantized to f16 like the storage-only path.
-    // f8qkpv: fp8 PV as well, staged P is e4m3, PV accumulates in f32.
+    // f8qk: fp8 QK, V dequantized to f16
+    // f8qkpv: fp8 QK and PV
     std::map<std::string, std::string> fa_fp8_dict = {
         {"FLOAT_TYPE",   "float16_t"},
         {"FLOAT_TYPEV2", "f16vec2"},
