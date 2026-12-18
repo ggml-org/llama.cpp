@@ -1757,9 +1757,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
-        "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
+        "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: disabled with unified KV, enabled otherwise; requires cache-ram)\n"
+        "when disabled with unified KV, idle slots keep their cells and are saved only when the cells are needed (slower generation where flash attention over K/V rows is not used)",
         [](common_params & params, bool value) {
             params.cache_idle_slots = value;
+            params.cache_idle_slots_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
