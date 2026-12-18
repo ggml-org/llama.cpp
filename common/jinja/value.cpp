@@ -1990,19 +1990,100 @@ std::string value_to_json(const value & val, int indent, const std::string_view 
     return oss.str();
 }
 
-// TODO: avoid circular references
-std::string value_to_string_repr(const value & val) {
-    if (is_val<value_string>(val)) {
-        const std::string val_str = val->as_string().str();
+// arrays and objects are written as Python's str() writes them
+// every string inside keeps the marks of its own parts, the quotes and separators are template text
 
-        if (val_str.find('\'') != std::string::npos) {
-            return value_to_json(val);
-        } else {
-            return "'" + val_str + "'";
-        }
-    } else {
-        return val->as_repr();
+static void append_string_repr(string & out, const string & str) {
+    bool has_single_quote = false;
+    bool has_double_quote = false;
+    for (const auto & part : str.parts) {
+        has_single_quote = has_single_quote || part.val.find('\'') != std::string::npos;
+        has_double_quote = has_double_quote || part.val.find('"')  != std::string::npos;
     }
+    const char quote = has_single_quote && !has_double_quote ? '"' : '\'';
+
+    out.append(string(std::string(1, quote)));
+    for (const auto & part : str.parts) {
+        std::string res;
+        for (char c : part.val) {
+            const auto byte = static_cast<unsigned char>(c);
+            if (c == '\\' || c == quote) {
+                res += '\\';
+                res += c;
+            } else if (c == '\n') {
+                res += "\\n";
+            } else if (c == '\r') {
+                res += "\\r";
+            } else if (c == '\t') {
+                res += "\\t";
+            } else if (byte < 0x20 || byte == 0x7f) {
+                char buf[5];
+                snprintf(buf, sizeof(buf), "\\x%02x", byte);
+                res += buf;
+            } else {
+                // FIXME: Python also escapes the non-printable codepoints outside of ASCII
+                res += c;
+            }
+        }
+        out.append(string(res, part.mark));
+    }
+    out.append(string(std::string(1, quote)));
+}
+
+static void append_array_repr (string & out, const std::vector<value> & arr, bool is_tuple, int depth);
+static void append_object_repr(string & out, const std::vector<std::pair<value, value>> & obj, int depth);
+
+static void append_value_repr(string & out, const value & val, int depth) {
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_string>(val)) {
+        append_string_repr(out, val->as_string());
+    } else if (is_val<value_array>(val)) {
+        append_array_repr(out, val->as_array(), val->is_immutable(), depth);
+    } else if (is_val<value_object>(val)) {
+        append_object_repr(out, val->as_ordered_object(), depth);
+    } else if (is_val<value_func>(val)) {
+        out.append(string(val->type())); // as_repr() also writes the bound argument, which can contain this function
+    } else {
+        out.append(string(val->as_repr()));
+    }
+}
+
+static void append_array_repr(string & out, const std::vector<value> & arr, bool is_tuple, int depth) {
+    out.append(string(is_tuple ? "(" : "["));
+    for (size_t i = 0; i < arr.size(); i++) {
+        if (i > 0) {
+            out.append(string(", "));
+        }
+        append_value_repr(out, arr[i], depth + 1);
+    }
+    out.append(string(is_tuple ? (arr.size() == 1 ? ",)" : ")") : "]"));
+}
+
+static void append_object_repr(string & out, const std::vector<std::pair<value, value>> & obj, int depth) {
+    out.append(string("{"));
+    for (size_t i = 0; i < obj.size(); i++) {
+        if (i > 0) {
+            out.append(string(", "));
+        }
+        append_value_repr(out, obj[i].first, depth + 1);
+        out.append(string(": "));
+        append_value_repr(out, obj[i].second, depth + 1);
+    }
+    out.append(string("}"));
+}
+
+string value_array_t::as_string() const {
+    string out;
+    append_array_repr(out, as_array(), is_immutable(), 0);
+    return out;
+}
+
+string value_object_t::as_string() const {
+    string out;
+    append_object_repr(out, as_ordered_object(), 0);
+    return out;
 }
 
 // stats utility

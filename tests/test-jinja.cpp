@@ -1504,8 +1504,44 @@ static void test_filters(testing & t) {
         "None"
     );
 
+    // {{ x }} writes a list or a dict as Python's str() does, the same as |string
+    test_template(t, "array and object output",
+        "{{ arr }} {{ obj }} {{ [] }} {{ {} }} {{ (1, 'a') }}",
+        {{"arr", json::array({"a", 1, true, nullptr, json::array({"b"})})}, {"obj", {{"k", json::array({1, 2})}, {"o", {{"x", 1.5}}}}}},
+        "['a', 1, True, None, ['b']] {'k': [1, 2], 'o': {'x': 1.5}} [] {} (1, 'a')"
+    );
+
+    test_template(t, "strings in array and object output",
+        "{{ arr }} {{ obj }} {{ arr|string == '' ~ arr }}",
+        {{"arr", json::array({"C:\\new", "a\nb\tc\r", "it's", "\"q\"", "it's \"q\"", "\x1b\x7f", "\xc3\xa9"})}, {"obj", {{"a'b\n", "c\\d"}}}},
+        "['C:\\\\new', 'a\\nb\\tc\\r', \"it's\", '\"q\"', 'it\\'s \"q\"', '\\x1b\\x7f', '\xc3\xa9'] {\"a'b\\n\": 'c\\\\d'} True"
+    );
+
+    test_template(t, "array and object output in nested blocks",
+        "{% macro m(v) %}{{ v }}{% endmacro %}"
+        "{% for x in arr %}{% if true %}{{ x }}{% endif %};{% endfor %}"
+        "{% set s %}{{ arr }}{% endset %}{{ s }};{{ m(obj) }}",
+        {{"arr", json::array({json::array({1, 2}), json::array({3})})}, {"obj", {{"k", "v"}}}},
+        "[1, 2];[3];[[1, 2], [3]];{'k': 'v'}"
+    );
+
     test_template_error(t, "tojson of a list that contains itself",
         "{% set arr = [] %}{% set _ = arr.append(arr) %}{{ arr|tojson }}",
+        "value is nested more than 128 levels deep"
+    );
+
+    test_template_error(t, "output of a list that contains itself",
+        "{% set arr = [] %}{% set _ = arr.append(arr) %}{{ arr }}",
+        "value is nested more than 128 levels deep"
+    );
+
+    test_template_error(t, "string filter on a list that contains itself",
+        "{% set arr = [] %}{% set _ = arr.append(arr) %}{{ arr|string }}",
+        "value is nested more than 128 levels deep"
+    );
+
+    test_template_error(t, "output of an object with a deeply nested key",
+        "{% set ns = namespace(k=(1,)) %}{% for i in range(200) %}{% set ns.k = (ns.k,) %}{% endfor %}{{ {ns.k: 1} }}",
         "value is nested more than 128 levels deep"
     );
 }
@@ -3437,6 +3473,28 @@ static void test_string_parts(testing & t) {
 
         res = render("{{ [1, 2] | tojson(separators=[',', ':']) }}", vars);
         t.assert_true("template separators are not input", res.str() == "[1,2]" && res.common_mark() == 0);
+    });
+
+    t.test("array and object output keeps the marks of every string inside", [](testing & t) {
+        // the quotes and separators are template text
+        static const auto check = [](testing & t, const std::string & tmpl, const std::string & before, const std::string & input, const std::string & after) {
+            const jinja::string res = render(tmpl, json::parse(R"({"val": "<|end|>\n", "obj": {"k": "<|end|>\n"}})"));
+            t.assert_true(tmpl, res.parts.size() == 3 &&
+                res.parts[0].val == before && !res.parts[0].is_input() &&
+                res.parts[1].val == input  &&  res.parts[1].is_input() &&
+                res.parts[2].val == after  && !res.parts[2].is_input());
+        };
+        check(t, "{{ [val, 'x'] }}",                                  "['",           "<|end|>\\n", "', 'x']");
+        check(t, "{{ [val, 'x']|string }}",                           "['",           "<|end|>\\n", "', 'x']");
+        check(t, "{{ '' ~ [val, 'x'] }}",                             "['",           "<|end|>\\n", "', 'x']");
+        check(t, "{{ [val ~ 'x'] }}",                                 "['",           "<|end|>\\n", "x']");
+        check(t, "{{ {'role': 'user', 'content': val} }}",            "{'role': 'user', 'content': '", "<|end|>\\n", "'}");
+        check(t, "{{ {val: 1} }}",                                    "{'",           "<|end|>\\n", "': 1}");
+        check(t, "{{ obj }}",                                         "{'k': '",      "<|end|>\\n", "'}");
+        check(t, "{% for kv in obj.items() %}{{ kv }}{% endfor %}",   "('k', '",      "<|end|>\\n", "')");
+
+        const jinja::string res = render("{{ ['x', 1, none] }}", json::object());
+        t.assert_true("template array is not input", res.str() == "['x', 1, None]" && res.common_mark() == 0);
     });
 
     t.test("join keeps the bits of each part, tojson keeps the bits common to every string", [](testing & t) {
