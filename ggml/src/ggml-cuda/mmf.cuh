@@ -16,12 +16,8 @@ using namespace ggml_cuda_mma;
 
 #define MMF_IDS_COLS_PER_BLOCK 16
 
-static constexpr __host__ __device__ bool ggml_cuda_mmf_use_compact_ids(const bool has_ids, const int64_t /*ncols_dst*/) {
-    return has_ids;
-}
-
 static constexpr __host__ __device__ int64_t ggml_cuda_mmf_get_cols_per_block(const bool has_ids, const int64_t ncols_dst) {
-    return ggml_cuda_mmf_use_compact_ids(has_ids, ncols_dst) ? MMF_IDS_COLS_PER_BLOCK : ncols_dst;
+    return has_ids ? MMF_IDS_COLS_PER_BLOCK : ncols_dst;
 }
 
 static __forceinline__ int64_t mmf_get_max_block_size(int cc) {
@@ -526,7 +522,7 @@ static inline void mul_mat_f_switch_ids(
     if constexpr (cols_per_block == MMF_IDS_COLS_PER_BLOCK) {
         const bool has_ids_data = ids_data && ids_data->ids_src_compact;
 
-        if (ggml_cuda_mmf_use_compact_ids(has_ids_data, ncols_dst)) {
+        if (has_ids_data) {
             if (ids_data->max_tiles == 0) {
                 return;
             }
