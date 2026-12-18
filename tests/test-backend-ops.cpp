@@ -11722,8 +11722,9 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t pos_shift;
     const bool hole_blocks;
 
-    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false)
-        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
+    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false,
+            ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16)
+        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}),
           n_swa(n_swa), pos_shift(pos_shift), hole_blocks(hole_blocks) {
         GGML_ASSERT(kv > 0 && nb > 0 && nb <= kv);
         GGML_ASSERT(n_swa >= 0 && n_swa <= kv && pos_shift >= 0 && pos_shift < kv);
@@ -17300,6 +17301,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+    // Quantized KV sliding-window decode (exercises fattn-vec masked tile skipping)
+    for (int64_t shift : {0, 129, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 4, 2560, 1, 512, shift, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 4, 2560, 1,    0, 0, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 4, 2560, 1, 2560, 0, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 4, 2560, 1,  512, 129, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 4, 2560, 2,  512, 129, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -18456,6 +18465,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb, 512));
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
         }
+        test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, 1, 512, 0, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, 1,  kv, 0, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     }
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.

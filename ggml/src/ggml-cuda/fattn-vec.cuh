@@ -286,6 +286,20 @@ static __global__ void flash_attn_ext_vec(
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
+        // Skip tiles where the mask hides every cell in this physical warp from all queries.
+        if (mask) {
+            bool visible = false;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                    visible = visible || __half2float(maskh[j*ne11 + tid]) != -INFINITY;
+                }
+            }
+            if (!ggml_cuda_any(visible)) {
+                continue;
+            }
+        }
+
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
