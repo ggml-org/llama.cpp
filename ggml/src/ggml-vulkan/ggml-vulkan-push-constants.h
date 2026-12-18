@@ -234,9 +234,13 @@ struct vk_op_sleep_push_constants {
 };
 
 struct vk_op_mul_mat_small_k_push_constants {
-    uint32_t M;
-    uint32_t N;
-    uint32_t K;
+    uint32_t M, K, ne11, ne12, ne13;
+    uint32_t nb00, nb01, nb02, nb03;
+    uint32_t nb10, nb11, nb12, nb13;
+    uint32_t a_offset, b_offset, d_offset;
+    uint32_t M_mp, ne11_mp, ne12_mp, r2_mp, r3_mp;
+    uint32_t M_L, ne11_L, ne12_L, r2_L, r3_L;
+    uint32_t total;
 };
 
 struct vk_op_fwht_push_constants {
