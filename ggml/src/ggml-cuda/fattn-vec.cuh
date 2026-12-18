@@ -20,6 +20,9 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
+template<int D>
+static __device__ __constant__ __align__(16) char ggml_cuda_fattn_vec_zero_row[D*sizeof(half)] = {};
+
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
@@ -298,7 +301,13 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const char * K_row;
+            if constexpr (use_kv_rows) {
+                const int32_t row = rows[k_VKQ_0 + i_KQ];
+                K_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : K + int64_t(row)*s11;
+            } else {
+                K_row = K + i_KQ*s11;
+            }
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -362,7 +371,13 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const char * V_row;
+            if constexpr (use_kv_rows) {
+                const int32_t row = rows[k_VKQ_0 + k];
+                V_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : V + int64_t(row)*s21;
+            } else {
+                V_row = V + k*s21;
+            }
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
