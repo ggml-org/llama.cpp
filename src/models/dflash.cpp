@@ -41,7 +41,12 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
-    if (has_markov) {
+    if (ml.get_tensor_meta("litetree.Wh.weight")) {
+        if (has_markov || has_selector || has_lilicorr || hparams.dflash_block_size != litetree_depth + 1) {
+            throw std::runtime_error("LiteTree requires one head and an eight-row DFlash block");
+        }
+        variant = VARIANT_LITETREE;
+    } else if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
         if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
@@ -101,6 +106,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
+    if (variant == VARIANT_LITETREE && backbone != BACKBONE_BASE) {
+        throw std::runtime_error("this DFlash backbone does not expose a LiteTree candidate block");
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -124,6 +133,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
+        case VARIANT_LITETREE: load_tensors_litetree();            break;
         case VARIANT_DFLASH:                                       break;
     }
 
@@ -700,6 +710,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);
                 case VARIANT_LILICORR: return std::make_unique<graph_lilicorr>(params);
+                case VARIANT_LITETREE: return std::make_unique<graph_litetree>(params);
             }
             GGML_ABORT("invalid DFlash variant");
         default:
