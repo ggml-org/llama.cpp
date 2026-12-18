@@ -49,6 +49,8 @@ struct mtmd_graph_nemotron_transcribe : mtmd_graph {
 struct mtmd_graph_pixtral : mtmd_graph {
     mtmd_graph_pixtral(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+    // BF16 accumulation: the FFN down-proj of the last layer can go past the F16 range
+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
 };
 
 struct mtmd_graph_deepseek4v : mtmd_graph {
@@ -197,6 +199,8 @@ struct mtmd_graph_deepseekocr : mtmd_graph {
     mtmd_graph_deepseekocr(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_sam(ggml_tensor * inp); // build the SAM model
+    ggml_tensor * rel_pos_indices_local  = nullptr;
+    ggml_tensor * rel_pos_indices_global = nullptr;
     bool support_batch() const override { return true; }
 };
 

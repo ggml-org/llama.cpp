@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { PanelLeftClose, PanelLeftOpen, Search } from '@lucide/svelte';
 	import { ActionIcon, Logo } from '#lib/components/app/index.ts';
-	import { ROUTES } from '#lib/constants/index.ts';
+	import {
+		KEY_GAP_REACH_CLASS,
+		KEY_HOVER_FILL_CLASS,
+		ROUTES,
+		SIDEBAR_ROW_HOVER_FORCED_CLASS
+	} from '#lib/constants/index.ts';
 	import { TooltipSide } from '#lib/enums/index.ts';
 	import { uiStore } from '#lib/stores/index.ts';
 	import { resolve } from '$app/paths';
@@ -10,60 +15,42 @@
 		/** On desktop the logo toggles the sidebar; on a phone it leads to the start page. */
 		isLogoToggle: boolean;
 		isOnMobile: boolean;
-		/** The collapsed sidebar's hidden strip, which shows the logo with no fill. */
-		isStripHidden: boolean;
-		/** The pointer came onto the logo, to peek the collapsed sidebar. */
-		onLogoEnter: () => void;
-		onLogoLeave: () => void;
 		onSearch: () => void;
 		onToggle: () => void;
 	}
 
-	let {
-		isLogoToggle,
-		isOnMobile,
-		isStripHidden,
-		onLogoEnter,
-		onLogoLeave,
-		onSearch,
-		onToggle
-	}: Props = $props();
+	let { isLogoToggle, isOnMobile, onSearch, onToggle }: Props = $props();
+
+	// the logo mark is drawn a size down; the toggle's icon takes the size of the icons under it
+	const LOGO_SIZE_CLASS = 'size-4.5 md:size-3.5';
+	const TOGGLE_ICON_SIZE_CLASS = 'size-4.5 md:size-icon-md';
 
 	let logoHovered = $state(false);
+	let showsToggleIcon = $derived(isLogoToggle && logoHovered);
 </script>
 
-<div class="px-2 flex items-center justify-between">
+<div class="px-2 md:px-(--sidebar-key-inset) flex items-center justify-between">
 	<div
 		class="relative"
-		onmouseenter={() => {
-			logoHovered = true;
-			onLogoEnter();
-		}}
-		onmouseleave={() => {
-			logoHovered = false;
-			onLogoLeave();
-		}}
-		role="button"
-		tabindex="0"
+		onmouseenter={() => (logoHovered = true)}
+		onmouseleave={() => (logoHovered = false)}
+		role="presentation"
 	>
-		<!-- the chat form's add-button key whenever the sidebar shows, open or peeking;
-		     no fill while it is hidden; hover and focus never change the fill -->
+		<!-- desktop: the logo alone marks the toggle, with no fill at rest; on hover it fills like the rows under it in the open sidebar, and like the rail's keys in the collapsed one. A phone has no hover, so its key keeps the fill -->
 		<ActionIcon
 			ariaLabel={!uiStore.isSidebarExpanded
 				? 'Expand navigation'
 				: isLogoToggle
 					? 'Collapse navigation'
 					: 'Go to start'}
-			class="pointer-events-auto size-10 rounded-full! md:size-9 {isStripHidden
-				? 'bg-transparent! hover:bg-transparent!'
-				: 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'}"
+			class="pointer-events-auto size-10 rounded-full! transition-[scale] md:size-9 {KEY_GAP_REACH_CLASS} {isOnMobile
+				? 'matte-key bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!'
+				: uiStore.isSidebarExpanded
+					? SIDEBAR_ROW_HOVER_FORCED_CLASS
+					: KEY_HOVER_FILL_CLASS}"
 			href={uiStore.isSidebarExpanded && !isLogoToggle ? resolve(ROUTES.START) : undefined}
-			icon={isLogoToggle && logoHovered
-				? uiStore.isSidebarExpanded
-					? PanelLeftClose
-					: PanelLeftOpen
-				: Logo}
-			iconSize="size-4.5 md:size-4"
+			icon={showsToggleIcon ? (uiStore.isSidebarExpanded ? PanelLeftClose : PanelLeftOpen) : Logo}
+			iconSize={showsToggleIcon ? TOGGLE_ICON_SIZE_CLASS : LOGO_SIZE_CLASS}
 			onclick={!uiStore.isSidebarExpanded || isLogoToggle ? onToggle : undefined}
 			size="lg"
 			tooltip={!uiStore.isSidebarExpanded

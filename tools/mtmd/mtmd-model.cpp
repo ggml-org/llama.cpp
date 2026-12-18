@@ -323,6 +323,7 @@ struct mtmd_model_loader {
                         if (hparams.minicpmv_version == 0) {
                             hparams.minicpmv_version = 2; // default to 2 if not set
                         }
+                        hparams.set_warmup_uhd(hparams.patch_size * std::max(1, hparams.n_merge));
                     } break;
                 case PROJECTOR_TYPE_MINICPMV4_6:
                 case PROJECTOR_TYPE_MINICPMV4_7:
@@ -337,6 +338,9 @@ struct mtmd_model_loader {
                         // no padding: the reference stretches the refined image to the target size
                         hparams.image_pad_ov = PAD_NONE;
                         hparams.image_pad_rf = PAD_NONE;
+
+                        // same align as get_slice_align() of the preprocessor
+                        hparams.set_warmup_uhd(hparams.patch_size * (model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0 ? hparams.n_merge : 4));
 
                         // borrow wa_layer_indexes for vit_merger insertion point
                         std::vector<int> wa_layer_indexes_vec;
@@ -508,8 +512,15 @@ struct mtmd_model_loader {
                             if (n_tokens_per_side * patch_size > std::sqrt(std::numeric_limits<int>::max())) {
                                 throw std::runtime_error("Pixtral preprocessing image size is too large");
                             }
-                            hparams.image_resize_pad         = PAD_NONE;
-                            hparams.image_floor_before_align = true;
+                            hparams.image_resize_pad = PAD_NONE;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
                             hparams.set_limit_image_tokens(0, n_tokens_per_side * n_tokens_per_side);
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
@@ -579,13 +590,13 @@ struct mtmd_model_loader {
                         if (min_pixels > 0 && max_pixels > 0) {
                             hparams.image_min_pixels = min_pixels;
                             hparams.image_max_pixels = max_pixels;
-                            hparams.warmup_image_size = static_cast<int>(std::sqrt(max_pixels));
                         } else {
                             hparams.set_limit_image_tokens(2, 4096);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_KIMIK31) {
                             hparams.set_default_max_tokens(46*46);
                         }
+                        hparams.set_warmup_kimik25();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK4V:
                     {

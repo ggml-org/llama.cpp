@@ -720,6 +720,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_concat_kernels concat = {};
     ggml_opencl_conv_2d_kernels conv_2d = {};
     ggml_opencl_conv_2d_dw_kernels conv_2d_dw = {};
+    ggml_opencl_conv_3d_kernels conv_3d = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
     ggml_opencl_ssm_scan_kernels ssm_scan = {};

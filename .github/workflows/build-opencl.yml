@@ -23,9 +23,8 @@ on:
       'ggml/src/ggml-opencl/**'
     ]
 
-cache-mode: write
+cache-mode: none
 permissions:
-  actions: write
   contents: read
 
 concurrency:
@@ -51,10 +50,9 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: opencl-windows-2025-x64
           variant: ccache
-          evict-old-files: 1d
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          restore: false
+          save: false
 
       - name: Install Ninja
         id: install_ninja
@@ -65,6 +63,15 @@ jobs:
         run: |
           choco install llvm --version=22.1.8
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
+        with:
+          key: opencl-windows-2025-x64
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
 
       - name: Install OpenCL Headers and Libs
         id: install_opencl
@@ -91,12 +98,14 @@ jobs:
           cmake -S . -B build -G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP/opencl-arm64-release" -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DLLAMA_BUILD_BORINGSSL=ON
           cmake --build build --config Release -j ${env:NUMBER_OF_PROCESSORS}
 
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
         env:
-          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
           key: opencl-windows-2025-x64
-          older: 5m
-          min: 1
-          dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true

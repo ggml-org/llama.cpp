@@ -618,7 +618,9 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.vision = true;
                 if (proj != PROJECTOR_TYPE_KIMIVL) {
-                    tm.todo = "REALLOC: kimik25 preprocessor scales with floor(w/ps), then aligns up, 4000x4000 gives one merged row/col more than the warmup (k25 65x65 vs 64x64, k31 47x47 vs 46x46)";
+                    // wide and tall images with the most tokens after the align up: 248x18 for k25, 247x10 for k31
+                    const std::pair<int, int> worst = is_k31 ? std::make_pair(7209, 265) : std::make_pair(7083, 489);
+                    tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}, worst, {worst.second, worst.first}};
                 }
             } break;
         case PROJECTOR_TYPE_DOTS_OCR:
@@ -904,6 +906,8 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 g2_add_tower(w, hp, patch_size, n_patches, true, {});
                 w.tensor(fmt(TN_MM_PROJECTOR, "weight"), {n_merge * n_merge * hp.n_embd, hp.n_proj});
                 tm.vision = true;
+                // a very thin strip is rejected by the preprocessor
+                tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
             } break;
         case PROJECTOR_TYPE_COHERE2V:
             {
@@ -1301,7 +1305,6 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.n_embd_out = n_blocks * hp.n_proj;
                 tm.vision = true;
-                tm.todo = "REALLOC: warmup reserves one 128x128 tile, the anyres image stacks overview + up to 4 grid tiles in one graph (1.88 MiB vs 0.28 MiB on CPU)";
             } break;
         default:
             return false;
@@ -1440,7 +1443,7 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 // no transformer: im2col + norm + linear on 48x48 patches (16 x pooling 3), pos tables, norm
                 const uint32_t patch_size = 16;
                 const int64_t  p          = patch_size * 3;
-                const int64_t  pos_size   = 256;
+                const int64_t  pos_size   = 1120; // max image tokens
                 hp.n_head  = 0;
                 hp.n_ff    = 0;
                 hp.n_layer = 0;
@@ -1559,7 +1562,6 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(TN_IMAGE_NEWLINE,   {hp.n_proj});
                 w.tensor(TN_IMAGE_SEPERATOR, {hp.n_proj});
                 tm.vision = true;
-                tm.todo   = "REALLOC: warmup reserves the 1024x1024 global view, a fused row of 9 640px tiles (4000x300 input, 640x5760) grows the SAM graph";
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
@@ -4713,6 +4715,8 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
         std::vector<std::pair<int, int>> sizes = tm.image_sizes;
         if (sizes.empty()) {
             sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
+            // thin strips: the short edge rounds up, so they can need more tokens than a square
+            sizes.insert(sizes.end(), {{12557, 279}, {279, 12557}, {16000, 8}, {8, 16000}});
         }
         for (const auto & [nx, ny] : sizes) {
             add_image(nx, ny);
