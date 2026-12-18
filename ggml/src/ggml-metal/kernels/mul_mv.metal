@@ -1748,9 +1748,6 @@ kernel void kernel_mul_mv_q4_K_f32(
     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
-// RG row groups a simdgroup: the 4 groups of lanes that each take every 4th super-block (ix) split into RG groups of 4/RG
-// lanes, each on its own nr0 rows. A row of 512 inputs (2 super-blocks, the expert down projections of Qwen3.5/Qwen4
-// MoE models) leaves half the lanes idle with RG 1; with RG 2 they take a second set of rows
 template<int nr0, short RG, typename args_t>
 void kernel_mul_mv_q5_K_f32_rg_impl(
         args_t args,
