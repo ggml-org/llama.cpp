@@ -539,13 +539,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_bias_bins(
 // The query is wrapped as in flash_attn_ext_f16_load_mask, column jc reads the bias of Q head zt_gqa*ncols2 + jc % ncols2 of its K/V head, wrapped by gqa_ratio.
 template<int ncols1, int ncols2, int nbatch_fa, int nstages, bool oob_check>
 static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
-        const fattn_bias_indexed & bias, half * const tile_mask, const float mask, const int jt, const int zt_gqa, const int jc, const uint3 ne01,
-        const int k_VKQ_0, const int i, const int k_VKQ_sup) {
+        const fattn_bias_indexed & bias, half * const tile_mask, const float mask, const int jt, const int zt_gqa, const int jc,
+        const uint3 ne01, const uint3 gqa_ratio, const int k_VKQ_0, const int i, const int k_VKQ_sup) {
     if (oob_check && i >= k_VKQ_sup) {
         return mask;
     }
     const int j = fastmodulo(jt*ncols1 + jc/ncols2, ne01);
-    const fattn_bias_indexed bias_c = bias.for_head(0, fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio));
+    const fattn_bias_indexed bias_c = bias.for_head(0, fastmodulo(zt_gqa*ncols2 + jc % ncols2, gqa_ratio));
     if constexpr (nstages > 1) {
         return bias_c.add_bin(mask, j, flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask)[(jc/ncols2)*(nbatch_fa + 4) + i]);
     } else {
@@ -569,7 +569,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float slope,
         const float logit_softcap,
         const uint3 ne01,
-        const int ne02,
+        const uint3 gqa_ratio,
         const int stride_K,
         const int stride_V,
         const int stride_mask,
@@ -746,7 +746,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     float tmp = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if constexpr (bias_indexed) {
-                        tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, k_VKQ_0, i, k_VKQ_sup);
+                        tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, gqa_ratio, k_VKQ_0, i, k_VKQ_sup);
                     }
                     KQ_C[i00/(np*T_C_KQ::I)].x[l] += slope * tmp;
                 }
@@ -817,7 +817,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     float tmp = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if constexpr (bias_indexed) {
-                        tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, k_VKQ_0, i, k_VKQ_sup);
+                        tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, gqa_ratio, k_VKQ_0, i, k_VKQ_sup);
                     }
                     KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*tmp;
                 }
@@ -830,8 +830,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     float2 tmp = __half22float2(((const half2 *)tile_mask)[j*(nbatch_fa/2 + 4) + i]);
                     if constexpr (bias_indexed) {
-                        tmp.x = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp.x, jt, zt_gqa, jc, ne01, k_VKQ_0, 2*i + 0, k_VKQ_sup);
-                        tmp.y = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp.y, jt, zt_gqa, jc, ne01, k_VKQ_0, 2*i + 1, k_VKQ_sup);
+                        tmp.x = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp.x, jt, zt_gqa, jc, ne01, gqa_ratio, k_VKQ_0, 2*i + 0, k_VKQ_sup);
+                        tmp.y = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp.y, jt, zt_gqa, jc, ne01, gqa_ratio, k_VKQ_0, 2*i + 1, k_VKQ_sup);
                     }
                     KQ_C[i00/(np*T_C_KQ::J)].x[l0 + 0] += slope*tmp.x;
                     KQ_C[i00/(np*T_C_KQ::J)].x[l0 + 1] += slope*tmp.y;
@@ -1078,7 +1078,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 #else
     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup,
-        scale, slope, logit_softcap, ne01, ne02,
+        scale, slope, logit_softcap, ne01, gqa_ratio,
         stride_K, stride_V, stride_mask,
         tile_Q, tile_K, tile_V, tile_mask,
         Q_B, VKQ_C, KQ_max, KQ_rowsum, bias, kb0, kb0_next);
@@ -1248,7 +1248,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float logit_softcap,
         const uint3 ne01,
         const int ne02,
-        const int gqa_ratio,
+        const uint3 gqa_ratio,
         const int ne11,
         const int stride_Q1,
         const int stride_Q2,
@@ -1349,7 +1349,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             const int j = jc / ncols2;
             const int c = jc % ncols2;
 
-            if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio)) {
+            if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < int(gqa_ratio.z))) {
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
@@ -1456,7 +1456,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0_next, k_VKQ_sup);
             kb0 = kb0_next;
         }
@@ -1466,7 +1466,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     } else if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
@@ -1477,7 +1477,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
         }
         constexpr bool last_iter = true;
@@ -1486,7 +1486,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     } else {
         constexpr bool oob_check = false;
@@ -1497,7 +1497,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
         }
         constexpr bool last_iter = true;
@@ -1506,7 +1506,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             ne01, gqa_ratio, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     }
 
@@ -1552,7 +1552,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
             const int jc = (threadIdx.y/np)*cols_per_warp + (cols_per_warp == 8 ? T_C_KQ::get_j(col) : T_C_KQ::get_i(2*col));
-            const float sink = sinks_f[bias_indexed ? int(fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio)) : jc % ncols2]; // with the bias the padded Q heads wrap around, their results are discarded
+            const float sink = sinks_f[fastmodulo(zt_gqa*ncols2 + jc % ncols2, gqa_ratio)]; // padded Q heads wrap around, their results are discarded
 
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float KQ_max_diff = KQ_max[col] - KQ_max_new;
@@ -1860,7 +1860,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     const int j_dst = jc_dst / ncols2;
                     const int c_dst = jc_dst % ncols2;
 
-                    if (!is_fixup && ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio))) {
+                    if (!is_fixup && ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= int(gqa_ratio.z)))) {
                         continue;
                     }
 
@@ -1936,7 +1936,7 @@ static __global__ void flash_attn_ext_f16(
         const float m1,
         const uint32_t n_head_log2,
         const float logit_softcap,
-        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+        const int32_t ne00, const uint3   ne01, const uint3   gqa_ratio, const int32_t ne03,
                             const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
                             const int32_t s11,  const int32_t s12,  const int64_t s13,
@@ -2030,13 +2030,13 @@ static __global__ void flash_attn_ext_f16(
     constexpr int nthreads  = ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols);
     constexpr int nwarps    = nthreads / warp_size;
 
-    const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+    const int ne02 = ne12*gqa_ratio.z; // With grouped query attention there are gqa_ratio > 1 Q matrices per K, V matrix.
 
     const int stride_V = V_is_K_view ? s11 : s21;
 
-    const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
-    const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
-    const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
+    const int iter_k     = (ne11        + (nbatch_fa - 1)) / nbatch_fa;
+    const int iter_j     = (ne01.z      + (ncols1    - 1)) / ncols1;
+    const int iter_z_gqa = (gqa_ratio.z + (ncols2    - 1)) / ncols2;
 
     if (use_sparse) {
         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
@@ -2073,8 +2073,8 @@ static __global__ void flash_attn_ext_f16(
         const int zt_gqa   = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV)/(iter_k*iter_j);
         const int jt       = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
 
-        const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-        const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio) : bias; // the Q head of a column is added in add_bias
+        const int zt_Q = z_KV*gqa_ratio.z + zt_gqa*ncols2; // Global Q head start index.
+        const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio.z) : bias; // the Q head of a column is added in add_bias
 
         const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
         const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
@@ -2083,7 +2083,7 @@ static __global__ void flash_attn_ext_f16(
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
-        const float * sinks_f = sinks ? sinks + (bias_indexed ? z_KV*gqa_ratio : zt_Q) : nullptr;
+        const float * sinks_f = sinks ? sinks + z_KV*gqa_ratio.z : nullptr;
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
@@ -2128,8 +2128,8 @@ static __global__ void flash_attn_ext_f16(
     const int zt_gqa   = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV)/(iter_k*iter_j);
     const int jt       = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
 
-    const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio) : bias; // the Q head of a column is added in add_bias
+    const int zt_Q = z_KV*gqa_ratio.z + zt_gqa*ncols2; // Global Q head start index.
+    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio.z) : bias; // the Q head of a column is added in add_bias
 
     const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
     const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
@@ -2138,7 +2138,7 @@ static __global__ void flash_attn_ext_f16(
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
-    const float * sinks_f = sinks ? sinks + (bias_indexed ? z_KV*gqa_ratio : zt_Q) : nullptr;
+    const float * sinks_f = sinks ? sinks + z_KV*gqa_ratio.z : nullptr;
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
@@ -2160,7 +2160,7 @@ static __global__ void flash_attn_ext_f16(
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
-        ne00, ne01, ne02, ne03,
+        ne00, ne01, gqa_ratio, ne03,
               s01,  s02,  s03,
         ne10, ne11, ne12, ne13,
               s11,  s12,  s13,
