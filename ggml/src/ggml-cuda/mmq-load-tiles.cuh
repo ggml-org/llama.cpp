@@ -650,10 +650,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint32_t lut_l = ggml_cuda_shfl(lut, s, 16);
 
             const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
+#ifdef GGML_USE_HIP
+            x_qs[i*sram_stride + k] = ggml_hip_perm(0, lut_l, x_qs_k);
+#else
             const int tmp    = (x_qs_k | (x_qs_k >> 4)) & 0x00FF00FF;
             const int sel    = tmp | (tmp >> 8);
 
             x_qs[i*sram_stride + k] = __byte_perm(lut_l, 0, sel);
+#endif // GGML_USE_HIP
         }
 #else
 #pragma unroll
