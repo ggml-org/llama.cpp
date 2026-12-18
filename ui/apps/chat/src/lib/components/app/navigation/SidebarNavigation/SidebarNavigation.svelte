@@ -27,9 +27,11 @@
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
 		SIDEBAR_KEYS_TEXT,
+		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_MAX_WIDTH,
 		SIDEBAR_MIN_WIDTH,
 		SIDEBAR_OVERSTRETCH_PX,
+		SIDEBAR_PEEK_GRACE_MS,
 		SIDEBAR_REVEAL_ACTION_DELAY_MS,
 		SIDEBAR_SETTLE_MS,
 		SIDEBAR_TOGGLE_MS,
@@ -58,13 +60,12 @@
 	let innerWidth = $state(0);
 	/** Set while the collapsed sidebar is revealed by hovering its logo, until the pointer leaves it. */
 	let isPeeking = $state(false);
-	/** Set after the toggle closes the sidebar under the pointer, until the pointer leaves the logo. */
-	let isPeekSuppressed = $state(false);
 	/** Keeps the collapsed sidebar in its strip-width slot while it slides closed or before it slides open. */
 	let isDocked = $state(false);
 	/** Drops the transitions for the frame the sidebar swaps between docked and floating, out of sight. */
 	let isSnapping = $state(false);
 	let dockTimeout: ReturnType<typeof setTimeout> | undefined;
+	let peekTimeout: ReturnType<typeof setTimeout> | undefined;
 
 	const isOnMobile = $derived(deviceStore.isMobile);
 	const isHiddenByChatForm = $derived(
@@ -84,6 +85,10 @@
 	const isTitlebarToggleShown = $derived(
 		isNativeOverlay || titlebarLayout === TitlebarLayout.CHROME_OVERLAY
 	);
+	// a peek over the collapsed sidebar shows the actions as bare keys on the strip, in place of the full sidebar
+	const isCollapsedRail = $derived(
+		!isOnMobile && !isTitlebarToggleShown && !uiStore.isSidebarExpanded
+	);
 
 	/** Swaps between docked and floating without a transition, on the next frames. */
 	function snapDocked(docked: boolean, then?: () => void) {
@@ -98,8 +103,10 @@
 		);
 	}
 
-	function toggleExpandedMode() {
+	/** `keepPeek`: the toggle is under the pointer, so closing leaves the keys shown until it leaves. */
+	function toggleExpandedMode(keepPeek = false) {
 		clearTimeout(dockTimeout);
+		clearTimeout(peekTimeout);
 
 		if (isOnMobile) {
 			uiStore.isSidebarExpanded = !uiStore.isSidebarExpanded;
@@ -108,18 +115,20 @@
 		}
 
 		if (uiStore.isSidebarExpanded) {
-			// slide closed at strip width, kept hidden under the pointer, then float once out of sight
-			isPeeking = false;
-			isPeekSuppressed = true;
-			isDocked = true;
+			isPeeking = keepPeek;
 			uiStore.isSidebarExpanded = false;
-			dockTimeout = setTimeout(() => snapDocked(false), SIDEBAR_TOGGLE_MS);
+
+			// the rail is at strip width already; the floating sidebar slides closed at that width, then floats
+			if (isTitlebarToggleShown) {
+				isDocked = true;
+				dockTimeout = setTimeout(() => snapDocked(false), SIDEBAR_TOGGLE_MS);
+			}
 
 			return;
 		}
 
-		if (isPeeking) {
-			// already shown at full width, so only the page slides aside
+		if (isPeeking || !isTitlebarToggleShown) {
+			// the rail slides open from its own width; a peeked floating sidebar is at full width, so only the page slides aside
 			isDocked = false;
 			uiStore.isSidebarExpanded = true;
 
@@ -134,9 +143,14 @@
 	}
 
 	function peek() {
-		if (!isPeekSuppressed) {
-			isPeeking = true;
-		}
+		clearTimeout(peekTimeout);
+		isPeeking = true;
+	}
+
+	/** The pointer left the collapsed sidebar: its keys hide after a grace period, in case it comes back. */
+	function unpeek() {
+		clearTimeout(peekTimeout);
+		peekTimeout = setTimeout(() => (isPeeking = false), SIDEBAR_PEEK_GRACE_MS);
 	}
 
 	function handleAsideFocusOut(event: FocusEvent) {
@@ -620,7 +634,7 @@
 		bind:this={asideEl}
 		style:--sidebar-top={SIDEBAR_TOP_INSET[titlebarLayout]}
 		class={[
-			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 z-0 w-(--sidebar-reveal)',
+			'fixed md:sticky top-0 left-0 md:left-0 md:ml-2 pt-2 md:pt-(--sidebar-key-inset) z-0 w-(--sidebar-reveal)',
 			// over the tabs in the title bar (z-25) while it peeks
 			isTitlebarToggleShown ? 'md:z-26' : 'md:z-20',
 			'h-dvh md:top-(--sidebar-top) md:mt-(--sidebar-top) md:h-[calc(100dvh-var(--sidebar-top)-0.625rem)]',
@@ -633,10 +647,14 @@
 			'md:transition-[width,padding,margin,background-color,box-shadow,backdrop-filter] md:duration-200 md:ease-out',
 			(uiStore.isSidebarResizing || isSnapping) && 'md:duration-0',
 			isSettling && 'md:duration-300 md:ease-[cubic-bezier(0.34,1.56,0.64,1)]',
-			isDocked && !uiStore.isSidebarExpanded ? 'md:w-12' : 'md:w-(--sidebar-width)',
-			(uiStore.isSidebarExpanded || (isFloating && isPeeking)) &&
+			// the rail keeps the strip's width, as does the sidebar while it docks closed
+			isCollapsedRail || (isDocked && !uiStore.isSidebarExpanded)
+				? 'md:w-12'
+				: 'md:w-(--sidebar-width)',
+			// no surface under the rail's keys; only their hover fills show
+			(uiStore.isSidebarExpanded || (!isCollapsedRail && isFloating && isPeeking)) &&
 				'md:sidebar-surface max-md:shadow-(--elevation-surface)',
-			isFloating && 'md:-mr-[calc(var(--sidebar-width)-3rem)]',
+			isFloating && !isCollapsedRail && 'md:-mr-[calc(var(--sidebar-width)-3rem)]',
 			isStripHidden && 'md:pointer-events-none',
 			// on a phone the expanded chat form fills the screen, so the logo button over
 			// its corner fades away (and goes inert) until the form collapses
@@ -648,7 +666,8 @@
 		inert={isHiddenByChatForm || (isOnMobile && !uiStore.isSidebarExpanded)}
 		onfocusin={peek}
 		onfocusout={handleAsideFocusOut}
-		onmouseleave={() => (isPeeking = false)}
+		onmouseenter={peek}
+		onmouseleave={unpeek}
 	>
 		<!-- phone: inset so the logo lands where the page's menu toggle sits. Desktop: rows keep the open width while the sidebar slides or is dragged narrower, clipped instead of reflowing -->
 		<div
@@ -670,11 +689,8 @@
 				<SidebarNavigationHeader
 					{isLogoToggle}
 					{isOnMobile}
-					{isStripHidden}
-					onLogoEnter={peek}
-					onLogoLeave={() => (isPeekSuppressed = false)}
 					onSearch={() => handleSidebarAction(SidebarAction.SEARCH)}
-					onToggle={toggleExpandedMode}
+					onToggle={() => toggleExpandedMode(true)}
 				/>
 			{/if}
 
@@ -684,29 +700,37 @@
 			<div
 				in:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
 				out:fade={{ duration: SIDEBAR_CONTENT_FADE_MS }}
-				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-1 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
-					? 'md:opacity-0 md:invisible'
+				class="flex min-h-0 flex-1 flex-col gap-7 max-md:mt-6 md:gap-0 md:transition-opacity md:duration-150 md:ease-out {isStripHidden
+					? 'md:opacity-0'
 					: ''}"
 				inert={isStripHidden}
 			>
 				<!-- a phone has New chat and Settings pinned under the conversations instead -->
 				{#if !isOnMobile}
+					<!-- under the logo by the step its own icons keep, in the open sidebar and on the rail alike -->
 					<SidebarNavigationActions
-						class="px-2 md:mb-3 {isTitlebarToggleShown ? '' : 'md:mt-3'}"
+						class="{isCollapsedRail
+							? 'px-(--sidebar-key-inset)'
+							: 'px-(--sidebar-padding)'} {isTitlebarToggleShown ? '' : 'md:mt-0.5'}"
 						onAction={handleSidebarAction}
 						onNavigate={navigateBehind}
+						rail={isCollapsedRail}
 					/>
 				{/if}
 
-				<!-- on a phone only the conversations scroll, fading out above the pinned keys -->
+				<!-- on a phone only the conversations scroll, fading out above the pinned keys; under the rail they stay mounted, hidden and inert, so they keep their scroll position -->
 				<div
-					class="flex min-h-0 flex-1 flex-col overflow-y-auto opacity-(--sidebar-fade) max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]"
+					{...{ [SIDEBAR_LIST_SCROLLER_ATTRIBUTE]: '' }}
+					class="flex min-h-0 flex-1 flex-col overflow-y-auto max-md:pb-6 max-md:mask-[linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)] {isCollapsedRail
+						? 'opacity-0 transition-opacity duration-150'
+						: 'opacity-(--sidebar-fade)'}"
+					inert={isCollapsedRail}
 				>
 					<SidebarNavigationConversationList
 						{allSelectedArePinned}
 						allVisibleSelected={visibleSelectionStats.visibleCount > 0 &&
 							visibleSelectionStats.selectedVisibleCount === visibleSelectionStats.visibleCount}
-						class="px-2"
+						class="max-md:px-2"
 						conversations={conversationsStore.conversations}
 						{currentChatId}
 						{isSelectionMode}
@@ -797,7 +821,7 @@
 {#if isTitlebarToggleShown}
 	<SidebarNavigationTitlebarToggle
 		aside={asideEl}
-		onToggle={toggleExpandedMode}
+		onToggle={() => toggleExpandedMode()}
 		showOnHover={isNativeOverlay}
 	/>
 {/if}
@@ -832,11 +856,7 @@
 	<SettingsSheet bind:open={settingsSheetOpen} target={settingsTarget} />
 {/if}
 
-<DialogSearch
-	bind:open={searchOpen}
-	onAction={handleSidebarAction}
-	onOpenSetting={openSettingsAt}
-/>
+<DialogSearch bind:open={searchOpen} onOpenSetting={openSettingsAt} />
 
 <DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 

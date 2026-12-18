@@ -393,7 +393,11 @@ export class MCPService {
 				notifySignInRequired(serverName, true);
 				onPhase?.(
 					MCPConnectionPhase.ERROR,
-					this.createLog(MCPConnectionPhase.ERROR, 'Sign in to use this server', MCPLogLevel.WARN)
+					this.createLog(
+						MCPConnectionPhase.ERROR,
+						'Sign in to use this server',
+						MCPLogLevel.WARN
+					)
 				);
 
 				throw new McpSignInRequiredError(serverName);

@@ -693,7 +693,7 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 }
 
 // depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
-static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_match & match) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
@@ -768,12 +768,30 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const int out = i + n - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
         return 0;
     }
 
-    const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
-    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
+    match.stack    = stack;
+    match.cur      = cur;
+    match.query    = query;
+    match.dst      = mm2;
+    match.norm_cur = has_norm;
+    match.eps      = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    match.scale    = ggml_get_op_params_f32(sm, 0);
+    return n;
+}
+
+static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_depth_mix_match match;
+    const int                 n   = ggml_cuda_match_depth_mix(cgraph, i, match);
+    const int                 out = i + n - 1;
+    if (n == 0 || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_op_depth_mix(*cuda_ctx, match.stack, match.cur, match.norm_cur, match.eps, match.query, match.scale,
+                           match.dst);
     return n - 1;
 }
 

@@ -120,7 +120,7 @@
 
 <Story
 	args={{ message: assistantMessage }}
-	beforeEach={() => seedChatStory({ settings: { enableContinueGeneration: true } })}
+	beforeEach={() => seedChatStory()}
 	name="AssistantWithContinue"
 />
 

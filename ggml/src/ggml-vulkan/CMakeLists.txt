@@ -41,6 +41,8 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-types.h
                          ggml-vulkan-push-constants.h
                          ggml-vulkan-common.h
+                         ggml-vulkan-codegen.h
+                         ggml-vulkan-codegen.cpp
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
                          ggml-vulkan-debug.cpp
@@ -171,10 +173,17 @@ target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 source_group("Generated Vulkan shaders" FILES ${_ggml_vk_header} ${variants} ${sources})
 
 if (GGML_VULKAN_SHADERC_SHARED)
-    # A shared library exports only ggml_vk_compile_shader, so the Shaderc, glslang and SPIRV-Tools symbols cannot clash with other copies in a static link.
+    # A shared library exports only ggml_vk_compile_shader_variant, so the Shaderc, glslang and SPIRV-Tools symbols cannot clash with other copies in a static link.
     add_library(ggml-vulkan-shaderc SHARED ggml-vulkan-shaderc.cpp ${sources})
     target_compile_definitions(ggml-vulkan-shaderc PRIVATE GGML_VK_SHADERC_BUILD PUBLIC GGML_VK_SHADERC_SHARED)
     set_target_properties(ggml-vulkan-shaderc PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    if (APPLE)
+        target_link_options(ggml-vulkan-shaderc PRIVATE "LINKER:-exported_symbol,_ggml_vk_compile_shader_variant")
+    elseif (CMAKE_EXECUTABLE_FORMAT STREQUAL "ELF")
+        set(exports "${CMAKE_CURRENT_SOURCE_DIR}/cmake/shaderc.exports")
+        target_link_options(ggml-vulkan-shaderc PRIVATE "LINKER:--version-script=${exports}")
+        set_property(TARGET ggml-vulkan-shaderc APPEND PROPERTY LINK_DEPENDS "${exports}")
+    endif()
     target_link_libraries(ggml-vulkan-shaderc PRIVATE ggml-vulkan::shaderc)
     target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan-shaderc)
     install(TARGETS ggml-vulkan-shaderc EXPORT ggml-vulkan-shaderc-targets)

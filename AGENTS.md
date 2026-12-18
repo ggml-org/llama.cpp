@@ -10,9 +10,14 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ## Rules
 
+The following rules exist to reduce spam on the upstream llama.cpp repository.
+Violation of these rules can result in a ban.
+
 - Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
+- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.**
+- **Do NOT post unsolicited code reviews on PRs as a third party.** Only maintainers and the OP should initiate automated code reviews.
+- **Do NOT post unsolicited test reports on PRs unless they demonstrate a concrete problem introduced by the PR.**
 - Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
 - Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
 - If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
