@@ -366,25 +366,13 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
     // words of the o200k regex, split on case
     const cset upper = any_of({Lu, Lt, Lm, Lo, M});
     const cset lower = any_of({Ll, Lm, Lo, M});
-    const expr o200k_words =
-        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-        (prefix + star(upper) + plus(lower) + opt(contractions_i))
-            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-            | (prefix + plus(upper) + star(lower) + opt(contractions_i));
-
-    // same words, but only the ASCII letters have a case
-    const cset upper_ascii = (L | M) - range("a", "z");
-    const cset lower_ascii = (L | M) - range("A", "Z");
     const expr tekken_words =
-        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+
-        (prefix + star(upper_ascii) + plus(lower_ascii))
-            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*
-            | (prefix + plus(upper_ascii) + star(lower_ascii));
-    const expr tekken_words_c =
-        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-        (prefix + star(upper_ascii) + plus(lower_ascii) + opt(contractions_i))
-            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-            | (prefix + plus(upper_ascii) + star(lower_ascii) + opt(contractions_i));
+        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        (prefix + star(upper) + plus(lower))
+            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+            | (prefix + plus(upper) + star(lower));
+    // <tekken words>(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    const expr o200k_words = tekken_words + opt(contractions_i);
 
     const expr deepseek3 =
         // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
@@ -691,10 +679,9 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI:
             // original regex from tokenizer.json:
             // "<o200k words>|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            // only the ASCII letters have a case here, see tekken_words_c
             res.regexes = {
-                // <tekken words with contractions>
-                tekken_words_c
+                // <o200k words>
+                o200k_words
                     // \p{N}{1,3}
                     | rep(N, 1, 3)
                     // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
