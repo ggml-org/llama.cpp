@@ -138,6 +138,13 @@ target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
 if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
+    if (TARGET test-mtmd-impl)
+        add_executable(test-mtmd-video-child EXCLUDE_FROM_ALL
+            "${PROJECT_SOURCE_DIR}/tests/test-mtmd-video-child.cpp")
+        add_dependencies(test-mtmd-impl test-mtmd-video-child)
+        target_compile_definitions(test-mtmd-impl PRIVATE MTMD_VIDEO
+            MTMD_VIDEO_CHILD_PATH="$<TARGET_FILE:test-mtmd-video-child>")
+    endif()
 endif()
 
 if (BUILD_SHARED_LIBS)

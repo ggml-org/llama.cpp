@@ -10,6 +10,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-helper-video.h"
 #include "mtmd-helper-impl.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -889,46 +890,78 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
     return 0;
 }
 
-struct mtmd_helper_video : mtmd_helper_video_seq {
-    mtmd_helper_video_decoder dec   = {};
-    void *                    state = nullptr;
+mtmd_helper_video::~mtmd_helper_video() {
+    if (state) {
+        dec.close(state);
+    }
+}
 
-    ~mtmd_helper_video() override {
-        if (state) {
-            dec.close(state);
+bool mtmd_helper_video::read_decoder_frame(unsigned char * rgb) {
+#ifdef MTMD_VIDEO
+    if (builtin_ffmpeg) {
+        const auto result = mtmd_helper_video_read_ffmpeg(state, rgb, info.width, info.height);
+        decoder_error = result == mtmd_helper_video_frame_result::error;
+        return result == mtmd_helper_video_frame_result::frame;
+    }
+#endif
+    return dec.read_frame(state, rgb, info.width, info.height);
+}
+
+bool mtmd_helper_video::read_raw_frame() {
+    return read_decoder_frame(frame_buf.data());
+}
+
+bool mtmd_helper_video::skip_raw_frame() {
+    return read_decoder_frame(nullptr);
+}
+
+bool mtmd_helper_video::start(const mtmd_helper_video_stream_info & src, float fps) {
+#ifdef MTMD_VIDEO
+    if (builtin_ffmpeg) {
+        // Indexed sampling consumes source frames through the last requested index.
+        const uint32_t max_frames = frame_indices.empty() ? 0 : (uint32_t) frame_indices.back() + 1;
+        return mtmd_helper_video_start_ffmpeg(state, info.width, info.height, fps, max_frames);
+    }
+#endif
+    bool fps_picked = false;
+    if (dec.start && !dec.start(state, info.width, info.height, fps, &fps_picked)) {
+        LOG_ERR("%s: the video decoder failed to start\n", __func__);
+        return false;
+    }
+    if (fps > 0.0f && !fps_picked) {
+        sample_by_index(src);
+    }
+    return true;
+}
+
+int32_t mtmd_helper_video::read_next_with_status(mtmd_bitmap ** out_bitmap, char ** out_text) {
+    const int32_t status = read_next(out_bitmap, out_text);
+#ifdef MTMD_VIDEO
+    if (builtin_ffmpeg && status == -1) {
+        if (!terminal_status) {
+            if (decoder_error || current_frame == 0 || next_index < frame_indices.size()) {
+                terminal_status = -2;
+            } else if (!frame_indices.empty() && !mtmd_helper_video_finish_ffmpeg(state)) {
+                terminal_status = -2;
+            } else {
+                terminal_status = -1;
+            }
         }
+        return terminal_status;
     }
+#endif
+    return status;
+}
 
-    bool read_raw_frame() override {
-        return dec.read_frame(state, frame_buf.data(), info.width, info.height);
+void mtmd_helper_video::load_soundtrack(const mtmd_context * mctx) {
+    const int rate = mtmd_get_audio_sample_rate(mctx);
+    if (tmpl != MTMD_VIDEO_TEMPLATE_LFM3_OMNI || frame_indices.empty() || rate <= 0 || !dec.read_audio) {
+        return;
     }
-
-    bool skip_raw_frame() override {
-        return dec.read_frame(state, nullptr, info.width, info.height);
-    }
-
-    bool start(const mtmd_helper_video_stream_info & src, float fps) {
-        bool fps_picked = false;
-        if (dec.start && !dec.start(state, info.width, info.height, fps, &fps_picked)) {
-            LOG_ERR("%s: the video decoder failed to start\n", __func__);
-            return false;
-        }
-        if (fps > 0.0f && !fps_picked) {
-            sample_by_index(src);
-        }
-        return true;
-    }
-
-    void load_soundtrack(const mtmd_context * mctx) {
-        const int rate = mtmd_get_audio_sample_rate(mctx);
-        if (tmpl != MTMD_VIDEO_TEMPLATE_LFM3_OMNI || frame_indices.empty() || rate <= 0 || !dec.read_audio) {
-            return;
-        }
-        size_t n = 0;
-        const float * pcm = dec.read_audio(state, rate, &n);
-        set_soundtrack(pcm, n, rate);
-    }
-};
+    size_t n = 0;
+    const float * pcm = dec.read_audio(state, rate, &n);
+    set_soundtrack(pcm, n, rate);
+}
 
 static const mtmd_helper_video_decoder * video_builtin_decoder() {
 #ifdef MTMD_VIDEO
@@ -959,6 +992,9 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
 
     auto ctx = std::make_unique<mtmd_helper_video>();
     ctx->dec = *dec;
+#ifdef MTMD_VIDEO
+    ctx->builtin_ffmpeg = params.decoder == nullptr;
+#endif
 
     src = {0, 0, 0.0f, -1, -1.0f, 0, 0};
     ctx->state = ctx->dec.open(user_data, path, buf, len, &src);
@@ -1117,7 +1153,7 @@ mtmd_helper_video_info mtmd_helper_video_get_info(const mtmd_helper_video * ctx)
 int32_t mtmd_helper_video_read_next(mtmd_helper_video * ctx,
         mtmd_bitmap ** out_bitmap, char ** out_text) {
     if (!ctx) return -2;
-    return ctx->read_next(out_bitmap, out_text);
+    return ctx->read_next_with_status(out_bitmap, out_text);
 }
 
 mtmd_helper_cap mtmd_helper_get_capabilities(const llama_model * model, const mtmd_context * mctx) {
