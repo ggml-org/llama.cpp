@@ -785,6 +785,12 @@ json convert_transcriptions_to_chatcmpl(
 
     json chatcmpl_body = inp_body; // copy all fields
     chatcmpl_body["messages"] = messages;
+    if (!preset.assistant_prefix.empty()) {
+        // continue the prefix also with --no-prefill-assistant or client fields, and parse it out of the transcript
+        chatcmpl_body["continue_final_message"] = true;
+        chatcmpl_body["add_generation_prompt"]  = false;
+        chatcmpl_body["reasoning_format"]       = "auto";
+    }
 
     // because input from form-data, everything is string, we need to correct the types here
     std::string stream = json_value(inp_body, "stream", std::string("false"));
