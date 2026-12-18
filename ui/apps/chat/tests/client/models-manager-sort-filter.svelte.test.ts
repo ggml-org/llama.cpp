@@ -121,25 +121,25 @@ it('carries a favorited model to the favorites block with the quants it has', as
 	expect(screen.getByText(/beta\s+8B/).elements().length).toBe(1);
 });
 
-/** A router listing entry carrying only the meta context. */
-function entry(model: string, nCtxTrain: number): ApiModelDataEntry {
+/** A listing entry of an unloaded model. */
+function entry(model: string, fields: Partial<ApiModelDataEntry>): ApiModelDataEntry {
 	return {
 		created: 0,
 		id: model,
 		in_cache: false,
-		meta: { n_ctx_train: nCtxTrain },
 		object: 'model',
 		owned_by: 'llamacpp',
 		path: `/models/${model}`,
-		status: { value: ServerModelStatus.UNLOADED }
+		status: { value: ServerModelStatus.UNLOADED },
+		...fields
 	};
 }
 
 it('sorts by the meta context of a listing without the router field', async () => {
 	mockRouterFetch([
-		entry('org/alpha-8b:Q4_K_M', 8192),
-		entry('org/beta-8b:Q4_K_M', 131072),
-		entry('org/gamma-8b:Q4_K_M', 32768)
+		entry('org/alpha-8b:Q4_K_M', { meta: { n_ctx: 8192 } }),
+		entry('org/beta-8b:Q4_K_M', { meta: { n_ctx: 131072 } }),
+		entry('org/gamma-8b:Q4_K_M', { meta: { n_ctx: 32768 } })
 	]);
 
 	const screen = render(ModelsManagerWrapper);
@@ -155,11 +155,6 @@ it('sorts by the meta context of a listing without the router field', async () =
 	expect(names.indexOf('alpha')).toBeLessThan(names.indexOf('gamma'));
 	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
 });
-
-/** A router listing entry whose context_length is the context the model runs with. */
-function entryWithRouterContext(model: string, nCtx: number, nCtxTrain: number): ApiModelDataEntry {
-	return { ...entry(model, nCtxTrain), context_length: nCtx };
-}
 
 /** Answers the router endpoints with the given listing entries. */
 function mockRouterFetch(entries: ApiModelDataEntry[]) {
@@ -196,12 +191,14 @@ function mockRouterFetch(entries: ApiModelDataEntry[]) {
 	});
 }
 
-it('sorts by the trained context when the listing also reports a running context', async () => {
-	// the running contexts order the rows the opposite way, so this order only holds if the mapping prefers the trained size from meta
+it('sorts by the usable context the router lists and shows an unconfigured one as an upper bound', async () => {
 	mockRouterFetch([
-		entryWithRouterContext('org/alpha-8b:Q4_K_M', 4096, 8192),
-		entryWithRouterContext('org/beta-8b:Q4_K_M', 2048, 131072),
-		entryWithRouterContext('org/gamma-8b:Q4_K_M', 1024, 32768)
+		entry('org/alpha-8b:Q4_K_M', { context_length: 8192, meta: { n_ctx_train: 262144 } }),
+		entry('org/beta-8b:Q4_K_M', { context_length: 131072 }),
+		entry('org/gamma-8b:Q4_K_M', {
+			context_length: 32768,
+			status: { preset: '[gamma]\nctx-size = 32768\n', value: ServerModelStatus.UNLOADED }
+		})
 	]);
 
 	const screen = render(ModelsManagerWrapper);
@@ -216,6 +213,9 @@ it('sorts by the trained context when the listing also reports a running context
 
 	expect(names.indexOf('alpha')).toBeLessThan(names.indexOf('gamma'));
 	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
+
+	await expect.element(screen.getByText('up to 131,072 tokens')).toBeInTheDocument();
+	await expect.element(screen.getByText('32,768 tokens', { exact: true })).toBeInTheDocument();
 });
 
 it('re-sorts when the Hub details arrive after the sort was clicked', async () => {
