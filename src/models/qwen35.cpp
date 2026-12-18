@@ -295,11 +295,7 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
 
-    // a BF16 gate goes first: CUDA multiplies BF16 by F32, not F32 by BF16
-    if (gated_silu->type == GGML_TYPE_BF16 && normalized->type == GGML_TYPE_F32) {
-        return ggml_mul(ctx0, gated_silu, normalized);
-    }
-    return ggml_mul(ctx0, normalized, gated_silu);
+    return build_mul_act(normalized, gated_silu);
 }
 
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn(

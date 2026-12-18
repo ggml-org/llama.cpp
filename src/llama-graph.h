@@ -1240,6 +1240,11 @@ struct llm_graph_context {
     // F32 copy of a BF16 activation, shared by the matmuls that read it with float weights
     ggml_tensor * build_f32_input(ggml_tensor * cur) const;
 
+    // a + b and a * b, with a BF16 operand first if the other one is F32: the result takes the type of the first operand
+    // the operands are swapped only if they have the same shape, so that the broadcast does not change
+    ggml_tensor * build_add_act(ggml_tensor * a, ggml_tensor * b) const;
+    ggml_tensor * build_mul_act(ggml_tensor * a, ggml_tensor * b) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
