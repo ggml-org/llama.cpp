@@ -504,6 +504,73 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_PTQ1_0)
+
+// PTQ1_0: weights 0..79 are digit e / 16 of qs[0..15], 80..119 digit (e - 80) / 8 of qs[16..23], 120..127 digit (e - 120) / 2 of qh[0..1]
+// the 8 weights of a thread share one region and digit: two 32-bit words and a SWAR decode to int8 trits
+
+// digit t (m = 3^t) of the four bytes of w as int8 trits (digit - 1); bytes 0,2 and 1,3 use two 16-bit fields
+// no carry crosses a field: 255 * 81 < 65536
+uint32_t ptq1_0_trits4(const uint w, const uint m) {
+    uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    lo = ((lo * 3u) >> 8) & 0x00030003u;
+    hi = ((hi * 3u) >> 8) & 0x00030003u;
+    const uint dg = lo | (hi << 8);
+    return ((dg | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+uint ptq1_0_pow3(const uint t) {
+    return t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+}
+
+// group load covers the whole block, each word is read once per thread
+// loadr keeps qs words 2*(loadr & 1) and +1, qs words 4 and 5, and for loadr = 3 the qh/scale word
+struct block_a_prefetch {
+    uint32_t w[5];   // wa0, wa1, wb0, wb1, qh_d
+    float d;
+};
+
+block_a_prefetch block_a_load_group(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint bi = ib / 4u;
+    const uint wi = (loadr & 1u) * 2u;
+    blk.w[0] = data_a_packed32[bi].qs[wi     ];
+    blk.w[1] = data_a_packed32[bi].qs[wi + 1u];
+    blk.w[2] = data_a_packed32[bi].qs[4];
+    blk.w[3] = data_a_packed32[bi].qs[5];
+    blk.w[4] = data_a_packed32[bi].qh_d;
+    blk.d = (loadr == 0u) ? unpackHalf2x16(blk.w[4]).y : 0.0;
+    return blk;
+}
+
+// decodes and stores the BK_STEP sub-blocks of the iteration at K offset blk_k
+void block_a_group_to_shmem(block_a_prefetch blk, uint buf_ib, uint loadr, uint end_k_, uint blk_k) {
+    [[unroll]] for (uint ks = 0u; ks < BK_STEP; ++ks) {
+        const uint sb = ((blk_k & 127u) >> 5) + ks;   // sub-block 0..3 of the block
+        const bool in_bounds = blk_k + ks * BK < end_k_;
+        const uint e0 = sb * 32u + loadr * 8u;
+        uint q0, q1;
+        if (e0 < 120u) {
+            const bool first = e0 < 80u;
+            const uint m = ptq1_0_pow3(first ? (e0 >> 4) : ((e0 - 80u) >> 3));
+            q0 = ptq1_0_trits4(first ? blk.w[0] : blk.w[2], m);
+            q1 = ptq1_0_trits4(first ? blk.w[1] : blk.w[3], m);
+        } else {
+            // bytes qh0 qh1 qh0 qh1 at digits t t t+1 t+1: t = 0 for weights 120..123, 2 for 124..127
+            const uint qh = blk.w[4] & 0xFFFFu;
+            const uint w = qh | (qh << 16);
+            q0 = (ptq1_0_trits4(w, 1u) & 0x0000FFFFu) | (ptq1_0_trits4(w,  3u) & 0xFFFF0000u);
+            q1 = (ptq1_0_trits4(w, 9u) & 0x0000FFFFu) | (ptq1_0_trits4(w, 27u) & 0xFFFF0000u);
+        }
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = q0;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = q1;
+        if (loadr == 0) {
+            buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+        }
+    }
+}
+
 #endif
 
 // ===== B-side: load and store =====
@@ -549,7 +616,28 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
 #endif
 
-#define PREFETCH_BLOCK(blk)                                                                     \
+#if defined(A_GROUP_LOAD)
+#define A_PRE_STEPS 1
+// one group load every A_GROUP_K / (BK * BK_STEP) iterations (K ranges start at multiples of A_GROUP_K)
+#define PREFETCH_A(blk)                                                                         \
+    if (((blk) & (A_GROUP_K - 1u)) == 0u) {                                                     \
+        [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                      \
+            const uint buf_ib = loadc_a + li * loadstride_a;                                    \
+            if (buf_ib < BM) {                                                                  \
+                pre_a[li] = block_a_load_group(pos_a_ib + buf_ib * p.stride_a / BK, loadr_a);   \
+            }                                                                                   \
+        }                                                                                       \
+    }
+#define STORE_A(blk)                                                                            \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            block_a_group_to_shmem(pre_a[li], buf_ib, loadr_a, end_k, (blk));                   \
+        }                                                                                       \
+    }
+#else
+#define A_PRE_STEPS BK_STEP
+#define PREFETCH_A(blk)                                                                         \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
@@ -560,7 +648,21 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
                 pre_a[li * BK_STEP + ks] = block_a_load(ib_k, loadr_a);                         \
             }                                                                                   \
         }                                                                                       \
-    }                                                                                           \
+    }
+#define STORE_A(blk)                                                                            \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
+                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
+            }                                                                                   \
+        }                                                                                       \
+    }
+#endif
+
+#define PREFETCH_BLOCK(blk)                                                                     \
+    PREFETCH_A(blk)                                                                             \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
@@ -573,15 +675,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 
 #define STORE_BLOCK_TO_LDS(blk)                                                                 \
-    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
-        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
-        if (buf_ib < BM) {                                                                      \
-            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
-                block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
-            }                                                                                   \
-        }                                                                                       \
-    }                                                                                           \
+    STORE_A(blk)                                                                                \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \

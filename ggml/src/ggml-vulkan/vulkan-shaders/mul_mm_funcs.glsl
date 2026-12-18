@@ -17,6 +17,16 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
 
+// digit of each byte of w at m = 3^t: ((b * m) & 255) * 3 >> 8
+// bytes 0,2 and 1,3 use two 16-bit fields; no carry crosses a field (255 * 81 < 65536)
+uint ptq1_0_digits4(const uint w, const uint m) {
+    uint lo = ((w & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    uint hi = (((w >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;
+    lo = ((lo * 3u) >> 8) & 0x00030003u;
+    hi = ((hi * 3u) >> 8) & 0x00030003u;
+    return lo | (hi << 8);
+}
+
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
@@ -688,6 +698,50 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+    } else if (MmTypeA == GGML_TYPE_PTQ1_0) {
+        // 8 weights per thread share one region and digit: two 32-bit loads and a SWAR decode
+        // weights 0..79: digit e / 16 of qs[0..15]; 80..119: digit (e - 80) / 8 of qs[16..23]; 120..127: digit (e - 120) / 2 of qh[0..1]
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+
+        const uint ib = idx / 16u;
+        const uint e0 = (idx % 16u) * 8u;
+
+        const uint qh_d = a_ptq1_0_p32.data[ib].qh_d;
+        const float d = unpackHalf2x16(qh_d).y;
+
+        uint w[2];
+        uint m[2];
+        if (e0 < 80u) {
+            const uint wi = (e0 & 15u) >> 2;
+            w[0] = a_ptq1_0_p32.data[ib].qs[wi];
+            w[1] = a_ptq1_0_p32.data[ib].qs[wi + 1u];
+            const uint t = e0 >> 4;
+            m[0] = t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+            m[1] = m[0];
+        } else if (e0 < 120u) {
+            w[0] = a_ptq1_0_p32.data[ib].qs[4];
+            w[1] = a_ptq1_0_p32.data[ib].qs[5];
+            const uint t = (e0 - 80u) >> 3;
+            m[0] = t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : (t == 3u ? 27u : 81u)));
+            m[1] = m[0];
+        } else {
+            // weights 120..123: qh0 qh1 qh0 qh1 at digits 0 0 1 1; 124..127 at digits 2 2 3 3
+            const uint qh = qh_d & 0xFFFFu;
+            w[0] = qh | (qh << 16);
+            w[1] = w[0];
+            m[0] = 1u;
+            m[1] = 9u;
+        }
+
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            // qh: bytes 0,1 at multiplier m, bytes 2,3 at 3 m (w[h] repeats qh in both halves)
+            const uint dg = e0 < 120u ? ptq1_0_digits4(w[h], m[h])
+                                      : (ptq1_0_digits4(w[h], m[h]) & 0x0000FFFFu) | (ptq1_0_digits4(w[h], 3u * m[h]) & 0xFFFF0000u);
+            const vec4 v = d * (vec4(float(dg & 255u), float((dg >> 8) & 255u), float((dg >> 16) & 255u), float(dg >> 24)) - 1.0);
+            const uint k_pair = row * mm_load_vec_a() / 2u + 2u * h;
+            store_a(col, k_pair,      FLOAT_TYPEV2(v.xy));
+            store_a(col, k_pair + 1u, FLOAT_TYPEV2(v.zw));
+        }
     } else if (MmTypeA == GGML_TYPE_TQ2_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
