@@ -545,7 +545,7 @@ static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
         return mask;
     }
     const int j = fastmodulo(jt*ncols1 + jc/ncols2, ne01);
-    const fattn_bias_indexed bias_c = bias.for_head(0, fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio));
+    const fattn_bias_indexed bias_c = ncols2 == 1 ? bias : bias.for_head(0, fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio)); // without grouping the Q head is in the base pointer
     if constexpr (nstages > 1) {
         return bias_c.add_bin(mask, j, flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask)[(jc/ncols2)*(nbatch_fa + 4) + i]);
     } else {
@@ -1552,7 +1552,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
             const int jc = (threadIdx.y/np)*cols_per_warp + (cols_per_warp == 8 ? T_C_KQ::get_j(col) : T_C_KQ::get_i(2*col));
-            const float sink = sinks_f[bias_indexed ? int(fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio)) : jc % ncols2]; // with the bias the padded Q heads wrap around, their results are discarded
+            const float sink = sinks_f[bias_indexed && ncols2 > 1 ? int(fastmodulo(zt_gqa*ncols2 + jc % ncols2, bias.gqa_ratio)) : jc % ncols2]; // with the bias the padded Q heads of a group wrap around, their results are discarded
 
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float KQ_max_diff = KQ_max[col] - KQ_max_new;
@@ -2068,7 +2068,7 @@ static __global__ void flash_attn_ext_f16(
         const int jt       = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
 
         const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-        const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio) : bias; // the Q head of a column is added in add_bias
+        const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : bias; // with grouped Q heads the Q head of a column is added in add_bias
 
         const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
         const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
@@ -2077,7 +2077,7 @@ static __global__ void flash_attn_ext_f16(
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
-        const float * sinks_f = sinks ? sinks + (bias_indexed ? z_KV*gqa_ratio : zt_Q) : nullptr;
+        const float * sinks_f = sinks ? sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
@@ -2123,7 +2123,7 @@ static __global__ void flash_attn_ext_f16(
     const int jt       = (kbc - iter_k*iter_j*iter_z_gqa*ne12 * sequence - iter_k*iter_j*iter_z_gqa * z_KV - iter_k*iter_j * zt_gqa) / iter_k;
 
     const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
-    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, z_KV*gqa_ratio) : bias; // the Q head of a column is added in add_bias
+    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : bias; // with grouped Q heads the Q head of a column is added in add_bias
 
     const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
     const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
@@ -2132,7 +2132,7 @@ static __global__ void flash_attn_ext_f16(
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
-    const float * sinks_f = sinks ? sinks + (bias_indexed ? z_KV*gqa_ratio : zt_Q) : nullptr;
+    const float * sinks_f = sinks ? sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
