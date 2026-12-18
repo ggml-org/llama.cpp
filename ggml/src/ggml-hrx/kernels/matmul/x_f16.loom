@@ -1,0 +1,62 @@
+// Rounds the input of the matrix-op matmul to F16. The output rows are K values apart.
+// A work item converts 8 values. K is a multiple of 32 and the input rows are contiguous.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %chunks_in: index, %n_cols_in: index, %ne12_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %input: buffer, %output: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 268435455)] : index
+  %chunks = index.assume %chunks_in [range(%chunks_in, 4, 268435455)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %ne12 = index.assume %ne12_in [range(%ne12_in, 1, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483647)] : index
+  %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %zero = index.constant 0 : offset
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i = index.add %base, %item : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %out_span = index.mul %n, %c8 : index
+  %src_view = buffer.view %input[%zero] : buffer -> view<[%x_span]xf32>
+  %dst_view = buffer.view %output[%zero] : buffer -> view<[%out_span]xf16>
+  scf.if %in_bounds {
+    %row = index.div %i, %chunks : index
+    %chunk = index.rem %i, %chunks : index
+    %c = index.rem %row, %n_cols : index
+    %r = index.div %row, %n_cols : index
+    %i12 = index.rem %r, %ne12 : index
+    %i13 = index.div %r, %ne12 : index
+    %o1 = index.mul %c, %x_s1 : index
+    %o2 = index.mul %i12, %x_s2 : index
+    %o3 = index.mul %i13, %x_s3 : index
+    %o4 = index.mul %chunk, %c8 : index
+    %o12 = index.add %o1, %o2 : index
+    %o34 = index.add %o3, %o4 : index
+    %s_idx = index.add %o12, %o34 : index
+    %s_off = index.assume %s_idx [range(%s_idx, 0, 2147483638)] : index
+    %s_last = index.add %s_off, %c7 : index
+    %s_ok = index.cmp ult, %s_last, %x_span : index
+    scf.if %s_ok {
+      %x = vector.load %src_view[%s_off] : view<[%x_span]xf32> -> vector<8xf32>
+      %y = vector.fptrunc %x : vector<8xf32> to vector<8xf16>
+      %d_idx = index.mul %i, %c8 : index
+      %d_off = index.assume %d_idx [range(%d_idx, 0, 2147483638)] : index
+      vector.store %y, %dst_view[%d_off] : vector<8xf16>, view<[%out_span]xf16>
+    }
+  }
+  kernel.return
+}

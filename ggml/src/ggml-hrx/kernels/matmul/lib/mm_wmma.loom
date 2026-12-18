@@ -1,7 +1,7 @@
 // Weights and activations are rounded to f16. The sums are in f32.
 // Each stage row has 8 pad halves. The pad prevents LDS bank conflicts.
 
-template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %lut: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
 
 func.decl @ggml_hrx_mm_store_row(%dst: buffer, %d_span: index, %d_col_base: index, %row: index, %n_rows: index, %value: f32)
 
@@ -58,7 +58,7 @@ func.def inline @ggml_hrx_mm_wmma_store(%dst: buffer, %d_span: index, %d_base: i
   func.return
 }
 
-func.def inline @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %w_stage: buffer) {
+func.def inline @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer, %lut: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %w_stage: buffer) {
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
   %c1 = index.constant 1 : index
@@ -74,8 +74,8 @@ func.def inline @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer
   %k_local0_high = index.add %k_local0, %c32 : index
   %k_local1 = index.mul %part1, %c8 : index
   %k_local1_high = index.add %k_local1, %c32 : index
-  %w0_low, %w0_high = template.apply<@ggml.weight.wmma16>(%wtype, %weight, %w_span, %row_base, %row_valid, %k, %k_size, %part0) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
-  %w1_low, %w1_high = template.apply<@ggml.weight.wmma16>(%wtype, %weight, %w_span, %row_base, %row_valid, %k, %k_size, %part1) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+  %w0_low, %w0_high = template.apply<@ggml.weight.wmma16>(%wtype, %weight, %lut, %w_span, %row_base, %row_valid, %k, %k_size, %part0) : (index, buffer, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+  %w1_low, %w1_high = template.apply<@ggml.weight.wmma16>(%wtype, %weight, %lut, %w_span, %row_base, %row_valid, %k, %k_size, %part1) : (index, buffer, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
   %w_view = buffer.view %w_stage[%c0_offset] : buffer -> view<128x72xf16>
   vector.store %w0_low, %w_view[%row, %k_local0] : vector<8xf16>, view<128x72xf16>
   vector.store %w0_high, %w_view[%row, %k_local0_high] : vector<8xf16>, view<128x72xf16>
@@ -84,35 +84,29 @@ func.def inline @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer
   func.return
 }
 
+// The input is F16 with rows of K values (x_f16.loom). K is a multiple of 32.
+// The load has no branch: a value out of range reads element 0 and the result is replaced by zero.
 func.def inline @ggml_hrx_mm_wmma_input8(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) {
+  %c0 = index.constant 0 : index
   %c7 = index.constant 7 : index
   %c0_offset = index.constant 0 : offset
-  %zero8 = vector.splatf 0.0 : vector<8xf32>
-  %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%x_span]xf32>
-  %values = scf.if %col_valid -> (vector<8xf32>) {
-    %k_in = index.cmp ult, %k, %k_size : index
-    %k_values = scf.if %k_in -> (vector<8xf32>) {
-      %index0 = index.add %col_base, %k : index
-      %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
-      %last0 = index.add %index, %c7 : index
-      %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
-      %in_span = index.cmp ult, %last, %x_span : index
-      %loaded = scf.if %in_span -> (vector<8xf32>) {
-        %v = vector.load %input_view[%index] : view<[%x_span]xf32> -> vector<8xf32>
-        scf.yield %v : vector<8xf32>
-      } else {
-        scf.yield %zero8 : vector<8xf32>
-      }
-      scf.yield %loaded : vector<8xf32>
-    } else {
-      scf.yield %zero8 : vector<8xf32>
-    }
-    scf.yield %k_values : vector<8xf32>
-  } else {
-    scf.yield %zero8 : vector<8xf32>
-  }
-  %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
-  func.return %values_f16 : vector<8xf16>
+  %zero8 = vector.splatf 0.0 : vector<8xf16>
+  %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%x_span]xf16>
+  %k_in = index.cmp ult, %k, %k_size : index
+  %index0 = index.add %col_base, %k : index
+  %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
+  %last0 = index.add %index, %c7 : index
+  %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
+  %in_span = index.cmp ult, %last, %x_span : index
+  %ok0 = scalar.andi %col_valid, %k_in : i1
+  %ok = scalar.andi %ok0, %in_span : i1
+  %safe = scf.select %ok, %index, %c0 : index
+  %lim = index.sub %x_span, %c7 : index
+  %safe_b, %lim_b = index.assume %safe, %lim [ge(%safe, 0), lt(%safe, %lim)] : index, index
+  %loaded = vector.load %input_view[%safe_b] : view<[%x_span]xf16> -> vector<8xf16>
+  %mask = vector.splat %ok : vector<8xi1>
+  %values = vector.select %mask, %loaded, %zero8 : vector<8xf16>
+  func.return %values : vector<8xf16>
 }
 
 func.def inline @ggml_hrx_mm_wmma_stage_input64(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
@@ -133,5 +127,97 @@ func.def inline @ggml_hrx_mm_wmma_stage_input64(%input: buffer, %x_span: index, 
   %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<64x72xf16>
   vector.store %x0, %x_view[%col, %k_local0] : vector<8xf16>, view<64x72xf16>
   vector.store %x1, %x_view[%col, %k_local1] : vector<8xf16>, view<64x72xf16>
+  func.return
+}
+
+// A thread stages 32 values of one column: 2 threads for each of the 128 columns.
+func.def inline @ggml_hrx_mm_wmma_stage_input128(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c0_offset = index.constant 0 : offset
+  %col = index.div %t, %c2 : index
+  %part = index.rem %t, %c2 : index
+  %k_local0 = index.mul %part, %c32 : index
+  %k_local1 = index.add %k_local0, %c8 : index
+  %k_local2 = index.add %k_local0, %c16 : index
+  %k_local3 = index.add %k_local0, %c24 : index
+  %k0 = index.add %k, %k_local0 : index
+  %k1 = index.add %k, %k_local1 : index
+  %k2 = index.add %k, %k_local2 : index
+  %k3 = index.add %k, %k_local3 : index
+  %x0 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k0, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x1 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x2 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k2, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x3 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k3, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<128x72xf16>
+  vector.store %x0, %x_view[%col, %k_local0] : vector<8xf16>, view<128x72xf16>
+  vector.store %x1, %x_view[%col, %k_local1] : vector<8xf16>, view<128x72xf16>
+  vector.store %x2, %x_view[%col, %k_local2] : vector<8xf16>, view<128x72xf16>
+  vector.store %x3, %x_view[%col, %k_local3] : vector<8xf16>, view<128x72xf16>
+  func.return
+}
+
+// Four 8-value loads of one input column at k + k_local0.
+func.def inline @ggml_hrx_mm_wmma_input32(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %k_local0: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %kb = index.add %k, %k_local0 : index
+  %k1 = index.add %kb, %c8 : index
+  %k2 = index.add %kb, %c16 : index
+  %k3 = index.add %kb, %c24 : index
+  %x0 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %kb, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x1 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x2 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k2, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %x3 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k3, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  func.return %x0, %x1, %x2, %x3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+// 512 threads: 4 threads for each of the 128 rows. A thread stages 16 values.
+func.def inline @ggml_hrx_mm_wmma_stage_weights512(%wtype: index, %weight: buffer, %lut: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %w_stage: buffer) {
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 511)] : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c0_offset = index.constant 0 : offset
+  %row = index.div %t, %c4 : index
+  %part = index.rem %t, %c4 : index
+  %k_local = index.mul %part, %c8 : index
+  %k_local_high = index.add %k_local, %c32 : index
+  %w_low, %w_high = template.apply<@ggml.weight.wmma16>(%wtype, %weight, %lut, %w_span, %row_base, %row_valid, %k, %k_size, %part) : (index, buffer, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+  %w_view = buffer.view %w_stage[%c0_offset] : buffer -> view<128x72xf16>
+  vector.store %w_low, %w_view[%row, %k_local] : vector<8xf16>, view<128x72xf16>
+  vector.store %w_high, %w_view[%row, %k_local_high] : vector<8xf16>, view<128x72xf16>
+  func.return
+}
+
+// 512 threads: 2 threads for each of the 256 columns. A thread stages 32 values.
+func.def inline @ggml_hrx_mm_wmma_stage_input256(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 511)] : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c0_offset = index.constant 0 : offset
+  %col = index.div %t, %c2 : index
+  %part = index.rem %t, %c2 : index
+  %k_local0 = index.mul %part, %c32 : index
+  %k_local1 = index.add %k_local0, %c8 : index
+  %k_local2 = index.add %k_local0, %c16 : index
+  %k_local3 = index.add %k_local0, %c24 : index
+  %x0, %x1, %x2, %x3 = func.call @ggml_hrx_mm_wmma_input32(%input, %x_span, %col_base, %col_valid, %k, %k_size, %k_local0) : (buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+  %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<256x72xf16>
+  vector.store %x0, %x_view[%col, %k_local0] : vector<8xf16>, view<256x72xf16>
+  vector.store %x1, %x_view[%col, %k_local1] : vector<8xf16>, view<256x72xf16>
+  vector.store %x2, %x_view[%col, %k_local2] : vector<8xf16>, view<256x72xf16>
+  vector.store %x3, %x_view[%col, %k_local3] : vector<8xf16>, view<256x72xf16>
   func.return
 }
