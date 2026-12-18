@@ -556,7 +556,12 @@ static constexpr uint32_t num_argsort_pipelines = 11;
 
 static constexpr uint32_t num_topk_moe_pipelines = 10;
 
-static constexpr uint32_t num_topk_pipelines = 11;
+// TOP_K tournament pipeline [w][i] takes blocks of 1 << i values with workgroups of at most 128 << w invocations; a
+// workgroup smaller than its block holds several values per invocation. The shader keeps the k results of a block in
+// shared memory, so the tournament takes k up to topk_max_k and larger k go to radix-select.
+static constexpr uint32_t num_topk_pipelines = 14;
+static constexpr uint32_t num_topk_wg_sizes = 4;
+static constexpr uint32_t topk_max_k = 4095;
 
 // top_k_rows: the workgroup size, and the most picks per row that the ungrouped path ranks in shared memory
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
@@ -1044,7 +1049,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rope_vision_bf16;
     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
-    vk_pipeline pipeline_topk_f32[num_topk_pipelines];
+    vk_pipeline pipeline_topk_f32[num_topk_wg_sizes][num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
