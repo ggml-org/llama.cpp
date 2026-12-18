@@ -356,7 +356,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11, int64_t nrows_dense) {
     if (!ggml_is_quantized(type)) {
         return false;
     }
@@ -492,9 +492,11 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q6_K:
+                return ne11 <= 5;
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_Q8_0:
-                return ne11 <= 5;
+                // The wider batches read two weight rows per block.
+                return ne11 <= (nrows_dense > 0 && nrows_dense % 2 == 0 ? MMVQ_MAX_BATCH_SIZE : 5);
             case GGML_TYPE_NVFP4:
                 return ne11 <= 6;
             default:
@@ -549,16 +551,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_CDNA) {
         switch (ncols_dst) {
             case 1:
-                return 2;
+                return table_id == MMVQ_PARAMETERS_GCN && type == GGML_TYPE_Q2_K && !small_k ? 1 : 2;
             case 2:
             case 3:
                 return type == GGML_TYPE_Q3_K ? 1 : 2;
             case 4:
-                return type == GGML_TYPE_Q6_K? 1 : 2;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
+                return type == GGML_TYPE_Q6_K ? 1 : 2;
             default:
                 return 1;
         }
@@ -705,11 +703,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             return nwarps;
         }
         switch (type) { // tuned on MI50 (gfx906)
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_IQ4_NL:
-            case GGML_TYPE_Q4_K:
-                return 2;
             case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ4_NL:
+                return 2;
             case GGML_TYPE_Q4_0:
                 return has_fusion ? 2 : 4;
             case GGML_TYPE_Q5_K:
@@ -1381,7 +1379,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration.
-        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+        // Test the candidate kernel width. GCN Q2_K uses one warp only for large K.
+        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id, /*small_k =*/ true);
         bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
