@@ -653,8 +653,16 @@ bool server_http_context::start() {
             listening_addresses.clear();
             return false;
         }
+        std::string display_host = common_http_format_host(host);
+        if (host == "127.0.0.1" || host == "::1") {
+            std::vector<std::string> addrs;
+            httplib::hosted_at("localhost", addrs);
+            if (std::find(addrs.begin(), addrs.end(), host) != addrs.end()) {
+                display_host = "localhost";
+            }
+        }
         listening_addresses.push_back(is_sock ? string_format("unix://%s", host.c_str())
-                                              : string_format("%s://%s:%d", is_ssl ? "https" : "http", common_http_format_host(host).c_str(), port));
+                                              : string_format("%s://%s:%d", is_ssl ? "https" : "http", display_host.c_str(), port));
     }
 
     // n_threads_http fixed threads (always alive), plus up to 1024 dynamic threads destroyed after each request

@@ -11,8 +11,10 @@
 		DropdownMenuActions
 	} from '#lib/components/app/index.ts';
 	import {
-		SIDEBAR_ROW_SLIDE_MS,
+		SIDEBAR_FLUSH_ROWS_CLASS,
+		SIDEBAR_ROW_HOVER_CLASS,
 		SIDEBAR_SECTION_IDS,
+		SIDEBAR_SECTION_LIST_CLASS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
 	} from '#lib/constants/index.ts';
@@ -26,7 +28,7 @@
 	import type { DatabaseConversation, Group, MenuAction } from '#lib/types/index.ts';
 	import type { ConversationTreeItem } from '#lib/utils/index.ts';
 	import type { Snippet } from 'svelte';
-	import { slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		class?: string;
@@ -90,7 +92,8 @@
 <!-- a group is a section like Pinned and Recent: its chats show here only,
      and a chat dropped anywhere on it joins the group -->
 <SidebarNavigationDropZone
-	class="flex min-w-0 flex-col gap-4 md:gap-0"
+	class="flex min-w-0 flex-col"
+	highlighted={contextMenuOpen || dropdownOpen}
 	holds={(convId) => items.some(({ conversation }) => conversation.id === convId)}
 	onDrop={handleDrop}
 	{sectionId}
@@ -136,15 +139,20 @@
 
 	<Collapsible.Root {open}
 		><Collapsible.Content>
-			<ul class="flex w-full min-w-0 flex-col md:gap-0.5 {className}">
+			<ul
+				class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {SIDEBAR_FLUSH_ROWS_CLASS} {className}"
+			>
 				{#each shownItems as { conversation, depth } (conversation.id)}
-					<li transition:slide={{ duration: SIDEBAR_ROW_SLIDE_MS }} class="group/item relative p-0">
+					<li
+						transition:fade={uiStore.sidebarRowTransition(sectionId)}
+						class="group/item relative p-0"
+					>
 						{@render conversationRow(conversation, depth)}
 					</li>
 				{:else}
 					<li>
 						<button
-							class="w-full rounded-lg px-2 py-1.5 text-left text-caption text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+							class="w-full rounded-lg px-2 py-1.5 md:px-(--sidebar-row-padding) md:py-1.75 text-left text-caption text-muted-foreground transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
 							onclick={() => void startChat()}
 							type="button"
 						>

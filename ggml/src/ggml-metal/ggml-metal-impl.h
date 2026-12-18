@@ -54,6 +54,9 @@
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
 
+#define N_R0_F8_E4M3 2
+#define N_SG_F8_E4M3 4
+
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
 
@@ -102,6 +105,12 @@
 
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
+
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
 
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2

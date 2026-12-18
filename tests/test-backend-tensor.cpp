@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,9 +349,49 @@ static bool test_tensor_n_mixed_buft(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify buffer-type metadata queries and planner allocation before device init
+static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        return false;
+    }
+
+    const size_t max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size == 0) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * tensors[] = {
+        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 64, 64),
+    };
+    for (const ggml_tensor * t : tensors) {
+        if (ggml_backend_buft_get_alloc_size(buft, t) < ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) == 0) {
+        return false;
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
 }
 
 //
@@ -493,7 +534,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
 }
 
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    return alignof(std::max_align_t);
 
     GGML_UNUSED(buft);
 }

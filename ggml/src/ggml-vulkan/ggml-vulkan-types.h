@@ -161,6 +161,7 @@ typedef struct VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT {
 #define VK_EXT_SHADER_FLOAT8_SPEC_VERSION 1
 #define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT ((VkStructureType)1000567000)
+#define VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ((VkComponentTypeKHR)1000491002)
 typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
     VkStructureType    sType;
     void*              pNext;
@@ -197,7 +198,11 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_APPLE 0x106b
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
 #define VK_VENDOR_ID_INTEL 0x8086
+
+#define VK_VENDOR_ID_IMAGINATION 0x1010
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
 
@@ -272,6 +277,15 @@ struct vk_pipeline_struct {
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
+    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    const char * shader_data {};
+    size_t shader_size {};
+    std::string entrypoint;
+    std::vector<uint32_t> specialization_constants;
+    bool disable_robustness {};
+    bool require_full_subgroups {};
+    uint32_t required_subgroup_size {};
+
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
 #endif
@@ -298,6 +312,7 @@ struct vk_matmul_pipeline_key {
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };
@@ -476,10 +491,12 @@ struct vk_xe_fa_pipeline_state {
     bool multi_head_mask;
     uint32_t bias_bins;
     bool kv_rows;
+    ggml_type k_type = GGML_TYPE_F16;
+    ggml_type v_type = GGML_TYPE_F16;
 
     bool operator<(const vk_xe_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins, kv_rows) <
-               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins, b.kv_rows);
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins, kv_rows, k_type, v_type) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins, b.kv_rows, b.k_type, b.v_type);
     }
 };
 
@@ -540,6 +557,10 @@ static constexpr uint32_t num_argsort_pipelines = 11;
 static constexpr uint32_t num_topk_moe_pipelines = 10;
 
 static constexpr uint32_t num_topk_pipelines = 11;
+
+// top_k_rows: the workgroup size, and the most picks per row that the ungrouped path ranks in shared memory
+static constexpr uint32_t vk_top_k_rows_wg      = 256;
+static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
@@ -612,6 +633,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+};
+
+// scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
@@ -746,7 +775,6 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
-    bool external_semaphore {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -825,9 +853,15 @@ struct vk_device_struct {
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
+    bool coopmat_fp8_support {};
+    uint32_t coopmat_fp8_m {};
+    uint32_t coopmat_fp8_n {};
+    uint32_t coopmat_fp8_k {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
+    bool coopmat2_fp8_support {};
+    uint32_t coopmat2_fp8_k {};
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
@@ -835,6 +869,7 @@ struct vk_device_struct {
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
+    bool float8_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -877,7 +912,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
+    vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -911,7 +950,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_rms_norepeat[2][2][2];
 
     // indexed by num_additional_fused_ops == num_adds - 1
-    vk_pipeline pipeline_multi_add[MAX_FUSED_ADDS];
+    vk_pipeline pipeline_multi_add[3][MAX_FUSED_ADDS];
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
@@ -959,6 +998,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -976,6 +1017,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_fill_f32;
     vk_pipeline pipeline_fill_f16;
+    vk_pipeline pipeline_fill_bf16;
 
     vk_pipeline pipeline_sleep;
 
@@ -996,6 +1038,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_rope_neox_f32, pipeline_rope_neox_f16, pipeline_rope_neox_f32_f16;
     vk_pipeline pipeline_rope_multi_f32, pipeline_rope_multi_f16, pipeline_rope_multi_f32_f16;
     vk_pipeline pipeline_rope_vision_f32, pipeline_rope_vision_f16;
+    vk_pipeline pipeline_rope_norm_bf16, pipeline_rope_norm_bf16_f16;
+    vk_pipeline pipeline_rope_neox_bf16, pipeline_rope_neox_bf16_f16;
+    vk_pipeline pipeline_rope_multi_bf16, pipeline_rope_multi_bf16_f16;
+    vk_pipeline pipeline_rope_vision_bf16;
     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
@@ -1021,6 +1067,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1067,8 +1114,8 @@ struct vk_device_struct {
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f16_f32[CONV_SHAPE_COUNT];
-    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32;
-    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32;
+    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32, pipeline_conv2d_dw_whcn_bf16_f32;
+    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32, pipeline_conv2d_dw_cwhn_bf16_f32;
 
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
 
@@ -1087,6 +1134,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
     std::vector<vk_pipeline_ref> all_pipelines;
+
+    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature.
+    std::mutex generated_pipelines_mutex;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
+    size_t generated_pipeline_count {};
 
     vk::Fence fence;
     vk_buffer sync_staging;
@@ -1184,9 +1237,6 @@ struct vk_submission {
     vk_command_buffer* buffer = nullptr;
     std::vector<vk_semaphore> wait_semaphores;
     std::vector<vk_semaphore> signal_semaphores;
-    // submit waits until *ready >= ready_value
-    const std::atomic<uint64_t> * ready = nullptr;
-    uint64_t ready_value = 0;
 };
 
 typedef std::vector<vk_submission> vk_sequence;
@@ -1255,7 +1305,6 @@ typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
 struct ggml_vk_garbage_collector {
     std::vector<vk_semaphore> tl_semaphores;
-    std::vector<vk_semaphore> semaphores;
     std::vector<vk::Event> events;
     std::vector<vk_context> contexts;
 };
@@ -1341,6 +1390,16 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_epilogue;
+struct vk_epilogue_cache;
+
+// The arguments of an epilogue dispatch: the anchor's push constants and buffers, then the epilogue's.
+struct vk_epilogue_dispatch_args {
+    std::vector<uint32_t>                 push_constants;
+    std::vector<vk::DescriptorBufferInfo> buffers;
+    std::vector<size_t>                   misalign; // per epilogue buffer, the bytes from the descriptor offset to the tensor
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1350,7 +1409,7 @@ struct ggml_backend_vk_context {
     std::promise<void> keepalive_stop;
     std::thread keepalive_thread;
 
-    size_t semaphore_idx, binary_semaphore_idx, event_idx;
+    size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
@@ -1364,15 +1423,19 @@ struct ggml_backend_vk_context {
 
     uint64_t last_total_flops {UINT64_MAX};
 
-    // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
+    // Cache the last conversion into prealloc_y.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
     const ggml_tensor * prealloc_y_last_tensor_used {};
+    const ggml_tensor * prealloc_y_last_input_scale {};
+    const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
+    // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
+    std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1400,6 +1463,14 @@ struct ggml_backend_vk_context {
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
+    // the generated epilogue fused into the current node, or nullptr. num_additional_fused_ops then
+    // counts its nodes, so the code for hand-written fusions must check this first.
+    vk_epilogue * epilogue {};
+    // with codegen: the epilogues of recent graphs, and those of the current graph
+    std::shared_ptr<vk_epilogue_cache> epilogue_cache;
+    std::vector<vk_epilogue> * graph_epilogues {};
+    // with codegen: the arguments of the current epilogue dispatch
+    vk_epilogue_dispatch_args epilogue_args;
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
@@ -1547,8 +1618,8 @@ static constexpr uint32_t RDNA_DEFAULT_SUBGROUP_SIZE = 32;
 
 struct CompileTask {
     vk_pipeline pipeline;
-    size_t spv_size;
-    const void * spv_data;
+    size_t shader_size;
+    const char * shader_data;
     std::string entrypoint;
     uint32_t parameter_count;
     std::array<uint32_t, 3> wg_denoms;

@@ -159,7 +159,7 @@
 			tooltipSide={TooltipSide.TOP}
 		/>
 
-		<div aria-hidden="true" class="mx-1 h-4 w-px bg-border"></div>
+		<div aria-hidden="true" class="mx-1 h-4 w-px bg-divider"></div>
 
 		<ActionIcon
 			ariaLabel="Exit bulk selection mode"
@@ -192,7 +192,6 @@
 		: 's'} and {selectedCount === 1
 		? 'its'
 		: 'their'} messages will be permanently removed, including any forks."
-	icon={Trash2}
 	onCancel={handleDeleteCancel}
 	onConfirm={handleDeleteConfirm}
 	title="Delete {selectedCount} conversation{selectedCount === 1 ? '' : 's'}"

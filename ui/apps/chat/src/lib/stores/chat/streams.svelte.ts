@@ -8,7 +8,11 @@
  * and owned by chatStore; the host exposes the per-conversation state setters.
  */
 
-import { CONVERSATION_ID_SEPARATOR, STREAM_RESUME_RETRY_MS } from '#lib/constants/index.ts';
+import {
+	CONVERSATION_ID_SEPARATOR,
+	HTTP_STATUS,
+	STREAM_RESUME_RETRY_MS
+} from '#lib/constants/index.ts';
 import { MessageRole, MessageType, StreamConnectionState } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
@@ -114,7 +118,7 @@ export class ChatStreamManager {
 			// keeps the retry loop invisible while the owning model is still loading (503)
 			const status = await ChatService.probeResumeStatus(streamId);
 
-			if (status === 503) {
+			if (status === HTTP_STATUS.SERVICE_UNAVAILABLE) {
 				// make the wait visible: the empty assistant row persisted at send time renders
 				// the processing info, whose model load percentage flows from the models feed
 				this.resumePendingConvs.add(convId);
@@ -133,7 +137,7 @@ export class ChatStreamManager {
 				return;
 			}
 
-			if (this.resumePendingConvs.delete(convId) && status !== 200) {
+			if (this.resumePendingConvs.delete(convId) && status !== HTTP_STATUS.OK) {
 				// the wait is over without a session to attach, drop the visible loading state
 				this.host.setChatLoading(convId, false);
 			}
@@ -143,7 +147,7 @@ export class ChatStreamManager {
 				return;
 			}
 
-			if (status !== 200) {
+			if (status !== HTTP_STATUS.OK) {
 				// the session is gone (stopped, TTL expired), nothing to resume anymore
 				ChatService.clearStreamState(convId);
 

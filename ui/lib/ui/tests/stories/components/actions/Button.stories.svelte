@@ -21,7 +21,8 @@
 		'outline',
 		'ghost',
 		'destructive',
-		'danger-secondary'
+		'danger-secondary',
+		'danger-ghost'
 	];
 	const sizes: NonNullable<ButtonSize>[] = ['xs', 'sm', 'default', 'lg'];
 </script>

@@ -3,7 +3,7 @@
 
 import ModelsSelector from '#lib/components/app/models/ModelsSelector/ModelsSelector.svelte';
 import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
-import { ServerRole } from '#lib/enums/index.ts';
+import { ModelNameStyle, ServerRole } from '#lib/enums/index.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -32,7 +32,7 @@ describe('model picker drawer on a phone', () => {
 	beforeEach(async () => {
 		serverStore.role = ServerRole.ROUTER;
 		// the two models differ only by their quantization, so its badge tells them apart
-		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION, true);
+		settingsStore.updateConfig(SETTINGS_KEYS.MODEL_NAME_STYLE, ModelNameStyle.DETAILED);
 		// the picker mounts a fetch of its own: serve it the same two models, so
 		// the list it rebuilds does not clear the seeded one mid-test
 		vi.spyOn(ModelsService, 'list').mockResolvedValue({
@@ -47,8 +47,8 @@ describe('model picker drawer on a phone', () => {
 		modelsStore.models = [];
 		modelsStore.recentModelIds = [];
 		settingsStore.updateConfig(
-			SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
-			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION]
+			SETTINGS_KEYS.MODEL_NAME_STYLE,
+			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.MODEL_NAME_STYLE]
 		);
 		vi.restoreAllMocks();
 		await page.viewport(DESKTOP.width, DESKTOP.height);
@@ -57,11 +57,18 @@ describe('model picker drawer on a phone', () => {
 	it("opens on the short view with the chat's model, even with no other in reach", async () => {
 		const screen = render(ModelsSelector);
 
+		// the button wears the chat model's quant, as the setting keeps it
+		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
+
 		await screen.getByRole('button').click();
 
 		await expect.element(screen.getByRole('button', { name: 'All models' })).toBeVisible();
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
-		await expect.element(screen.getByText('Q8_0')).not.toBeInTheDocument();
+
+		// and the sheet lists the chat's model with its quant, alone in reach
+		const sheet = screen.getByRole('dialog');
+
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q8_0')).not.toBeInTheDocument();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 	});
 
@@ -72,13 +79,15 @@ describe('model picker drawer on a phone', () => {
 
 		await screen.getByRole('button').click();
 
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
-		await expect.element(screen.getByText('Q8_0')).toBeVisible();
+		const sheet = screen.getByRole('dialog');
+
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q8_0')).toBeVisible();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 
 		await screen.getByRole('button', { name: 'All models' }).click();
 
 		await expect.element(screen.getByRole('heading', { name: 'All models' })).toBeVisible();
-		await expect.element(screen.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
 	});
 });

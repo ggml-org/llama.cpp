@@ -1,0 +1,36 @@
+{
+  "name": "@ggml-org/llama-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The MCP client of llama.cpp frontend apps: connect to MCP servers, run their tools, prompts and resources, and sign in with OAuth from the browser.",
+  "homepage": "https://github.com/ggml-org/llama.cpp/tree/master/ui/lib/mcp",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ggml-org/llama.cpp.git",
+    "directory": "ui/lib/mcp"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./logo.svg": "./src/logo.svg"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "vitest --run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3",
+    "vitest": "5.0.5"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
