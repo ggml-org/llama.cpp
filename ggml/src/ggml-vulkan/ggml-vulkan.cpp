@@ -2303,7 +2303,6 @@ static uint32_t ggml_vk_moe_gate_up_ksplit(bool dense) {
 
 // Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
 static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, size_t & len, const char *& data) {
-    GGML_UNUSED(device); // only used with the native fp4 shaders
     switch (type) {
         case GGML_TYPE_F32:     len = mul_mat_vec_moe_f32_f32_len;      data = mul_mat_vec_moe_f32_f32_data;      return true;
         case GGML_TYPE_F16:     len = mul_mat_vec_moe_f16_f32_len;      data = mul_mat_vec_moe_f16_f32_data;      return true;
@@ -2331,18 +2330,14 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
         case GGML_TYPE_IQ4_XS:  len = mul_mat_vec_moe_iq4_xs_f32_len;   data = mul_mat_vec_moe_iq4_xs_f32_data;   return true;
         case GGML_TYPE_IQ4_NL:  len = mul_mat_vec_moe_iq4_nl_f32_len;   data = mul_mat_vec_moe_iq4_nl_f32_data;   return true;
         case GGML_TYPE_MXFP4:
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
             if (device->ocp_fp4) {
                 len = mul_mat_vec_moe_mxfp4_f32_ocp_len; data = mul_mat_vec_moe_mxfp4_f32_ocp_data; return true;
             }
-#endif
             len = mul_mat_vec_moe_mxfp4_f32_len; data = mul_mat_vec_moe_mxfp4_f32_data; return true;
         case GGML_TYPE_NVFP4:
-#if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
             if (device->ocp_fp4) {
                 len = mul_mat_vec_moe_nvfp4_f32_ocp_len; data = mul_mat_vec_moe_nvfp4_f32_ocp_data; return true;
             }
-#endif
             len = mul_mat_vec_moe_nvfp4_f32_len; data = mul_mat_vec_moe_nvfp4_f32_data; return true;
         default:
             return false;
