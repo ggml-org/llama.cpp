@@ -1386,6 +1386,92 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+// on CUDA only mm_moved moves, next to mm_first; the bias MUL_MAT and the MUL_MATs after a write to their src1 stay
+static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend_t cpu, bool use_device_host_buft) {
+    const std::vector<ggml_backend_t> backends = { backend, cpu };
+
+    const int     GPU        = 0;
+    const int64_t ne         = 64;
+    const size_t  graph_size = 64;
+
+    backend_consts consts(backends, ne);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_context_ptr ctx_static(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * w       = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_Q8_0, ne, ne);
+    ggml_tensor * row_ids = ggml_new_tensor_1d(ctx_static.get(), GGML_TYPE_I64, 1);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx_static.get(), backend));
+    GGML_ASSERT(buf != nullptr);
+
+    // w is 127, row_ids selects row 0
+    const std::vector<float> w_f32(ne*ne, 127.0f);
+    std::vector<uint8_t> w_q8_0(ggml_nbytes(w));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, w_f32.data(), w_q8_0.data(), 0, ne, ne, nullptr);
+    ggml_backend_tensor_set(w, w_q8_0.data(), 0, ggml_nbytes(w));
+    const int64_t row_id = 0;
+    ggml_backend_tensor_set(row_ids, &row_id, 0, sizeof(row_id));
+
+    ggml_context_ptr ctx_compute(ggml_init({ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+    ggml_context * ctx = ctx_compute.get();
+    helper_graph g(ctx, graph_size);
+
+    ggml_tensor * one = consts.one[GPU];
+    ggml_tensor * x   = g.add(ggml_scale(ctx, one, 127.0f), GPU);
+
+    ggml_tensor * mm_first = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_first"), GPU);
+    g.add(ggml_scale(ctx, one, 3.0f), GPU);
+    ggml_tensor * mm_moved = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_moved"), GPU);
+
+    ggml_tensor * mm_bias = g.add(ggml_set_name(ggml_add(ctx, g.add(ggml_mul_mat(ctx, w, x), GPU), one), "mm_bias"), GPU);
+    g.add(ggml_scale_inplace(ctx, x, 2.0f), GPU);
+    ggml_tensor * mm_after_inplace = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_after_inplace"), GPU);
+
+    ggml_tensor * base = g.add(ggml_scale(ctx, one, 127.0f), GPU);
+    ggml_tensor * view = ggml_view_1d(ctx, base, ne, 0);
+    ggml_tensor * mm_view = g.add(ggml_set_name(ggml_mul_mat(ctx, w, view), "mm_view"), GPU);
+    g.add(ggml_set_rows(ctx, base, g.add(ggml_scale(ctx, one, 254.0f), GPU), row_ids), GPU);
+    ggml_tensor * mm_after_set_rows = g.add(ggml_set_name(ggml_mul_mat(ctx, w, view), "mm_after_set_rows"), GPU);
+
+    // exact in F32
+    const float dot = 127.0f*127.0f*(float) ne;
+    const std::vector<helper_check> checks = {
+        { mm_first, dot }, { mm_moved, dot }, { mm_bias, dot + 1.0f }, { mm_after_inplace, 2.0f*dot }, { mm_view, dot }, { mm_after_set_rows, 2.0f*dot },
+    };
+    for (const helper_check & c : checks) {
+        ggml_set_output(c.tensor);
+    }
+
+    const auto graph_nodes = [&]() {
+        std::vector<ggml_tensor *> nodes;
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
+            nodes.push_back(ggml_graph_node(g.gf, i));
+        }
+        return nodes;
+    };
+    const std::vector<ggml_tensor *> original = graph_nodes();
+    // the expected order after the CUDA reorder: mm_moved right after mm_first, the other nodes in their order
+    std::vector<ggml_tensor *> expected = original;
+    expected.erase(std::find(expected.begin(), expected.end(), mm_moved));
+    expected.insert(std::find(expected.begin(), expected.end(), mm_first) + 1, mm_moved);
+
+    const test_result res = run_and_check(sched.get(), g, backends, checks, ne);
+    if (res != TEST_OK || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") != 0) {
+        return res;
+    }
+    const std::vector<ggml_tensor *> nodes = graph_nodes();
+    if (nodes == original) {
+        return skip("node order not checked: CUDA did not reorder the graph (no MMVQ groups on this GPU, or fusion disabled)");
+    }
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (nodes[i] != expected[i]) {
+            return fail("node %zu is %s '%s', expected %s '%s'", i, ggml_op_desc(nodes[i]), ggml_get_name(nodes[i]),
+                    ggml_op_desc(expected[i]), ggml_get_name(expected[i]));
+        }
+    }
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1489,6 +1575,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
+            case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {
