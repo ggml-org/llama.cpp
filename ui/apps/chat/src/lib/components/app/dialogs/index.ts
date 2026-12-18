@@ -116,6 +116,13 @@ export { default as DialogConversationArchive } from './DialogConversationArchiv
 export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
 
 /**
+ * **DialogConfirmMcpOff** - Confirm turning Enable MCP off
+ *
+ * The model loses every tool in chats, the MCP servers' and the browser's. Rendered by the settings dialog and the phone's settings sheet.
+ */
+export { default as DialogConfirmMcpOff } from './DialogConfirmMcpOff.svelte';
+
+/**
  * **DialogConversationDelete** - Confirm deleting a conversation
  *
  * Destructive confirmation shared by every conversation delete entry point

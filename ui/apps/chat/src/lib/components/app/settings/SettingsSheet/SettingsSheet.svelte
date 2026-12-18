@@ -17,7 +17,7 @@
 	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { RefreshCw, RotateCcw, SlidersHorizontal } from '@lucide/svelte';
-	import { SearchInput } from '#lib/components/app/index.ts';
+	import { DialogConfirmMcpOff, SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
@@ -177,8 +177,21 @@
 		scrollTo(scrollStack.pop() ?? 0);
 	}
 
-	/** Saves one change as it is made, checked and coupled as the desktop's Save does it. */
+	let confirmingMcpOff = $state(false);
+
+	// turning MCP off takes every tool away from chats, so it waits for a yes
 	function commit(key: string, value: string | boolean) {
+		if (key === SETTINGS_KEYS.ENABLE_MCP && value === false) {
+			confirmingMcpOff = true;
+
+			return;
+		}
+
+		save(key, value);
+	}
+
+	/** Saves one change as it is made, checked and coupled as the desktop's Save does it. */
+	function save(key: string, value: string | boolean) {
 		const updates: Record<string, string | number | boolean> = { [key]: value };
 
 		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
@@ -217,7 +230,9 @@
 		if (String(previous ?? '') === String(updates[key])) return;
 
 		settingsStore.updateMultipleConfig(updates);
-		settingsReverts.record(key, previous);
+
+		// a switch is undone by flipping it back
+		if (typeof updates[key] !== 'boolean') settingsReverts.record(key, previous);
 	}
 
 	function setTheme(theme: string) {
@@ -276,6 +291,15 @@
 		</AlertDialog.Footer>
 	</AlertDialog.Content>
 </AlertDialog.Root>
+
+<DialogConfirmMcpOff
+	bind:open={confirmingMcpOff}
+	onCancel={() => (confirmingMcpOff = false)}
+	onConfirm={() => {
+		confirmingMcpOff = false;
+		save(SETTINGS_KEYS.ENABLE_MCP, false);
+	}}
+/>
 
 {#snippet themeTile(theme: ColorMode)}
 	{@const isDark = theme === ColorMode.DARK}
@@ -452,9 +476,8 @@
 			withPicker
 		/>
 	{:else if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-		<!-- the list comes from the extension registry, not from settings fields; its cards are the
-		     sheet's groups themselves, so no group surface wraps them. The switch closes the list, and
-		     steps aside in a server's details or the add form -->
+		<!-- the list comes from the extension registry; its cards are the sheet's groups, so no group surface wraps them -->
+		<!-- the switch closes the list, and steps aside in a server's details or the add form -->
 		<SettingsChatMcpServersTab>
 			{#snippet footer()}
 				{@render sectionGroups()}

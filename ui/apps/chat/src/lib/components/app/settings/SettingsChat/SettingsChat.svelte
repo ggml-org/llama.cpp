@@ -2,7 +2,7 @@
 	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
-	import { SearchInput } from '#lib/components/app/index.ts';
+	import { DialogConfirmMcpOff, SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatDesktopSidebar,
 		SettingsChatEssentials,
@@ -237,7 +237,20 @@
 
 	// every field commits as it is changed, checked and adjusted as the old Save did it; the field
 	// keeps a Revert for the window while its value can be put back
+	let confirmingMcpOff = $state(false);
+
+	// turning MCP off takes every tool away from chats, so it waits for a yes
 	function handleConfigChange(key: string, value: string | boolean) {
+		if (key === SETTINGS_KEYS.ENABLE_MCP && value === false) {
+			confirmingMcpOff = true;
+
+			return;
+		}
+
+		applyConfigChange(key, value);
+	}
+
+	function applyConfigChange(key: string, value: string | boolean) {
 		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
 			try {
 				JSON.parse(value);
@@ -278,7 +291,9 @@
 		if (String(previous ?? '') === String(committed)) return;
 
 		settingsStore.updateConfig(key, committed);
-		settingsReverts.record(key, previous);
+
+		// a switch is undone by flipping it back
+		if (typeof committed !== 'boolean') settingsReverts.record(key, previous);
 	}
 </script>
 
@@ -343,6 +358,15 @@
 		</div>
 	</div>
 </div>
+
+<DialogConfirmMcpOff
+	bind:open={confirmingMcpOff}
+	onCancel={() => (confirmingMcpOff = false)}
+	onConfirm={() => {
+		confirmingMcpOff = false;
+		applyConfigChange(SETTINGS_KEYS.ENABLE_MCP, false);
+	}}
+/>
 
 {#snippet search()}
 	<SearchInput

@@ -162,7 +162,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		slug: SETTINGS_SECTION_SLUGS.AGENTIC,
 		title: SETTINGS_SECTION_TITLES.AGENTIC
 	},
-	// the switch on top, and the MCP servers' page under it while MCP is on
+	// the MCP servers' page while MCP is on, with the switch under the list
 	{
 		groups: [{ keys: [SETTINGS_KEYS.ENABLE_MCP], title: SETTINGS_SECTION_TITLES.EXTENSIONS }],
 		icon: McpLogo,
