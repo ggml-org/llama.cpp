@@ -1,10 +1,5 @@
 #include "common.h"
 
-// ####################################
-// ## Section 2: GGML Op Definitions ##
-// ####################################
-
-
 // The following is an example showing the bare minimum for creating a test for a GGML op.
 
 // GGML_OP_EXAMPLE
