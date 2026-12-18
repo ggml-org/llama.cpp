@@ -159,10 +159,10 @@ static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t mi
     if (alloc->n_chunks >= GGML_VBUFFER_MAX_CHUNKS) {
         return -1;
     }
-    // reuse the record of a chunk from an earlier plan, see ggml_dyn_tallocr_reset
     struct tallocr_chunk * chunk = alloc->chunks[alloc->n_chunks];
     if (chunk == NULL) {
         chunk = calloc(1, sizeof(struct tallocr_chunk));
+        GGML_ASSERT(chunk != NULL);
         alloc->chunks[alloc->n_chunks] = chunk;
     }
     chunk->n_free_blocks = 1;
@@ -358,7 +358,7 @@ static void ggml_dyn_tallocr_free_bytes(struct ggml_dyn_tallocr * alloc, struct 
 }
 
 static void ggml_dyn_tallocr_reset(struct ggml_dyn_tallocr * alloc) {
-    // keep the chunk records, so that planning a graph again does not reallocate them
+    // ggml_dyn_tallocr_new_chunk resets each record on reuse
     alloc->n_chunks = 0;
 
 #ifdef GGML_ALLOCATOR_DEBUG
@@ -517,11 +517,11 @@ struct ggml_gallocr {
 
     struct node_alloc * node_allocs; // [n_nodes]
     int n_nodes;
-    int node_allocs_size; // capacity of node_allocs
+    int node_allocs_capacity;
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
-    int leaf_allocs_size; // capacity of leaf_allocs
+    int leaf_allocs_capacity;
 };
 
 static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
@@ -919,12 +919,12 @@ static bool ggml_gallocr_reserve_n_impl(
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
     // set the node_allocs from the hash table
-    // the arrays grow to the largest graph planned so far, so that a smaller graph in between does not cause reallocations
-    if (galloc->node_allocs_size < graph->n_nodes) {
+    // keep capacity when alternating between smaller and larger graphs
+    if (galloc->node_allocs_capacity < graph->n_nodes) {
         free(galloc->node_allocs);
         galloc->node_allocs = calloc(graph->n_nodes, sizeof(struct node_alloc));
         GGML_ASSERT(galloc->node_allocs != NULL);
-        galloc->node_allocs_size = graph->n_nodes;
+        galloc->node_allocs_capacity = graph->n_nodes;
     }
     galloc->n_nodes = graph->n_nodes;
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -954,11 +954,11 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
     }
-    if (galloc->leaf_allocs_size < graph->n_leafs) {
+    if (galloc->leaf_allocs_capacity < graph->n_leafs) {
         free(galloc->leaf_allocs);
         galloc->leaf_allocs = calloc(graph->n_leafs, sizeof(galloc->leaf_allocs[0]));
         GGML_ASSERT(galloc->leaf_allocs != NULL);
-        galloc->leaf_allocs_size = graph->n_leafs;
+        galloc->leaf_allocs_capacity = graph->n_leafs;
     }
     galloc->n_leafs = graph->n_leafs;
     for (int i = 0; i < graph->n_leafs; i++) {
