@@ -640,6 +640,32 @@ static void test_buffer_size_zero() {
     GGML_ASSERT(backend_b.context->allocated_total() == 0);
 }
 
+// A smaller plan must forget the extra chunks and high-water marks of the larger one.
+static void test_repeated_reserve() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    for (int count : { 4, 1, 4, 1 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        for (int i = 0; i < count; ++i) {
+            ggml_tensor * x = make_input_with_size(ctx, count == 1 ? 8 : 16);
+            ggml_tensor * y = ggml_scale(ctx, x, 2.0f);
+            ggml_set_output(y);
+            ggml_build_forward_expand(graph, y);
+        }
+
+        size_t size;
+        ggml_gallocr_reserve_n_size(galloc.get(), graph, nullptr, nullptr, &size);
+        ggml_gallocr_ptr fresh(ggml_gallocr_new(&backend.buffer_type));
+        size_t expected;
+        ggml_gallocr_reserve_n_size(fresh.get(), graph, nullptr, nullptr, &expected);
+        GGML_ASSERT(size == expected);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+    }
+}
+
 // Test re-using gallocr for a different graph. The new graph has the same
 // total size, but one of the chunks is larger, so reallocation is required.
 static void test_reallocation() {
@@ -1448,6 +1474,7 @@ int main() {
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
+    run("test_repeated_reserve", test_repeated_reserve);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
