@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE, // block draft with an embedded LiteTree scorer
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -350,6 +351,7 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool n_max_explicit = false;
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -424,16 +426,26 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    bool has_type(common_speculative_type type) const {
+        return std::find(types.begin(), types.end(), type) != types.end();
+    }
+
+    bool has_tree() const {
+        return has_type(COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE);
+    }
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP      ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3   ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH   ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK   ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE;
         });
 
+        // TODO: resolve the effective draft limit before the target allocates rollback snapshots.
         return needs_rs_seq ? draft.n_max : 0u;
     }
 };
@@ -1135,6 +1147,8 @@ struct common_memory {
 
     void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr);
 
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) const;
+
     // aborts execution on failure
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
@@ -1161,6 +1175,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      parent = -2; // see llama_batch_ext_set_parent(), -2 if unset
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1179,6 +1194,7 @@ struct common_batch {
     // content type of the batch, all entries carry the same combination
     bool has_token() const { return !tokens.empty() && tokens[0].id != LLAMA_TOKEN_NULL; }
     bool has_embd () const { return !tokens.empty() && tokens[0].embd.data != nullptr; }
+    bool has_parents() const { return !tokens.empty() && tokens.front().parent == -1; }
 
     void clear();
 
@@ -1192,6 +1208,7 @@ struct common_batch {
     bool add_seq(int32_t idx, llama_seq_id seq_id);
 
     bool set_output(int32_t idx, bool value);
+    bool set_parent(int32_t idx, int32_t parent);
 
     // attach a token embedding to the entry at idx, can only be set once per entry
     bool set_embd(int32_t idx, llama_embd embd);
