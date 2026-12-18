@@ -217,6 +217,7 @@ pre_computed_hashes = [
     {"name": "k2-horizon", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/IFM/K2-Horizon-0.9B", "chkhsh": "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a"},
     # MiniMind (jingyaogong/minimind-3): standard ByteLevel BPE with GPT-2 regex - same pre-tokenizer as gpt-2
     {"name": "gpt-2", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/jingyaogong/minimind-3", "chkhsh": "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41"},
+    {"name": "gpt-2", "tokt": TOKENIZER_TYPE.BPE, "repo": "https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat", "chkhsh": "3cf38efd6f790de87c7d3e13011317a2614120ad3fea535981509eef7e153699"},
 ]
 
 
