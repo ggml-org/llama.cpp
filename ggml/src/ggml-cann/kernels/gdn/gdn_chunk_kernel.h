@@ -31,7 +31,6 @@
 #include "../../cann_arch.h"
 
 #if CANN_ARCH_910B
-// Fixed chunk shape shared by both branches.
 #define GDN_CHUNK_C 64u
 
 // Largest padded head size (dp) the 910B branch carries: one Cube tile in M and N, see gdn_chunk_plan_make.
@@ -93,70 +92,23 @@ struct gdn_chunk_rt {
 #define GDN_CHUNK_TILING_SLOT 1024u
 
 #elif CANN_ARCH_310P
-// Per-pair GM workspace operands. The host lays the block out from the real (c, s16) tiling and
-// passes the byte offsets in gdn_chunk_params; the kernel only indexes through this table.
-enum gdn_chunk_ws_op {
-    GDN_C_WS_K_HI = 0,   // [c, s16] f16, A of the gram/proj GEMMs
-    GDN_C_WS_K_LO,
-    GDN_C_WS_Q_HI,       // [c, s16] f16
-    GDN_C_WS_Q_LO,
-    GDN_C_WS_M_HI,       // [s16, s16] f16, B of the projections
-    GDN_C_WS_M_LO,
-    GDN_C_WS_KT_HI,      // [s16, c] f16, k * exp(c_C - c_t) transposed
-    GDN_C_WS_KT_LO,
-    GDN_C_WS_GQK_HI,     // [c, c] f16, decayed + masked q k^T
-    GDN_C_WS_GQK_LO,
-    GDN_C_WS_D_HI,       // [s16, c] f16, solved delta transposed
-    GDN_C_WS_D_LO,
-    GDN_C_WS_GKK,        // [c, c] f32
-    GDN_C_WS_GQK,        // [c, c] f32
-    GDN_C_WS_PK,         // [c, s16] f32
-    GDN_C_WS_PQ,         // [c, s16] f32
-    GDN_C_WS_OUTI,       // [c, s16] f32, intra-chunk output
-    GDN_C_WS_U2,         // [s16, s16] f32, state update
-    GDN_C_WS_MF32,       // [s16, s16] f32, recurrent state carried across chunks
-    GDN_C_WS_COUNT
-};
 
+#define GDN_CHUNK_C 16u
+#define GDN_CHUNK_D_SMALL 64u
+#define GDN_CHUNK_D_LARGE 128u
+#define GDN_CHUNK_PARAM_WORDS 11u
+
+// Only the chunk launch uses this layout. The vector launch has its own tiling parameters.
 struct gdn_chunk_params {
-    uint32_t c;      // chunk length (tokens), multiple of 16
-    uint32_t s;      // head size
-    uint32_t s16;    // align_up(s, 16): f16 GEMM K/N padding
-    uint32_t h;
-    uint32_t hk;
-    uint32_t n_tokens;
-    uint32_t n_seqs;
-    uint32_t n_chunks;
-    uint32_t pairs;
-    float    scale;
-
-    // The output is a concatenation of rows of s floats: attention rows first, the final state
-    // rows after. state_padded selects the padded workspace (row addressing) over the flat dst.
-    uint32_t out_row_stride;
-    uint32_t attn_rows;
-    uint32_t state_padded;
-    uint32_t state_base;
-
-    uint32_t s_s3;
+    uint32_t s, h, hk, n_tokens, n_seqs;
+    float scale;
     uint32_t q_s1, q_s2, q_s3;
     uint32_t k_s1, k_s2, k_s3;
     uint32_t v_s1, v_s2, v_s3;
     uint32_t g_s1, g_s2, g_s3;
     uint32_t b_s1, b_s2, b_s3;
-
-    uint32_t ws_end;                  // bytes of one pair workspace block
-    uint32_t ws_off[GDN_C_WS_COUNT];  // operand byte offsets inside one pair block
-
-    uint32_t ub_d, ub_cc, ub_f, ub_t, ub_s;   // vector UB buffer bytes
-    uint32_t mws_gram, mws_proj, mws_out;     // per-Matmul local workspace bytes
+    uint32_t s_s3;
 };
-
-// Three TCubeTilings (gram, projection, out/state) follow the params block in GM. The GEMM shapes
-// are padded to the proven families (see the host planner), so the intra and state GEMMs share the
-// third object exactly like the original dav-m200 kernel.
-#define GDN_CHUNK_TILING_SLOT 256u
-#define GDN_CHUNK_TILING_BYTES (3u * GDN_CHUNK_TILING_SLOT)
-#define GDN_CHUNK_PARAM_BYTES ((sizeof(gdn_chunk_params) + 255u) & ~255u)
 
 #endif
 
@@ -164,8 +116,8 @@ struct gdn_chunk_params {
 static_assert(sizeof(gdn_chunk_params) == GDN_CHUNK_PARAM_WORDS * sizeof(uint64_t),
               "gdn_chunk_params must be a multiple of 8 bytes");
 #elif CANN_ARCH_310P && defined(__cplusplus)
-static_assert(sizeof(gdn_chunk_params) % sizeof(uint32_t) == 0,
-              "gdn_chunk_params is copied as 32-bit words");
+static_assert(sizeof(gdn_chunk_params) == GDN_CHUNK_PARAM_WORDS * sizeof(uint64_t),
+              "gdn_chunk_params must match the chunk launch");
 #endif
 
 #endif // GGML_CANN_GDN_CHUNK_KERNEL_H

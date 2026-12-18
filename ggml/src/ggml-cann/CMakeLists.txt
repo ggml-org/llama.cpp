@@ -120,7 +120,7 @@ if (CANN_INSTALL_DIR)
                 target_link_libraries(ggml-cann PRIVATE ggml_cann_kernels)
                 target_compile_definitions(ggml-cann PRIVATE GGML_CANN_CUSTOM_KERNELS)
                 if (SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P")
-                    # host-side matmul tiling for the chunked GDN kernel (kernels/gdn/gdn.cpp)
+                    # The vector kernel queries the UB capacity through PlatformAscendC.
                     target_include_directories(ggml-cann PRIVATE ${ASCEND_CANN_PACKAGE_LINUX_PATH}/asc/include)
                     target_link_libraries(ggml-cann PRIVATE tiling_api platform)
                 endif()

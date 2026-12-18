@@ -903,907 +903,343 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
 
 
 #elif CANN_ARCH_310P
-// Chunked GDN prefill kernel. One launch runs every 64-token chunk of one (head, sequence) pair; the 910B branch uses the MIX Cube/Vector cores, the 310P branch the combined AI core. CANN_ARCH_* in cann_arch.h selects the branch, so only one of them is compiled.
+// 310P chunked gated delta net. Each block advances one independent (sequence, value head)
+// through all token tiles and retains its FP32 state in UB between tiles.
+
 #include "kernel_operator.h"
-#include "../../cann_arch.h"
 #include "gdn_chunk_kernel.h"
 
-
-// Rows of a [s16, s16] f32 tile handled per pass. The device picks the largest value <= 32 that
-// keeps one pass inside dF (max(c*s16, c*c) floats); the host sizes fF for 32 rows. 32 rows is
-// 16 KB at s16 == 128 and halves the number of state/cast passes at the perf shapes.
-
-
-
-
-
-// Chunked GDN prefill kernel for dav-m200 (310P). One combined-AICORE block per (sequence, value
-// head) pair; the block loops over ceil(T/c) chunks in one launch and carries the recurrent state
-// M = S^T in f32 through the loop.
-//
-// The kernel is shape-generic: the host computes the chunk length c, the f16 alignment s16 =
-// align_up(s,16), the three TCubeTilings, the per-pair workspace layout and every UB buffer size,
-// and passes them in gdn_chunk_params. Math per chunk of `rows` real tokens (identical to the
-// sequential kernel):
-//   c_t = cumsum(g), A_t = exp(c_t)
-//   L[t,r]   = exp(min(c_t-c_r,0)) (k_t.k_r)  [r < t]      (beta applied to the solved rows)
-//   Gqk_d[t,r]= exp(min(c_t-c_r,0)) (q_t.k_r) [r <= t]
-//   Pk = A_t (K M^T), Pq = A_t (Q M^T);  Delta = beta (V - Pk)
-//   (I+L) D = Delta (vector forward substitution, f32)
-//   O = Pq + Gqk D ;  M <- exp(c_C) M + D^T Ks,  Ks = k exp(c_C-c_t)
-//
-// All Cube GEMMs keep aligned shapes (M is c or s16, N is c or s16, K is c or s16) because the
-// padded lanes are zeroed: K/Q columns >= s are masked to zero, and for a tail chunk the operand
-// rows >= rows are zeroed before the transposes, so the K dimension padding of the intra/state
-// GEMMs contributes exactly zero. The vector phases process only the real `rows` rows.
-//
-// NT-only Cube form (dav-m200: no transA, transB=0 broken for N>64), f16 hi/lo operands with three
-// accumulating IterateAll passes into f32 GM:
-//   GEMM1 G_kk = K   * K^T   (c, c, s16)
-//   GEMM2 G_qk = Q   * K^T   (c, c, s16)
-//   GEMM3 P_k  = K   * M^T   (c, s16, s16)
-//   GEMM4 P_q  = Q   * M^T   (c, s16, s16)
-//   GEMM5 OUTi = Gqk_d * D^T (c, s16, c)
-//   GEMM6 U2   = D^T * K'^T  (s16, s16, c)
-#include "adv_api/matmul/matmul_intf.h"
 using namespace AscendC;
 
 namespace {
 
-constexpr uint32_t TILING_SLOT = GDN_CHUNK_TILING_SLOT;
-constexpr uint32_t T_GP = 0, T_PROJ = 1, T_OUT = 2;
+constexpr uint32_t C  = GDN_CHUNK_C;
+constexpr uint32_t R  = 32; // rows per Cube tile
+constexpr uint32_t CC = C * C;
 
-__aicore__ inline uint32_t MinU32(uint32_t a, uint32_t b) {
-    return a < b ? a : b;
+template <HardEvent E>
+__aicore__ inline void fence() {
+    const event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(E));
+    SetFlag<E>(id);
+    WaitFlag<E>(id);
 }
 
-__aicore__ inline void CopyTiling(TCubeTiling & dst, const __gm__ uint8_t * src) {
-    const __gm__ uint32_t * s = reinterpret_cast<const __gm__ uint32_t *>(src);
-    uint32_t *              d = reinterpret_cast<uint32_t *>(&dst);
-    for (uint32_t i = 0; i < sizeof(TCubeTiling) / sizeof(uint32_t); ++i) {
-        d[i] = s[i];
-    }
-}
+// Input and output views are row-major in UB. One fractal is 16 x 16 elements.
+template <uint32_t D>
+class GdnCube {
+    static constexpr uint32_t F = 16;
+    static constexpr uint32_t plane = R * D;
+    TBuf<TPosition::A1> a1;
+    TBuf<TPosition::B1> b1;
+    TBuf<TPosition::A2> a2;
+    TBuf<TPosition::B2> b2;
+    TBuf<TPosition::CO1> c1;
+    TBuf<TPosition::VECCALC> packed, work;
 
-// one row of `count` floats from GM to a 32B aligned UB slot (count-mode tail for dav-m200)
-__aicore__ inline void CopyRowIn(const LocalTensor<float> & dst, uint32_t dst_off,
-        const GlobalTensor<float> & src, uint64_t gm_off, uint32_t count) {
-    const uint32_t blocks = count / 8u;
-    if (blocks > 0) {
-        DataCopyParams p((uint16_t) 1, (uint16_t) blocks, (uint16_t) 0, (uint16_t) 0);
-        DataCopy(dst[dst_off], src[gm_off], p);
-    }
-    for (uint32_t i = blocks * 8u; i < count; ++i) {
-        dst.SetValue((int32_t) (dst_off + i), src.GetValue((int32_t) (gm_off + i)));
-    }
-}
+    __aicore__ inline void stage(LocalTensor<float> x, LocalTensor<half> l1,
+                                 uint32_t rows, uint32_t cols) {
+        const uint32_t count = rows * cols;
+        auto h = packed.Get<half>();
+        auto err = work.Get<float>();
+        PipeBarrier<PIPE_V>();
+        Cast(h, x, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+        Cast(err, h, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+        Sub(err, x, err, count);
+        PipeBarrier<PIPE_V>();
+        Cast(h[plane], err, RoundMode::CAST_NONE, count);
 
-// one row of `count` floats from a UB slot to GM
-__aicore__ inline void CopyRowOut(GlobalTensor<float> dst, uint64_t gm_off, const LocalTensor<float> & src,
-        uint32_t src_off, uint32_t count) {
-    const uint32_t blocks = count / 8u;
-    if (blocks > 0) {
-        DataCopyParams p((uint16_t) 1, (uint16_t) blocks, (uint16_t) 0, (uint16_t) 0);
-        DataCopy(dst[gm_off], src[src_off], p);
-    }
-    for (uint32_t i = blocks * 8u; i < count; ++i) {
-        dst.SetValue((int32_t) (gm_off + i), src.GetValue((int32_t) (src_off + i)));
-    }
-}
-
-using AType = MatmulType<TPosition::GM, CubeFormat::ND, half, false>;
-using BType = MatmulType<TPosition::GM, CubeFormat::ND, half, true>;
-using CType = MatmulType<TPosition::GM, CubeFormat::ND, float>;
-using MmObj = Matmul<AType, BType, CType, CType>;
-
-// The three Cube objects are large; keeping them in their own holder (constructed in the kernel
-// stub and passed by reference) keeps every function's stack frame under the dav-m200 limit.
-struct GdnCube {
-    MmObj       gram;
-    MmObj       proj;
-    MmObj       out;
-    TCubeTiling t_gram;
-    TCubeTiling t_proj;
-    TCubeTiling t_out;
-
-    __aicore__ __attribute__((noinline)) void Init(AscendC::TPipe * pipe, const __gm__ uint8_t * tiling_gm,
-            const LocalTensor<uint8_t> & ws_gram, const LocalTensor<uint8_t> & ws_proj,
-            const LocalTensor<uint8_t> & ws_out) {
-        CopyTiling(t_gram, tiling_gm + T_GP * TILING_SLOT);
-        CopyTiling(t_proj, tiling_gm + T_PROJ * TILING_SLOT);
-        CopyTiling(t_out, tiling_gm + T_OUT * TILING_SLOT);
-        gram.SetSubBlockIdx(0);
-        proj.SetSubBlockIdx(0);
-        out.SetSubBlockIdx(0);
-        gram.Init(&t_gram, pipe);
-        proj.Init(&t_proj, pipe);
-        out.Init(&t_out, pipe);
-        // One private local workspace per Matmul object: sharing one region across objects corrupts
-        // the previous object's in-flight L0C->GM copy-out.
-        gram.SetLocalWorkspace(ws_gram);
-        proj.SetLocalWorkspace(ws_proj);
-        out.SetLocalWorkspace(ws_out);
+        fence<HardEvent::V_MTE3>();
+        fence<HardEvent::MTE1_MTE3>();
+        const uint16_t gap = static_cast<uint16_t>(cols / F - 1);
+        for (uint32_t s = 0; s < 2; ++s) {
+            for (uint32_t j = 0; j < cols / F; ++j) {
+                DataCopy(l1[s * plane + j * rows * F], h[s * plane + j * F],
+                         {static_cast<uint16_t>(rows), 1, gap, 0});
+            }
+        }
+        fence<HardEvent::MTE3_V>();
+        fence<HardEvent::MTE3_MTE1>();
     }
 
-    __aicore__ inline void Gemm3(MmObj & mm, const GlobalTensor<half> & aHi, const GlobalTensor<half> & aLo,
-            const GlobalTensor<half> & bHi, const GlobalTensor<half> & bLo, const GlobalTensor<float> & c,
-            int32_t M, int32_t N, int32_t K) {
-        PipeBarrier<PIPE_ALL>();
-        mm.SetOrgShape(M, N, K);
-        mm.SetSingleShape(M, N, K);
-        mm.SetTensorA(aHi, false);
-        mm.SetTensorB(bHi, true);
-        mm.IterateAll(c, 0);
-        PipeBarrier<PIPE_ALL>();
-        mm.SetTensorA(aLo, false);
-        mm.SetTensorB(bHi, true);
-        mm.IterateAll(c, 1);
-        PipeBarrier<PIPE_ALL>();
-        mm.SetTensorA(aHi, false);
-        mm.SetTensorB(bLo, true);
-        mm.IterateAll(c, 1);
-        // dav-m200: PIPE_ALL does not cover the fixpipe (SUPPORTED_PIPE for __NPU_ARCH__ == 2002
-        // lists S/V/M/MTE1/MTE2/MTE3), so the L0C -> GM copy-out of the last pass can still be in
-        // flight when the vector side reads the result. Park the fixpipe explicitly.
-        PipeBarrier<PIPE_ALL>();
+    // Each output row of fractals gathers a row or a column of the staged operand.
+    __aicore__ inline void load(LocalTensor<half> l0, LocalTensor<half> l1,
+                                uint32_t rows, uint32_t cols, bool swap, bool transpose) {
+        fence<HardEvent::M_MTE1>();
+        const uint32_t nr = rows / F;
+        const uint32_t nc = cols / F;
+        for (uint32_t s = 0; s < 2; ++s) {
+            LoadData2dParams spec(0, static_cast<uint16_t>(nc),
+                                  static_cast<uint16_t>(swap ? 1 : nr), 0, 0, transpose, 0);
+            for (uint32_t i = 0; i < nr; ++i) {
+                const uint32_t dst = s * plane + i * nc * (F * F);
+                const uint32_t src = s * plane + (swap ? i * nc : i) * (F * F);
+                LoadData(l0[dst], l1[src], spec);
+            }
+        }
+        fence<HardEvent::MTE1_M>();
     }
 
-    __aicore__ inline void End() {
-        gram.End();
-        proj.End();
-        out.End();
+    __aicore__ inline void read_nz(LocalTensor<float> dst, uint32_t m, uint32_t n) {
+        DataCopyEnhancedParams params;
+        params.blockMode = BlockMode::BLOCK_MODE_MATRIX;
+        fence<HardEvent::M_V>();
+        DataCopy(dst, c1.Get<float>(), {static_cast<uint16_t>(n / F),
+                                       static_cast<uint16_t>(m / F), 0, 0}, params);
+        PipeBarrier<PIPE_V>();
+        fence<HardEvent::V_M>();
     }
-};
 
-class GdnChunk310 {
 public:
-    __aicore__ inline GdnChunk310() = default;
-
-    __aicore__ __attribute__((noinline)) void Init(GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR gGm,
-            GM_ADDR betaGm, GM_ADDR stateInGm, GM_ADDR outGm, GM_ADDR wsGm, GM_ADDR paramsGm,
-            GdnCube & cube_in) {
-        GdnLoadParams(params, paramsGm);
-        cube = &cube_in;
-
-        // Largest state-pass height that fits the dF tile for this (c, s16); capped at 32 so the
-        // host's ub_f sizing covers it. dF holds max(c*s16, c*c) floats.
-        const uint32_t d_elems = params.c * params.s16 > params.c * params.c ?
-                params.c * params.s16 : params.c * params.c;
-        rowsTile = d_elems / params.s16;
-        if (rowsTile > 32u) {
-            rowsTile = 32u;
-        }
-        if (rowsTile == 0u) {
-            rowsTile = 1u;
-        }
-
-        pair = (uint32_t) GetBlockIdx();
-        head = pair % params.h;
-        seq  = pair / params.h;
-        hkh  = head % params.hk;
-
-        qBase     = (uint64_t) seq * params.q_s3 + (uint64_t) hkh * params.q_s1;
-        kBase     = (uint64_t) seq * params.k_s3 + (uint64_t) hkh * params.k_s1;
-        vBase     = (uint64_t) seq * params.v_s3 + (uint64_t) head * params.v_s1;
-        gBase     = (uint64_t) seq * params.g_s3 + (uint64_t) head * params.g_s1;
-        bBase     = (uint64_t) seq * params.b_s3 + (uint64_t) head * params.b_s1;
-        stateBase = (uint64_t) seq * params.s_s3 + (uint64_t) head * params.s * params.s;
-        outBaseRow = (uint64_t) seq * params.n_tokens * params.h + head;
-
-        __gm__ uint8_t * ws = wsGm + (uint64_t) pair * params.ws_end;
-        auto asHalf = [](__gm__ uint8_t * p) { return reinterpret_cast<__gm__ half *>(p); };
-        gKhi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_K_HI]), params.c * params.s16);
-        gKlo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_K_LO]), params.c * params.s16);
-        gQhi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_Q_HI]), params.c * params.s16);
-        gQlo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_Q_LO]), params.c * params.s16);
-        gMhi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_M_HI]), params.s16 * params.s16);
-        gMlo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_M_LO]), params.s16 * params.s16);
-        gKthi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_KT_HI]), params.s16 * params.c);
-        gKtlo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_KT_LO]), params.s16 * params.c);
-        gGqkhi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_GQK_HI]), params.c * params.c);
-        gGqklo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_GQK_LO]), params.c * params.c);
-        gDhi.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_D_HI]), params.s16 * params.c);
-        gDlo.SetGlobalBuffer(asHalf(ws + params.ws_off[GDN_C_WS_D_LO]), params.s16 * params.c);
-
-        auto asFloat = [](__gm__ uint8_t * p) { return reinterpret_cast<__gm__ float *>(p); };
-        gGkk.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_GKK]), params.c * params.c);
-        gGqk.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_GQK]), params.c * params.c);
-        gPk.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_PK]), params.c * params.s16);
-        gPq.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_PQ]), params.c * params.s16);
-        gOuti.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_OUTI]), params.c * params.s16);
-        gU2.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_U2]), params.s16 * params.s16);
-        gMf32.SetGlobalBuffer(asFloat(ws + params.ws_off[GDN_C_WS_MF32]), params.s16 * params.s16);
-
-        gQ.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(qGm), (uint64_t) 1 << 31);
-        gK.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(kGm), (uint64_t) 1 << 31);
-        gV.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(vGm), (uint64_t) 1 << 31);
-        gG.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(gGm), (uint64_t) 1 << 31);
-        gBeta.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(betaGm), (uint64_t) 1 << 31);
-        gStateIn.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(stateInGm), (uint64_t) 1 << 31);
-        gOut.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(outGm), (uint64_t) 1 << 31);
-
-        pipe.InitBuffer(bufD, params.ub_d);
-        pipe.InitBuffer(bufCC, params.ub_cc);
-        pipe.InitBuffer(bufF, params.ub_f);
-        pipe.InitBuffer(bufT, params.ub_t);
-        pipe.InitBuffer(bufS, params.ub_s);
-        pipe.InitBuffer(wsGram, params.mws_gram);
-        pipe.InitBuffer(wsProj, params.mws_proj);
-        pipe.InitBuffer(wsOut, params.mws_out);
-
-        dF  = bufD.Get<float>();
-        ccF = bufCC.Get<float>();
-        fF  = bufF.Get<float>();
-        fH  = bufF.Get<half>();
-        tF  = bufT.Get<float>();
-        tH  = bufT.Get<half>();
-        sF  = bufS.Get<float>();
-
-        const uint32_t c = params.c;
-        cVec    = sF[0];
-        expVec  = sF[c];
-        rVec    = sF[2 * c];
-        betaVec = sF[3 * c];
-        maskRow = sF[4 * c];
-        gTile   = sF[4 * c + params.s16];
-        bTile   = sF[4 * c + params.s16 + 8 * c];
-
-        // columns >= s are masked away everywhere; build the 1/0 row once
-        Duplicate(maskRow, 0.0f, (int32_t) params.s16);
-        Duplicate(maskRow, 1.0f, (int32_t) params.s);
-        PipeBarrier<PIPE_ALL>();
-
-        cube->Init(&pipe, paramsGm + GDN_CHUNK_PARAM_BYTES, wsGram.Get<uint8_t>(),
-                wsProj.Get<uint8_t>(), wsOut.Get<uint8_t>());
+    __aicore__ inline void init(TPipe & pipe) {
+        pipe.InitBuffer(a1, 2 * plane * sizeof(half));
+        pipe.InitBuffer(b1, 2 * plane * sizeof(half));
+        pipe.InitBuffer(a2, 2 * plane * sizeof(half));
+        pipe.InitBuffer(b2, 2 * plane * sizeof(half));
+        pipe.InitBuffer(c1, plane * sizeof(float));
+        pipe.InitBuffer(packed, 2 * plane * sizeof(half));
+        pipe.InitBuffer(work, plane * sizeof(float));
     }
 
-    __aicore__ __attribute__((noinline)) void Process() {
-        InitState();
-        for (uint32_t n = 0; n < params.n_chunks; ++n) {
-            const uint32_t t0   = n * params.c;
-            const uint32_t rows = MinU32(params.c, params.n_tokens - t0);
-            PhaseA(rows, t0);
-            LoadOperands(rows, t0);
-            PipeBarrier<PIPE_ALL>();
-            Cube1();
-            PhaseB(rows, t0);
-            PipeBarrier<PIPE_ALL>();
-            Cube2();
-            PhaseC(rows, t0);
-        }
-        FinalState();
-        cube->End();
+    __aicore__ inline void left(LocalTensor<float> x, uint32_t m, uint32_t k, bool transposed) {
+        stage(x, a1.Get<half>(), transposed ? k : m, transposed ? m : k);
+        load(a2.Get<half>(), a1.Get<half>(), m, k, transposed, transposed);
     }
 
-private:
-    __aicore__ inline void GdnLoadParams(gdn_chunk_params & p, GM_ADDR src) {
-        __gm__ uint32_t * w = reinterpret_cast<__gm__ uint32_t *>(src);
-        uint32_t *        d = reinterpret_cast<uint32_t *>(&p);
-        for (uint32_t i = 0; i < sizeof(gdn_chunk_params) / sizeof(uint32_t); ++i) {
-            d[i] = w[i];
-        }
+    __aicore__ inline void right(LocalTensor<float> x, uint32_t k, uint32_t n, bool transposed) {
+        stage(x, b1.Get<half>(), transposed ? n : k, transposed ? k : n);
+        load(b2.Get<half>(), b1.Get<half>(), k, n, transposed, !transposed);
     }
 
-    __aicore__ inline void RowMul(const LocalTensor<float> & dst, const LocalTensor<float> & src0,
-            const LocalTensor<float> & row, uint32_t rows, uint32_t cols, uint32_t stride) {
-        const uint8_t st = (uint8_t) (stride / 8u);
-        for (uint32_t off = 0; off < cols; off += 64) {
-            const uint32_t m = MinU32(cols - off, 64);
-            BinaryRepeatParams rp(1, 1, 1, st, st, 0);
-            Mul(dst[off], src0[off], row[off], (uint64_t) m, (uint8_t) rows, rp);
-        }
-    }
-
-    __aicore__ inline void RowMuls(const LocalTensor<float> & dst, const LocalTensor<float> & src, float v,
-            uint32_t rows, uint32_t cols, uint32_t stride) {
-        const uint8_t st = (uint8_t) (stride / 8u);
-        for (uint32_t off = 0; off < cols; off += 64) {
-            const uint32_t m = MinU32(cols - off, 64);
-            UnaryRepeatParams up(1, 1, st, st);
-            Muls(dst[off], src[off], v, (uint64_t) m, (uint8_t) rows, up);
-        }
-    }
-
-    __aicore__ inline void RowAdd(const LocalTensor<float> & dst, const LocalTensor<float> & src0,
-            const LocalTensor<float> & src1, uint32_t rows, uint32_t cols, uint32_t stride) {
-        const uint8_t st = (uint8_t) (stride / 8u);
-        for (uint32_t off = 0; off < cols; off += 64) {
-            const uint32_t m = MinU32(cols - off, 64);
-            BinaryRepeatParams rp(1, 1, 1, st, st, st);
-            Add(dst[off], src0[off], src1[off], (uint64_t) m, (uint8_t) rows, rp);
-        }
-    }
-
-    // f32 contiguous tile -> f16 hi/lo; processed in 4K-element slices so the f16 and scratch
-    // regions stay small (the host sizes the UB for one slice, not for the whole tile)
-    __aicore__ __attribute__((noinline)) void SplitOne(const LocalTensor<float> & src, uint32_t src_off,
-            const GlobalTensor<half> & dst_hi, const GlobalTensor<half> & dst_lo, uint32_t n,
-            const LocalTensor<float> & scratch) {
-        constexpr uint32_t SLICE = 4096;
-        // A whole-tile pass (n up to the fH capacity) halves the MTE3 instruction count and the
-        // barrier count: cast all hi slices into one contiguous fH tile, one copy out, then the
-        // same for lo. Used by the K/Q splits at the perf shapes (n = c*s16 = 8192).
-        if (n > SLICE && (n % SLICE) == 0u && n <= params.ub_f / 2u) {
-            for (uint32_t off = 0; off < n; off += SLICE) {
-                Cast(fH[off], src[src_off + off], RoundMode::CAST_NONE, (int32_t) SLICE);
-            }
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            DataCopy(dst_hi, fH, n);
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V write of fH
-            for (uint32_t off = 0; off < n; off += SLICE) {
-                Cast(scratch, fH[off], RoundMode::CAST_NONE, (int32_t) SLICE);
-                Sub(scratch, src[src_off + off], scratch, (int32_t) SLICE);
-                Cast(fH[off], scratch, RoundMode::CAST_NONE, (int32_t) SLICE);
-            }
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            DataCopy(dst_lo, fH, n);
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V write of fH
-            return;
-        }
-        for (uint32_t off = 0; off < n; off += SLICE) {
-            const uint32_t sz = MinU32(SLICE, n - off);
-            Cast(fH, src[src_off + off], RoundMode::CAST_NONE, (int32_t) sz);
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            DataCopy(dst_hi[off], fH, sz);
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V write of fH
-            Cast(scratch, fH, RoundMode::CAST_NONE, (int32_t) sz);
-            Sub(scratch, src[src_off + off], scratch, (int32_t) sz);
-            Cast(fH, scratch, RoundMode::CAST_NONE, (int32_t) sz);
-            PipeBarrier<PIPE_ALL>();
-            DataCopy(dst_lo[off], fH, sz);
-            PipeBarrier<PIPE_ALL>();
-        }
-    }
-
-    __aicore__ __attribute__((noinline)) void SplitFull(const LocalTensor<float> & src, const GlobalTensor<half> & dst_hi,
-            const GlobalTensor<half> & dst_lo, uint32_t n) {
-        SplitOne(src, 0, dst_hi, dst_lo, n, tF);
-    }
-
-    // f32 [c, s16] -> f16 [s16, c] transposed (row stride c), 16 source rows at a time so the f16
-    // buffers only hold a [16, s16] block and its [s16, 16] transpose. The source rows >= rows must
-    // be zeroed by the caller; the transposed columns >= rows are then zero, so the K padding of the
-    // intra/state GEMMs contributes nothing.
-    __aicore__ __attribute__((noinline)) void SplitTrans(const LocalTensor<float> & src, const GlobalTensor<half> & dst_hi,
-            const GlobalTensor<half> & dst_lo, uint32_t n) {
-        (void) n;
-        const uint32_t s16 = params.s16;
-        const uint32_t c   = params.c;
-        // Whole-tile path: fH holds the full [c, s16] f32 source as f16 and tH the full [s16, c]
-        // transpose, so the two operands leave as single contiguous stores (the host sizes both
-        // buffers for this). That is 2 MTE3 instructions instead of 2 per 16 rows, and 2 * c/16
-        // TransDataTo5HD calls instead of 2 * c/16 per 16-row group.
-        const uint32_t full_blk = c * s16;
-        if (params.ub_f / 2u >= full_blk && params.ub_t / 2u >= full_blk) {
-            Cast(fH, src, RoundMode::CAST_NONE, (int32_t) full_blk);
-            PipeBarrier<PIPE_ALL>();                 // V write -> V read (transpose)
-            TransposeTile(fH, tH);
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            DataCopy(dst_hi, tH, full_blk);
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V overwrite of tF
-            constexpr uint32_t LO_SLICE = 4096;
-            for (uint32_t off = 0; off < full_blk; off += LO_SLICE) {
-                const uint32_t sz = MinU32(LO_SLICE, full_blk - off);
-                Cast(tF, fH[off], RoundMode::CAST_NONE, (int32_t) sz);
-                Sub(tF, src[off], tF, (int32_t) sz);
-                Cast(fH[off], tF, RoundMode::CAST_NONE, (int32_t) sz);
-            }
-            PipeBarrier<PIPE_ALL>();                 // V write -> V read (transpose)
-            TransposeTile(fH, tH);
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            DataCopy(dst_lo, tH, full_blk);
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V overwrite
-            return;
-        }
-        // 32-row blocks when fH (32*s16 halves) and the two [s16,16] transpose tiles fit; the
-        // transpose itself still runs per 16 source rows. Halves the barrier count of the 16-row
-        // form without changing the transposed layout.
-        const uint32_t rows_blk = (c % 32u) == 0u && params.ub_f / 2u >= 32u * s16 ? 32u : 16u;
-        for (uint32_t r0 = 0; r0 < c; r0 += rows_blk) {
-            const uint32_t rows = MinU32(rows_blk, c - r0);
-            const uint32_t blk  = rows * s16;
-            const uint32_t grp  = rows / 16u;
-            Cast(fH, src[r0 * s16], RoundMode::CAST_NONE, (int32_t) blk);
-            PipeBarrier<PIPE_ALL>();                 // V write -> V read (transpose)
-            for (uint32_t g = 0; g < grp; ++g) {
-                TransposeBlock(fH[g * 16u * s16], tH[g * s16 * 16u]);
-            }
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            for (uint32_t g = 0; g < grp; ++g) {
-                StoreTransposed(dst_hi, tH[g * s16 * 16u], r0 / 16u + g);
-            }
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V overwrite of tF/fH
-            Cast(tF, fH, RoundMode::CAST_NONE, (int32_t) blk);
-            Sub(tF, src[r0 * s16], tF, (int32_t) blk);
-            Cast(fH, tF, RoundMode::CAST_NONE, (int32_t) blk);
-            PipeBarrier<PIPE_ALL>();                 // V write -> V read (transpose)
-            for (uint32_t g = 0; g < grp; ++g) {
-                TransposeBlock(fH[g * 16u * s16], tH[g * s16 * 16u]);
-            }
-            PipeBarrier<PIPE_ALL>();                 // V write -> MTE3 read
-            for (uint32_t g = 0; g < grp; ++g) {
-                StoreTransposed(dst_lo, tH[g * s16 * 16u], r0 / 16u + g);
-            }
-            PipeBarrier<PIPE_ALL>();                 // MTE3 read -> V overwrite
-        }
-    }
-
-    // [16, s16] f16 -> [s16, 16] f16 (dst row stride 16 halves = one 32B block)
-    __aicore__ __attribute__((noinline)) void TransposeBlock(const LocalTensor<half> & src, const LocalTensor<half> & dst) {
-        const uint32_t s16        = params.s16;
-        const uint32_t col_blocks = s16 / 16u;
-        for (uint32_t cb0 = 0; cb0 < col_blocks; cb0 += 4u) {
-            const uint32_t reps = MinU32(4u, col_blocks - cb0);
-            LocalTensor<half> srcList[16];
-            LocalTensor<half> dstList[16];
-            for (uint32_t i = 0; i < 16; ++i) {
-                srcList[i] = src[i * s16 + cb0 * 16u];
-            }
-            for (uint32_t j = 0; j < 16; ++j) {
-                dstList[j] = dst[(cb0 * 16u + j) * 16u];
-            }
-            TransDataTo5HDParams p;
-            p.repeatTimes  = (uint8_t) reps;
-            p.srcRepStride = 1;    // 32B = 16 halves along the source row
-            p.dstRepStride = 16;   // 16 dst rows x 16 halves = 512B = 16 blocks
-            p.dstHighHalf  = false;
-            p.srcHighHalf  = false;
-            TransDataTo5HD<half>(dstList, srcList, p);
-        }
-    }
-
-    // [c, s16] -> [s16, c] f16 whole-tile transpose, written into one contiguous tile: group g
-    // holds source rows [g*16, g*16+16) and becomes dst columns [g*16, g*16+16). dstRepStride is
-    // in 32B blocks: 16 dst rows * (c halves per row) / 16 halves per block = c.
-    __aicore__ __attribute__((noinline)) void TransposeTile(const LocalTensor<half> & src,
-            const LocalTensor<half> & dst) {
-        const uint32_t s16 = params.s16;
-        const uint32_t c   = params.c;
-        for (uint32_t g = 0; g < c; g += 16u) {
-            LocalTensor<half> srcList[16];
-            LocalTensor<half> dstList[16];
-            for (uint32_t i = 0; i < 16; ++i) {
-                srcList[i] = src[(g + i) * s16];
-            }
-            for (uint32_t j = 0; j < 16; ++j) {
-                dstList[j] = dst[j * c + g];
-            }
-            TransDataTo5HDParams p;
-            p.repeatTimes  = (uint8_t) (s16 / 16u);
-            p.srcRepStride = 1;
-            p.dstRepStride = (uint16_t) c;
-            p.dstHighHalf  = false;
-            p.srcHighHalf  = false;
-            TransDataTo5HD<half>(dstList, srcList, p);
-        }
-    }
-
-    // store the [s16, 16] transpose block into columns [rb*16, rb*16+16) of the [s16, c] operand
-    __aicore__ __attribute__((noinline)) void StoreTransposed(const GlobalTensor<half> & dst, const LocalTensor<half> & tile,
-            uint32_t rb) {
-        DataCopyParams p((uint16_t) params.s16, 1, (uint16_t) 0, (uint16_t) ((params.c - 16u) / 16u));
-        DataCopy(dst[rb * 16u], tile, p);
-    }
-
-    // rows [0, rows) of `tile` get the strict (t > r) or inclusive (t >= r) triangular mask,
-    // rows >= rows are all zero
-    __aicore__ inline void BuildTri(const LocalTensor<float> & tile, uint32_t rows) {
-        const uint32_t c = params.c;
-        Duplicate(tile, 0.0f, (int32_t) (c * c));
-        for (uint32_t t = 0; t < rows; ++t) {
-            Duplicate(tile[t * c], 1.0f, (int32_t) (t + 1));
-        }
-    }
-
-    __aicore__ inline void BuildRowTile(const LocalTensor<float> & dst, const LocalTensor<float> & vec,
-            uint32_t t0, uint32_t rows, uint32_t cols) {
-        for (uint32_t r = 0; r < rows; ++r) {
-            Duplicate(dst[r * cols], vec.GetValue((int32_t) (t0 + r)), (int32_t) cols);
-        }
-    }
-
-    // load `rows` rows of `cols` floats from GM (row stride `stride`) into a tile whose rows are
-    // `dst_stride` apart
-    __aicore__ inline void LoadRows(const LocalTensor<float> & dst, const GlobalTensor<float> & src,
-            uint64_t base, uint32_t stride, uint32_t t0, uint32_t rows, uint32_t cols,
-            uint32_t dst_stride) {
-        const bool fast = (cols % 8u) == 0 && stride >= cols && dst_stride >= cols &&
-                          (base % 8u) == 0 && (stride % 8u) == 0 &&
-                          (uint64_t) (t0 * stride) % 8u == 0;
-        if (fast) {
-            // the destination rows are dst_stride apart, so the gap is (dst_stride - cols) blocks
-            DataCopyParams p((uint16_t) rows, (uint16_t) (cols / 8u),
-                    (uint16_t) ((stride - cols) / 8u), (uint16_t) ((dst_stride - cols) / 8u));
-            DataCopy(dst, src[base + (uint64_t) t0 * stride], p);
-        } else {
-            for (uint32_t r = 0; r < rows; ++r) {
-                CopyRowIn(dst, r * dst_stride, src, base + (uint64_t) (t0 + r) * stride, cols);
-            }
-        }
-    }
-
-    __aicore__ inline void ZeroRows(const LocalTensor<float> & tile, uint32_t r0, uint32_t rows_total,
-            uint32_t cols) {
-        if (r0 < rows_total) {
-            Duplicate(tile[r0 * cols], 0.0f, (int32_t) ((rows_total - r0) * cols));
-        }
-    }
-
-    // ---------------------------------------------------------------- phases
-    // persistent state: the [s, s] input tile becomes M = S^T in f32 with the K padding columns
-    // zeroed, so every later update can run masked and keep them zero
-    __aicore__ __attribute__((noinline)) void InitState() {
-        const uint32_t s   = params.s;
-        const uint32_t s16 = params.s16;
-        // The [s16, s16] state tile is loaded in rowsTile-row passes: the whole tile is 64 KB at
-        // s16 == 128, more than the host allocates for dF, and the overflow would land in the
-        // split scratch buffers.
-        for (uint32_t r0 = 0; r0 < s16; r0 += rowsTile) {
-            const uint32_t rg = MinU32(rowsTile, s16 - r0);
-            // zero the tile first: the padding lanes must be real zeros, not masked garbage
-            // (0 * inf would stay inf and poison the GEMM K padding)
-            Duplicate(dF, 0.0f, (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-            if (r0 < s) {
-                // one strided tile copy instead of a row-at-a-time loop (falls back to per-row
-                // copies inside LoadRows when s is not 32B aligned)
-                LoadRows(dF, gStateIn, stateBase, s, r0, MinU32(rg, s - r0), s, s16);
-            }
-            PipeBarrier<PIPE_ALL>();
-            if (s16 != s) {
-                RowMul(dF, dF, maskRow, rg, s16, s16);
-            }
-            PipeBarrier<PIPE_ALL>();
-            DataCopy(gMf32[r0 * s16], dF, (int32_t) (rg * s16));
-            // The f16 hi/lo state operands are produced here for chunk 0 and by PhaseC for every
-            // later chunk, so LoadOperands never has to re-read and re-split the f32 state.
-            SplitOne(dF, 0, gMhi[r0 * s16], gMlo[r0 * s16], rg * s16, tF);
-            PipeBarrier<PIPE_ALL>();
-        }
-    }
-
-    // per-token scalars: cumsum of the gate, exp(c_t), exp(c_C - c_t), beta
-    __aicore__ __attribute__((noinline)) void PhaseA(uint32_t rows, uint32_t t0) {
-        const uint32_t c = params.c;
-        // the [rows, 8] tile copy needs an 8-float aligned source and an 8-aligned row stride
-        const bool gate_blk = params.g_s1 == 1u && params.b_s1 == 1u && params.g_s2 == params.h &&
-                              params.b_s2 == params.h && (params.h & 7u) == 0u &&
-                              (gBase - head + (head & ~7u)) % 8u == 0 &&
-                              (bBase - head + (head & ~7u)) % 8u == 0;
-        float acc = 0.0f;
-        if (gate_blk) {
-            const uint32_t hoff = head & ~7u;
-            const uint32_t eoff = head & 7u;
-            DataCopyParams pg((uint16_t) rows, 1, (uint16_t) ((params.h - 8u) * 4u / 32u), 0);
-            DataCopy(gTile, gG[gBase - head + hoff + (uint64_t) t0 * params.h], pg);
-            DataCopy(bTile, gBeta[bBase - head + hoff + (uint64_t) t0 * params.h], pg);
-            PipeBarrier<PIPE_ALL>();
-            for (uint32_t t = 0; t < rows; ++t) {
-                acc += gTile.GetValue((int32_t) (t * 8u + eoff));
-                cVec.SetValue((int32_t) t, acc);
-                betaVec.SetValue((int32_t) t, bTile.GetValue((int32_t) (t * 8u + eoff)));
-            }
-        } else {
-            for (uint32_t t = 0; t < rows; ++t) {
-                acc += gG.GetValue((int32_t) (gBase + (uint64_t) (t0 + t) * params.g_s2));
-                cVec.SetValue((int32_t) t, acc);
-                betaVec.SetValue((int32_t) t,
-                        gBeta.GetValue((int32_t) (bBase + (uint64_t) (t0 + t) * params.b_s2)));
-            }
-        }
-        // rows >= rows are unused, but they must stay finite: they are multiplied by a zero mask
-        for (uint32_t t = rows; t < c; ++t) {
-            cVec.SetValue((int32_t) t, 0.0f);
-            betaVec.SetValue((int32_t) t, 0.0f);
-        }
-        PipeBarrier<PIPE_ALL>();
-        const float cLast = cVec.GetValue((int32_t) (rows - 1u));
-        Exp(expVec, cVec, (int32_t) c);
-        // rVec = exp(cLast - c_t): decay of every key row towards the end of the chunk
-        Duplicate(rVec, cLast, (int32_t) c);
-        Sub(rVec, rVec, cVec, (int32_t) c);
-        Exp(rVec, rVec, (int32_t) c);
-        PipeBarrier<PIPE_ALL>();
-    }
-
-    __aicore__ __attribute__((noinline)) void LoadOperands(uint32_t rows, uint32_t t0) {
-        const uint32_t c   = params.c;
-        const uint32_t s   = params.s;
-        const uint32_t s16 = params.s16;
-
-        // A full chunk with s16 == s needs no zero-fill and no column mask: the load covers every
-        // element of dF and the mask is the identity. Only the general path pays for them.
-        const bool full = rows == c && s16 == s;
-
-        // K -> gram/proj A, K' = K exp(c_C - c_t) -> state B (transposed)
-        if (!full) {
-            Duplicate(dF, 0.0f, (int32_t) (c * s16));
-            PipeBarrier<PIPE_ALL>();
-        }
-        LoadRows(dF, gK, kBase, params.k_s2, t0, rows, s, s16);
-        PipeBarrier<PIPE_ALL>();
-        if (!full) {
-            RowMul(dF, dF, maskRow, c, s16, s16);   // zero the K padding columns
-            ZeroRows(dF, rows, c, s16);             // unused rows stay finite for the Cube
-            PipeBarrier<PIPE_ALL>();
-        }
-        SplitFull(dF, gKhi, gKlo, c * s16);
-        PipeBarrier<PIPE_ALL>();
-        for (uint32_t t = 0; t < rows; ++t) {
-            RowMuls(dF[t * s16], dF[t * s16], rVec.GetValue((int32_t) t), 1, s, s16);
-        }
-        ZeroRows(dF, rows, c, s16);
-        PipeBarrier<PIPE_ALL>();
-        SplitTrans(dF, gKthi, gKtlo, c * s16);
-        PipeBarrier<PIPE_ALL>();
-
-        // Q * scale -> gram/proj A
-        if (!full) {
-            Duplicate(dF, 0.0f, (int32_t) (c * s16));
-            PipeBarrier<PIPE_ALL>();
-        }
-        LoadRows(dF, gQ, qBase, params.q_s2, t0, rows, s, s16);
-        PipeBarrier<PIPE_ALL>();
-        if (!full) {
-            RowMul(dF, dF, maskRow, c, s16, s16);
-            ZeroRows(dF, rows, c, s16);
-        }
-        Muls(dF, dF, params.scale, (int32_t) (c * s16));
-        if (!full) {
-            PipeBarrier<PIPE_ALL>();
-        }
-        SplitFull(dF, gQhi, gQlo, c * s16);
-        PipeBarrier<PIPE_ALL>();
-
-        // M state: the f32 tile (gMf32) and its f16 hi/lo projection operands are maintained by
-        // InitState (chunk 0) and PhaseC (every later chunk), exactly once per state update.
-    }
-
-    __aicore__ __attribute__((noinline)) void Cube1() {
-        const int32_t c   = (int32_t) params.c;
-        const int32_t s16 = (int32_t) params.s16;
-        cube->Gemm3(cube->gram, gKhi, gKlo, gKhi, gKlo, gGkk, c, c, s16);
-        cube->Gemm3(cube->gram, gQhi, gQlo, gKhi, gKlo, gGqk, c, c, s16);
-        cube->Gemm3(cube->proj, gKhi, gKlo, gMhi, gMlo, gPk, c, s16, s16);
-        cube->Gemm3(cube->proj, gQhi, gQlo, gMhi, gMlo, gPq, c, s16, s16);
-    }
-
-    __aicore__ __attribute__((noinline)) void PhaseB(uint32_t rows, uint32_t t0) {
-        const uint32_t c   = params.c;
-        const uint32_t s   = params.s;
-        const uint32_t s16 = params.s16;
-
-        // dec[t][r] = exp(min(c_t - c_r, 0)) over the whole c x c tile
-        UnaryRepeatParams up;
-        up.dstBlkStride = 1;
-        up.srcBlkStride = 1;
-        up.dstRepStride = (uint8_t) (c / 8u);
-        up.srcRepStride = 0;
-        Adds(tF, cVec, 0.0f, (uint64_t) c, (uint8_t) c, up);
-        for (uint32_t t = 0; t < c; ++t) {
-            Duplicate(dF[t * c], cVec.GetValue((int32_t) t), (int32_t) c);
+    __aicore__ inline void product(LocalTensor<float> dst, uint16_t m, uint16_t n, uint16_t k,
+                                   uint32_t stride, uint32_t first_row = 0) {
+        const uint32_t aoff = first_row * k;
+        auto a = a2.Get<half>();
+        auto b = b2.Get<half>();
+        auto c = c1.Get<float>();
+        auto nz = work.Get<float>();
+        // Split each operand into two half planes. Keep the leading product and both cross terms in FP32.
+        MmadParams start(m, n, k, 0, false, true);
+        MmadParams accum(m, n, k, 0, false, false);
+        Mmad(c, a[aoff + plane], b, start);
+        PipeBarrier<PIPE_M>();
+        Mmad(c, a[aoff], b[plane], accum);
+        PipeBarrier<PIPE_M>();
+        Mmad(c, a[aoff], b, accum);
+        read_nz(nz, m, n);
+        for (uint32_t j = 0; j < n / F; ++j) {
+            Muls(dst[j * F], nz[j * m * F], 1.0f, static_cast<uint64_t>(F),
+                 static_cast<uint8_t>(m), {1, 1, static_cast<uint8_t>(stride / 8), 2});
         }
         PipeBarrier<PIPE_V>();
-        Sub(dF, dF, tF, (int32_t) (c * c));
-        Mins(dF, dF, 0.0f, (int32_t) (c * c));
-        Exp(dF, dF, (int32_t) (c * c));
-        BuildTri(tF, rows);
-        PipeBarrier<PIPE_V>();
-        Mul(dF, dF, tF, (int32_t) (c * c));
-
-        // Both Gram matrices use the inclusive decay. The solve reads only the strict lower triangle.
-        DataCopy(ccF, gGkk, (int32_t) (c * c));
-        PipeBarrier<PIPE_ALL>();
-        Mul(ccF, ccF, dF, (int32_t) (c * c));
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(tF, gGqk, (int32_t) (c * c));
-        PipeBarrier<PIPE_ALL>();
-        Mul(tF, tF, dF, (int32_t) (c * c));
-        PipeBarrier<PIPE_ALL>();
-        SplitOne(tF, 0, gGqkhi, gGqklo, c * c, dF);
-        PipeBarrier<PIPE_ALL>();
-
-        // Delta = V - exp(c_t) P_k  (rowsTile-row slices)
-        for (uint32_t r0 = 0; r0 < rows; r0 += rowsTile) {
-            const uint32_t rg = MinU32(rowsTile, rows - r0);
-            LoadRows(dF[r0 * s16], gV, vBase, params.v_s2, t0 + r0, rg, s, s16);
-            DataCopy(fF, gPk[r0 * s16], (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-            BuildRowTile(tF, expVec, r0, rg, s16);
-            PipeBarrier<PIPE_V>();
-            Mul(fF, fF, tF, (int32_t) (rg * s16));
-            Sub(dF[r0 * s16], dF[r0 * s16], fF, (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-        }
-
-        // forward substitution D = (I+L)^-1 Delta, beta applied to the solved row.
-        // The Level-2 Axpy(count) does SetMaskCount + SetMask + vaxpy + ResetMask + SetMaskNorm on
-        // every call, i.e. five scalar operations for one 128-element row update - the solve is
-        // 2016 of those per chunk. When s is a multiple of the 64-lane repeat, the Level-0 form
-        // sets the same full mask with a single SetMask and issues vaxpy with repeat = s/64, which
-        // is the identical computation with a third of the scalar traffic.
-        if ((s & 63u) == 0u) {
-            const uint8_t ax_rep = (uint8_t) (s / 64u);
-            const UnaryRepeatParams ax_rp(1, 1, 8, 8);
-            // Hoist the mask out of the 2016-update loop: every update below covers whole 64-lane
-            // repeats, so one full mask stays valid until the solve ends. Both intrinsics are
-            // issued with isSetMask = false; nothing else in the loop touches the mask register.
-            SetMaskNorm();
-            SetVectorMask<float>((int32_t) 64);
-            for (uint32_t t = 0; t < rows; ++t) {
-                for (uint32_t p = 0; p < t; ++p) {
-                    const float coef = ccF.GetValue((int32_t) (t * c + p));
-                    Axpy<float, float, false>(dF[t * s16], dF[p * s16], -coef, (uint64_t) 0, ax_rep, ax_rp);
-                }
-                Muls<float, false>(dF[t * s16], dF[t * s16], betaVec.GetValue((int32_t) t),
-                        (uint64_t) 0, ax_rep, ax_rp);
-            }
-        } else {
-            for (uint32_t t = 0; t < rows; ++t) {
-                for (uint32_t p = 0; p < t; ++p) {
-                    const float coef = ccF.GetValue((int32_t) (t * c + p));
-                    Axpy(dF[t * s16], dF[p * s16], -coef, (int32_t) s);
-                }
-                RowMuls(dF[t * s16], dF[t * s16], betaVec.GetValue((int32_t) t), 1, s, s16);
-            }
-        }
-        PipeBarrier<PIPE_ALL>();
-        ZeroRows(dF, rows, c, s16);
-        PipeBarrier<PIPE_ALL>();
-        SplitTrans(dF, gDhi, gDlo, c * s16);
-        PipeBarrier<PIPE_ALL>();
     }
-
-    __aicore__ __attribute__((noinline)) void Cube2() {
-        const int32_t c   = (int32_t) params.c;
-        const int32_t s16 = (int32_t) params.s16;
-        cube->Gemm3(cube->out, gGqkhi, gGqklo, gDhi, gDlo, gOuti, c, s16, c);
-        cube->Gemm3(cube->out, gDhi, gDlo, gKthi, gKtlo, gU2, s16, s16, c);
-    }
-
-    __aicore__ __attribute__((noinline)) void PhaseC(uint32_t rows, uint32_t t0) {
-        const uint32_t s   = params.s;
-        const uint32_t s16 = params.s16;
-
-        // O = exp(c_t) P_q + OUTi ; store the real rows into the gdn output
-        // the strided store's row gap is a 16-bit block count; keep the per-row path if h is huge
-        const bool row_copy = (s & 7u) == 0u && (params.h - 1u) * (s / 8u) <= 0xffffu;
-        for (uint32_t r0 = 0; r0 < rows; r0 += rowsTile) {
-            const uint32_t rg = MinU32(rowsTile, rows - r0);
-            DataCopy(dF, gPq[r0 * s16], (int32_t) (rg * s16));
-            DataCopy(fF, gOuti[r0 * s16], (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-            BuildRowTile(tF, expVec, r0, rg, s16);
-            PipeBarrier<PIPE_V>();
-            Mul(dF, dF, tF, (int32_t) (rg * s16));
-            Add(dF, dF, fF, (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-            if (row_copy) {
-                // consecutive tokens of one head are s floats wide and h*s apart; one strided
-                // copy replaces rg single-row copies (classic dav-m200 row-tile store)
-                const uint64_t out_row = outBaseRow + (uint64_t) (t0 + r0) * params.h;
-                DataCopyParams p((uint16_t) rg, (uint16_t) (s / 8u),
-                        (uint16_t) ((s16 - s) / 8u), (uint16_t) ((params.h - 1u) * (s / 8u)));
-                DataCopy(gOut[out_row * params.out_row_stride], dF, p);
-            } else {
-                for (uint32_t r = 0; r < rg; ++r) {
-                    const uint64_t out_row = outBaseRow + (uint64_t) (t0 + r0 + r) * params.h;
-                    DataCopyParams p((uint16_t) 1, (uint16_t) (params.out_row_stride / 8u),
-                            (uint16_t) 0, (uint16_t) 0);
-                    DataCopy(gOut[out_row * params.out_row_stride], dF[r * s16], p);
-                }
-            }
-            PipeBarrier<PIPE_ALL>();
-        }
-
-        // M <- exp(c_C) M + D^T K'^T, columns >= s untouched (they stay zero)
-        const float eC = expVec.GetValue((int32_t) (rows - 1u));
-        for (uint32_t r0 = 0; r0 < s16; r0 += rowsTile) {
-            const uint32_t rg = MinU32(rowsTile, s16 - r0);
-            DataCopy(dF, gU2[r0 * s16], (int32_t) (rg * s16));
-            DataCopy(fF, gMf32[r0 * s16], (int32_t) (rg * s16));
-            PipeBarrier<PIPE_ALL>();
-            RowMuls(fF, fF, eC, rg, s, s16);      // eC * M
-            RowAdd(dF, dF, fF, rg, s, s16);       // U2 + eC * M (real columns)
-            if (s16 != s) {
-                RowMul(dF, dF, maskRow, rg, s16, s16);  // keep the K padding columns zero
-            }
-            PipeBarrier<PIPE_ALL>();
-            DataCopy(gMf32[r0 * s16], dF, (int32_t) (rg * s16));
-            SplitOne(dF, 0, gMhi[r0 * s16], gMlo[r0 * s16], rg * s16, tF);
-            PipeBarrier<PIPE_ALL>();
-        }
-    }
-
-    __aicore__ __attribute__((noinline)) void FinalState() {
-        const uint32_t s   = params.s;
-        const uint32_t s16 = params.s16;
-        if (!params.state_padded && (s & 7u) == 0u) {
-            // flat dst: rows are back to back, so one strided copy per rowsTile rows replaces the
-            // per-row loop (math identical, 32x fewer copy instructions and barriers)
-            for (uint32_t r0 = 0; r0 < s; r0 += rowsTile) {
-                const uint32_t rg = MinU32(rowsTile, s - r0);
-                DataCopyParams pin((uint16_t) rg, (uint16_t) (s / 8u),
-                        (uint16_t) ((s16 - s) / 8u), (uint16_t) ((s16 - s) / 8u));
-                DataCopy(dF, gMf32[r0 * s16], pin);
-                PipeBarrier<PIPE_ALL>();
-                DataCopyParams pout((uint16_t) rg, (uint16_t) (s / 8u), (uint16_t) ((s16 - s) / 8u), (uint16_t) 0);
-                DataCopy(gOut[params.state_base + (uint64_t) pair * s * s + (uint64_t) r0 * s], dF, pout);
-                PipeBarrier<PIPE_ALL>();
-            }
-            return;
-        }
-        for (uint32_t r = 0; r < s; ++r) {
-            DataCopy(dF, gMf32[r * s16], (int32_t) s16);
-            PipeBarrier<PIPE_ALL>();
-            if (params.state_padded) {
-                const uint64_t row_index = params.attn_rows + (uint64_t) pair * s + r;
-                DataCopyParams p((uint16_t) 1, (uint16_t) (params.out_row_stride / 8u), (uint16_t) 0,
-                        (uint16_t) 0);
-                DataCopy(gOut[row_index * params.out_row_stride], dF, p);
-            } else {
-                DataCopyParams p((uint16_t) 1, (uint16_t) (s / 8u), (uint16_t) 0, (uint16_t) 0);
-                DataCopy(gOut[params.state_base + (uint64_t) pair * s * s + (uint64_t) r * s], dF, p);
-            }
-            PipeBarrier<PIPE_ALL>();
-        }
-    }
-
-private:
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> bufD, bufCC, bufF, bufT, bufS;
-    TBuf<TPosition::VECCALC> wsGram, wsProj, wsOut;
-
-    LocalTensor<float> dF, ccF, fF, tF, sF;
-    LocalTensor<half>  fH, tH;
-    LocalTensor<float> cVec, expVec, rVec, betaVec, maskRow, gTile, bTile;
-
-    GlobalTensor<float> gQ, gK, gV, gG, gBeta, gStateIn, gOut;
-    GlobalTensor<half>  gKhi, gKlo, gQhi, gQlo, gMhi, gMlo, gKthi, gKtlo, gGqkhi, gGqklo, gDhi, gDlo;
-    GlobalTensor<float> gGkk, gGqk, gPk, gPq, gOuti, gU2, gMf32;
-
-    GdnCube * cube = nullptr;
-
-    gdn_chunk_params params;
-
-    uint32_t pair = 0, head = 0, seq = 0, hkh = 0;
-    uint32_t rowsTile = 16;
-    uint64_t qBase = 0, kBase = 0, vBase = 0, gBase = 0, bBase = 0, stateBase = 0, outBaseRow = 0;
 };
 
-// Kept out of the kernel entry so the Cube holder and the kernel state live in different stack
-// frames (dav-m200 caps a single function's frame at 16 KB).
-__aicore__ inline void RunGdnChunk(GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR gGm,
-        GM_ADDR betaGm, GM_ADDR stateInGm, GM_ADDR outGm, GM_ADDR wsGm, GM_ADDR paramsGm) {
-    // `op` owns the TPipe, so it must be constructed before the Cube holder: the Matmul objects
-    // capture the TPipe at construction time.
-    GdnChunk310 op;
-    GdnCube cube;
-    op.Init(qGm, kGm, vGm, gGm, betaGm, stateInGm, outGm, wsGm, paramsGm, cube);
-    op.Process();
-}
+template <uint32_t D>
+class KernelGdnChunk {
+    static_assert(D % R == 0 && 2 * C == R, "incomplete state or projection tile");
+    static constexpr uint32_t CD = C * D;
+    GdnCube<D> cube;
+    TBuf<TPosition::VECCALC> state, y, project, gram, values, tile, coeff;
+    GlobalTensor<float> q, k, v_in, gate, beta, output;
+    gdn_chunk_params p;
+
+    // For d_i = exp(sum_{t<=i} g_t), solve
+    // z_i = beta_i * (v_i - d_i S_in k_i - sum_{j<i} exp(log d_i - log d_j) (k_i . k_j) z_j).
+    // The gate differences are evaluated directly in log space, avoiding division by small d_j.
+    __aicore__ inline void solve(uint64_t base, uint32_t valid) {
+        auto decay = coeff.Get<float>();
+        auto weights = decay[C];
+        auto anchors = gram.Get<float>();
+        auto attention = anchors[CC];
+        auto z = project.Get<float>();
+        auto v = values.Get<float>();
+        auto tmp = tile.Get<float>();
+
+        // Only form differences in the causal triangle. Mask unused entries after Exp.
+        fence<HardEvent::V_S>();
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < C; ++i) {
+            if (i < valid) {
+                sum += gate.GetValue((base + i) * p.g_s2);
+            }
+            decay.SetValue(i, sum);
+            for (uint32_t j = 0; j < C; ++j) {
+                const float diff = (i < valid && j < i) ? sum - decay.GetValue(j) : 0.0f;
+                weights.SetValue(i * C + j, diff);
+            }
+        }
+        fence<HardEvent::S_V>();
+        Exp(decay, decay, C);
+        Exp(weights, weights, CC);
+        fence<HardEvent::V_S>();
+        for (uint32_t i = 0; i < C; ++i) {
+            for (uint32_t j = (i < valid ? i + 1 : 0); j < C; ++j) {
+                weights.SetValue(i * C + j, 0.0f);
+            }
+        }
+        fence<HardEvent::S_V>();
+        Mul(anchors, anchors, weights, CC);
+        Mul(attention, attention, weights, CC);
+        PipeBarrier<PIPE_V>();
+        fence<HardEvent::V_S>();
+
+        // Solve with the current state projection. Each row depends on solved rows only.
+        for (uint32_t i = 0; i < valid; ++i) {
+            const uint32_t row = i * D;
+            const float d = decay.GetValue(i);
+            const float b = beta.GetValue((base + i) * p.b_s2);
+            Muls(z[row + CD], z[row + CD], d, D);
+            Muls(z[row], z[row], -d, D);
+            PipeBarrier<PIPE_V>();
+            Add(z[row], v[row], z[row], D);
+            PipeBarrier<PIPE_V>();
+            Muls(z[row], z[row], b, D);
+            PipeBarrier<PIPE_V>();
+            for (uint32_t j = 0; j < i; ++j) {
+                const float a = anchors.GetValue(i * C + j);
+                Muls(tmp, z[j * D], -b * a, D);
+                PipeBarrier<PIPE_V>();
+                Add(z[row], z[row], tmp, D);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        if (valid < C) {
+            Duplicate(z[valid * D], 0.0f, (C - valid) * D);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void gather(LocalTensor<float> dst, GlobalTensor<float> src,
+                                  uint64_t base, uint32_t stride, uint16_t valid) {
+        DataCopy(dst, src[base * stride], {valid, D / 8, static_cast<uint16_t>((stride - D) / 8), 0});
+    }
+
+    __aicore__ inline void block(uint64_t base, uint16_t valid) {
+        auto m = state.Get<float>();
+        auto kq = y.Get<float>();
+        auto pr = project.Get<float>();
+        auto dots = gram.Get<float>();
+        auto v = values.Get<float>();
+        auto c = coeff.Get<float>();
+        auto scratch = tile.Get<float>();
+
+        gather(kq, k, base, p.k_s2, valid);
+        gather(kq[CD], q, base, p.q_s2, valid);
+        gather(v, v_in, base, p.v_s2, valid);
+        fence<HardEvent::MTE2_V>();
+        if (valid < C) {
+            Duplicate(kq[valid * D], 0.0f, (C - valid) * D);
+            Duplicate(kq[CD + valid * D], 0.0f, (C - valid) * D);
+            PipeBarrier<PIPE_V>();
+        }
+
+        // Project [K; Q] onto the block keys and the incoming state, laid out as [value, key].
+        for (uint32_t i = 0; i < 2 * C; i += R) {
+            cube.left(kq[i * D], R, D, false);
+            cube.right(kq, D, C, true);
+            cube.product(dots[i * C], R, C, D, C);
+            for (uint32_t row = 0; row < D; row += R) {
+                cube.right(m[row * D], D, R, true);
+                cube.product(pr[i * D + row], R, R, D, D);
+            }
+        }
+        solve(base, valid);
+
+        // y_i = scale * (d_i S_in q_i + sum_{j<=i} exp(log d_i - log d_j) (q_i . k_j) z_j).
+        cube.left(dots[CC], C, C, false);
+        cube.right(pr, C, D, false);
+        cube.product(v, C, D, C, D);
+        Add(v, v, pr[CD], valid * D);
+        PipeBarrier<PIPE_V>();
+        Muls(v, v, p.scale, valid * D);
+        fence<HardEvent::V_MTE3>();
+        DataCopy(output[base * p.h * D], v, {valid, D / 8, 0, static_cast<uint16_t>((p.h - 1) * (D / 8))});
+        fence<HardEvent::MTE3_V>();
+
+        // Update the FP32 state once per block, using the decay at the last real token.
+        auto w = c[C + (valid - 1) * C];
+        const float end_decay = c.GetValue(valid - 1);
+        for (uint32_t i = 0; i < valid; ++i) {
+            const float weight = w.GetValue(i);
+            Muls(pr[i * D], pr[i * D], weight, D);
+        }
+        PipeBarrier<PIPE_V>();
+        cube.left(pr, D, C, true);
+        cube.right(kq, C, D, false);
+        for (uint32_t row = 0; row < D; row += R) {
+            Muls(m[row * D], m[row * D], end_decay, R * D);
+            PipeBarrier<PIPE_V>();
+            cube.product(scratch, R, D, C, D, row);
+            Add(m[row * D], m[row * D], scratch, R * D);
+            PipeBarrier<PIPE_V>();
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+
+public:
+    __aicore__ inline void run(TPipe & pipe, GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR g, GM_ADDR b,
+                              GM_ADDR initial, GM_ADDR dst, const gdn_chunk_params & params) {
+        p = params;
+        const uint64_t pair = GetBlockIdx();
+        const uint64_t seq  = pair / p.h;
+        const uint64_t head = pair % p.h;
+        const uint64_t hk   = head % p.hk;
+        q.SetGlobalBuffer((__gm__ float *) query + seq * p.q_s3 + hk * p.q_s1);
+        k.SetGlobalBuffer((__gm__ float *) key   + seq * p.k_s3 + hk * p.k_s1);
+        v_in.SetGlobalBuffer((__gm__ float *) value + seq * p.v_s3 + head * p.v_s1);
+        gate.SetGlobalBuffer((__gm__ float *) g + seq * p.g_s3 + head * p.g_s1);
+        beta.SetGlobalBuffer((__gm__ float *) b + seq * p.b_s3 + head * p.b_s1);
+        output.SetGlobalBuffer((__gm__ float *) dst + (seq * p.n_tokens * p.h + head) * D);
+        GlobalTensor<float> src, last;
+        src.SetGlobalBuffer((__gm__ float *) initial + seq * p.s_s3 + head * D * D);
+        const uint64_t scores = uint64_t(p.n_seqs) * p.n_tokens * p.h * D;
+        __gm__ float * states = (__gm__ float *) dst + scores;
+        last.SetGlobalBuffer(states + pair * D * D);
+
+        cube.init(pipe);
+        pipe.InitBuffer(state, D * D * sizeof(float));
+        pipe.InitBuffer(y, 2 * CD * sizeof(float));
+        pipe.InitBuffer(project, 2 * CD * sizeof(float));
+        pipe.InitBuffer(gram, 2 * CC * sizeof(float));
+        pipe.InitBuffer(values, CD * sizeof(float));
+        pipe.InitBuffer(tile, R * D * sizeof(float));
+        pipe.InitBuffer(coeff, (C + CC) * sizeof(float));
+
+        DataCopy(state.Get<float>(), src, D * D);
+        fence<HardEvent::MTE2_V>();
+        for (uint64_t base = 0; base < p.n_tokens; base += C) {
+            block(base, static_cast<uint16_t>(p.n_tokens - base < C ? p.n_tokens - base : C));
+        }
+        fence<HardEvent::V_MTE3>();
+        DataCopy(last, state.Get<float>(), D * D);
+        PipeBarrier<PIPE_ALL>();
+    }
+};
 
 } // namespace
 
-extern "C" __global__ __aicore__ void gdn_chunk_kernel(GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR gGm,
-        GM_ADDR betaGm, GM_ADDR stateInGm, GM_ADDR outGm, GM_ADDR wsGm, GM_ADDR paramsGm) {
-    // 310P only accepts the combined AI Core task type
+extern "C" __global__ __aicore__ void gdn_chunk_kernel(
+        GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
+        GM_ADDR dst,
+        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
+        uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
-
+    const uint64_t words[GDN_CHUNK_PARAM_WORDS] = {
+        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10
+    };
     gdn_chunk_params params;
-    {
-        __gm__ uint32_t * w = reinterpret_cast<__gm__ uint32_t *>(paramsGm);
-        uint32_t *        d = reinterpret_cast<uint32_t *>(&params);
-        for (uint32_t i = 0; i < sizeof(gdn_chunk_params) / sizeof(uint32_t); ++i) {
-            d[i] = w[i];
-        }
-    }
-    if ((uint32_t) GetBlockIdx() >= params.pairs) {
-        return;
-    }
+    __builtin_memcpy(&params, words, sizeof(params));
 
-    RunGdnChunk(qGm, kGm, vGm, gGm, betaGm, stateInGm, outGm, wsGm, paramsGm);
+    TPipe pipe;
+    if (params.s == GDN_CHUNK_D_LARGE) {
+        KernelGdnChunk<GDN_CHUNK_D_LARGE> op;
+        op.run(pipe, q, k, v, g, beta, state, dst, params);
+    } else {
+        KernelGdnChunk<GDN_CHUNK_D_SMALL> op;
+        op.run(pipe, q, k, v, g, beta, state, dst, params);
+    }
 }
-
 
 #endif

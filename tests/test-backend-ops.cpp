@@ -13111,7 +13111,7 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
-static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(ggml_backend_dev_t dev = nullptr) {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
@@ -17223,6 +17223,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 129, 1, 1, false, false, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 4095, 1, 2));
 
+    // Short prefill with one or more independent states, including a partial last chunk.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 1, 128, 8, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 1, 128, 8, 2));
+    for (int64_t head_size : {64, 128}) {
+        for (int64_t n_tokens : {7, 8, 16, 17}) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, head_size, n_tokens, 2, 2));
+        }
+    }
+
+    // Some backends dispatch GDN to a fixed set of head sizes without checking the width in supports_op.
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CANN") == 0) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 1,   1, 17, 2, 2));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2,  63, 17, 2, 2, false, false, false, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2,  65, 17, 1, 2));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 127,  1, 1, 2));
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 2, 63, 17, 2));
+
+        // Exercise both sides of the padded prefill threshold and the recurrent-only cases.
+        for (int64_t n_tokens : {31, 32, 33}) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 80, n_tokens, 1, 2));
+        }
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 96, 32, 1));
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 2, 112, 33, 2, false, 4));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 96, 32, 2, 1, false, true));
+        test_cases.emplace_back(new test_gated_delta_net_replay(2, 96, 32, 2));
+    }
+
     // Correlated keys, high beta, and weak decay stress the chunked triangular solve.
     for (int64_t n_tokens : {64, 65, 257}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1, 1, false, false, true));
@@ -17286,6 +17314,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 2, 128, 17, 2, false, 4));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
@@ -18367,7 +18396,8 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
-static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
+static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path,
+                                                               ggml_backend_dev_t dev = nullptr) {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
     if (test_file_path == nullptr) {
@@ -18375,7 +18405,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         case MODE_TEST:
         case MODE_GRAD:
         case MODE_SUPPORT:
-            test_cases = make_test_cases_eval();
+            test_cases = make_test_cases_eval(dev);
             break;
         case MODE_PERF:
             test_cases = make_test_cases_perf();
@@ -18423,7 +18453,7 @@ static bool test_case_selected(const test_mode mode, const char * op_names_filte
 
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers, const bool must_run) {
-    std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path);
+    std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path, dev);
 
     if (mode == MODE_TEST) {
         ggml_backend_ptr backend_cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL));
