@@ -15494,6 +15494,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
+    // F16/BF16 rows that are not 64-byte aligned, as with mmap'd GGUF weights
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (size_t offset_a : {0, 16, 32, 48}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 96, 33, 256, {2, 1}, {1, 1}, {0, 1, 2, 3}, 288, 1, false, 0, 0, offset_a));
+        }
+        for (size_t offset_a : {0, 32}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 96, 33, 272, {2, 1}, {1, 1}, {0, 1, 2, 3}, 288, 1, false, 0, 0, offset_a));
+        }
+    }
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
         for (int scale_gran : {1, 2}) {
