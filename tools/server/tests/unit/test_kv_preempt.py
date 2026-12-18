@@ -144,27 +144,30 @@ def test_kv_preempt_with_speculative_decoding(spec_type, n_predict_vals):
 def test_kv_preempt_does_not_starve_a_request():
     server.start()
     t_end = time.time() + 8
-    latencies = []
+    n_done = [0] * 3  # short requests completed by each client
+    n_overtaken = []
 
     def short(k):
         while time.time() < t_end:
             res = server.make_request("POST", "/completion", {"prompt": f"{k} " + "the cat sat on a mat " * 5, "n_predict": 60})
             assert res.status_code == 200
+            n_done[k] += 1
 
     threads = [threading.Thread(target=short, args=(k,)) for k in range(3)]
     for t in threads:
         t.start()
     time.sleep(0.5)
     while time.time() < t_end - 1:
-        t0 = time.time()
+        n_start = sum(n_done)
         res = server.make_request("POST", "/completion", {"prompt": "big " + "a dog ran to the park and " * 12, "n_predict": 40})
         assert res.status_code == 200
-        latencies.append(time.time() - t0)
+        n_overtaken.append(sum(n_done) - n_start)
     for t in threads:
         t.join()
     assert get_preempt_metrics()["kv_preemptions_total"] > 0
-    assert latencies
-    assert max(latencies) < 3.0
+    assert n_overtaken
+    # count the requests that end first instead of the seconds, which depend on the load of the machine
+    assert max(n_overtaken) <= 2 * N_SLOTS
 
 
 # the tokens that are recomputed after a pause are not prompt tokens: they must not show in the timings and the metrics
