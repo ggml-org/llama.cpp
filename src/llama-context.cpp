@@ -402,6 +402,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_prefetch  = params.moe_cache_prefetch;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -644,7 +645,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_prefetch);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -3524,6 +3525,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    if (lctx->moe_cache) {
+        lctx->moe_cache->prefetch_experts(backend, src, st.used);
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3552,7 +3557,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
         const size_t offset  = next*expert_size;
-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, llama_moe_cache::expert_padding) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
@@ -4568,6 +4573,10 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+llama_test_moe_cache_prefetch_info llama_context::moe_cache_prefetch_info() const {
+    return moe_cache ? moe_cache->prefetch_info() : llama_test_moe_cache_prefetch_info{};
+}
+
 size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
@@ -4851,6 +4860,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.moe_cache_prefetch          =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -5602,6 +5612,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+llama_test_moe_cache_prefetch_info llama_test_get_moe_cache_prefetch_info(const struct llama_context * ctx) {
+    return ctx->moe_cache_prefetch_info();
 }
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {

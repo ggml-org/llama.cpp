@@ -9,6 +9,7 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 | `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 | `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
+| `--moe-cache-prefetch` | with direct I/O, large batches read the next expert tensors ahead (default: disabled), see below |
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. With a CPU share, the device picks the misses left to the CPU and passes them to the host from within the graph; the CPU computes them while the device computes the other experts. This needs all the cached layers on one device and threads (`-t`, `-tb`) that leave at least 2 CPUs free. When other programs use all the CPUs it is much slower than the lookup on the host. This is not used with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
 
@@ -27,6 +28,8 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 | iOS | `F_NOCACHE` | CPU buffer (unified memory), 64 MiB per GPU |
 
 8 threads read the experts into a ring of slots, and each slot is uploaded as soon as its read is done, so the reads overlap the uploads. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to unpinned experts that are mmap'd (experts pinned in place upload directly from RAM).
+
+In a large batch the device waits while the experts of an expert tensor are read, and the disk waits while the device computes. With `--moe-cache-prefetch` the same threads read the next expert tensors ahead into a host buffer while the device computes: the other expert tensors of the layer (the used experts), then the same expert tensor of the next layer (all the experts that are not cached, if the layer uses at least half of its experts). The buffer is about the size of the expert tensors of one layer, it is allocated by the first large batch and freed by the next ubatch of at most 32 tokens. It needs the cache on one GPU.
 
 Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. To override the choice:
 
