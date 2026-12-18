@@ -9,6 +9,12 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// GQA-grouped split-KV decode: KV rows per tile, max query heads per KV head
+#define GGML_FA_GRP_T    32
+#define GGML_FA_GRP_GMAX 16
+// per-thread scratch floats: K tile + V tile + scores + accumulators
+#define GGML_FA_GRP_SCRATCH(DK, DV) (GGML_FA_GRP_T*((DK) + (DV)) + GGML_FA_GRP_GMAX*GGML_FA_GRP_T + GGML_FA_GRP_GMAX*(DV) + 16)
+
 #ifdef __cplusplus
 
 #include <utility>
