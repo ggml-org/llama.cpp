@@ -7,7 +7,8 @@
 #include <cinttypes>
 #include <cstring>
 
-// BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type, while the gates and the state of the gated delta net, the QSA selection and PLE run in F32
+// BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type
+// the gates and the state of the gated delta net, the QSA selection and PLE run in F32
 // sets the type of the matmul results for a part of the graph
 struct qwen4exp_compute_type {
     ggml_context * ctx;
@@ -502,7 +503,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
-    // the block output and the scatter weights take the type of the residual
     block_out = qwen4exp_to_type(ctx0, block_out, residual->type);
     inject    = qwen4exp_to_type(ctx0, inject,    residual->type);
 

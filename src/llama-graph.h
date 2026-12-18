@@ -286,6 +286,10 @@ public:
     const int64_t n_expert;
 };
 
+// true if the device of the buffer does not use it in place: a CPU buffer, or a host buffer that the GPU does not accept
+// the ops that read the buffer run on the CPU, or on a GPU after a copy
+bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf);
+
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
 #define LLAMA_MAX_DECISION_SPANS 1024

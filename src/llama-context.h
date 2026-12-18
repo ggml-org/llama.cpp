@@ -450,6 +450,9 @@ private:
 
     bool sched_need_reserve = true;
 
+    // the last result of resolve_act_type(), it is logged again only when it changes
+    std::string act_type_msg;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
