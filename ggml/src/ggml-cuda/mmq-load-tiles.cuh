@@ -627,20 +627,28 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const float  amax_s = fmaxf(fabsf(m_s), fabsf(3.0f*d_s - m_s));
         const float  amax_b = fmaxf(amax_s, ggml_cuda_shfl_xor(amax_s, 1, 16));
 
-        const float d_q8 = amax_b * (1.0f / 127.0f);
-        const float id   = amax_b != 0.0f ? __fdividef(127.0f, amax_b) : 0.0f;
+        const uint32_t exp_bits = __float_as_uint(amax_b * (128.0f / 127.0f)) & 0x7F800000u;
+        const float    d_q8     = amax_b != 0.0f ? __uint_as_float(exp_bits - (6u << 23)) : 0.0f;
+        const float    id_256   = amax_b != 0.0f ? __uint_as_float((268u << 23) - exp_bits) : 0.0f;
 
         if ((kqsx & 1) == 0) {
             x_df[i*sram_stride + kqsx/2] = d_q8;
         }
 
-        const float ds_id =  d_s * id;
-        const float ms_id = -m_s * id;
-        const int q0 = __float2int_rn(ms_id);
-        const int q1 = __float2int_rn(ms_id +        ds_id);
-        const int q2 = __float2int_rn(ms_id + 2.0f * ds_id);
-        const int q3 = __float2int_rn(ms_id + 3.0f * ds_id);
-        const uint32_t lut = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+        const int q0 = __float2int_rn(-m_s * id_256) + 128;
+        const int dq = __float2int_rn( d_s * id_256);
+        const int q1 = q0 + dq;
+        const int q2 = q1 + dq;
+        const int q3 = q2 + dq;
+#ifdef GGML_USE_HIP
+        const uint32_t lut01 = ggml_hip_perm(q1, q0, 0x00000501u);
+        const uint32_t lut23 = ggml_hip_perm(q3, q2, 0x00000501u);
+        const uint32_t lut   = ggml_hip_perm(lut23, lut01, 0x05040100u);
+#else
+        const uint32_t lut01 = __byte_perm(q0, q1, 0x0051);
+        const uint32_t lut23 = __byte_perm(q2, q3, 0x0051);
+        const uint32_t lut   = __byte_perm(lut01, lut23, 0x5410);
+#endif // GGML_USE_HIP
 
 #pragma unroll
         for (int l = 0; l < QR2_K; ++l) {
@@ -653,9 +661,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #ifdef GGML_USE_HIP
             x_qs[i*sram_stride + k] = ggml_hip_perm(0, lut_l, x_qs_k);
 #else
-            const int tmp    = (x_qs_k | (x_qs_k >> 4)) & 0x00FF00FF;
-            const int sel    = tmp | (tmp >> 8);
-
+            const int sel = __byte_perm(x_qs_k | (x_qs_k >> 4), 0, 0x0020);
             x_qs[i*sram_stride + k] = __byte_perm(lut_l, 0, sel);
 #endif // GGML_USE_HIP
         }
