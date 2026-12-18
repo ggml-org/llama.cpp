@@ -67,6 +67,7 @@ static __device__ __forceinline__ void dump_store(
         }
     }
     n_dumped += it_compact;
+    ggml_cuda_syncwarp(); // the caller refills the store after this
 }
 
 constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
@@ -74,16 +75,16 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 // Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
-// The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
-//   matrix multiplication tiles at token positions which are exactly divided by tile_width.
-// Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
+// tile_spec has (n_tokens*n_expert_used + tile_width - 1) / tile_width + n_experts matrix multiplication tiles in column order,
+//   so the tiles of each expert are next to each other. The tiles of the skipped slots (id -1) are empty and come first.
+// With tiles_by_col tile_spec instead has n_tokens*n_expert_used elements, element i is the tile that starts at column i or an empty tile.
 template <int n_expert_used_template, ggml_type type_dst>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
-        const int si1, const int sis1, const bool write_inverse, const int ne_store,
+        const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
         const int64_t stride_col_dst) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
@@ -239,6 +240,16 @@ static __global__ void mm_ids_helper(
         }
     }
 
+    if (tiles_by_col) {
+        // Every tile_width-th column of an expert starts a tile, counted from its first column. The other columns and the skipped slots get empty tiles.
+        for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
+            const int col      = nex_prev + i;
+            const int col_high = expert >= 0 && fastmodulo(i, tile_width) == 0 ? min(col + int(tile_width.z), nex_prev + n_dumped) : col;
+            tile_spec[col] = {expert, col, col_high, /*padding =*/ 0};
+        }
+        return;
+    }
+
     if (threadIdx.x != 0) {
         return;
     }
@@ -248,8 +259,8 @@ static __global__ void mm_ids_helper(
 
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
     // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+    while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
             = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
 
         col_low  = col_high;
@@ -261,7 +272,7 @@ static __global__ void mm_ids_helper(
     }
 
     // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
+    tile_spec[fastdiv(nex_prev + n_dumped + tile_width.z - 1, tile_width) + expert]
         = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
@@ -291,8 +302,9 @@ static void launch_mm_ids_helper(
     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
+    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
+        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, tiles_by_col,
          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
 }
 

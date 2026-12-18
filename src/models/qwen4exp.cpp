@@ -148,6 +148,20 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
         }
+
+        // each head owns its own rows; overlap means corrupt metadata (e.g. values rounded to bf16 by the converter)
+        for (uint32_t a = 0; a < hparams.ple_n_heads; ++a) {
+            for (uint32_t b = a + 1; b < hparams.ple_n_heads; ++b) {
+                if (head_offsets[a] < head_offsets[b] + head_vocab_sizes[b] &&
+                    head_offsets[b] < head_offsets[a] + head_vocab_sizes[a]) {
+                    throw std::runtime_error(format(
+                        "PLE heads %u and %u have overlapping row ranges [%" PRIu64 ", %" PRIu64 ") and [%" PRIu64 ", %" PRIu64 "); "
+                        "the PLE metadata is corrupt (integers rounded through a float type during conversion?)",
+                        a, b, head_offsets[a], head_offsets[a] + head_vocab_sizes[a],
+                        head_offsets[b], head_offsets[b] + head_vocab_sizes[b]));
+                }
+            }
+        }
     }
 
     // linear attention everywhere except every full_attention_interval-th layer
@@ -512,7 +526,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+
+        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -530,6 +546,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+
+        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
 
         ggml_build_forward_expand(gf, cur);
 

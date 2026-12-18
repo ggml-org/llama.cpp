@@ -1,7 +1,7 @@
 <!--
 	A phone's settings: a full-height sheet, laid out as the settings dialog is. Its first page has
-	the theme, the few settings most people change, the feature switches with a row for the MCP
-	servers under Enable MCP, and a row for the data. The other settings sit behind an Advanced
+	the theme, the few settings most people change, and the feature switches with a row for the MCP
+	servers under Enable MCP. The other settings, the data's included, sit behind an Advanced
 	settings row, which pushes a page with a row per topic. A search on the first page shows the
 	settings it finds in place of it. A change applies as it is made, the native way, so there is
 	nothing to save.
@@ -23,8 +23,7 @@
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
-		SettingsChatVoiceTab,
-		SettingsHuggingFaceAccount
+		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
 		AGENT_ENABLED,
@@ -35,7 +34,6 @@
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
-		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
@@ -96,9 +94,8 @@
 		essentialFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
 
-	// the sections with a page of their own on the first level, as in the settings dialog: the
-	// MCP servers, on a server that runs agents while Enable MCP is on, beside that switch, and
-	// the data in a group of its own
+	// the section with a page of its own on the first level, as in the settings dialog: the MCP
+	// servers, on a server that runs agents while Enable MCP is on, beside that switch
 	const mcpSections = $derived(
 		settingsChatSections(
 			agentMode.fromServer,
@@ -106,10 +103,6 @@
 			false
 		).filter((entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS)
 	);
-	const dataSections = SETTINGS_CHAT_SECTIONS.filter(
-		(entry) => entry.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT
-	);
-	const mainSections = $derived([...mcpSections, ...dataSections]);
 
 	const form = useSettingsForm(() => mcpSections.length > 0);
 
@@ -120,7 +113,7 @@
 				...entry,
 				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
 			}))
-			.filter((entry) => entry.groups.length > 0)
+			.filter((entry) => entry.hasOwnPage || entry.groups.length > 0)
 	);
 
 	const allFields = SETTINGS_CHAT_SECTIONS.flatMap((entry) => entry.fields ?? []);
@@ -130,7 +123,7 @@
 
 	let slug = $derived(page.id === SettingsSheetPage.SECTION ? page.slug : undefined);
 	let advancedSection = $derived(advancedSections.find((entry) => entry.slug === slug));
-	let section = $derived(advancedSection ?? mainSections.find((entry) => entry.slug === slug));
+	let section = $derived(advancedSection ?? mcpSections.find((entry) => entry.slug === slug));
 
 	const title = $derived.by(() => {
 		switch (page.id) {
@@ -184,7 +177,7 @@
 		if (advancedSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.ADVANCED });
 			openPage({ id: SettingsSheetPage.SECTION, slug });
-		} else if (mainSections.some((entry) => entry.slug === slug)) {
+		} else if (mcpSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.SECTION, slug });
 		}
 
@@ -443,18 +436,6 @@
 		</SettingsChatFieldsInset>
 	{/if}
 
-	<!-- the models manager is an app surface of its own, on the first page as in the dialog -->
-	<SettingsChatFieldsInset
-		fields={SETTINGS_MODELS_MANAGER_FIELDS}
-		localConfig={config}
-		onConfigChange={commit}
-		title={SETTINGS_SHEET_TEXT.MODELS}
-	/>
-
-	<SettingsHuggingFaceAccount inset />
-
-	{@render sectionRows(dataSections)}
-
 	<InsetList caption={SETTINGS_SHEET_TEXT.SAVED_NOTE}>
 		<InsetListRow
 			chevron
@@ -497,6 +478,7 @@
 			inset
 			localConfig={config}
 			onConfigChange={commit}
+			withPicker
 		/>
 	{:else}
 		{#each advancedSection?.groups ?? [] as group (group.title)}

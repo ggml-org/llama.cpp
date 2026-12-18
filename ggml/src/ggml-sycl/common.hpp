@@ -469,7 +469,7 @@ struct ggml_tensor_extra_gpu {
 };
 
 extern int g_ggml_sycl_use_level_zero_api;
-extern int g_ggml_sycl_bmg_vram_check;
+extern int g_ggml_sycl_vram_check;
 bool sycl_get_mem_info(int device, size_t * free, size_t * total);
 void * ggml_sycl_malloc_device(size_t size, sycl::queue &q,
                                ggml_sycl_mem_type type = GGML_SYCL_MEM_DIRECT);
@@ -504,6 +504,7 @@ struct ggml_sycl_graph {
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
+    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
