@@ -2986,10 +2986,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         cb(inp->mixed_embd, "inp_mixed_embd", -1);
         ggml_set_input(inp->mixed_embd);
 
-        // note: set_rows writes into its destination, so it gets a copy of the input
         ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        ggml_tensor * embd_dup   = ggml_dup(ctx0, inp->mixed_embd);
-        inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
+        if (backend_embd) {
+            inps[2] = ggml_set_rows(ctx0, inp->mixed_embd, embd_mixed, inp->mixed_slots);
+        }
 
         // find the backend that runs the GET_ROWS, same rule as the scheduler
         // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
@@ -3005,14 +3005,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         }
 
         // for device input, move the text rows to the embeddings
-        if (backend_embd && ggml_backend_supports_op(backend_embd, embd_dup) && ggml_backend_supports_op(backend_embd, inps[2])) {
+        if (backend_embd && ggml_backend_supports_op(backend_embd, inps[2])) {
             ggml_backend_sched_set_tensor_backend(sched, inp->mixed_embd, backend_embd);
-            ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_embd);
             ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_embd);
-        } else if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
-            // keep the same splits as the token path to avoid a graph reallocation
-            ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
-            ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+        } else {
+            ggml_tensor * embd_dup = ggml_dup(ctx0, inp->mixed_embd);
+            inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
+            if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
+                // keep the same splits as the token path to avoid a graph reallocation
+                ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
+                ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+            }
         }
 
         assert(ggml_are_same_shape (inps[0], inps[2]));
