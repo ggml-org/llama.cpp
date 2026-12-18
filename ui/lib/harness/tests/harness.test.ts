@@ -323,6 +323,73 @@ describe("createHarness", () => {
     });
   });
 
+  it("sends the list prepareTurn resolves, and later turns add to it", async () => {
+    const compacted: Message[] = [{ content: "summary", role: "user" }];
+    const seen: number[] = [];
+    const { client, requests } = scriptedClient([[callEvent("read")], [{ delta: "done", type: "text" }]]);
+
+    await collect(client, [tool("read")], {
+      prepareTurn: async (messages) => {
+        seen.push(messages.length);
+
+        return seen.length === 2 ? compacted : undefined;
+      },
+    });
+
+    expect(seen).toEqual([1, 3]);
+    expect(requests[0].messages).toEqual(USER);
+    expect(requests[1].messages).toEqual(compacted);
+  });
+
+  it("ends aborted when the signal aborts while prepareTurn runs", async () => {
+    const controller = new AbortController();
+    const { client, requests } = scriptedClient([[{ delta: "never", type: "text" }]]);
+    const events = await collect(
+      client,
+      [],
+      {
+        prepareTurn: async () => {
+          controller.abort();
+
+          throw new DOMException("aborted", "AbortError");
+        },
+      },
+      controller.signal,
+    );
+
+    expect(requests).toHaveLength(0);
+    expect(last(events)).toMatchObject({ reason: "aborted", type: "done" });
+  });
+
+  it("ends with an error event when prepareTurn fails", async () => {
+    const { client } = scriptedClient([]);
+    const events = await collect(client, [], {
+      prepareTurn: async () => {
+        throw new Error("no summary");
+      },
+    });
+
+    expect(types(events)).toEqual(["error"]);
+    expect(last(events)).toMatchObject({ error: { message: "no summary" } });
+  });
+
+  it("runs none of the tool calls of a response that was cut off", async () => {
+    let ran = false;
+    const { client, requests } = scriptedClient([[callEvent("read"), { reason: "length", type: "finish" }]]);
+    const events = await collect(client, [
+      tool("read", async () => {
+        ran = true;
+
+        return { content: "read" };
+      }),
+    ]);
+
+    expect(ran).toBe(false);
+    expect(requests).toHaveLength(1);
+    expect(events.find((event) => event.type === "message")).toMatchObject({ final: true, toolCalls: undefined });
+    expect(last(events)).toMatchObject({ reason: "length", type: "done" });
+  });
+
   it("reports the last request's timings alone when no tool ran", async () => {
     const { client } = scriptedClient([[{ timings: { predicted_n: 3 }, type: "timings" }]]);
     const events = await collect(client);

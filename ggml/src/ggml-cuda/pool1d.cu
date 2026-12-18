@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "pool1d.cuh"
 
 static __global__ void pool1d_nchw_kernel(

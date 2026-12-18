@@ -159,8 +159,6 @@ void quantize_a_row_i8(size_t BlkLen, const float * A, size_t CountK, uint8_t * 
     uint8_t *       DST                  = QuantA;
     constexpr float range_max_reciprocal = 1.0f / ((1 << 7) - 1);
     const float     fone                 = 1.0f;
-    uint8_t *       QuantA_offset        = QuantA + CountK + 4 * ((CountK + BlkLen - 1) / BlkLen);
-    size_t          offset               = (CountK + BlkLen - 1) / BlkLen * BlkLen - CountK;
 
     __asm__ volatile(
         "addi         t3, zero, 32*4          \n\t"

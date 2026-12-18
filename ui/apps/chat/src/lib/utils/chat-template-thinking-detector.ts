@@ -63,28 +63,3 @@ export function detectThinkingSupport(t: string): boolean {
 
 	return false;
 }
-
-export function detectThinkingSupportWithReason(t: string): { supported: boolean; reason: string } {
-	if (!t) return { reason: 'No chat template available', supported: false };
-
-	for (const kwarg of THINKING_KWARG_VARS) {
-		const regex = new RegExp(
-			`(\\{\\{[^{}]*\\b${kwarg}\\b[^{}]*\\}\\}|\\{%[^{}]*\\b${kwarg}\\b[^{}]*%\\})`,
-			'i'
-		);
-
-		if (regex.test(t)) {
-			return { reason: 'Found: ' + kwarg, supported: true };
-		}
-	}
-	for (const p of JINJA_THINKING_CONDITIONALS) {
-		if (p.test(t)) return { reason: 'Found: thinking conditional', supported: true };
-	}
-	for (const [s, e] of THINKING_TAG_PATTERNS) {
-		if (t.includes(s) && (!e || t.includes(e))) {
-			return { reason: 'Found: ' + s + (e ? ' .. ' + e : ' (self)'), supported: true };
-		}
-	}
-
-	return { reason: 'No thinking patterns found', supported: false };
-}

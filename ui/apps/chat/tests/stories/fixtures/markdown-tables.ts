@@ -41,7 +41,7 @@ export const MARKDOWN_TABLES_MD = `Here are a few tables with different alignmen
 
 ## A wide table
 
-| Model | Family | Parameters | Context | Quantization | Prompt t/s | Generation t/s | Memory | Backend | Notes |
+| Model | Family | Parameters | Context | Quantization | Prompt tk/s | Generation tk/s | Memory | Backend | Notes |
 | :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- |
 | gpt-oss-20b | GPT-OSS | 20.9B | 131072 | MXFP4 | 1890.4 | 74.2 | 12.1 GB | Metal | Reasoning effort low, medium and high |
 | Qwen3-8B | Qwen3 | 8.2B | 40960 | Q4_K_M | 1312.7 | 58.9 | 5.0 GB | Metal | Thinking can be turned off per request |

@@ -81,6 +81,7 @@ kernel void kernel_gemm_moe_q6_k_q8_1_dp4a(
     const uint num_superblocks = ne00 / QK_K;
     const uint scales_per_row  = num_superblocks * 16;
     const uint row_idx         = row + lid;
+    const uint row_load        = min(row_idx, ne01 - 1);
 
     const uint ne00_u = ne00 >> 2;
     const uint ne00_b = ne00 >> 5;
@@ -118,23 +119,23 @@ kernel void kernel_gemm_moe_q6_k_q8_1_dp4a(
         const uint sb  = sub >> 3;
         const uint j   = sub & 7;
 
-        const float d_val = (float)src0_d[row + sb * ne01 + expert_id * num_superblocks * ne01 + lid];
-        global const char * sc = src0_s + (expert_id * ne01 + row_idx) * scales_per_row + sb * 16;
+        const float d_val = (float)src0_d[row_load + sb * ne01 + expert_id * num_superblocks * ne01];
+        global const char * sc = src0_s + (expert_id * ne01 + row_load) * scales_per_row + sb * 16;
         const float scale0 = d_val * (float)sc[j * 2];
         const float scale1 = d_val * (float)sc[j * 2 + 1];
 
         // high bits: one uint covers 16 elems; first/second 16 of this 32-block
-        const uint qh_base = row + (sub * 2) * ne01 + expert_id * (num_superblocks * 16) * ne01 + lid;
+        const uint qh_base = row_load + (sub * 2) * ne01 + expert_id * (num_superblocks * 16) * ne01;
         const uint qh1 = src0_qh[qh_base];
         const uint qh2 = src0_qh[qh_base + ne01];
 
         // low nibbles: same image layout as q4_K (8 ushorts over the 32 K)
-        const uint qoff0 = row + ((ne01 * step) >> 3)        + ((expert_id * ne00 * ne01) >> 3);
-        const uint qoff1 = row + ((ne01 * (step + 16)) >> 3) + ((expert_id * ne00 * ne01) >> 3);
-        const uint r0 = read_imageui(src0_ql, qoff0 + lid).x;
-        const uint r1 = read_imageui(src0_ql, qoff0 + lid + ne01).x;
-        const uint r2 = read_imageui(src0_ql, qoff1 + lid).x;
-        const uint r3 = read_imageui(src0_ql, qoff1 + lid + ne01).x;
+        const uint qoff0 = row_load + ((ne01 * step) >> 3)        + ((expert_id * ne00 * ne01) >> 3);
+        const uint qoff1 = row_load + ((ne01 * (step + 16)) >> 3) + ((expert_id * ne00 * ne01) >> 3);
+        const uint r0 = read_imageui(src0_ql, qoff0).x;
+        const uint r1 = read_imageui(src0_ql, qoff0 + ne01).x;
+        const uint r2 = read_imageui(src0_ql, qoff1).x;
+        const uint r3 = read_imageui(src0_ql, qoff1 + ne01).x;
 
         uint qw[8];
         qw[0] = SIGN6(EXP4(r0)       | EXP2((qh1)       & 0xFFu));
@@ -170,10 +171,6 @@ kernel void kernel_gemm_moe_q6_k_q8_1_dp4a(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (row_idx >= ne01) {
-        return;
-    }
-
     __local uint out_idx[TILESIZE_N];
     if (lid < TILESIZE_N) {
         uint idx = sh_src2[lid];
@@ -184,15 +181,19 @@ kernel void kernel_gemm_moe_q6_k_q8_1_dp4a(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const uint m_offset = row + lid;
+    const uint m_offset = row_idx;
     if (n_real == TILESIZE_N) {
-        #pragma unroll
-        for (int t = 1; t < TILESIZE_N; ++t) {
-            write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+        if (row_idx < ne01) {
+            #pragma unroll
+            for (int t = 1; t < TILESIZE_N; ++t) {
+                write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+            }
         }
         barrier(CLK_GLOBAL_MEM_FENCE);
-        write_imagef(dst, out_idx[0] + m_offset, acc[0]);
-    } else {
+        if (row_idx < ne01) {
+            write_imagef(dst, out_idx[0] + m_offset, acc[0]);
+        }
+    } else if (row_idx < ne01) {
         for (int t = 0; t < n_real; ++t) {
             write_imagef(dst, out_idx[t] + m_offset, acc[t]);
         }

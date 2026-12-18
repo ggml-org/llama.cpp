@@ -1,17 +1,20 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
+#include "ggml-openvino/ggml-openvino-extra.h"
 #include "ggml.h"
 
 #include <cstdint>
 #include <memory>
 #include <openvino/core/node.hpp>
 #include <openvino/core/node_output.hpp>
+#include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/matmul.hpp>
+#include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/transpose.hpp>
@@ -21,9 +24,6 @@
 #include <vector>
 
 namespace ov {
-// Runtime SDKs omit the transformation header but export this helper.
-OPENVINO_API void disable_conversion(const std::shared_ptr<Node> & node, const element::Type & to);
-
 namespace frontend {
 namespace ggml {
 namespace op {
@@ -35,8 +35,14 @@ OutputVector translate_mulmat(const NodeContext & context) {
 
     ov::Output<ov::Node> B = process_view_input_new(context, 0);
     ov::Output<ov::Node> A = process_view_input_new(context, 1);
+    const auto & B_info = B.get_node()->get_rt_info();
+    // Only the weight node itself carries the zero-point correction (see extract_quantized_weights). A Slice or Reshape of the weight (a VIEW) has none and keeps the integer zero point.
+    const auto zp_correction_it = B_info.find(GGML_OV_ZP_CORRECTION);
+    const auto zp_correction = zp_correction_it != B_info.end() ?
+                                   zp_correction_it->second.as<std::shared_ptr<ov::Node>>() :
+                                   std::shared_ptr<ov::Node>();
     // the stateful V cache with `-fa off` is not transposed (see permute)
-    const bool transpose_b = B.get_node()->get_rt_info().count(GGML_OV_V_TOKEN_MAJOR) == 0;
+    const bool transpose_b = B_info.count(GGML_OV_V_TOKEN_MAJOR) == 0;
 
     // MUL_MAT stores the minimum src1 precision in op_params[3].
     const auto * params = context.get_output_op_params();
@@ -135,6 +141,24 @@ OutputVector translate_mulmat(const NodeContext & context) {
     }
 
     ov::Output<Node> res = make_matmul(A, B);
+
+    if (zp_correction && transpose_b && A.get_partial_shape().rank().is_static()) {
+        // The weight has a rounded integer zero point: add back the rounding error of each group times the sum of A over the group, (A grouped and summed) x correction^T (see extract_quantized_weights).
+        const auto groups = static_cast<int64_t>(zp_correction->get_output_shape(0).back());
+        std::vector<int64_t> grouped(A.get_partial_shape().rank().get_length() - 1, 0);
+        const int64_t axis = static_cast<int64_t>(grouped.size()) + 1;
+        grouped.push_back(groups);
+        grouped.push_back(-1);
+        auto A_grouped = std::make_shared<ov::op::v1::Reshape>(
+            A, ov::op::v0::Constant::create(ov::element::i64, {grouped.size()}, grouped), true);
+        auto A_sums = std::make_shared<ov::op::v1::ReduceSum>(
+            A_grouped, ov::op::v0::Constant::create(ov::element::i64, {}, {axis}), false);
+        ov::Output<Node> correction = zp_correction;
+        if (correction.get_element_type() != A.get_element_type()) {
+            correction = std::make_shared<ov::op::v0::Convert>(correction, A.get_element_type());
+        }
+        res = std::make_shared<ov::op::v1::Add>(res, make_matmul(A_sums, correction));
+    }
 
     const auto output_type = context.get_output_type();
     if (res.get_element_type() != output_type) {

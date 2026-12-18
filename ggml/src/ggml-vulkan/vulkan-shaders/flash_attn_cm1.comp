@@ -228,8 +228,16 @@ void main() {
     uint32_t mask_opt_bits = 0;
     f16vec4 mask_cache[Bc * Br / 4 / WorkGroupSize];
 
+    // split-K: every k_num-th block, so the visible blocks of a sliding window are spread over all workgroups
+    uint32_t j_step = 1;
+    if (KV_INTERLEAVE && !USE_SPARSE && p.k_num > 1) {
+        start_j = split_k_index;
+        end_j = CEIL_DIV(KV, Bc);
+        j_step = p.k_num;
+    }
+
     [[dont_unroll]]
-    for (uint32_t j = start_j; j < end_j; ++j) {
+    for (uint32_t j = start_j; j < end_j; j += j_step) {
 
         [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
             mask_cache[idx] = f16vec4(0);

@@ -51,6 +51,8 @@ def _has_voice_encoder(dir_model: Path) -> bool:
     part_names = ModelBase.get_model_part_names(dir_model, "model", ".safetensors")
     with gguf.utility.SafetensorsLocal(dir_model / part_names[0]) as part:
         nonzero = {bool(part[name].mmap_bytes().any()) for name in part.keys() if name.startswith("mimi.encoder")}
+    if not nonzero:
+        return False
     if len(nonzero) != 1:
         raise ValueError(f"{dir_model}: the mimi encoder is partly zeroed out")
     return nonzero.pop()
@@ -142,7 +144,8 @@ def _voice_prompt_embd(weights: dict[str, Tensor], kv: list[Tensor], n_head: int
     return frames, drift
 
 
-@ModelBase.register_hparams_loader(lambda dir_model: "flow_lm.bos_emb" in _tensor_shapes(dir_model))
+# derived models with a config.json (e.g. phonon) have their own loader
+@ModelBase.register_hparams_loader(lambda dir_model: not (dir_model / "config.json").is_file() and "flow_lm.bos_emb" in _tensor_shapes(dir_model))
 def _load_hparams(dir_model: Path) -> dict[str, Any]:
     logger.info("gguf: detected pocket-tts checkpoint, deriving hparams from tensor shapes")
     shapes = _tensor_shapes(dir_model)
@@ -382,7 +385,10 @@ class PocketTTSMmprojModel(MmprojModel):
         self.gguf_writer.add_gen_audio_head_count(self.hparams_audio["num_attention_heads"])
         self.gguf_writer.add_gen_audio_attention_layernorm_eps(1e-5)
 
-        self.gguf_writer.add_gen_audio_model_variant(self.dir_model.name)
+        self.gguf_writer.add_gen_audio_model_variant(self.gen_model_variant())
+
+    def gen_model_variant(self) -> str:
+        return self.dir_model.name
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
         del name, bid, n_dims

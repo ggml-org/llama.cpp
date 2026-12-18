@@ -5,6 +5,8 @@ import requests
 
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 
