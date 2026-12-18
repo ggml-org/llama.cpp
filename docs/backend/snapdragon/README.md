@@ -7,12 +7,12 @@ The cross-compilation toolchain images are provided by the
 These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and the necessary cross-compilers:
 
 * **Android toolchain**: selected by `ggml/src/ggml-hexagon/toolchain.json` in this source tree, including its image digest.
-* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
+* **Linux toolchain**: selected by the same manifest, including its image digest. `linux`, `lnx`, and `ubuntu` select this profile.
 
 The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
 and orchestrates these containers to perform target compilation.
 You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
-The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android container selection; Hexagon builds must still pass validation. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android OpenCL-only builds use the v0.8 container tag by default.
+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android/Linux container selection; Hexagon builds must still pass validation. Linux builds validate the SDK and Tools without requiring an Android NDK. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android/Linux OpenCL-only builds use their v0.8 container tags by default. Stub builds also bypass Hexagon SDK and manifest validation.
 Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
 * [Linux on Snapdragon guide](linux.md)
 * [Windows on Snapdragon guide](windows.md)
@@ -30,7 +30,7 @@ Build and deploy for Android target (accepts `android` or `adb` alias):
 $ ./scripts/snapdragon/build.py --target adb --push
 ```
 
-Build and deploy for Linux target (accepts `linux` or `lnx` alias):
+Build and deploy for Linux target (accepts `linux`, `lnx`, or `ubuntu` alias):
 ```
 $ ./scripts/snapdragon/build.py --target linux:user@host --push
 ```

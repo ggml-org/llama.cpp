@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 
 def read_json(path):
@@ -39,9 +40,11 @@ def load_manifest(path=None):
         builds = hexagon["sdk_builds"]
         if not isinstance(builds, list) or not builds or any(not isinstance(v, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", v) for v in builds):
             raise ValueError("invalid hexagon.sdk_builds")
+        for target in ("android", "linux"):
+            image = data["targets"][target]["image"]
+            if not isinstance(image, str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", image):
+                raise ValueError(f"{target}.image must include a SHA-256 digest")
         android = data["targets"]["android"]
-        if not isinstance(android["image"], str) or not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", android["image"]):
-            raise ValueError("android.image must include a SHA-256 digest")
         if type(android["ndk_major"]) is not int or android["ndk_major"] <= 0:
             raise ValueError("invalid android.ndk_major")
         if data["targets"]["windows"]["native"] is not True:
@@ -51,7 +54,10 @@ def load_manifest(path=None):
     return data
 
 
-def container_image(manifest, version=None, registry=None, image=None):
+def container_image(manifest, version=None, registry=None, image=None, target="android"):
+    target = "linux" if target == "ubuntu" else target
+    if target not in ("android", "linux"):
+        raise RuntimeError(f"No container image for Hexagon toolchain target: {target}")
     for value in (version, registry, image):
         if value is not None and not value.strip():
             raise RuntimeError("Container overrides cannot be empty")
@@ -60,7 +66,7 @@ def container_image(manifest, version=None, registry=None, image=None):
             raise RuntimeError("An image override cannot be combined with a version or registry override")
         selected = image
     else:
-        selected = manifest["targets"]["android"]["image"]
+        selected = manifest["targets"][target]["image"]
         base, digest = selected.split("@", 1)
         if registry:
             base = registry.rstrip("/") + "/" + base.rsplit("/", 1)[-1]
@@ -76,7 +82,8 @@ def container_image(manifest, version=None, registry=None, image=None):
 
 
 def validate_toolchain(manifest, target=None, sdk_root=None, tools_root=None, ndk_root=None):
-    if target not in (None, "android", "windows"):
+    target = "linux" if target == "ubuntu" else target
+    if target not in (None, "android", "linux", "windows"):
         raise RuntimeError(f"Unsupported Hexagon toolchain target: {target}")
     sdk_root = sdk_root if sdk_root is not None else os.environ.get("HEXAGON_SDK_ROOT")
     if not sdk_root:
@@ -130,7 +137,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("show", "image", "validate"))
     parser.add_argument("--manifest", type=Path, help="Explicit manifest override")
-    parser.add_argument("--target", choices=("android", "windows"))
+    parser.add_argument("--target", choices=("android", "linux", "ubuntu", "windows"))
     parser.add_argument("--version", help="Container tag override")
     parser.add_argument("--registry", help="Container registry/namespace override")
     parser.add_argument("--image", help="Full container image override")
@@ -142,18 +149,16 @@ def main():
     try:
         manifest = load_manifest(args.manifest)
         if args.command == "show":
-            print(json.dumps(manifest, indent=2))
+            sys.stdout.write(json.dumps(manifest, indent=2) + "\n")
         elif args.command == "image":
-            if args.target != "android":
-                raise RuntimeError("Only the Android profile defines a container image")
-            print(container_image(manifest, args.version, args.registry, args.image))
+            sys.stdout.write(container_image(manifest, args.version, args.registry, args.image, args.target) + "\n")
         else:
             paths = validate_toolchain(manifest, args.target, args.sdk_root, args.tools_root, args.ndk_root)
             if args.format == "shell":
                 for key, value in paths.items():
-                    print(f"export {key}={shlex.quote(value)}")
+                    sys.stdout.write(f"export {key}={shlex.quote(value)}\n")
             else:
-                print(json.dumps(paths))
+                sys.stdout.write(json.dumps(paths) + "\n")
     except RuntimeError as err:
         parser.error(str(err))
 

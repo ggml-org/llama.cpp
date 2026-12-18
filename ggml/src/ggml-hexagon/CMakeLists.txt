@@ -42,6 +42,8 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Android")
     list(APPEND HEXAGON_TOOLCHAIN_ARGS --target android "--ndk-root=${CMAKE_ANDROID_NDK}")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
     list(APPEND HEXAGON_TOOLCHAIN_ARGS --target windows)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND HEXAGON_TOOLCHAIN_ARGS --target linux)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py")

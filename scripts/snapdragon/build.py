@@ -119,7 +119,7 @@ def main():
     parser.add_argument("--home-dir", help="Home directory for Linux targets when deriving the default target directory")
 
     # Toolchain options
-    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android defaults to the local ggml manifest)")
+    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android/Linux defaults to the local ggml manifest)")
     parser.add_argument("--toolchain-url", help="Override the Docker toolchain registry URL/namespace")
 
     args = parser.parse_args()
@@ -135,9 +135,9 @@ def main():
         if platform.system() != "Windows":
             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
         os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
-    elif target_type == "android" and args.no_docker and not args.opencl_only and not args.stub:
+    elif target_type in ("android", "linux") and args.no_docker and not args.opencl_only and not args.stub:
         toolchain = load_hexagon_toolchain()
-        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target="android"))
+        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target=target_type))
 
     # Determine preset and check if it's debug
     preset = args.preset
@@ -247,9 +247,9 @@ def main():
     else:
         # Docker-based build
         logger.info("Running Docker-based cross-compilation build...")
-        if target_type == "android" and not args.opencl_only and not args.stub:
+        if target_type in ("android", "linux") and not args.opencl_only and not args.stub:
             toolchain = load_hexagon_toolchain()
-            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url)
+            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url, target=target_type)
         else:
             image_name = "arm64-android" if target_type == "android" else "arm64-linux"
             image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
