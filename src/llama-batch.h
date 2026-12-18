@@ -153,10 +153,9 @@ struct llama_batch_ext {
     ggml_context_ptr embd_ctx;
     ggml_backend_buffer_ptr embd_buf;
     ggml_tensor * embd_tensor = nullptr;
-    bool use_embd_tensor = false;
 
     bool has_device_embd() const {
-        return use_embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
+        return embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
     }
     std::vector<float> embd;
     std::vector<float> state;

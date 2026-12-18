@@ -2864,7 +2864,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
 
     ggml_backend_t backend_embd = nullptr;
-    if (cparams.embd_input_dev && model.hparams.n_layer() > 0) {
+    if (cparams.embeddings_input_dev && model.hparams.n_layer() > 0) {
         const auto dev = model.dev_layer(0);
         for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
             auto * backend = ggml_backend_sched_get_backend(sched, i);
