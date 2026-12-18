@@ -869,6 +869,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_set_rows(backend_ctx);
     ggml_cl_load_kernels_conv_2d(backend_ctx);
     ggml_cl_load_kernels_conv_2d_dw(backend_ctx);
+    ggml_cl_load_kernels_conv_3d(backend_ctx);
     ggml_cl_load_kernels_ssm_conv(backend_ctx);
     ggml_cl_load_kernels_ssm_scan(backend_ctx);
     ggml_cl_load_kernels_gated_delta_net(backend_ctx);

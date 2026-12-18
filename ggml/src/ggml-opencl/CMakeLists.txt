@@ -52,6 +52,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
                          ops/conv_2d_dw.cpp
+                         ops/conv_3d.cpp
                          ops/mul_mat_id.cpp
                          ops/scale.cpp
                          ops/cpy.cpp
@@ -119,8 +120,8 @@ set(ADRENO_BIN_KERNELS_PACKAGE "")
 if (ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     # Bump the version and hash together when a new library release is published.
     if (WIN32)
-        set(ADRENO_BIN_KERNELS_VERSION "0.0.15")
-        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "325c89a3bce51abe95f40c6bacece005d5ca9cf6166eb5f17d33592cd13ab795")
+        set(ADRENO_BIN_KERNELS_VERSION "0.0.16")
+        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "88acdb76859b1a5ad8336429de7efa3459dc3f873fad0f1b30655feeb2da9ac4")
         set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-")
         set(ADRENO_BIN_KERNELS_URL_PLATFORM "Windows")
         set(ADRENO_BIN_KERNELS_LIB_NAME "adreno-opencl-kernels.dll")
@@ -517,6 +518,8 @@ set(GGML_OPENCL_KERNELS
     conv2d
     conv2d_f16_f32
     conv2_dw
+    conv3d
+    conv3d_f16_f32
     flash_attn_repack
     flash_attn_pre_f16
     flash_attn_pv_direct

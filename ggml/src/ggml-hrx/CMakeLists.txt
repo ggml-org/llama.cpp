@@ -1,5 +1,4 @@
-find_package(hrx CONFIG REQUIRED)
-find_package(loomc CONFIG REQUIRED)
+include(hrx.cmake)
 
 include(loomb.cmake)
 
@@ -13,7 +12,7 @@ ggml_add_backend_library(ggml-hrx
     ../../include/ggml-hrx.h
 )
 
-target_link_libraries(ggml-hrx PRIVATE hrx::hrx loomc::loomc)
+target_link_libraries(ggml-hrx PRIVATE libhrx_src_libhrx_hrx_static loom::binding::c::loomc loom::binding::c::target::amdgpu)
 target_include_directories(ggml-hrx PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>")
