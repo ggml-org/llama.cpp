@@ -42,10 +42,10 @@ kernel void kernel_conv_3d(
     local void * shared,
     uint Cout, uint Cin, uint N,
     uint KW, uint KH, uint KD, uint W, uint H, uint ID, uint OW, uint OH, uint OD,
-    uint s0, uint s1, uint s2, uint p0, uint p1, uint p2, uint d0, uint d1, uint d2,
-    ulong nb01, ulong nb02, ulong nb03,
-    ulong nb11, ulong nb12, ulong nb13,
-    ulong nb1, ulong nb2, ulong nb3
+    int s0, int s1, int s2, int p0, int p1, int p2, int d0, int d1, int d2,
+    ulong nb00, ulong nb01, ulong nb02, ulong nb03,
+    ulong nb10, ulong nb11, ulong nb12, ulong nb13,
+    ulong nb0, ulong nb1, ulong nb2, ulong nb3
 ) {
     global half * knl_data = (global half *) ((global char *) p_knl + off_knl);
     global float * src_data = (global float *) ((global char *) p_src + off_src);
@@ -97,7 +97,7 @@ kernel void kernel_conv_3d(
                 const ulong kh_rem = kd_rem - KD_idx * KHW;
                 const ulong KH_idx = kh_rem / KW;
                 const ulong KW_idx = kh_rem - KH_idx * KW;
-                const ulong knl_idx = KW_idx + KH_idx*nb01 + KD_idx*nb02 + ((ulong) k_g*(ulong) Cin + Cin_idx)*nb03;
+                const ulong knl_idx = KW_idx*nb00 + KH_idx*nb01 + KD_idx*nb02 + ((ulong) k_g*(ulong) Cin + Cin_idx)*nb03;
                 Ash[k_l * BS_CRS + crs_l] = knl_data[knl_idx];
             } else {
                 Ash[k_l * BS_CRS + crs_l] = (half) 0.0f;
@@ -131,7 +131,7 @@ kernel void kernel_conv_3d(
                         const long W_idx = (long) OW_idx*(long) s0 + (long) KW_idx*(long) d0 - (long) p0;
 
                         if (D_idx >= 0 && D_idx < ID && H_idx >= 0 && H_idx < H && W_idx >= 0 && W_idx < W) {
-                            const ulong src_idx = W_idx + H_idx*nb11 + D_idx*nb12 + ((ulong) N_idx*(ulong) Cin + Cin_idx)*nb13;
+                            const ulong src_idx = W_idx*nb10 + H_idx*nb11 + D_idx*nb12 + ((ulong) N_idx*(ulong) Cin + Cin_idx)*nb13;
                             ((float *) &val)[v] = src_data[src_idx];
                         }
                     }
@@ -173,7 +173,7 @@ kernel void kernel_conv_3d(
             const ulong OH_idx = oh_rem / OW;
             const ulong OW_idx = oh_rem - OH_idx * OW;
 
-            if (nb1 == OW && OW_idx + VEC_SIZE <= OW && npq_g_base + VEC_SIZE <= NPQ) {
+            if (nb0 == 1 && OW_idx + VEC_SIZE <= OW && npq_g_base + VEC_SIZE <= NPQ) {
                 const ulong dst_idx = OW_idx + OH_idx*nb1 + OD_idx*nb2 + ((ulong) N_idx*(ulong) Cout + k_g)*nb3;
                 vstore4(regC[k_l_reg][npq_l_vec_reg], 0, &dst_data[dst_idx]);
             } else {
@@ -187,7 +187,7 @@ kernel void kernel_conv_3d(
                         const ulong oh_rem_s = od_rem_s - OD_idx_s * OHW;
                         const ulong OH_idx_s = oh_rem_s / OW;
                         const ulong OW_idx_s = oh_rem_s - OH_idx_s * OW;
-                        const ulong dst_idx_s = OW_idx_s + OH_idx_s*nb1 + OD_idx_s*nb2 + ((ulong) N_idx_s*(ulong) Cout + k_g)*nb3;
+                        const ulong dst_idx_s = OW_idx_s*nb0 + OH_idx_s*nb1 + OD_idx_s*nb2 + ((ulong) N_idx_s*(ulong) Cout + k_g)*nb3;
                         dst_data[dst_idx_s] = ((float *) &res)[v];
                     }
                 }

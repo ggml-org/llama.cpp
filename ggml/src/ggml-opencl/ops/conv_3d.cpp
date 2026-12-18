@@ -47,10 +47,10 @@ void ggml_cl_conv_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         (cl_uint) ne10, (cl_uint) ne11, (cl_uint) ne12,
         (cl_uint) ne0,  (cl_uint) ne1,  (cl_uint) ne2,
     };
-    const cl_uint params[] = {
-        (cl_uint) dst->op_params[0], (cl_uint) dst->op_params[1], (cl_uint) dst->op_params[2],
-        (cl_uint) dst->op_params[3], (cl_uint) dst->op_params[4], (cl_uint) dst->op_params[5],
-        (cl_uint) dst->op_params[6], (cl_uint) dst->op_params[7], (cl_uint) dst->op_params[8],
+    const cl_int params[] = {
+        dst->op_params[0], dst->op_params[1], dst->op_params[2],
+        dst->op_params[3], dst->op_params[4], dst->op_params[5],
+        dst->op_params[6], dst->op_params[7], dst->op_params[8],
     };
     const cl_uint dims[] = {
         (cl_uint) dst->op_params[11],
@@ -58,12 +58,15 @@ void ggml_cl_conv_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         (cl_uint) dst->op_params[10],
     };
     const cl_ulong strides[] = {
+        (cl_ulong) (nb00/ggml_type_size(src0->type)),
         (cl_ulong) (nb01/ggml_type_size(src0->type)),
         (cl_ulong) (nb02/ggml_type_size(src0->type)),
         (cl_ulong) (nb03/ggml_type_size(src0->type)),
+        (cl_ulong) (nb10/ggml_type_size(src1->type)),
         (cl_ulong) (nb11/ggml_type_size(src1->type)),
         (cl_ulong) (nb12/ggml_type_size(src1->type)),
         (cl_ulong) (nb13/ggml_type_size(src1->type)),
+        (cl_ulong) (nb0/ggml_type_size(dst->type)),
         (cl_ulong) (nb1/ggml_type_size(dst->type)),
         (cl_ulong) (nb2/ggml_type_size(dst->type)),
         (cl_ulong) (nb3/ggml_type_size(dst->type)),
