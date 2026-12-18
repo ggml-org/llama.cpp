@@ -1120,6 +1120,44 @@ vec4 e4m3_to_fp32(u8vec4 input_bits) {
 }
 #endif
 
+#if defined(FLOAT16) && !defined(USE_NATIVE_FP8)
+// one e4m3 byte in the low byte of each 16-bit half
+f16vec2 e4m3x2_to_f16(uint p) {
+    const uint h = (p & 0x007F007Fu) << 7;
+    const f16vec2 normal = unpackFloat2x16(h + 0x20002000u);
+    const f16vec2 subnormal = unpackFloat2x16(h | 0x24002400u) - f16vec2(0.015625);
+    f16vec2 v = mix(normal, subnormal, lessThan(normal, f16vec2(0.015625)));
+    v = mix(v, unpackFloat2x16(0x7E007E00u), equal(normal, f16vec2(480.0)));
+    return unpackFloat2x16(packFloat2x16(v) | ((p & 0x00800080u) << 8));
+}
+
+f16vec4 e4m3_to_f16(uint32_t x) {
+    const f16vec2 even = e4m3x2_to_f16(x & 0x00FF00FFu);
+    const f16vec2 odd = e4m3x2_to_f16((x >> 8) & 0x00FF00FFu);
+    return f16vec4(even.x, odd.x, even.y, odd.y);
+}
+
+f16vec2 e4m3_to_f16(uint8_t a, uint8_t b) {
+    return e4m3x2_to_f16(uint(a) | (uint(b) << 16));
+}
+
+float16_t e4m3_to_f16(uint8_t x) {
+    return e4m3x2_to_f16(uint(x)).x;
+}
+#elif defined(FLOAT16)
+f16vec4 e4m3_to_f16(uint32_t x) {
+    return f16vec4(e4m3_to_fp32(unpack8(x)));
+}
+
+f16vec2 e4m3_to_f16(uint8_t a, uint8_t b) {
+    return f16vec2(e4m3_to_fp32(a), e4m3_to_fp32(b));
+}
+
+float16_t e4m3_to_f16(uint8_t x) {
+    return float16_t(e4m3_to_fp32(x));
+}
+#endif
+
 vec4 e4m3_to_fp32(uint32_t x) {
     return e4m3_to_fp32(unpack8(x));
 }

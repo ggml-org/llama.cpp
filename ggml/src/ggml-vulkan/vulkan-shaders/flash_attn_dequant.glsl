@@ -122,8 +122,13 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
+#if defined(FLOAT16)
+#define FA_DEQUANT4_F8_E4M3(BUF) \
+    return FLOAT_TYPEV4(e4m3_to_f16(pack32(BUF.data[a_offset + ib])));
+#else
 #define FA_DEQUANT4_F8_E4M3(BUF) \
     return FLOAT_TYPEV4(e4m3_to_fp32(BUF.data[a_offset + ib]));
+#endif
 
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
