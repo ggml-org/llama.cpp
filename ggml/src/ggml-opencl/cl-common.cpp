@@ -555,10 +555,8 @@ bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, cons
         return false;
     }
 
-    if (adreno_e17_compiler_quirks(backend_ctx)) {
-        return false;
-    }
-
+    // The E17 compiler (Adreno 850) builds these repack kernels correctly (every type round-trips
+    // set_tensor/get_tensor byte for byte); its MoE GEMM defect is handled by MOE_LM_PAD.
     int ne01 = tensor->ne[1];
     return (((strstr(tensor->name, "ffn") != NULL) && (strstr(tensor->name, "exps") != NULL)) || (strstr(tensor->name, "as") != NULL)) && (ne01 % 32 == 0);
 }
@@ -869,6 +867,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_set_rows(backend_ctx);
     ggml_cl_load_kernels_conv_2d(backend_ctx);
     ggml_cl_load_kernels_conv_2d_dw(backend_ctx);
+    ggml_cl_load_kernels_conv_3d(backend_ctx);
     ggml_cl_load_kernels_ssm_conv(backend_ctx);
     ggml_cl_load_kernels_ssm_scan(backend_ctx);
     ggml_cl_load_kernels_gated_delta_net(backend_ctx);

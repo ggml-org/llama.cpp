@@ -27,10 +27,13 @@ class NemoChonkModel(TextModel):
         self.blocks = re.findall(r"[M*][-E]?", pattern)
         if "".join(self.blocks) != pattern:
             raise ValueError(f"Invalid NemoChonk layer pattern: {pattern}")
-        if self.mtp_only:
-            mtp = self.hparams.get("mtp") or {}
+        mtp = self.hparams.get("mtp") or {}
+        self.has_mtp = self.mtp_only or (not self.no_mtp and bool(mtp))
+        if self.has_mtp:
             if mtp.get("n_layers") != 1 or not mtp.get("is_moe") or mtp.get("norm_strategy") != "megatron":
                 raise ValueError("Expected one NemoChonk MTP MoE layer with Megatron norms")
+            if not self.mtp_only and any(mtp["dsa"][k] != self.hparams["dsa"][k] for k in ("n_heads", "head_dim", "topk", "norm_eps")):
+                raise ValueError("NemoChonk MTP has different DSA parameters, export with --no-mtp and --mtp separately")
             self.blocks.append("*E")
         self.block_count = len(self.blocks)
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
@@ -43,7 +46,7 @@ class NemoChonkModel(TextModel):
         if cls.mtp_only:
             if not name.startswith("mtp_") and name not in ("tok_embeddings.weight", "output.weight"):
                 return None
-        elif name.startswith("mtp_"):
+        elif cls.no_mtp and name.startswith("mtp_"):
             return None
         if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
             name += ".weight"
@@ -60,7 +63,7 @@ class NemoChonkModel(TextModel):
         hp = self.hparams
         moe, gdp = hp["moe"], hp["gdp"]
         dsa = hp["mtp"]["dsa"] if self.mtp_only else hp["dsa"]
-        if self.mtp_only:
+        if self.has_mtp:
             w.add_nextn_predict_layers(1)
         residual = hp["residual"]["wide_residual"]
         w.add_expert_count(moe["num_experts"])
