@@ -898,13 +898,22 @@ private:
 
     // token ids of the pieces the reference splits on, see split_into_best_sentences().
     // the leading token is dropped, it is the tokenizer's dummy prefix
-    std::vector<llama_token> punct_ids(const char * s) const {
-        std::vector<llama_token> ids(16);
-        const int n = llama_tokenize(vocab, s, (int32_t) strlen(s), ids.data(), (int32_t) ids.size(), false, false);
-        if (n <= 1) {
-            return {};
+    // a mark is skipped if the vocab has no piece for it, else an unknown character would split too
+    std::vector<llama_token> punct_ids(const std::vector<std::string> & marks) const {
+        std::vector<llama_token> out;
+        std::vector<llama_token> ids(8);
+        std::string piece(16, '\0');
+        for (const auto & mark : marks) {
+            const int n = llama_tokenize(vocab, mark.c_str(), (int32_t) mark.size(), ids.data(), (int32_t) ids.size(), false, false);
+            if (n != 2) {
+                continue;
+            }
+            const int len = llama_token_to_piece(vocab, ids[1], piece.data(), (int32_t) piece.size(), 0, false);
+            if (len == (int) mark.size() && piece.compare(0, len, mark) == 0) {
+                out.push_back(ids[1]);
+            }
         }
-        return std::vector<llama_token>(ids.begin() + 1, ids.begin() + n);
+        return out;
     }
 
     // cut after runs of boundary tokens, so punctuation stays with the sentence it ends
@@ -929,8 +938,9 @@ private:
         if ((int) ids.size() <= max_chunk_tokens) {
             return { ids };
         }
-        const std::vector<llama_token> eos_punct = punct_ids(".!...?");
-        const std::vector<llama_token> mid_punct = punct_ids(",;:");
+        // UTF-8: CJK full stop, exclamation and question marks, Devanagari danda, Arabic question mark
+        const std::vector<llama_token> eos_punct = punct_ids({ ".", "!", "?", "\xe3\x80\x82", "\xef\xbc\x81", "\xef\xbc\x9f", "\xe0\xa5\xa4", "\xd8\x9f" });
+        const std::vector<llama_token> mid_punct = punct_ids({ ",", ";", ":" });
 
         // oversized sentences are split again on weaker punctuation, else words get skipped
         std::vector<std::vector<llama_token>> segments;
