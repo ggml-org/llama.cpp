@@ -42,7 +42,7 @@ function(ggml_hrx_add_source)
     if(LINUX)
         add_compile_options(-Wno-error -w)
     endif()
-    add_subdirectory("${GGML_HRX_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/hrx" EXCLUDE_FROM_ALL)
+    add_subdirectory("${GGML_HRX_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/hrx" EXCLUDE_FROM_ALL SYSTEM)
     set_property(DIRECTORY PROPERTY COMPILE_OPTIONS "${ggml_compile_options}")
 endfunction()
 
