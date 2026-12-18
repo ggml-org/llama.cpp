@@ -116,7 +116,6 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
-
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -139,7 +138,7 @@ if (CUDAToolkit_FOUND)
             message(FATAL_ERROR "CUDA unity builds require CMake 3.31 or newer")
         endif()
 
-        set(GGML_CUDA_UNITY_SKIP ggml-cuda.cu conv2d-dw.cu mmvq.cu mmvf.cu binbcast.cu argsort.cu sum.cu ssm-scan.cu top-k.cu mean.cu getrows.cu cumsum.cu)
+        set(GGML_CUDA_UNITY_SKIP ggml-cuda.cu conv2d-dw.cu mmvq.cu mmvf.cu binbcast.cu argsort.cu sum.cu ssm-scan.cu top-k.cu mean.cu getrows.cu cumsum.cu internal-ops.cu)
         foreach(SRC IN LISTS GGML_SOURCES_CUDA)
             get_filename_component(SRC_NAME "${SRC}" NAME)
             if (SRC MATCHES "/template-instances/" OR SRC_NAME IN_LIST GGML_CUDA_UNITY_SKIP)
