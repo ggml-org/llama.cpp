@@ -3,19 +3,18 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// D = A^T * B for K <= MUL_MAT_SMALL_K_MAX_K, one invocation per element of D.
+// D = A^T * B for K <= MAX_K, one element of D per loop iteration of an invocation.
 // A, B and D are contiguous. The columns of B, batch dimensions included, are flattened into N.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_K = 8;
 
 layout(push_constant) uniform parameter
 {
     uint M;
     uint N;
     uint K;
-    uint a_offset;
-    uint b_offset;
-    uint d_offset;
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
@@ -28,14 +27,14 @@ void main() {
     for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += step) {
         const uint m = idx % M;
         const uint n = idx / M;
-        const uint a_base = a_offset + m * K;
-        const uint b_base = b_offset + n * K;
+        const uint a_base = m * K;
+        const uint b_base = n * K;
         float sum = 0.0;
-        [[unroll]] for (uint k = 0; k < MUL_MAT_SMALL_K_MAX_K; ++k) {
+        [[unroll]] for (uint k = 0; k < MAX_K; ++k) {
             if (k < K) {
                 sum += float(data_a[a_base + k]) * data_b[b_base + k];
             }
         }
-        data_d[d_offset + idx] = sum;
+        data_d[idx] = sum;
     }
 }

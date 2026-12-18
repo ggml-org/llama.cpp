@@ -15526,8 +15526,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, 33, k, {2, 3}, {2, 1}));
         }
     }
-    // K up to 8 (hyper-connection stream mixes), and 9, just past the Vulkan small-K limit;
-    // M up to 16, and 17, just past the Vulkan small-K limit
+    // K up to 8 and M up to 16, and 9 and 17, just past the Vulkan small-K limits
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (int64_t k : {1, 3, 4, 7, 8, 9}) {
             for (int64_t m : {1, 3, 16, 17}) {
@@ -15535,11 +15534,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {1, 1}, {2, 3}));
             }
         }
-        // A as a view at a nonzero offset
-        for (size_t offset_a : {4, 12}) {
-            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 4099, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 5, 0, offset_a));
-        }
     }
+    // more elements of D than 65535 workgroups of 256 invocations cover
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 1048577, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 

@@ -562,10 +562,8 @@ static constexpr uint32_t num_topk_pipelines = 11;
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
 static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
-// must match MUL_MAT_SMALL_K_MAX_K in vulkan-shaders-gen.cpp
+// small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
 static constexpr int64_t mul_mat_small_k_max_k = 8;
-// The small-K shader reads A once per output column, without tile reuse, so it only wins over the
-// tiled paths for a few rows of A.
 static constexpr int64_t mul_mat_small_k_max_m = 16;
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
