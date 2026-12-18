@@ -128,16 +128,16 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
 #define FLOAT_TYPEV2_FROM_BITS(x) unpackFloat2x16(x)
 #endif
 
+#define V_RAW_TYPE uvec4
+
 // one dword per lane and row step of a row-major 16x16 V tile, off and stride in FLOAT_TYPEV4 units
-uvec4 load_v_raw(const uint off, const uint stride) {
+void load_v_raw(out V_RAW_TYPE raw, const uint off, const uint stride) {
     const uint lane = gl_SubgroupInvocationID;
     const uint col = off * 2 + (lane % 16) / 2;
     const uint row = 2 * (lane / 16) + (lane & 1);
-    uvec4 raw;
     [[unroll]] for (uint32_t i = 0; i < 4; ++i) {
         raw[i] = data_vu[col + (row + 4 * i) * stride * 2];
     }
-    return raw;
 }
 
 // Intel B layout: elements 2i and 2i + 1 are rows 2 * (lane / 16) + 4i and + 1 of column lane % 16
@@ -150,6 +150,16 @@ void v_raw_to_mat(inout coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_Matr
         m[2 * i] = v.x;
         m[2 * i + 1] = v.y;
     }
+}
+#else
+#define V_RAW_TYPE coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB>
+
+void load_v_raw(out V_RAW_TYPE raw, const uint off, const uint stride) {
+    coopMatLoad(raw, data_vv4, off, stride, gl_CooperativeMatrixLayoutRowMajor);
+}
+
+void v_raw_to_mat(inout coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> m, const V_RAW_TYPE raw) {
+    m = raw;
 }
 #endif
 
@@ -718,10 +728,7 @@ void main() {
         barrier();
 
         const uint num_hsv_tiles = (HSV + MatBc * col_sgs - 1) / (MatBc * col_sgs); // round up
-        coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> VMatN;
-#if defined(V_INTEL_LAYOUT)
-        uvec4 v_raw;
-#endif
+        V_RAW_TYPE v_raw;
 
         uint32_t v_rows_c[Bc * v_cols / WorkGroupSize];
         bool v_act[v_rows_c.length()];
@@ -791,33 +798,20 @@ void main() {
                 const uint32_t cc_iters = Bc / MatBc / sg_split;
                 const uint v_tile_base = v_offset / 4 + (j * Bc + sg_half * cc_iters * MatBc) * v_stride / 4 + hsv_offset / 4;
                 if (direct_v) {
-#if defined(V_INTEL_LAYOUT)
-                    v_raw = load_v_raw(v_tile_base, v_stride / 4);
-#else
-                    coopMatLoad(QMat, data_vv4, v_tile_base, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
-#endif
+                    load_v_raw(v_raw, v_tile_base, v_stride / 4);
                 }
                 [[unroll]] for (uint32_t cc = 0; cc < cc_iters; ++cc) {
                     const uint32_t bc_chunk = sg_half * cc_iters + cc;
                     if (SHMEM_STAGING == 0) {
                     if (direct_v) {
-#if defined(V_INTEL_LAYOUT)
                         v_raw_to_mat(QMat, v_raw);
                         if (cc + 1 < cc_iters) {
-                            v_raw = load_v_raw(v_tile_base + (cc + 1) * MatBc * v_stride / 4, v_stride / 4);
+                            load_v_raw(v_raw, v_tile_base + (cc + 1) * MatBc * v_stride / 4, v_stride / 4);
                         }
-#else
-                        if (cc + 1 < cc_iters) {
-                            coopMatLoad(VMatN, data_vv4, v_tile_base + (cc + 1) * MatBc * v_stride / 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
-                        }
-#endif
                     } else if (!USE_DECODE_V && !KV_bounds_check && !GATHER_KV) {
                         // F16/BF16 values can be loaded directly from global memory
-#if defined(V_INTEL_LAYOUT)
-                        v_raw_to_mat(QMat, load_v_raw(v_tile_base + cc * MatBc * v_stride / 4, v_stride / 4));
-#else
-                        coopMatLoad(QMat, data_vv4, v_tile_base + cc * MatBc * v_stride / 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
-#endif
+                        load_v_raw(v_raw, v_tile_base + cc * MatBc * v_stride / 4, v_stride / 4);
+                        v_raw_to_mat(QMat, v_raw);
                     } else {
                         const uint v_tile_offset = bc_chunk * MatBr * v_cols + sg_col * (MatBc / 4);
                         coopMatLoad(QMat, kvsh, v_tile_offset, vsh_stride, gl_CooperativeMatrixLayoutRowMajor);
@@ -833,11 +827,6 @@ void main() {
                         coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride + MatBc / 4, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
                         PVMat1 = coopMatMulAdd(KMat, QMat, PVMat1);
                     }
-#if !defined(V_INTEL_LAYOUT)
-                    if (direct_v && cc + 1 < cc_iters) {
-                        QMat = VMatN;
-                    }
-#endif
                 }
 
                 if (q_tiles > 1) {
