@@ -341,6 +341,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    bool can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur);
+
     ggml_tensor * s_copy;  // I32 [n_rs]
 
     // views of s_copy, computed once per graph
@@ -350,9 +352,12 @@ public:
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
+    bool          state_output = true;
+    ggml_tensor * input_rows = nullptr; // columns for appending the current block to each history
+    ggml_tensor * ssm_rows   = nullptr; // input_rows without the extra convolution columns, shared across layers
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens and optional state update mask
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
     // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
@@ -1565,6 +1570,20 @@ struct llm_graph_context {
             ggml_tensor * conv_x,
                 int64_t   n_cols,
                  size_t   offs) const;
+
+    // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
+    // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
+    // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
+    // blk picks one, and hist_rows are the rows of the ubatch cells (build_rs) shared by the blocks, nullptr gathers them
+    ggml_tensor * build_conv_state_replay(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        x,
+            int64_t              n_conv,
+            int64_t              channels,
+            int                  il,
+            ggml_tensor *        hist_rows = nullptr,
+            int64_t              blk       = 0) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

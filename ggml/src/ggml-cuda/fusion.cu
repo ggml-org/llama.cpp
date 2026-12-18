@@ -560,6 +560,9 @@ static int ggml_cuda_try_ssm_scan_cache_fusion(
     }
 
     const int64_t K = ggml_get_op_params_i32(ssm, 0); // snapshot slot count
+    if (K == 0) {
+        return 0; // output-only scan
+    }
 
     const ggml_tensor * s = ssm->src[0];
     const ggml_tensor * x = ssm->src[1];
