@@ -307,7 +307,7 @@ llama_kv_cache::llama_kv_cache(
         ctxs_bufs.emplace(std::move(ctx_file), ggml_backend_cpu_buffer_type(), "kv cache file");
     } else if (ctx_file) {
 #ifdef _WIN32
-        throw std::runtime_error("kv_mmap_dir is not supported on Windows");
+        throw std::runtime_error("kv_offload_dir is not supported on Windows");
 #else
         const size_t page = 4096;
 
@@ -322,18 +322,18 @@ llama_kv_cache::llama_kv_cache(
         kv_file = std::make_unique<kv_file_map>();
         kv_file->fd = mkstemp(path.data());
         if (kv_file->fd < 0) {
-            throw std::runtime_error("kv_mmap_dir: cannot create " + path);
+            throw std::runtime_error("kv_offload_dir: cannot create " + path);
         }
         unlink(path.c_str());
 
         // sparse file: reads as zeros, uses no disk space until written
         if (ftruncate(kv_file->fd, size) != 0) {
-            throw std::runtime_error("kv_mmap_dir: ftruncate failed");
+            throw std::runtime_error("kv_offload_dir: ftruncate failed");
         }
         kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
         if (kv_file->addr == MAP_FAILED) {
             kv_file->addr = nullptr;
-            throw std::runtime_error("kv_mmap_dir: mmap failed");
+            throw std::runtime_error("kv_offload_dir: mmap failed");
         }
         kv_file->size = size;
 

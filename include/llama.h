@@ -411,7 +411,7 @@ extern "C" {
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // qwen4exp only, Linux and macOS only [EXPERIMENTAL]
-        const char * kv_mmap_dir;
+        const char * kv_offload_dir;
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

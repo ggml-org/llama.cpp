@@ -333,7 +333,7 @@ private:
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
-    // K/V of the QSA layers in a file mapped to host memory (LLAMA_KV_MMAP_DIR)
+    // K/V of the QSA layers in a file mapped to host memory (--kv-offload-dir)
     struct kv_file_map {
         void * addr = nullptr;
         size_t size = 0;
