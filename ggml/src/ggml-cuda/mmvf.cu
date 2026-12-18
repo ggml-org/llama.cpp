@@ -1020,8 +1020,21 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
+// MMF uses 32 rows per block, so a matrix with few rows leaves most SMs idle: with a long K, MMVF (one block per row) is faster at small batch sizes while rows x batch is small relative to the SM count
+static bool ggml_cuda_mmvf_few_rows_beats_mmf(const ggml_type type_src0, const int cc, const int64_t * src0_ne, const int64_t ne11, const int64_t nchannels_dst) {
+    if (src0_ne[0] < 1024) {
+        return false;
+    }
+    const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
+    const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
+    const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
+    const int64_t max_k     = blackwell ? 6144 : 4096;
+    return ne11 <= max_ncols && src0_ne[1]*nchannels_dst*ne11*256 <= nsm*std::min(src0_ne[0], max_k);
+}
+
 bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
-        bool mul_mat_id, int64_t nchannels_y) {
+        bool mul_mat_id, int64_t nchannels_dst) {
     const ggml_type type_src0 = src0->type;
     const int64_t * src0_ne = src0->ne;
     const size_t * src0_nb = src0->nb;
@@ -1046,12 +1059,24 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
 
     if (mul_mat_id) {
         // FP8 experts on all GPUs, F32/F16/BF16 experts on AMD, and BF16 experts with a BF16 src1, which MMF can not read
-        // (with an F32 src1 NVIDIA takes MMF where it supports the experts, otherwise the sorted fallback)
         switch (type_src0) {
             case GGML_TYPE_F32:
             case GGML_TYPE_F16:
             case GGML_TYPE_BF16:
-                return ne11 <= MMVF_MAX_BATCH_SIZE && (GGML_CUDA_CC_IS_AMD(cc) || type_src1 == GGML_TYPE_BF16);
+                if (ne11 > MMVF_MAX_BATCH_SIZE) {
+                    return false;
+                }
+                if (GGML_CUDA_CC_IS_AMD(cc) || type_src1 == GGML_TYPE_BF16) {
+                    return true;
+                }
+                // with an F32 src1 NVIDIA takes MMVF for experts MMF does not support (instead of the sorted fallback), for a single token with a long K, and for few-row experts as with MUL_MAT below, otherwise MMF
+                // MMVF uses one block per row, expert used and token here, so the few-row budget counts the experts used (nchannels_dst)
+                if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                    return !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ true) ||
+                        (src0_ne[0] >= 1024 && ne11 == 1) ||
+                        (src0_ne[1] <= 256 && ggml_cuda_mmvf_few_rows_beats_mmf(type_src0, cc, src0_ne, ne11, nchannels_dst));
+                }
+                return false;
             case GGML_TYPE_F8_E4M3:
                 return ne11 <= MMVF_MAX_BATCH_SIZE;
             default:
@@ -1062,18 +1087,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
     const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
     const bool src0_mmf   = src0_small && ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false);
 
-    // MMF uses 32 rows per block, so a matrix with few rows leaves most SMs idle: with a long K, MMVF (one block per row) is faster at small batch sizes while rows x batch is small relative to the SM count
     // F32 only when src0 and src1 are 2D, because the budget does not count channels
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && src0_mmf && src0_ne[0] >= 1024 &&
-            (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1))) {
-        const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
-        const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-        // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
-        const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
-        const int64_t max_k     = blackwell ? 6144 : 4096;
-        if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= nsm*std::min(src0_ne[0], max_k)) {
-            return true;
-        }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && src0_mmf &&
+            (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_dst == 1)) &&
+            ggml_cuda_mmvf_few_rows_beats_mmf(type_src0, cc, src0_ne, ne11, /*nchannels_dst =*/ 1)) {
+        return true;
     }
 
     switch (type_src0) {
