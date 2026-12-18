@@ -16,6 +16,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      bool   no_alloc,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -27,7 +29,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share) :
-    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, type_k_swa, type_v_swa,
+            v_trans, offload, swa_full, unified,
             kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
 }
 
@@ -37,6 +40,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
       const llama_hparams & hparams,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -65,6 +70,43 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
         return  model.hparams.is_swa(il);
     };
+
+    const bool swa_type_override = type_k_swa != GGML_TYPE_COUNT || type_v_swa != GGML_TYPE_COUNT;
+    type_k_swa = type_k_swa == GGML_TYPE_COUNT ? type_k : type_k_swa;
+    type_v_swa = type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa;
+
+    if (swa_type_override) {
+        if (mem_other) {
+            throw std::runtime_error("cannot override the type of a shared SWA KV cache");
+        }
+        if (hparams.is_mla() && type_k_swa != type_v_swa) {
+            throw std::runtime_error("model does not support different SWA K and V cache types");
+        }
+        bool has_swa_kv = false;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.has_kv(il)) {
+                continue;
+            }
+            const bool swa = filter_swa(il);
+            if (!swa && !filter_base(il)) {
+                continue;
+            }
+            has_swa_kv |= swa;
+            const auto k = swa ? type_k_swa : type_k;
+            const auto v = swa ? type_v_swa : type_v;
+            if (!v_trans && ((ggml_is_quantized(k) && hparams.n_embd_head_k(il) % ggml_blck_size(k) != 0) ||
+                             (ggml_is_quantized(v) && hparams.n_embd_head_v(il) % ggml_blck_size(v) != 0))) {
+                throw std::runtime_error(format("%s KV cache block size does not divide layer %u head dimensions (K: %s, V: %s)",
+                        swa ? "SWA" : "non-SWA", il, ggml_type_name(k), ggml_type_name(v)));
+            }
+        }
+        if (!has_swa_kv) {
+            throw std::runtime_error("SWA cache type overrides require a layer with a separate SWA KV cache");
+        }
+        if (v_trans && ggml_is_quantized(type_v_swa)) {
+            throw std::runtime_error("quantized SWA V cache requires Flash Attention");
+        }
+    }
 
     const uint32_t size_base = kv_size;
 
@@ -100,7 +142,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }

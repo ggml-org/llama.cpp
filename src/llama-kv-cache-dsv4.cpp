@@ -1271,7 +1271,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     dsv4_make_k_only(hparams_raw);
 
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
-            model, no_alloc, hparams_raw, type_k, type_v,
+            model, no_alloc, hparams_raw, type_k, type_v, GGML_TYPE_COUNT, GGML_TYPE_COUNT,
             v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
             nullptr, filter_raw, reuse, nullptr);
 
