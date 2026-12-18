@@ -33,8 +33,7 @@ layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 dat
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
 
-// blck_size 1, treated as a u8vec4 "block" of 4 elements, matching the F32 vec4 convention.
-// FaBlockBytesK/V == 4 for f8_e4m3.
+// u8vec4 block of 4 elements, FaBlockBytesK/V == 4
 layout (binding = 1) readonly buffer K_PACKED_F8_E4M3 { u8vec4 data[]; } k_packed_f8_e4m3;
 layout (binding = 2) readonly buffer V_PACKED_F8_E4M3 { u8vec4 data[]; } v_packed_f8_e4m3;
 

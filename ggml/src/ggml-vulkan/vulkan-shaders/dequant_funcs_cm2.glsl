@@ -13,8 +13,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer decodeBufF3
    readonly vec4 block;
 };
 
-// blck_size 1, treated as a u8vec4 "block" of 4 elements, matching decodeBufF32.
-// Distinct from the DATA_A_F8_E4M3 single-element decode above, which the f8 matmul uses.
+// u8vec4 block of 4 elements like decodeBufF32, the f8 matmul uses the single-element decode above
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufFA_F8_E4M3 {
    readonly u8vec4 block;
 };
