@@ -20,7 +20,7 @@
  * IN THE SOFTWARE.
  */
 
-// Gated delta net (GDN) operator, implemented by kernels/gdn_kernel.cpp.
+// Gated delta net (GDN) operator, implemented by kernels/gdn/gdn.cpp.
 
 #ifndef GGML_CANN_GDN_H
 #define GGML_CANN_GDN_H
@@ -30,7 +30,11 @@
 struct ggml_tensor;
 struct ggml_backend_cann_context;
 
-// GDN operator, implemented by kernels/gdn_kernel.cpp. Replay and snapshots follow ggml_gated_delta_net_ext.
+// GDN operator, implemented by kernels/gdn/gdn.cpp. Replay and snapshots follow ggml_gated_delta_net_ext.
 void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst);
+
+// Shape and layout checks of the GDN kernels for this SOC. The support query runs it so a shape that
+// no kernel plan fits falls back instead of aborting at launch.
+bool ggml_cann_gdn_supported(const ggml_tensor * op);
 
 #endif // GGML_CANN_GDN_H
