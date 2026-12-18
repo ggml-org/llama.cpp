@@ -31,14 +31,68 @@
 
 #if defined(GGML_CANN_CUSTOM_KERNELS) && (defined(ASCEND_910B) || defined(ASCEND_310P))
 
-#if CANN_ARCH_910B
-
 #include "cann_utils.h"
 #include "kernels/gdn/gdn_kernel.h"
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
+
+// Escape hatch: GGML_CANN_GDN_CHUNK=0 keeps the vector kernel for every shape.
+static bool gdn_chunk_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CANN_GDN_CHUNK");
+        if (v == nullptr) {
+            return true;
+        }
+        return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0 || strcmp(v, "no") == 0);
+    }();
+    return enabled;
+}
+
+static void gdn_set_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * g       = dst->src[3];
+    const ggml_tensor * beta    = dst->src[4];
+    const ggml_tensor * state   = dst->src[5];
+    const ggml_tensor * pend_k  = dst->src[6];
+    const ggml_tensor * pend_v  = dst->src[7];
+    const ggml_tensor * pend_gb = dst->src[8];
+
+    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
+    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
+    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
+    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
+    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
+    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
+    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
+    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
+    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
+    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
+    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
+    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
+    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
+    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
+    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
+    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
+
+    if (pend_k != nullptr) {
+        p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
+        p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
+        p.pk_s3 = ggml_cann_stride(pend_k, 3, sizeof(float));
+        p.pv_s1 = ggml_cann_stride(pend_v, 1, sizeof(float));
+        p.pv_s2 = ggml_cann_stride(pend_v, 2, sizeof(float));
+        p.pv_s3 = ggml_cann_stride(pend_v, 3, sizeof(float));
+        p.gb_s1 = ggml_cann_stride(pend_gb, 1, sizeof(float));
+        p.gb_s2 = ggml_cann_stride(pend_gb, 2, sizeof(float));
+        p.gb_s3 = ggml_cann_stride(pend_gb, 3, sizeof(float));
+    }
+}
+
+#if CANN_ARCH_910B
+
+#include <cmath>
 #include <map>
 #include <mutex>
 
@@ -169,7 +223,6 @@ gdn_vec_plan gdn_vec_plan_make(uint32_t s, uint32_t pairs, uint32_t tokens,
 extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state,
         void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
-        void * state_out, void * fused_in,
         uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
@@ -381,22 +434,10 @@ bool gdn_chunk_stride_ok(const ggml_tensor * t, int dim) {
     return t->nb[0] == sizeof(float) && (t->nb[dim] % 32) == 0;
 }
 
-// Escape hatch: GGML_CANN_GDN_CHUNK=0 keeps the value kernel for every shape.
-bool gdn_chunk_enabled() {
-    static const bool enabled = [] {
-        const char * v = getenv("GGML_CANN_GDN_CHUNK");
-        if (v == nullptr) {
-            return true;
-        }
-        return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0 || strcmp(v, "no") == 0);
-    }();
-    return enabled;
-}
-
 // The chunk kernel serves any prefill whose *features* it implements (scalar gate, one snapshot slot, no replay)
 // and whose shape fits the device: the UB budget of the persistent state and the 32-byte row alignment of the
 // strided copies. Every other shape, and decode, keeps the value kernel.
-bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
+bool gdn_chunk_launch(ggml_backend_cann_context & ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
         const ggml_tensor * g, const ggml_tensor * beta, const ggml_tensor * state,
         const ggml_tensor * dst, const ggml_tensor * pend_k, uint32_t k_snap) {
     if (pend_k != nullptr || k_snap != 1) {
@@ -428,7 +469,11 @@ bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggm
     // resource feasibility: the padded head size must fit the UB budget and the cube tiling API must be able to
     // tile the four real GEMM shapes
     const gdn_chunk_plan pl = gdn_chunk_plan_make(s, n_tokens);
-    if (!pl.ok || gdn_chunk_get_tiling(pl.dp) == nullptr) {
+    if (!pl.ok) {
+        return false;
+    }
+    const gdn_chunk_host_tiling * tiling_p = gdn_chunk_get_tiling(pl.dp);
+    if (tiling_p == nullptr) {
         return false;
     }
     if (!gdn_chunk_stride_ok(q, 1) || !gdn_chunk_stride_ok(q, 2) || !gdn_chunk_stride_ok(q, 3) ||
@@ -457,16 +502,7 @@ bool gdn_chunk_supported(const ggml_tensor * q, const ggml_tensor * k, const ggm
         dst->nb[2] != dst->nb[1] * (size_t) dst->ne[1] || dst->nb[3] != dst->nb[2]) {
         return false;
     }
-    return true;
-}
 
-void ggml_cann_gdn_chunk(ggml_backend_cann_context & ctx, const ggml_tensor * dst,
-        const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * g,
-        const ggml_tensor * beta, const ggml_tensor * state) {
-    const gdn_chunk_plan pl = gdn_chunk_plan_make(v->ne[0], v->ne[2]);
-    GGML_ASSERT(pl.ok);
-    const gdn_chunk_host_tiling * tiling_p = gdn_chunk_get_tiling(pl.dp);
-    GGML_ASSERT(tiling_p != nullptr);
     const gdn_chunk_host_tiling & tiling = *tiling_p;
 
     gdn_chunk_params p = {};
@@ -519,6 +555,7 @@ void ggml_cann_gdn_chunk(ggml_backend_cann_context & ctx, const ggml_tensor * ds
     if (ret != 0) {
         GGML_ABORT("CANN: failed to launch gdn_chunk_kernel, ret = %u", ret);
     }
+    return true;
 }
 
 } // namespace
@@ -554,8 +591,7 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     p.k_snap   = (uint32_t) ggml_get_op_params_i32(dst, 0);
 
     // Prefill on the chunked Cube kernel; every other shape keeps the value kernel below.
-    if (gdn_chunk_enabled() && gdn_chunk_supported(q, k, v, g, beta, state, dst, pend_k, p.k_snap)) {
-        ggml_cann_gdn_chunk(ctx, dst, q, k, v, g, beta, state);
+    if (gdn_chunk_enabled() && gdn_chunk_launch(ctx, q, k, v, g, beta, state, dst, pend_k, p.k_snap)) {
         return;
     }
     const int32_t n_pend = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
@@ -588,42 +624,13 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     p.ub_qq       = plan.ub_qq;
     p.ub_qout     = plan.ub_qout;
 
-    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
-    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
-    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
-    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
-    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
-    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
-    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
-    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
-    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
-    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
-    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
-    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
-    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
-    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
-    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
-    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
-
-    if (pend_k != nullptr) {
-        p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
-        p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
-        p.pk_s3 = ggml_cann_stride(pend_k, 3, sizeof(float));
-        p.pv_s1 = ggml_cann_stride(pend_v, 1, sizeof(float));
-        p.pv_s2 = ggml_cann_stride(pend_v, 2, sizeof(float));
-        p.pv_s3 = ggml_cann_stride(pend_v, 3, sizeof(float));
-        p.gb_s1 = ggml_cann_stride(pend_gb, 1, sizeof(float));
-        p.gb_s2 = ggml_cann_stride(pend_gb, 2, sizeof(float));
-        p.gb_s3 = ggml_cann_stride(pend_gb, 3, sizeof(float));
-    }
+    gdn_set_strides(p, dst);
 
     const uint32_t n_blocks = p.h * p.n_seqs * p.row_split;
 
     uint64_t words[GDN_KERNEL_PARAM_WORDS] = {};
     memcpy(words, &p, sizeof(p));
 
-    // The state-cache and pending-row stores are not fused yet: the graph runs the cpy nodes and the
-    // kernel writes the snapshot tail. A dedicated fusion implementation will fill these two args.
     const uint32_t ret = gdn_kernel(
             n_blocks, 0, ctx.stream(),
             q->data, k->data, v->data, g->data, beta->data, state->data,
@@ -631,7 +638,7 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             pend_v  != nullptr ? pend_v->data  : nullptr,
             pend_gb != nullptr ? pend_gb->data : nullptr,
             n_rep   != nullptr ? n_rep->data   : nullptr,
-            dst->data, nullptr, nullptr,
+            dst->data,
             words[0], words[1], words[2], words[3], words[4], words[5],
             words[6], words[7], words[8], words[9], words[10], words[11],
             words[12], words[13], words[14], words[15], words[16], words[17], words[18],
@@ -642,139 +649,10 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     }
 }
 
-void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
-    gdn_op(ctx, dst);
-}
-
-bool ggml_cann_gdn_supported(const ggml_tensor * op) {
-    const ggml_tensor * q     = op->src[0];
-    const ggml_tensor * k     = op->src[1];
-    const ggml_tensor * v     = op->src[2];
-    const ggml_tensor * g     = op->src[3];
-    const ggml_tensor * beta  = op->src[4];
-    const ggml_tensor * state = op->src[5];
-
-    if (op->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
-        state == nullptr) {
-        return false;
-    }
-    const ggml_tensor * srcs[6] = { q, k, v, g, beta, state };
-    for (int i = 0; i < 6; ++i) {
-        if (srcs[i]->type != GGML_TYPE_F32) {
-            return false;
-        }
-    }
-    // the kernel carries the element strides as 32-bit words
-    const auto strides32 = [](const ggml_tensor * t) {
-        for (int d = 1; d < 4; ++d) {
-            if (t->nb[d] / sizeof(float) > (size_t) UINT32_MAX) {
-                return false;
-            }
-        }
-        return true;
-    };
-    for (int i = 0; i < 6; ++i) {
-        if (!strides32(srcs[i])) {
-            return false;
-        }
-    }
-    if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) ||
-        !ggml_is_contiguous_rows(v)) {
-        return false;
-    }
-    if (!ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(state)) {
-        return false;
-    }
-
-    const int64_t s = v->ne[0];
-    // The kernel pads the row width to 8 floats and the host fits the state block into the UB, so any positive head size is a candidate.
-    if (s <= 0 || s > (int64_t) UINT32_MAX) {
-        return false;
-    }
-    if (q->ne[0] != s || k->ne[0] != s) {
-        return false;
-    }
-    // the kernel indexes q and k with hk from q and loops the tokens of v, so neither may be broadcast
-    if (q->ne[3] != v->ne[3] || k->ne[3] != v->ne[3] || q->ne[2] != v->ne[2] || k->ne[2] != v->ne[2]) {
-        return false;
-    }
-    if (q->ne[1] == 0 || k->ne[1] != q->ne[1] || v->ne[1] % q->ne[1] != 0) {
-        return false;
-    }
-    if (g->ne[0] != 1 && g->ne[0] != s) {
-        return false;
-    }
-    if (beta->ne[0] != 1) {
-        return false;
-    }
-    // the kernel walks g and beta with the head/token/seq indices of v, and the state as [s, s, h, n_seqs]
-    if (g->ne[1] != v->ne[1] || g->ne[2] != v->ne[2] || g->ne[3] != v->ne[3] ||
-        beta->ne[1] != v->ne[1] || beta->ne[2] != v->ne[2] || beta->ne[3] != v->ne[3]) {
-        return false;
-    }
-    if (state->ne[0] != s || state->ne[1] != s || state->ne[2] != v->ne[1] || state->ne[3] != v->ne[3]) {
-        return false;
-    }
-    if (ggml_get_op_params_i32(op, 0) < 1) {
-        return false;
-    }
-
-    // replay of pending tokens
-    if (op->src[6] != nullptr) {
-        if (op->src[7] == nullptr || op->src[8] == nullptr || op->src[9] == nullptr) {
-            return false;
-        }
-        if (op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_F32 ||
-            op->src[8]->type != GGML_TYPE_F32 || op->src[9]->type != GGML_TYPE_I32) {
-            return false;
-        }
-        if (!strides32(op->src[6]) || !strides32(op->src[7]) || !strides32(op->src[8])) {
-            return false;
-        }
-        if (!ggml_is_contiguous(op->src[9])) {
-            return false;
-        }
-        const ggml_tensor * pk    = op->src[6];
-        const ggml_tensor * pv    = op->src[7];
-        const ggml_tensor * pgb   = op->src[8];
-        const int64_t       n_pend = ggml_get_op_params_i32(op, 1);
-        if (n_pend < 0 || op->src[9]->ne[0] < v->ne[3]) {
-            return false;
-        }
-        if (pk->nb[0] != sizeof(float) || pv->nb[0] != sizeof(float) || pgb->nb[0] != sizeof(float)) {
-            return false;
-        }
-        if (pk->ne[1] != q->ne[1] || pk->ne[2] < n_pend || pk->ne[3] != v->ne[3]) {
-            return false;
-        }
-        if (pv->ne[1] != v->ne[1] || pv->ne[2] < n_pend || pv->ne[3] != v->ne[3]) {
-            return false;
-        }
-        if (pgb->ne[0] != g->ne[0] || pgb->ne[1] != v->ne[1] || pgb->ne[2] < 2 * n_pend ||
-            pgb->ne[3] != v->ne[3]) {
-            return false;
-        }
-    }
-    // A shape that no UB plan fits must fall back to the CPU backend instead of aborting the launch.
-    const uint64_t ub_bytes = gdn_ub_bytes();
-    if (ub_bytes > 0 && !gdn_vec_plan_make((uint32_t) s, 1, 0, 1, ub_bytes).ok) {
-        return false;
-    }
-    return true;
-}
-
 #elif CANN_ARCH_310P
-
-#include "cann_utils.h"
-#include "kernels/gdn/gdn_kernel.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <map>
 #include <vector>
 
@@ -792,7 +670,6 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
 extern "C" uint32_t gdn_kernel(uint32_t numBlocks, uint32_t reserved, aclrtStream stream,
         void * q, void * k, void * v, void * g, void * beta, void * state,
         void * pend_k, void * pend_v, void * pend_gb, void * n_rep, void * dst,
-        void * state_out, void * fused_in,
         uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
@@ -888,19 +765,6 @@ const gdn_chunk_tiling_set & gdn_chunk_get_tiling(uint32_t c, uint32_t s16) {
         }
     }
     return cache.emplace(key, t).first->second;
-}
-
-// Escape hatch for measurements and debugging: GGML_CANN_GDN_CHUNK=0 keeps the vector kernel.
-bool gdn_chunk_enabled() {
-    static const bool enabled = [] {
-        const char * v = getenv("GGML_CANN_GDN_CHUNK");
-        if (v == nullptr) {
-            return true;
-        }
-        return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0 ||
-                 strcmp(v, "no") == 0);
-    }();
-    return enabled;
 }
 
 struct gdn_chunk_plan {
@@ -1322,34 +1186,7 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     p.g0       = (uint32_t) g->ne[0];
     p.scale    = 1.0f / sqrtf((float) s_u);
 
-    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
-    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
-    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
-    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
-    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
-    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
-    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
-    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
-    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
-    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
-    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
-    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
-    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
-    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
-    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
-    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
-
-    if (pend_k != nullptr) {
-        p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
-        p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
-        p.pk_s3 = ggml_cann_stride(pend_k, 3, sizeof(float));
-        p.pv_s1 = ggml_cann_stride(pend_v, 1, sizeof(float));
-        p.pv_s2 = ggml_cann_stride(pend_v, 2, sizeof(float));
-        p.pv_s3 = ggml_cann_stride(pend_v, 3, sizeof(float));
-        p.gb_s1 = ggml_cann_stride(pend_gb, 1, sizeof(float));
-        p.gb_s2 = ggml_cann_stride(pend_gb, 2, sizeof(float));
-        p.gb_s3 = ggml_cann_stride(pend_gb, 3, sizeof(float));
-    }
+    gdn_set_strides(p, dst);
 
     // Output rows: the gdn output is a concatenation of rows of s floats, attention rows first and
     // one row per (slot, sequence, head, state row) after them. A row stride of s writes the tensor
@@ -1417,10 +1254,7 @@ static void gdn_op(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             pend_v  != nullptr ? pend_v->data  : nullptr,
             pend_gb != nullptr ? pend_gb->data : nullptr,
             n_rep   != nullptr ? n_rep->data   : nullptr,
-            // The state-cache and pending-row stores are not fused yet: the graph runs the cpy nodes
-            // and the kernel writes the snapshot tail. A dedicated fusion implementation will fill
-            // these two args.
-            out_ptr, nullptr, nullptr,
+            out_ptr,
             words[0], words[1], words[2], words[3], words[4], words[5],
             words[6], words[7], words[8], words[9], words[10], words[11],
             words[12], words[13], words[14], words[15], words[16], words[17],
@@ -1457,6 +1291,8 @@ static bool gdn_vec_fits(uint32_t s, uint32_t h, uint32_t n_seqs, uint32_t n_tok
     return gdn_vec_tiling(s, gdn_align8(s), h * n_seqs, n_tokens + n_pend, 1, ub_budget, p, ub_used);
 }
 
+#endif
+
 void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     gdn_op(ctx, dst);
 }
@@ -1482,6 +1318,25 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
             return false;
         }
     }
+    // the kernel carries the element strides as 32-bit words
+    const auto strides32 = [](const ggml_tensor * t) {
+        for (int d = 1; d < 4; ++d) {
+            if (t->nb[d] / sizeof(float) > (size_t) UINT32_MAX) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (int i = 0; i < 6; ++i) {
+#if CANN_ARCH_310P
+        if (ggml_nelements(srcs[i]) > (int64_t) UINT32_MAX) {
+            return false;
+        }
+#endif
+        if (!strides32(srcs[i])) {
+            return false;
+        }
+    }
     if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) ||
         !ggml_is_contiguous_rows(v)) {
         return false;
@@ -1490,26 +1345,21 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
         return false;
     }
 
-    // Any positive head size is supported. The only hard limits come from the kernel
-    // instruction formats: the vector repeat strides are 8 bits wide, and every input
-    // offset is kept in 32 bits.
     const int64_t s = v->ne[0];
+#if CANN_ARCH_310P
+    // The vector repeat stride is 8 bits in units of 8 floats.
     if (s < 1 || s > 2040) {
         return false;
     }
+#else
+    if (s <= 0 || s > (int64_t) UINT32_MAX) {
+        return false;
+    }
+#endif
     if (q->ne[0] != s || k->ne[0] != s) {
         return false;
     }
-    for (int i = 0; i < 6; ++i) {
-        if (ggml_nelements(srcs[i]) > (int64_t) UINT32_MAX) {
-            return false;
-        }
-        for (int d = 1; d < 4; ++d) {
-            if (srcs[i]->nb[d] / sizeof(float) > (int64_t) UINT32_MAX) {
-                return false;
-            }
-        }
-    }
+#if CANN_ARCH_310P
     if (s * v->ne[1] * v->ne[2] * v->ne[3] > (int64_t) UINT32_MAX) {
         return false;   // attention element offset
     }
@@ -1517,11 +1367,12 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
         return false;   // state slot stride
     }
     // a shape whose vector tiling cannot fit the UB must fall back, not abort at launch
-    const uint32_t n_pend = op->src[6] != nullptr ? (uint32_t) ggml_get_op_params_i32(op, 1) : 0u;
+    const uint32_t pending_tokens = op->src[6] != nullptr ? (uint32_t) ggml_get_op_params_i32(op, 1) : 0u;
     if (!gdn_vec_fits((uint32_t) s, (uint32_t) v->ne[1], (uint32_t) v->ne[3],
-            (uint32_t) v->ne[2], n_pend)) {
+            (uint32_t) v->ne[2], pending_tokens)) {
         return false;
     }
+#endif
     // the kernel indexes q and k with hk from q and loops the tokens of v, so neither may be broadcast
     if (q->ne[3] != v->ne[3] || k->ne[3] != v->ne[3] || q->ne[2] != v->ne[2] || k->ne[2] != v->ne[2]) {
         return false;
@@ -1556,26 +1407,21 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
             op->src[8]->type != GGML_TYPE_F32 || op->src[9]->type != GGML_TYPE_I32) {
             return false;
         }
+        if (!strides32(op->src[6]) || !strides32(op->src[7]) || !strides32(op->src[8])) {
+            return false;
+        }
         if (!ggml_is_contiguous(op->src[9])) {
             return false;
         }
-        const ggml_tensor * pk     = op->src[6];
-        const ggml_tensor * pv     = op->src[7];
-        const ggml_tensor * pgb    = op->src[8];
+        const ggml_tensor * pk    = op->src[6];
+        const ggml_tensor * pv    = op->src[7];
+        const ggml_tensor * pgb   = op->src[8];
         const int64_t       n_pend = ggml_get_op_params_i32(op, 1);
         if (n_pend < 0 || op->src[9]->ne[0] < v->ne[3]) {
             return false;
         }
         if (pk->nb[0] != sizeof(float) || pv->nb[0] != sizeof(float) || pgb->nb[0] != sizeof(float)) {
             return false;
-        }
-        // the kernel carries these strides as 32-bit words
-        for (int i = 6; i < 9; ++i) {
-            for (int d = 1; d < 4; ++d) {
-                if (op->src[i]->nb[d] / sizeof(float) > (int64_t) UINT32_MAX) {
-                    return false;
-                }
-            }
         }
         if (pk->ne[1] != q->ne[1] || pk->ne[2] < n_pend || pk->ne[3] != v->ne[3]) {
             return false;
@@ -1588,9 +1434,14 @@ bool ggml_cann_gdn_supported(const ggml_tensor * op) {
             return false;
         }
     }
+#if CANN_ARCH_910B
+    // A shape that no UB plan fits must fall back to the CPU backend instead of aborting the launch.
+    const uint64_t ub_bytes = gdn_ub_bytes();
+    if (ub_bytes > 0 && !gdn_vec_plan_make((uint32_t) s, 1, 0, 1, ub_bytes).ok) {
+        return false;
+    }
+#endif
     return true;
 }
-
-#endif
 
 #endif // GGML_CANN_CUSTOM_KERNELS

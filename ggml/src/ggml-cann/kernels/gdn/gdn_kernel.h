@@ -25,8 +25,6 @@
 // CANN_ARCH_* in cann_arch.h selects the struct and the launch ABI of the SOC.
 //
 // On 310P the block travels as GDN_KERNEL_PARAM_WORDS scalar launch arguments: a per-launch H2D copy of the block costs ~150 us of host time (and drains the stream), and reading it from GM costs ~5 us of scalar time per decode launch.
-// The 910B branch also passes scalars, and keeps the snapshot cache stride in the block for the fused stores.
-
 #ifndef GGML_CANN_GDN_KERNEL_H
 #define GGML_CANN_GDN_KERNEL_H
 
@@ -81,9 +79,7 @@ struct gdn_kernel_params {
     uint32_t ub_qout;
 
     float scale;
-    // distance between two state snapshot slots of the recurrent-state cache; only used when the kernel writes the cache directly
-    uint32_t dst_slot_stride;
-    uint32_t reserved;
+    uint32_t reserved[2];
 };
 
 #define GDN_KERNEL_PARAM_WORDS 27
@@ -148,11 +144,6 @@ struct gdn_kernel_params {
 
 #define GDN_KERNEL_PARAM_WORDS 31u
 #endif
-
-// Word layout of the fused-stores block: the four pending-row pointers, then the packed
-// (the host passes nullptr until a dedicated fusion implementation fills it)
-// (token stride | seq stride << 32) of each.
-#define GDN_FUSED_IN_WORDS 8
 
 #if (CANN_ARCH_910B || CANN_ARCH_310P) && defined(__cplusplus)
 static_assert(sizeof(gdn_kernel_params) == GDN_KERNEL_PARAM_WORDS * sizeof(uint64_t),

@@ -59,7 +59,7 @@ public:
 
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
             GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
-            GM_ADDR state_out, GM_ADDR fused_in, const gdn_kernel_params & p) {
+            const gdn_kernel_params & p) {
         params = p;
 
         q_gm.SetGlobalBuffer((__gm__ float *) q);
@@ -73,22 +73,6 @@ public:
         gb_gm.SetGlobalBuffer((__gm__ float *) pend_gb);
         n_rep_gm.SetGlobalBuffer((__gm__ int32_t *) n_rep);
         dst_gm.SetGlobalBuffer((__gm__ float *) dst);
-        fused_state = state_out != nullptr;
-        if (fused_state) {
-            state_out_gm.SetGlobalBuffer((__gm__ float *) state_out);
-        }
-        fused_stores = fused_in != nullptr;
-        if (fused_stores) {
-            GlobalTensor<uint64_t> src;
-            src.SetGlobalBuffer((__gm__ uint64_t *) fused_in, GDN_FUSED_IN_WORDS);
-            for (uint32_t i = 0; i < 4; ++i) {
-                in_dst[i] = reinterpret_cast<__gm__ float *>(src.GetValue(i));
-                const uint64_t st = src.GetValue(4 + i);
-                in_nb2[i] = (uint32_t) st;
-                in_nb3[i] = (uint32_t) (st >> 32);
-            }
-        }
-
         const uint32_t s = params.s;
         // every split, tile size and buffer byte count arrives from the host, which fits them into the UB
         sp          = params.s_pad > 0 ? params.s_pad : s;
@@ -109,7 +93,6 @@ public:
         pipe.InitBuffer(part_buf, params.ub_part);
         // one 32B block per delta value for the strided outer product below
         pipe.InitBuffer(delta8_buf, params.ub_delta8);
-        pipe.InitBuffer(val_buf, 32);
         pipe.InitBuffer(reduce_tmp_buf, params.ub_reduce);
 
         pipe.InitBuffer(que_k, (uint8_t) queue_depth, params.ub_qk);
@@ -169,52 +152,14 @@ private:
         return dst;
     }
 
-    __aicore__ inline LocalTensor<float> LoadRows(TQue<TPosition::VECIN, QUEUE_DEPTH> & que,
-            const GlobalTensor<float> & src, uint64_t offset, uint32_t count) {
-        LocalTensor<float> dst = que.AllocTensor<float>();
-        CopyContiguous(dst, src, offset, count);
-        que.EnQue(dst);
-        return dst;
-    }
-
-    __aicore__ inline void CopyOut(const GlobalTensor<float> & dst, uint64_t offset,
+    __aicore__ inline void CopyOut(uint64_t offset,
             const LocalTensor<float> & src, uint32_t count) {
-        if ((GmAddr(dst, offset) & 31) == 0 && (count & 7) == 0) {
-            DataCopy(dst[offset], src, count);
+        if ((GmAddr(dst_gm, offset) & 31) == 0 && (count & 7) == 0) {
+            DataCopy(dst_gm[offset], src, count);
         } else {
             DataCopyExtParams copy_params(1, count * (uint32_t) sizeof(float), 0, 0, 0);
-            DataCopyPad(dst[offset], src, copy_params);
+            DataCopyPad(dst_gm[offset], src, copy_params);
         }
-    }
-
-    // fused replay stores: the graph copies the k, v, g and beta inputs of the new tokens into the pending rows; the kernel does it here instead
-    __aicore__ inline void StoreInputs(uint32_t t, uint32_t seq, uint32_t hk, uint32_t h,
-            const LocalTensor<float> & k_loc, const LocalTensor<float> & v_loc,
-            float g_val, float beta_val, uint32_t row0) {
-        const uint32_t s = params.s;
-        if (row0 == 0) {
-            GlobalTensor<float> kd, gd, bd;
-            kd.SetGlobalBuffer(in_dst[0]);
-            CopyOut(kd, (uint64_t) seq * in_nb3[0] + (uint64_t) t * in_nb2[0] + (uint64_t) hk * s,
-                    k_loc, s);
-            // one scalar per (token, head): a scalar GM store is not coherent across blocks, so stage the value in UB and copy it out
-            LocalTensor<float> vb = val_buf.Get<float>();
-            event_t evt = (event_t) GetTPipePtr()->FetchEventID(HardEvent::S_MTE3);
-            vb.SetValue(0, g_val);
-            SetFlag<HardEvent::S_MTE3>(evt);
-            WaitFlag<HardEvent::S_MTE3>(evt);
-            gd.SetGlobalBuffer(in_dst[2]);
-            CopyOut(gd, (uint64_t) seq * in_nb3[2] + (uint64_t) t * in_nb2[2] + h, vb, 1);
-            vb.SetValue(0, beta_val);
-            SetFlag<HardEvent::S_MTE3>(evt);
-            WaitFlag<HardEvent::S_MTE3>(evt);
-            bd.SetGlobalBuffer(in_dst[3]);
-            CopyOut(bd, (uint64_t) seq * in_nb3[3] + (uint64_t) t * in_nb2[3] + h, vb, 1);
-        }
-        GlobalTensor<float> vd;
-        vd.SetGlobalBuffer(in_dst[1]);
-        CopyOut(vd, (uint64_t) seq * in_nb3[1] + (uint64_t) t * in_nb2[1] + (uint64_t) h * s + row0,
-                v_loc, rows_here);
     }
 
     // Sums the rows of a [rows, cols] tile; a vector repeat reduces at most 64 fp32 values, so wider rows are reduced in slices and accumulated.
@@ -327,12 +272,11 @@ private:
         const uint32_t s = params.s;
         PipeBarrier<PIPE_ALL>();
         const LocalTensor<float> st = state_buf.Get<float>();
-        const GlobalTensor<float> & dst = fused_state ? state_out_gm : dst_gm;
-        if (sp == s && (GmAddr(dst, offset) & 31) == 0) {
-            DataCopy(dst[offset], st, rows * s);
+        if (sp == s && (GmAddr(dst_gm, offset) & 31) == 0) {
+            DataCopy(dst_gm[offset], st, rows * s);
         } else {
             DataCopyExtParams copy_params((uint16_t) rows, s * (uint32_t) sizeof(float), 0, 0, 0);
-            DataCopyPad(dst[offset], st, copy_params);
+            DataCopyPad(dst_gm[offset], st, copy_params);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -354,11 +298,9 @@ private:
             (uint64_t) row0 * s;
         LoadState(state_in_off, rows_here);
 
-        // fused: the state goes to the recurrent-state cache, so the gdn output snapshot tail is not written
         const uint64_t attn_elems  = (uint64_t) s * params.h * params.n_tokens * params.n_seqs;
-        const uint64_t slot_stride = fused_state ? params.dst_slot_stride :
-            (uint64_t) s * s * params.h * params.n_seqs;
-        const uint64_t state_out   = (fused_state ? 0ull : attn_elems) +
+        const uint64_t slot_stride = (uint64_t) s * s * params.h * params.n_seqs;
+        const uint64_t state_out   = attn_elems +
             ((uint64_t) seq * params.h + head) * s * s + (uint64_t) row0 * s;
 
         bool state_written = false;
@@ -378,7 +320,7 @@ private:
                 const uint64_t pb_off = (uint64_t) seq * params.gb_s3 +
                     (uint64_t) (params.n_pend + t) * params.gb_s2 + (uint64_t) head * params.gb_s1;
                 ProcessToken(pk_off, pv_off, pg_off, pb_off, 0, false, 0, state_out, slot_stride, -1,
-                        row0, 0, seq, hk, head, true);
+                        row0, true);
             }
         }
         // With keep the caller wants the state after the replay, which holds even when nothing was replayed (n_pend == 0).
@@ -409,7 +351,7 @@ private:
                 }
             }
             ProcessToken(k_off, v_off, g_off, b_off, q_off, true, out_off, state_out, slot_stride, slot,
-                    row0, t, seq, hk, head, false);
+                    row0, false);
         }
 
         if (!state_written && params.k_snap == 1) {
@@ -419,7 +361,7 @@ private:
 
     __aicore__ inline void ProcessToken(uint64_t k_off, uint64_t v_off, uint64_t g_off, uint64_t b_off,
             uint64_t q_off, bool write_out, uint64_t out_off, uint64_t state_out_off, uint64_t slot_stride,
-            int32_t slot, uint32_t row0, uint32_t t, uint32_t seq, uint32_t hk, uint32_t h, bool pend) {
+            int32_t slot, uint32_t row0, bool pend) {
         const uint32_t kda   = params.g0 > 1;
         const bool     has_q = write_out;
 
@@ -430,15 +372,6 @@ private:
 
         // issue every load before waiting, so the copies overlap
         LocalTensor<float> k_loc = LoadRow(que_k, k_src, k_off);
-        // The fused store sends the whole v block back to the graph inputs; the recurrence itself reads v one
-        // tile at a time, because a slice of a packed multi-row block is only 32B aligned when the row index is
-        // a multiple of eight and a vector operand has to be 32B aligned.
-        const bool v_store = fused_stores && !pend && !kda;
-        LocalTensor<float> v_all;
-        if (v_store) {
-            v_all = LoadRows(que_v, v_src, v_off + row0, rows_here);
-        }
-
         LocalTensor<float> g_loc;
         if (kda) {
             g_loc = LoadRow(que_g, gate_src, g_off);
@@ -467,16 +400,6 @@ private:
         k_loc = que_k.DeQue<float>();
         if (has_q) {
             q_loc = que_q.DeQue<float>();
-        }
-
-        if (v_store) {
-            // the stores read the UB rows the vector pass already loaded
-            v_all = que_v.DeQue<float>();
-            event_t evt = (event_t) GetTPipePtr()->FetchEventID(HardEvent::MTE2_MTE3);
-            SetFlag<HardEvent::MTE2_MTE3>(evt);
-            WaitFlag<HardEvent::MTE2_MTE3>(evt);
-            StoreInputs(t, seq, hk, h, k_loc, v_all, gate_val, beta_val, row0);
-            que_v.FreeTensor(v_all);
         }
 
         LocalTensor<float> prod  = prod_buf.Get<float>();
@@ -516,7 +439,7 @@ private:
                 Muls(out, out, params.scale, cr);
                 que_out.EnQue(out);
                 out = que_out.DeQue<float>();
-                CopyOut(dst_gm, out_off + row0 + jl, out, cr);
+                CopyOut(out_off + row0 + jl, out, cr);
                 que_out.FreeTensor(out);
             }
         }
@@ -539,7 +462,6 @@ private:
     TBuf<TPosition::VECCALC> sums_buf;
     TBuf<TPosition::VECCALC> part_buf;
     TBuf<TPosition::VECCALC> delta8_buf;
-    TBuf<TPosition::VECCALC> val_buf;
     TBuf<TPosition::VECCALC> reduce_tmp_buf;
 
     TQue<TPosition::VECIN, QUEUE_DEPTH> que_k;
@@ -559,14 +481,8 @@ private:
     GlobalTensor<float> gb_gm;
     GlobalTensor<int32_t> n_rep_gm;
     GlobalTensor<float> dst_gm;
-    GlobalTensor<float> state_out_gm;
 
     gdn_kernel_params params;
-    bool fused_state = false;
-    bool fused_stores = false;
-    __gm__ float * in_dst[4] = {};
-    uint32_t in_nb2[4] = {};
-    uint32_t in_nb3[4] = {};
 
     uint32_t sp          = 0;
     uint32_t row_split   = 1;
@@ -581,7 +497,6 @@ private:
 extern "C" __global__ __aicore__ void gdn_kernel(
         GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
         GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
-        GM_ADDR state_out, GM_ADDR fused_in,
         uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
@@ -597,7 +512,7 @@ extern "C" __global__ __aicore__ void gdn_kernel(
     __builtin_memcpy(&params, words, sizeof(params));
 
     KernelGdn op;
-    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, state_out, fused_in, params);
+    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
     op.Process();
 }
 
@@ -645,22 +560,6 @@ __aicore__ inline void CopyRowIn(const LocalTensor<float> & dst, uint32_t dst_of
     }
 }
 
-// Copy count floats of one row from a UB slot to GM. Used by the fused replay stores, which the
-// graph matcher only enables for s % 8 == 0; the partial-block path keeps it correct anyway.
-__aicore__ inline void CopyRowOut(GlobalTensor<float> dst, uint32_t gm_off,
-        const LocalTensor<float> & src, uint32_t src_off, uint32_t count) {
-    const uint32_t blocks = count / 8u;
-    if (blocks > 0) {
-        DataCopyParams p((uint16_t) 1, (uint16_t) blocks, (uint16_t) 0, (uint16_t) 0);
-        DataCopy(dst[gm_off], src[src_off], p);
-    }
-    for (uint32_t i = blocks * 8u; i < count; ++i) {
-        dst.SetValue((int32_t) (gm_off + i), src.GetValue((int32_t) (src_off + i)));
-    }
-}
-
-// 910B keeps the GM parameter block; 310P receives the same block as scalar launch arguments.
-
 } // namespace
 
 class KernelGdn {
@@ -669,7 +568,7 @@ public:
 
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
             GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
-            GM_ADDR state_out, GM_ADDR fused_in, const gdn_kernel_params & p) {
+            const gdn_kernel_params & p) {
         params = p;
 
         q_gm.SetGlobalBuffer((__gm__ float *) q);
@@ -693,20 +592,6 @@ public:
         n_pairs     = params.h * params.n_seqs;
         n_blocks    = n_pairs * row_split;
 
-        // Fused stores: with state_out the snapshots go to the recurrent-state cache, otherwise
-        // they land in the snapshot tail of dst (state_base carries that offset).
-        state_out_gm.SetGlobalBuffer((__gm__ float *) (state_out != nullptr ? state_out : dst));
-        if (fused_in != nullptr) {
-            __gm__ uint64_t * w = reinterpret_cast<__gm__ uint64_t *>(fused_in);
-            for (int i = 0; i < 4; ++i) {
-                fused_gm[i].SetGlobalBuffer((__gm__ float *) (uintptr_t) w[i]);
-                const uint64_t st = w[4 + i];
-                fused_nb2[i] = (uint32_t) (st & 0xffffffffu);
-                fused_nb3[i] = (uint32_t) (st >> 32);
-            }
-            fused_inputs = true;
-        }
-
         pipe.InitBuffer(state_buf, params.bytes_state);
         pipe.InitBuffer(prod_buf, params.bytes_prod);
         pipe.InitBuffer(expg_buf, params.bytes_expg);
@@ -714,8 +599,8 @@ public:
         pipe.InitBuffer(expg8_buf, params.bytes_expg8);
         pipe.InitBuffer(sums_buf, params.bytes_sums);
         pipe.InitBuffer(part_buf, params.bytes_part);
-        pipe.InitBuffer(delta8_buf, params.bytes_delta8);
-        pipe.InitBuffer(val_buf, 32);
+        // Keep the input queues at the tuned UB offsets.
+        pipe.InitBuffer(delta8_buf, params.bytes_delta8 + 32);
 
         pipe.InitBuffer(que_k, QUEUE_DEPTH, params.bytes_que_k);
         pipe.InitBuffer(que_v, QUEUE_DEPTH, params.bytes_que_v);
@@ -808,7 +693,7 @@ private:
             // packed rows: one flat, 32B aligned copy
             const uint64_t off = params.state_base + (uint64_t) slot * params.state_slot_elems +
                 (uint64_t) pair * s * s + (uint64_t) row0 * s;
-            DataCopy(state_out_gm[off], src, rows_here * s);
+            DataCopy(dst_gm[off], src, rows_here * s);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -851,7 +736,7 @@ private:
                 const uint32_t pg_off = seq * params.gb_s3 + t * params.gb_s2 + head * params.gb_s1;
                 const uint32_t pb_off = seq * params.gb_s3 + (params.n_pend + t) * params.gb_s2 +
                     head * params.gb_s1;
-                ProcessToken(pk_off, pv_off, pg_off, pb_off, 0, false, 0, t, pair, row0, rows_here, -1, true);
+                ProcessToken(pk_off, pv_off, pg_off, pb_off, 0, false, 0, pair, row0, rows_here, -1, true);
             }
         }
         // With keep the caller wants the state after the replay, which holds even when nothing was
@@ -876,7 +761,7 @@ private:
                     slot = (int32_t) target;
                 }
             }
-            ProcessToken(k_off, v_off, g_off, b_off, q_off, true, out_row, t, pair, row0, rows_here, slot, false);
+            ProcessToken(k_off, v_off, g_off, b_off, q_off, true, out_row, pair, row0, rows_here, slot, false);
         }
 
         if (!state_written && params.k_snap == 1) {
@@ -885,7 +770,7 @@ private:
     }
 
     __aicore__ inline void ProcessToken(uint32_t k_off, uint32_t v_off, uint32_t g_off, uint32_t b_off,
-            uint32_t q_off, bool write_out, uint32_t out_row, uint32_t t, uint32_t pair,
+            uint32_t q_off, bool write_out, uint32_t out_row, uint32_t pair,
             uint32_t row0, uint32_t rows_here, int32_t slot, bool pend) {
         const uint32_t kda   = params.g0 > 1;
         const bool     has_q = write_out;
@@ -937,26 +822,6 @@ private:
         v_loc = que_v.DeQue<float>();
         if (has_q) {
             q_loc = que_q.DeQue<float>();
-        }
-
-        // fused replay stores: save the k, v, g and beta inputs of this new token into the pending
-        // rows the graph would otherwise copy them to. Only the first row split stores the whole k
-        // row, the gate and beta; each split stores its own v rows.
-        if (fused_inputs && !pend && params.g0 == 1) {
-            const uint32_t head = pair % params.h;
-            const uint32_t seq  = pair / params.h;
-            const bool     first_split = (row0 == 0);
-            PipeBarrier<PIPE_ALL>();
-            if (first_split && head < params.hk) {
-                CopyRowOut(fused_gm[0], seq * fused_nb3[0] + t * fused_nb2[0] + head * s, k_loc, 0, s);
-            }
-            CopyRowOut(fused_gm[1], seq * fused_nb3[1] + t * fused_nb2[1] + head * s + row0, v_loc, 0,
-                    rows_here);
-            if (first_split) {
-                fused_gm[2].SetValue((int32_t) (seq * fused_nb3[2] + t * fused_nb2[2] + head), g_raw);
-                fused_gm[3].SetValue((int32_t) (seq * fused_nb3[3] + t * fused_nb2[3] + head), beta_val);
-            }
-            PipeBarrier<PIPE_ALL>();
         }
 
         LocalTensor<float> prod   = prod_buf.Get<float>();
@@ -1034,7 +899,6 @@ private:
     TBuf<TPosition::VECCALC> sums_buf;
     TBuf<TPosition::VECCALC> part_buf;
     TBuf<TPosition::VECCALC> delta8_buf;
-    TBuf<TPosition::VECCALC> val_buf;
     TBuf<TPosition::VECCALC> reduce_tmp_buf;
 
     TQue<TPosition::VECIN, QUEUE_DEPTH> que_k;
@@ -1055,10 +919,6 @@ private:
     GlobalTensor<int32_t> n_rep_gm;
     GlobalTensor<float> dst_gm;
 
-    GlobalTensor<float> state_out_gm;   // fused state cache (or the gdn output tail)
-    GlobalTensor<float> fused_gm[4];    // fused pending-row stores: k, v, g, beta
-    uint32_t fused_nb2[4] = {};
-    uint32_t fused_nb3[4] = {};
 
     gdn_kernel_params params;
 
@@ -1070,14 +930,12 @@ private:
     uint32_t chunk_pad  = 0;
     uint32_t n_pairs    = 0;
     uint32_t n_blocks   = 0;
-    bool     fused_inputs = false;
 };
 
 extern "C" __global__ __aicore__ void gdn_kernel(
         GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
         GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
-        GM_ADDR state_out, GM_ADDR fused_in
-        , uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
+        uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5,
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
@@ -1095,7 +953,7 @@ extern "C" __global__ __aicore__ void gdn_kernel(
     __builtin_memcpy(&params, words, sizeof(params));
 
     KernelGdn op;
-    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, state_out, fused_in, params);
+    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
     op.Process();
 }
 
