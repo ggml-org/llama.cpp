@@ -1,3 +1,4 @@
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -8,14 +9,22 @@
 #ifdef USE_CUB
 #include <cub/cub.cuh>
 using namespace cub;
-#endif // USE_CUB
+#elif defined(GGML_USE_HIP)
+#if __has_include(<hipcub/block/block_scan.hpp>) && __has_include(<rocprim/block/block_scan.hpp>)
+#include <hipcub/block/block_scan.hpp>
+#define USE_HIPCUB
+#endif
+#endif
 
 #include "ssm-scan.cuh"
 
 
-// Minimum number of tokens to use SSD (State Space Duality) matmul path instead of scan path.
-// For n_tok <= this threshold, the scan kernel is used (lower overhead for short sequences).
-#define SSM_SSD_MIN_TOKENS 128
+// Below the crossover the sequential scan has less launch overhead.
+#ifdef GGML_USE_HIP
+#define SSM_SSD_MIN_TOKENS 96
+#else
+#define SSM_SSD_MIN_TOKENS 129
+#endif
 
 // prepare_dt kernel dimensions: one block per (head, seq), each block handles DT_MAX_ITEMS items.
 #define SSM_SSD_DT_BLOCK     256
@@ -375,9 +384,9 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
-#if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) || defined(USE_HIPCUB)
 // ============================================================================
-// SSD (State Space Duality) kernels for Mamba-2 prefill (n_tok > SSM_SSD_MIN_TOKENS)
+// SSD (State Space Duality) kernels for Mamba-2 prefill (n_tok >= SSM_SSD_MIN_TOKENS)
 //
 // Instead of a sequential scan, SSD reformulates the output as:
 //   Y = (L (.) (C @ B^T)) @ (X * dt)  +  decay * C @ s_init
@@ -385,7 +394,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 //
 // This converts the O(T*N) sequential scan into parallel matmuls.
 // ============================================================================
-// Softplus(dt) and inclusive prefix sum per head using CUB BlockScan.
+// Softplus(dt) and inclusive prefix sum per head using a block scan.
 // Grid: (n_head, n_seqs)
 template <int BLOCK_SIZE, int MAX_ITEMS>
 __global__ void ssm_ssd_prepare_dt_kernel(
@@ -425,8 +434,12 @@ __global__ void ssm_ssd_prepare_dt_kernel(
     // Phase 2+3: per-step inclusive scan to build cs[] in token order.
     // With interleaved distribution the per-thread total scan would not give token-order
     // prefix sums, so we scan one BLOCK_SIZE slab at a time and carry a running total.
-#ifdef USE_CUB
+#if defined(USE_CUB) || defined(USE_HIPCUB)
+#ifdef USE_HIPCUB
+    using BlockScan = hipcub::BlockScan<float, BLOCK_SIZE>;
+#else
     using BlockScan = cub::BlockScan<float, BLOCK_SIZE>;
+#endif
     __shared__ typename BlockScan::TempStorage scan_temp;
     __shared__ float step_total;
 
@@ -796,7 +809,7 @@ static void ssm_scan_ssd_f32_cuda(
         }
     }
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) || defined(USE_HIPCUB)
 
 static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                        const ggml_cuda_ssm_scan_fused_cache * cache) {
@@ -856,17 +869,15 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(src5->nb[2] <= (size_t)INT_MAX);
     GGML_ASSERT(src5->nb[3] <= (size_t)INT_MAX);
 
-#if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) || defined(USE_HIPCUB)
     // Mamba-2 with scalar A per head: use SSD matmul path for long sequences.
-    // Requires NVIDIA Turing+ otherwise fallback to scan.
     const bool is_mamba2 = (src3->nb[1] == sizeof(float));
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool use_ssd = is_mamba2 && n_t > SSM_SSD_MIN_TOKENS
+    const bool use_ssd = is_mamba2 && n_t >= SSM_SSD_MIN_TOKENS
                       && K == 1
                       && n_t <= SSM_SSD_MAX_TOKENS
-                      && GGML_CUDA_CC_IS_NVIDIA(cc)
-                      && cc >= GGML_CUDA_CC_TURING
-                      && nr % 8 == 0;  // cuBLAS requires 8-element (16-byte) alignment
+                      && ((GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING) || amd_wmma_available(cc))
+                      && nr % 8 == 0;  // The GEMMs need 16-byte alignment.
 
     if (use_ssd) {
         // ssm_ssd_init_state_kernel uses flat linear indexing within each sequence,
