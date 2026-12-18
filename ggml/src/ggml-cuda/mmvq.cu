@@ -689,7 +689,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k, int nwarps) {
+static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k, int nwarps, bool has_fusion) {
     if (table_id == MMVQ_PARAMETERS_GCN) {
         if (ncols_dst > 1) {
             return type == GGML_TYPE_NVFP4 && ncols_dst <= 6 ? 1 : 2;
@@ -702,7 +702,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 2;
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q4_0:
-                return 4;
+                return has_fusion ? 2 : 4;
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_IQ2_XXS:
+                return has_fusion ? 1 : 2;
             default:
                 return 1;
         }
@@ -809,7 +815,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, has_fusion);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -1441,7 +1447,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool halve_iters = ncols_dst == 1 && can_halve_iters && !small_k && should_halve_iters();
 
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, has_fusion);
     const bool shared_expert = ncols_dst == 1 && fusion.shared_up != nullptr;
     const dim3 block_nums((int64_t(nrows_x) + rpb - 1) / rpb, nchannels_dst + shared_expert, nsamples_dst);
     const dim3 block_dims(warp_size, nwarps);
