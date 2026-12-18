@@ -203,6 +203,11 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 nullptr);
     }
 
+    // the graph concatenates the raw and the compressed KV, which needs a single type
+    if (params.type_k_swa != params.type_k) {
+        LLAMA_LOG_WARN("%s: ignoring the SWA cache type %s, using %s\n", __func__, ggml_type_name(params.type_k_swa), ggml_type_name(params.type_k));
+    }
+
     return new llama_kv_cache_dsv4(
             *this,
             params.no_alloc,

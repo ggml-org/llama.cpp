@@ -1080,8 +1080,6 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
-    bool has_swa_cache(llama_context_type ctx_type) const;
-
     // the memory of a context, nullptr when the model keeps nothing between batches
     // the default is a recurrent, hybrid or attention memory, with the layers from get_memory_layers()
     virtual llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;

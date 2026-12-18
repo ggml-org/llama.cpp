@@ -119,6 +119,9 @@ struct ctx_opts {
     ggml_type type_k = GGML_TYPE_COUNT; // COUNT = from params
     ggml_type type_v = GGML_TYPE_COUNT; // COUNT = from params
 
+    ggml_type type_k_swa = GGML_TYPE_COUNT; // COUNT = from params
+    ggml_type type_v_swa = GGML_TYPE_COUNT; // COUNT = from params
+
     uint8_t fill = 0; // fill the cache buffers with this byte, 0 = disabled
 
     // a probe that expects the context to be refused should not report it as an error

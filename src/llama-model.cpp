@@ -3092,52 +3092,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-bool llama_model::has_swa_cache(llama_context_type ctx_type) const {
-    // keep in sync with create_memory(): only its llama_kv_cache_iswa paths take separate SWA cache types
-    if (hparams.vocab_only || hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
-        return false;
-    }
-    if (!hparams.causal_attn && ((arch == LLM_ARCH_LFM2 && hparams.n_layer_decision > 0) || arch == LLM_ARCH_LFM3)) {
-        return false;
-    }
-
-    switch (arch) {
-        case LLM_ARCH_BERT:
-        case LLM_ARCH_JINA_BERT_V2:
-        case LLM_ARCH_JINA_BERT_V3:
-        case LLM_ARCH_NOMIC_BERT:
-        case LLM_ARCH_NOMIC_BERT_MOE:
-        case LLM_ARCH_NEO_BERT:
-        case LLM_ARCH_EUROBERT:
-        case LLM_ARCH_WAVTOKENIZER_DEC:
-        case LLM_ARCH_MODERN_BERT:
-        case LLM_ARCH_GEMMA_EMBEDDING:
-        case LLM_ARCH_GEMMA_EMBEDDING2:
-        case LLM_ARCH_DREAM:
-        case LLM_ARCH_LLADA:
-        case LLM_ARCH_LLADA_MOE:
-        case LLM_ARCH_RND1:
-        case LLM_ARCH_CLEF:
-        case LLM_ARCH_KOKORO:
-        case LLM_ARCH_TINY_VOCA:
-        case LLM_ARCH_MINIMAX_M3:
-        case LLM_ARCH_GLM_DSA:
-        case LLM_ARCH_DEEPSEEK32:
-        case LLM_ARCH_MISTRAL_LARGE4:
-        case LLM_ARCH_GLM5_NEXT:
-        case LLM_ARCH_MOSHI:
-        case LLM_ARCH_HY_V4:
-        case LLM_ARCH_DOTS3NOTE:
-        case LLM_ARCH_HY_V4_FLASH:
-            return false;
-        case LLM_ARCH_DEEPSEEK4:
-        case LLM_ARCH_DEEPSEEK41:
-            return ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-        default:
-            return !llm_arch_is_recurrent(arch);
-    }
-}
-
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     if (llm_arch_is_recurrent(arch)) {
         return new llama_memory_recurrent(

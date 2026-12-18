@@ -71,43 +71,6 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  model.hparams.is_swa(il);
     };
 
-    const bool swa_type_override = type_k_swa != GGML_TYPE_COUNT || type_v_swa != GGML_TYPE_COUNT;
-    type_k_swa = type_k_swa == GGML_TYPE_COUNT ? type_k : type_k_swa;
-    type_v_swa = type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa;
-
-    if (swa_type_override) {
-        if (mem_other) {
-            throw std::runtime_error("cannot override the type of a shared SWA KV cache");
-        }
-        if (hparams.is_mla() && type_k_swa != type_v_swa) {
-            throw std::runtime_error("model does not support different SWA K and V cache types");
-        }
-        bool has_swa_kv = false;
-        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-            if (!hparams.has_kv(il)) {
-                continue;
-            }
-            const bool swa = filter_swa(il);
-            if (!swa && !filter_base(il)) {
-                continue;
-            }
-            has_swa_kv |= swa;
-            const auto k = swa ? type_k_swa : type_k;
-            const auto v = swa ? type_v_swa : type_v;
-            if (!v_trans && ((ggml_is_quantized(k) && hparams.n_embd_head_k(il) % ggml_blck_size(k) != 0) ||
-                             (ggml_is_quantized(v) && hparams.n_embd_head_v(il) % ggml_blck_size(v) != 0))) {
-                throw std::runtime_error(format("%s KV cache block size does not divide layer %u head dimensions (K: %s, V: %s)",
-                        swa ? "SWA" : "non-SWA", il, ggml_type_name(k), ggml_type_name(v)));
-            }
-        }
-        if (!has_swa_kv) {
-            throw std::runtime_error("SWA cache type overrides require a layer with a separate SWA KV cache");
-        }
-        if (v_trans && ggml_is_quantized(type_v_swa)) {
-            throw std::runtime_error("quantized SWA V cache requires Flash Attention");
-        }
-    }
-
     const uint32_t size_base = kv_size;
 
     // note: the SWA cache is always padded to 256 for performance

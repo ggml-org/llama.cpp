@@ -654,8 +654,7 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
-            if (ggml_is_quantized(params.type_v) ||
-                    (params.type_v_swa != GGML_TYPE_COUNT && ggml_is_quantized(params.type_v_swa))) {
+            if (ggml_is_quantized(params.type_v) || ggml_is_quantized(params.type_v_swa)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
@@ -4910,21 +4909,32 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
-        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
-        return nullptr;
+    if (!model->hparams.is_swa_any() && (params.type_k_swa != GGML_TYPE_COUNT || params.type_v_swa != GGML_TYPE_COUNT)) {
+        LLAMA_LOG_WARN("%s: the model has no SWA layers - ignoring the SWA cache types\n", __func__);
+        params.type_k_swa = GGML_TYPE_COUNT;
+        params.type_v_swa = GGML_TYPE_COUNT;
     }
 
-    const bool swa_type_override = params.type_k_swa != GGML_TYPE_COUNT || params.type_v_swa != GGML_TYPE_COUNT;
-    const auto type_k_swa = params.type_k_swa == GGML_TYPE_COUNT ? params.type_k : params.type_k_swa;
-    const auto type_v_swa = params.type_v_swa == GGML_TYPE_COUNT ? params.type_v : params.type_v_swa;
-    if (swa_type_override && !model->has_swa_cache(params.ctx_type)) {
-        LLAMA_LOG_ERROR("%s: SWA cache type overrides require a separate SWA KV cache\n", __func__);
-        return nullptr;
+    if (params.type_k_swa == GGML_TYPE_COUNT) {
+        params.type_k_swa = params.type_k;
+    }
+    if (params.type_v_swa == GGML_TYPE_COUNT) {
+        params.type_v_swa = params.type_v;
+    }
+
+    if (model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
+        if (params.type_k != params.type_v) {
+            LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+            return nullptr;
+        }
+        if (params.type_k_swa != params.type_v_swa) {
+            LLAMA_LOG_ERROR("%s: model does not support different SWA K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k_swa), ggml_type_name(params.type_v_swa));
+            return nullptr;
+        }
     }
 
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3 ||
-        type_k_swa == GGML_TYPE_F8_E4M3 || type_v_swa == GGML_TYPE_F8_E4M3;
+                           params.type_k_swa == GGML_TYPE_F8_E4M3 || params.type_v_swa == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
@@ -4963,8 +4973,7 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((ggml_is_quantized(params.type_v) || ggml_is_quantized(type_v_swa)) &&
-            params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+    if ((ggml_is_quantized(params.type_v) || ggml_is_quantized(params.type_v_swa)) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -4975,23 +4984,21 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (!swa_type_override && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_k);
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
-                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
+            const bool is_swa = model->hparams.is_swa(il);
+
+            const ggml_type type_k = is_swa ? params.type_k_swa : params.type_k;
+            const ggml_type type_v = is_swa ? params.type_v_swa : params.type_v;
+
+            if (model->hparams.n_embd_head_k(il) % ggml_blck_size(type_k) != 0) {
+                LLAMA_LOG_ERROR("%s: K cache type %s with block size %" PRId64 " does not divide n_embd_head_k=%u\n",
+                    __func__, ggml_type_name(type_k), ggml_blck_size(type_k), model->hparams.n_embd_head_k(il));
                 return nullptr;
             }
-        }
-    }
-
-    if (!swa_type_override && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_v);
-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
-                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
+            if (model->hparams.n_embd_head_v(il) % ggml_blck_size(type_v) != 0) {
+                LLAMA_LOG_ERROR("%s: V cache type %s with block size %" PRId64 " does not divide n_embd_head_v=%u\n",
+                    __func__, ggml_type_name(type_v), ggml_blck_size(type_v), model->hparams.n_embd_head_v(il));
                 return nullptr;
             }
         }
