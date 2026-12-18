@@ -1239,6 +1239,71 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+static bool has_expert_override(
+        const std::vector<std::string> & tensor_names,
+        const std::vector<llama_model_tensor_buft_override> & overrides) {
+    const std::regex expert_regex(LLM_FFN_EXPS_REGEX);
+    std::vector<std::string_view> expert_names;
+    for (const auto & name : tensor_names) {
+        if (std::regex_search(name, expert_regex)) {
+            expert_names.emplace_back(name);
+        }
+    }
+
+    for (const auto & entry : overrides) {
+        if (entry.pattern == nullptr) {
+            break;
+        }
+
+        const std::regex pattern(entry.pattern);
+        for (const auto & name : expert_names) {
+            if (std::regex_search(name.begin(), name.end(), pattern)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::vector<std::string> moe_cache_tensor_names(std::vector<std::string> paths) {
+    const gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    std::vector<std::string> names;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        gguf_context_ptr gguf(gguf_init_from_file(paths[i].c_str(), gp));
+        if (!gguf) {
+            throw std::runtime_error("failed to read GGUF tensor metadata: " + paths[i]);
+        }
+
+        if (i == 0 && paths.size() == 1) {
+            const int64_t split_key = gguf_find_key(gguf.get(), "split.count");
+            if (split_key >= 0) {
+                if (gguf_get_kv_type(gguf.get(), split_key) != GGUF_TYPE_UINT16) {
+                    throw std::runtime_error("invalid GGUF split.count");
+                }
+                const int n_split = gguf_get_val_u16(gguf.get(), split_key);
+                if (n_split > 1) {
+                    std::vector<char> prefix(paths[0].size() + 1);
+                    if (!llama_split_prefix(prefix.data(), prefix.size(), paths[0].c_str(), 0, n_split)) {
+                        throw std::runtime_error("failed to resolve GGUF split prefix");
+                    }
+                    for (int j = 1; j < n_split; ++j) {
+                        std::vector<char> path(paths[0].size() + 32);
+                        if (!llama_split_path(path.data(), path.size(), prefix.data(), j, n_split)) {
+                            throw std::runtime_error("failed to resolve GGUF split path");
+                        }
+                        paths.emplace_back(path.data());
+                    }
+                }
+            }
+        }
+
+        for (int64_t j = 0; j < gguf_get_n_tensors(gguf.get()); ++j) {
+            names.emplace_back(gguf_get_tensor_name(gguf.get(), j));
+        }
+    }
+    return names;
+}
+
 void common_moe_cache_fit(common_params & params) {
     if (!params.moe_cache_fit) {
         return;
@@ -1390,7 +1455,9 @@ void common_moe_cache_fit(common_params & params) {
     };
 
     auto & tbo = params.tensor_buft_overrides;
-    const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
+    bool         placement_user = false;
+    std::vector<llama_model_tensor_buft_override> tbo_user;
+    bool         placement_added = false;
     const size_t size_user      = params.moe_cache_size;
 
     // the params as given, if no cache can be set up
@@ -1400,8 +1467,9 @@ void common_moe_cache_fit(common_params & params) {
     const float           cpu_share_user = params.moe_cache_cpu_share;
     const int32_t         threads_user[] = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
     auto restore = [&]() {
-        if (!placement_user && !tbo.empty()) {
-            tbo[0] = { nullptr, nullptr };
+        if (placement_added) {
+            tbo = std::move(tbo_user);
+            placement_added = false;
         }
         params.moe_cache_size            = size_user;
         params.n_ubatch                  = n_ubatch_user;
@@ -1424,6 +1492,14 @@ void common_moe_cache_fit(common_params & params) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
         return;
     }
+    if (!tbo.empty() && tbo[0].pattern != nullptr) {
+        try {
+            placement_user = has_expert_override(moe_cache_tensor_names(paths), tbo);
+        } catch (const std::exception & e) {
+            LOG_WRN("%s: failed to check expert tensor overrides: %s, nothing is changed\n", __func__, e.what());
+            return;
+        }
+    }
     const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
@@ -1443,10 +1519,22 @@ void common_moe_cache_fit(common_params & params) {
         }
 
         // all the experts in the CPU, as -cmoe
-        if (tbo.size() < llama_max_tensor_buft_overrides()) {
-            tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+        size_t index = 0;
+        while (index < tbo.size() && tbo[index].pattern != nullptr) {
+            ++index;
         }
-        tbo[0] = llm_ffn_exps_cpu_override();
+        const size_t max_overrides = llama_max_tensor_buft_overrides();
+        if (index >= max_overrides - 1) {
+            LOG_WRN("%s: no room for another tensor override, nothing is changed\n", __func__);
+            return;
+        }
+        tbo_user = tbo;
+        if (tbo.size() < max_overrides) {
+            tbo.resize(max_overrides, { nullptr, nullptr });
+        }
+        tbo[index] = llm_ffn_exps_cpu_override();
+        tbo[index + 1] = { nullptr, nullptr };
+        placement_added = true;
         params.moe_cache_size = 0;
         const bool ok = measure(m);
         params.moe_cache_size = size_user;
