@@ -1,5 +1,10 @@
 #include "common.h"
 
+#include <algorithm>
+#include <cstring>
+#include <random>
+#include <utility>
+
 
 // The persistent SYCL weight reorder installs on the first small-batch mul_mat; a
 // later >8-column mul_mat on the same weight goes through the fused-dequant GEMM /

@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include <algorithm>
+
 
 // GGML_OP_POOL2D
 struct test_pool2d : public test_case {

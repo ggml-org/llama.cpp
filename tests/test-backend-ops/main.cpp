@@ -1,6 +1,20 @@
 #include "common.h"
+#include "ggml-cpp.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <mutex>
+#include <random>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 
 // Deserializable generic test case
 struct input_tensor {

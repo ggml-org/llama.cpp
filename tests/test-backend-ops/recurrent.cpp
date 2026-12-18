@@ -1,5 +1,9 @@
 #include "common.h"
 
+#include <algorithm>
+#include <cstring>
+#include <random>
+
 
 
 // GGML_OP_SSM_CONV

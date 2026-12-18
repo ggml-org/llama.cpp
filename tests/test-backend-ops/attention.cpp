@@ -1,5 +1,17 @@
 #include "common.h"
 
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <regex>
+#include <string>
+#include <string_view>
+#include <utility>
+
 
 // GGML_OP_SOFT_MAX
 struct test_soft_max : public test_case {

@@ -373,6 +373,7 @@ endif()
 
 set(LLAMA_TEST_NAME test-backend-ops)
 llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
             test-backend-ops/gemm.cpp
             test-backend-ops/conv.cpp
             test-backend-ops/attention.cpp

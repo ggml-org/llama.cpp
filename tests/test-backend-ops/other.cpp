@@ -1,5 +1,12 @@
 #include "common.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <random>
+#include <utility>
+
 
 
 // GGML_OP_UNARY
