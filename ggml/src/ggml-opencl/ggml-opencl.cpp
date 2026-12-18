@@ -1421,6 +1421,15 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous(gn->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
             return false;
         }
+        // The kernel reads w and b at the same index as the input.
+        if (!ggml_are_same_shape(w, gn) || !ggml_are_same_shape(b, gn)) {
+            return false;
+        }
+        // A shifted output can overwrite input or weight values that another group still needs.
+        if ((gn->src[0]->data != add->data && ggml_cl_tensors_overlap(gn->src[0], add)) ||
+            (w->data != add->data && ggml_cl_tensors_overlap(w, add))) {
+            return false;
+        }
     }
 
     return true;
@@ -1784,7 +1793,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_GROUP_NORM:
-            return ggml_is_contiguous(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && op->op_params[0] > 0 &&
+                   op->ne[3] > 0 && ggml_nelements(op) / op->ne[3] <= INT_MAX;
         case GGML_OP_MUL_MAT:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
