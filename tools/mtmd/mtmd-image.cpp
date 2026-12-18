@@ -33,6 +33,65 @@ void mtmd_image_preproc_out::append_overview(const mtmd_hparams & hparams, const
     }
 }
 
+// cv2.INTER_CUBIC on float32 pixels, without antialiasing or clipping
+void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size) {
+    const auto src = img.get_size();
+    if (src == size) {
+        from_u8(img);
+        return;
+    }
+    set_size(size, img.is_placeholder(), false);
+    if (img.is_placeholder()) {
+        return;
+    }
+
+    struct filter {
+        int idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = (i + 0.5) * scale - 0.5;
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            auto & f = result[i];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            }
+            f.w[0] = a*x*y*y;
+            f.w[1] = ((a + 2)*x - (a + 3))*x*x + 1;
+            f.w[2] = ((a + 2)*y - (a + 3))*y*y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const auto cols = filters(src.width,  size.width);
+    const auto rows = filters(src.height, size.height);
+    size_t offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const auto pixel = img.get_pixel(col.idx[i], row.idx[j]);
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] += pixel[c] * w;
+                    }
+                }
+            }
+            for (float v : rgb) {
+                buf[offset++] = v / 255.0f;
+            }
+        }
+    }
+}
+
 // set of tools to manipulate images
 // in the future, we can have HW acceleration by allowing this struct to access 3rd party lib like imagick or opencv
 struct img_tool {
@@ -1024,11 +1083,17 @@ mtmd_image_preproc_out mtmd_image_preprocessor_glm5v::preprocess(const mtmd_imag
 mtmd_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
     mtmd_image_size size = original_size;
-    if (hparams.image_floor_before_align) {
+    if (hparams.image_floor_before_align || hparams.image_round_half_even) {
         const double ratio = double(std::max(size.width, size.height)) / hparams.image_longest_edge;
         if (ratio > 1.0) {
-            size.width  = static_cast<int>(std::floor(size.width / ratio));
-            size.height = static_cast<int>(std::floor(size.height / ratio));
+            auto resize = [&](int edge) {
+                if (hparams.image_round_half_even) {
+                    return std::max(1, static_cast<int>(std::nearbyint(edge / ratio)));
+                }
+                return static_cast<int>(std::floor(edge / ratio));
+            };
+            size.width  = resize(size.width);
+            size.height = resize(size.height);
             if (size.width <= 0 || size.height <= 0) {
                 throw std::runtime_error("image dimensions must be positive after resizing");
             }
@@ -1049,14 +1114,18 @@ mtmd_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const mtmd
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_longest_edge::preprocess(const mtmd_image_u8 & img) const {
-    mtmd_image_u8 resized_image;
     const mtmd_image_size target_size = get_target_size(hparams, img.get_size());
-    img_tool::resize(img, resized_image, target_size,
-                        hparams.image_resize_algo,
-                        hparams.image_resize_pad,
-                        hparams.image_pad_color);
     mtmd_image_preproc_out output;
-    output.append(hparams, resized_image, true);
+    if (hparams.image_resize_algo & RESIZE_ALGO_FLAG_OPENCV) {
+        GGML_ASSERT(hparams.image_resize_algo == (RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV));
+        mtmd_image_f32 resized;
+        resized.resize_bicubic_opencv(img, target_size);
+        output.append(hparams, resized);
+    } else {
+        mtmd_image_u8 resized;
+        img_tool::resize(img, resized, target_size, hparams.image_resize_algo, hparams.image_resize_pad, hparams.image_pad_color);
+        output.append(hparams, resized);
+    }
     return output;
 }
 
