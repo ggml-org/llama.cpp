@@ -500,6 +500,35 @@ static void test_errors(testing & t) {
     });
 }
 
+static void assert_hides_input(testing & t, const std::string & label, const std::string & text, const char * reason) {
+    bool threw = false;
+    std::string what;
+    try {
+        common_json::parse(text);
+    } catch (const common_json_error & e) {
+        threw = true;
+        what = e.what();
+    }
+
+    t.assert_true(label + " is rejected", threw);
+    t.assert_true(label + " keeps the location", what.find("parse error at line ") != std::string::npos);
+    t.assert_true(label + " keeps the reason", what.find(reason) != std::string::npos);
+    t.assert_true(label + " drops the input excerpt",
+        what.find("PRIVATE-PROMPT-MARKER") == std::string::npos && what.find("last read:") == std::string::npos);
+}
+
+static void test_parse_error(testing & t) {
+    t.assert_true("valid object", common_json::parse(R"({"ok":true})").is_object());
+
+    const char * marker = "PRIVATE-PROMPT-MARKER";
+    std::string control = std::string("{\"content\":\"") + marker + "'quote";
+    control.push_back('\x01');
+    control += "\"}";
+    assert_hides_input(t, "control character", control, "invalid string");
+
+    assert_hides_input(t, "truncated string", std::string("{\"content\":\"") + marker, "missing closing quote");
+}
+
 int main(int argc, char * argv[]) {
     testing t(std::cout);
     if (argc >= 2) {
@@ -525,6 +554,7 @@ int main(int argc, char * argv[]) {
     t.test("may_be_string", test_may_be_string);
     t.test("value_types", test_value_types);
     t.test("errors", test_errors);
+    t.test("parse error", test_parse_error);
 
     return t.summary();
 }
