@@ -70,7 +70,7 @@ struct gdn_chunk_params {
 
 // Per-block GM workspace byte offsets, computed by the host (gdn.cpp) and passed in gdn_chunk_rt.
 struct gdn_chunk_ws {
-    uint32_t gkk, gqk, pk, pq, oint, u2, q, k, kb, ks, m, di;
+    uint32_t gkk, gqk, pk, pq, u2, q, k, kb, ks, m;
     uint32_t gqkih, gqkil, dih, dil, ds, dall, lf, c1, qs;
     uint32_t end;
 };
@@ -78,7 +78,6 @@ struct gdn_chunk_ws {
 // What the device needs to know about one launch. Lives in the tiling block, one 1024-byte slot
 // behind the four TCubeTilings, and is copied to the scalar unit before any pipe is initialised.
 struct gdn_chunk_rt {
-    uint32_t c;           // chunk tokens (kernel tile, 64)
     uint32_t dp;          // padded head size, multiple of 32
     uint32_t s;           // real head size (value and key dim)
     uint32_t n_tokens;    // real tokens per sequence
@@ -89,7 +88,7 @@ struct gdn_chunk_rt {
 };
 
 // Upper bound of the per-block GM workspace, checked by the host planner.
-#define GDN_CHUNK_WS_END 770048u
+#define GDN_CHUNK_WS_END 696320u
 // Host tiling slots: one TCubeTiling per Matmul object.
 #define GDN_CHUNK_TILING_SLOT 1024u
 

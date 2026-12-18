@@ -20,17 +20,13 @@
  * IN THE SOFTWARE.
  */
 
-// Chunked GDN prefill kernel. One launch runs every 64-token chunk of one (head, sequence) pair; the
-// 910B branch uses the MIX Cube/Vector cores, the 310P branch the combined AI core. The op has one
-// implementation per SOC (see CANN_ARCH_* in cann_arch.h); only one of the branches below is
-// compiled.
+// Each block processes all chunks of one (head, sequence) pair.
 
 #include "../../cann_arch.h"
 
 #if CANN_ARCH_910B
 // Chunked GDN prefill kernel. One launch runs every 64-token chunk of one (head, sequence) pair; the 910B branch uses the MIX Cube/Vector cores, the 310P branch the combined AI core. CANN_ARCH_* in cann_arch.h selects the branch, so only one of them is compiled.
 #include "kernel_operator.h"
-#include "../../cann_arch.h"
 #include "gdn_chunk_kernel.h"
 
 
@@ -63,11 +59,9 @@ using namespace AscendC;
 
 namespace {
 
-constexpr uint32_t C = 64;      // chunk tokens (kernel tile; a shorter last chunk is masked, not rejected)
+constexpr uint32_t C = GDN_CHUNK_C;
 constexpr uint32_t E_CC = C * C;
 constexpr uint32_t K3C = 3 * C;  // 192, GEMM K for intra/state
-constexpr uint32_t SZ_F32_CC  = E_CC * sizeof(float);
-constexpr uint32_t SZ_BF16_CC = E_CC * sizeof(bfloat16_t);
 
 // The head size is a runtime value here: dp = round_up(s, 32) is the padded width every tile works on, h_d = dp/2
 // is the value-column half of one AIV. The workspace offsets and the UB sizes are computed on the host
@@ -79,7 +73,7 @@ constexpr uint32_t GDN_CHUNK_RT_SLOT = 4;   // gdn_chunk_rt, behind the four TCu
 
 // UB small-area layout (floats), 1024 floats total
 constexpr uint32_t SS_G = 0, SS_C = 64, SS_A = 128, SS_BETA = 192, SS_F = 256, SS_ROW = 320,
-                   SS_ROW2 = 384, SS_ACC = 448;   // 448 + 4*64 = 704
+                   SS_ROW2 = 384;
 
 __aicore__ inline void CopyTiling(TCubeTiling* tiling, __gm__ uint8_t* tilingGM)
 {
@@ -119,53 +113,15 @@ using MmObj = Matmul<MmIn, MmIn, MmOut>;
 using MmInF = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>;
 using MmObjF = Matmul<MmInF, MmInF, MmOut>;
 
-template <typename MM>
-__aicore__ inline void GemmF1(MM& mm, int32_t orgM, int32_t orgN, int32_t orgK,
-                              const GlobalTensor<float>& a, const GlobalTensor<float>& b,
-                              const GlobalTensor<float>& cg, bool ta, bool tb)
-{
-    mm.SetOrgShape(orgM, orgN, orgK, orgK);
-    mm.SetTail(orgM, orgN, orgK);
-    mm.SetTensorA(a, ta);
-    mm.SetTensorB(b, tb);
-    mm.IterateAll(cg, 0);
-}
-
-// one IterateAll: hi*hi + lo*hi + hi*lo, from K-concatenated operands
-template <typename MM>
-__aicore__ inline void Gemm1(MM& mm, int32_t orgM, int32_t orgN, int32_t orgK,
-                             const GlobalTensor<bfloat16_t>& a, const GlobalTensor<bfloat16_t>& b,
-                             const GlobalTensor<float>& cg, bool ta, bool tb)
-{
-    mm.SetOrgShape(orgM, orgN, orgK, orgK);
-    mm.SetTail(orgM, orgN, orgK);
-    mm.SetTensorA(a, ta);
-    mm.SetTensorB(b, tb);
-    mm.IterateAll(cg, 0);
-}
-
-// three accumulating IterateAlls: hi*hi + lo*hi + hi*lo added on top of what the C tile already holds in GM (the projection already wrote O's Pq term there)
-template <typename MM>
-__aicore__ inline void Gemm3A(MM& mm, int32_t orgM, int32_t orgN, int32_t orgK,
-                              const GlobalTensor<bfloat16_t>& ah, const GlobalTensor<bfloat16_t>& al,
-                              const GlobalTensor<bfloat16_t>& bh, const GlobalTensor<bfloat16_t>& bl,
-                              const GlobalTensor<float>& cg, bool ta, bool tb)
-{
-    mm.SetOrgShape(orgM, orgN, orgK, orgK);
-    mm.SetTail(orgM, orgN, orgK);
-    mm.SetTensorA(ah, ta);
-    mm.SetTensorB(bh, tb);
-    mm.IterateAll(cg, 1);
-    mm.SetOrgShape(orgM, orgN, orgK, orgK);
-    mm.SetTail(orgM, orgN, orgK);
-    mm.SetTensorA(al, ta);
-    mm.SetTensorB(bh, tb);
-    mm.IterateAll(cg, 1);
-    mm.SetOrgShape(orgM, orgN, orgK, orgK);
-    mm.SetTail(orgM, orgN, orgK);
-    mm.SetTensorA(ah, ta);
-    mm.SetTensorB(bl, tb);
-    mm.IterateAll(cg, 1);
+template <typename MM, typename T>
+__aicore__ inline void Gemm(MM & mm, int32_t m, int32_t n, int32_t k,
+        const GlobalTensor<T> & a, const GlobalTensor<T> & b, const GlobalTensor<float> & c,
+        bool transpose_b, uint8_t accumulate = 0) {
+    mm.SetOrgShape(m, n, k, k);
+    mm.SetTail(m, n, k);
+    mm.SetTensorA(a, false);
+    mm.SetTensorB(b, transpose_b);
+    mm.IterateAll(c, accumulate);
 }
 
 __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uint32_t nChunks,
@@ -215,35 +171,37 @@ __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uin
     gqk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.gqk), E_CC);
     pk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pk), e_cd);
     u2.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.u2), dp * dp);
-    // O scratch, double buffered by chunk parity (parity 0 at ws.pq, parity 1 at ws.oint)
+    // O scratch, double buffered by chunk parity starting at ws.pq
     GlobalTensor<float> oScr;
     oScr.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pq), 2 * e_cd);
 
     for (uint32_t n = 0; n < nChunks; ++n) {
         CrossCoreWaitFlag<0x2>(7);   // V0 done on BOTH AIVs: operands ready
-        Gemm1(mmGP, C, C, k3d, kOp, kOpB, gkk, false, true);
-        Gemm1(mmGP, C, C, k3d, qOp, kOpB, gqk, false, true);
+        Gemm(mmGP, C, C, k3d, kOp, kOpB, gkk, true);
+        Gemm(mmGP, C, C, k3d, qOp, kOpB, gqk, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(8);   // grams done: L / Gqk masks can start
         // the Q projection uses the exp(c_t)-scaled q layout and writes O's first term straight into the scratch tile (parity of the chunk), so O needs no vector work and no pq round trip
         GlobalTensor<float> oT = oScr[(n & 1u) * e_cd];
-        Gemm1(mmGP, C, dp, k3d, kOp, mOp, pk, false, true);
-        Gemm1(mmGP, C, dp, k3d, qsOp, mOp, oT, false, true);
+        Gemm(mmGP, C, dp, k3d, kOp, mOp, pk, true);
+        Gemm(mmGP, C, dp, k3d, qsOp, mOp, oT, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(13);  // projections done: Delta can start
-        // three correction rounds for the 4-block solve: c1 = L[rows of block b+1, 0:C] * dAll[0:C] with one f32 IterateAll; dAll's unsolved rows are zero so this is exactly sum_{j<=b} L_{b+1,j} D_j.
-        CrossCoreWaitFlag<0x2>(11);  // block b solved + written to dAll
-        GemmF1(mmCorr, C / 4, dp, C, lf[(C / 4) * C], dAll, c1, false, false);
-        CrossCoreSetFlag<0x2, PIPE_FIX>(12);
-        CrossCoreWaitFlag<0x2>(11);
-        GemmF1(mmCorr, C / 4, dp, C, lf[(2 * C / 4) * C], dAll, c1, false, false);
-        CrossCoreSetFlag<0x2, PIPE_FIX>(12);
-        CrossCoreWaitFlag<0x2>(11);
-        GemmF1(mmCorr, C / 4, dp, C, lf[(3 * C / 4) * C], dAll, c1, false, false);
-        CrossCoreSetFlag<0x2, PIPE_FIX>(12);
+        const uint32_t rows = n + 1 == nChunks ? rt.valid_last : C;
+        for (uint32_t row = C / 4; row < rows; row += C / 4) {
+            CrossCoreWaitFlag<0x2>(11);
+            Gemm(mmCorr, C / 4, dp, C, lf[row * C], dAll, c1, false);
+            CrossCoreSetFlag<0x2, PIPE_FIX>(12);
+        }
         CrossCoreWaitFlag<0x2>(9);   // V1 done on BOTH AIVs: masked Gqk + D ready
         // state GEMM FIRST so the M update (the chain) does not wait for the intra (pure output)
-        Gemm1(mmState, dp, dp, K3C, dOpS, ksOp, u2, true, false);
+        mmState.SetOrgShape(dp, dp, K3C, K3C);
+        mmState.SetTail(dp, dp, K3C);
+        mmState.SetTensorA(dOpS, true);
+        mmState.SetTensorB(ksOp, false);
+        mmState.IterateAll(u2, 0);
         CrossCoreSetFlag<0x2, PIPE_FIX>(10);  // state done: M update can start
-        Gemm3A(mmIntra, C, dp, C, gqkIh, gqkIl, dIh, dIl, oT, false, false);
+        Gemm(mmIntra, C, dp, C, gqkIh, dIh, oT, false, 1);
+        Gemm(mmIntra, C, dp, C, gqkIl, dIh, oT, false, 1);
+        Gemm(mmIntra, C, dp, C, gqkIh, dIl, oT, false, 1);
         CrossCoreSetFlag<0x2, PIPE_FIX>(14);  // intra done: O tile final in the scratch
     }
     // both AIVs of this block are done writing (state store included) before the AIC leaves
@@ -469,7 +427,7 @@ private:
     uint32_t q_s2_, k_s2_, v_s2_, g_s2_, b_s2_, out_tok_stride_;
     uint32_t g_s1_, b_s1_;
     // runtime shape: real head size, padded head size, per-AIV value width and the derived tile sizes
-    uint32_t s_, dp_, h_d_, k3d_, e_cd_, e_ch_, e_mh_, valid_last_, nTokens_;
+    uint32_t s_, dp_, h_d_, k3d_, e_cd_, e_ch_, valid_last_;
     float scale_;
     gdn_chunk_ws ws_;
     AscendC::TPipe* pipe_;
@@ -494,9 +452,7 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
     k3d_ = 3 * dp_;
     e_cd_ = C * dp_;
     e_ch_ = C * h_d_;
-    e_mh_ = h_d_ * dp_;
     valid_last_ = rt.valid_last;
-    nTokens_ = rt.n_tokens;
     scale_ = p.scale;
     ws_ = rt.ws;
     c0_  = sub * h_d_;
@@ -595,19 +551,14 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
 // V0: cumsum, decay factors, q/k/ks hi-lo and state hi-lo operand prep -> GM
 __aicore__ inline void GdnVec::Phase0(uint32_t n)
 {
-    // gate and beta are one scalar per token; in the op layout [1, H, T, B] the C values of a chunk are strided by the head count. When that layout is the contiguous one (g_s1 == 1, g_s2 == H)
-    // the whole [C, H] block is one contiguous copy and this head's column is extracted in UB; the per-token global scalar reads are the fallback for other strides.
     const uint32_t rows = RowsHere(n);
-    // the 1-D gate block copy moves C*n_heads floats, a 32-byte multiple for every head count; a short last chunk
-    // keeps the per-token scalar path instead, because its row count need not be a 32-byte multiple
-    // the block copy stages C*n_heads values in T_ (e_ch_ floats) and G_ (E_CC floats); a narrow head size or a large
-    // head count can exceed the smaller of the two, and then the per-token scalar path is used instead
-    const bool gate_blk = rows == C && g_s1_ == 1u && b_s1_ == 1u && g_s2_ == nHeads_ &&
-                          b_s2_ == nHeads_ && C * nHeads_ <= e_ch_ && C * nHeads_ <= E_CC;
+    const uint32_t gate_count = rows * nHeads_;
+    // Stage contiguous gate rows only when the transfer fits the aligned scratch buffers.
+    const bool gate_blk = g_s1_ == 1u && b_s1_ == 1u && g_s2_ == nHeads_ && b_s2_ == nHeads_ &&
+                          (gate_count & 7u) == 0 && gate_count <= e_ch_ && gate_count <= E_CC;
     if (gate_blk) {
-        // T_ and G_ are free until the hi/lo splits below
-        DataCopy(T_, gG_[(uint64_t) n * C * g_s2_], C * nHeads_);
-        DataCopy(G_, betaG_[(uint64_t) n * C * b_s2_], C * nHeads_);
+        DataCopy(T_, gG_[(uint64_t) n * C * g_s2_], gate_count);
+        DataCopy(G_, betaG_[(uint64_t) n * C * b_s2_], gate_count);
     }
     CopyInColsF32S(A_, qG_, (uint64_t) n * C * q_s2_, c0_, rows, q_s2_);
     CopyInColsF32S(B_, kG_, (uint64_t) n * C * k_s2_, c0_, rows, k_s2_);
@@ -616,22 +567,19 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
     SetFlag<HardEvent::MTE2_S>(0);
     WaitFlag<HardEvent::MTE2_S>(0);
     if (gate_blk) {
-        for (uint32_t t = 0; t < C; ++t) {
+        for (uint32_t t = 0; t < rows; ++t) {
             SG_.SetValue(t, T_.GetValue(t * nHeads_ + h_));
             SBeta_.SetValue(t, G_.GetValue(t * nHeads_ + h_));
         }
     } else {
-        for (uint32_t t = 0; t < C; ++t) {
-            // rows past the last valid token of a short chunk see a zero gate and zero beta, so the cumulative
-            // decay of the chunk lands on the real last token and the padded rows contribute nothing
-            const bool ok = t < rows;
-            const float gv = ok ? gG_.GetValue((uint64_t) n * C * g_s2_ + (uint64_t) t * g_s2_ +
-                                               (uint64_t) h_ * g_s1_) : 0.0f;
-            const float bv = ok ? betaG_.GetValue((uint64_t) n * C * b_s2_ + (uint64_t) t * b_s2_ +
-                                                  (uint64_t) h_ * b_s1_) : 0.0f;
-            SG_.SetValue(t, gv);
-            SBeta_.SetValue(t, bv);
+        for (uint32_t t = 0; t < rows; ++t) {
+            SG_.SetValue(t, gG_.GetValue((uint64_t) (n * C + t) * g_s2_ + (uint64_t) h_ * g_s1_));
+            SBeta_.SetValue(t, betaG_.GetValue((uint64_t) (n * C + t) * b_s2_ + (uint64_t) h_ * b_s1_));
         }
+    }
+    for (uint32_t t = rows; t < C; ++t) {
+        SG_.SetValue(t, 0.0f);
+        SBeta_.SetValue(t, 0.0f);
     }
     float acc = 0.0f;
     for (uint32_t t = 0; t < C; t += 8) {
@@ -713,14 +661,16 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
 // V1: masks, Delta, forward substitution D = (I+L)^-1 Delta, D & Gqk hi/lo -> GM
 __aicore__ inline void GdnVec::Phase1(uint32_t n)
 {
-    CopyInColsF32S(A_, vG_, (uint64_t) n * C * v_s2_, c0_, RowsHere(n), v_s2_);   // V columns (Cube-independent)
+    const uint32_t rows = RowsHere(n);
+    const uint32_t rows8 = (rows + 7u) & ~7u;
+    CopyInColsF32S(A_, vG_, (uint64_t) n * C * v_s2_, c0_, rows, v_s2_);   // V columns (Cube-independent)
     CrossCoreWaitFlag<0x2>(8);                 // grams done on the Cube: Gkk / Gqk valid
     DataCopy(G_, gkkG_, E_CC);                 // raw K K^T (full)
     SyncMte2toV(0);
 
     // L = beta_t * exp(min(c_t-c_r,0)) * Gkk, in place. Upper triangle left dirty: unread.
     // Runs while the Cube computes the projections.
-    for (uint32_t t = 0; t < C; t += 8) {
+    for (uint32_t t = 0; t < rows8; t += 8) {
         float ct[8], bt[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) { ct[j] = SC_.GetValue(t + (uint32_t) j); bt[j] = SBeta_.GetValue(t + (uint32_t) j); }
@@ -741,7 +691,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     DataCopy(Q_, gqkG_[r0 * C], E_CC / 2);   // rows r0..r0+31, full C wide -> contiguous
     SetFlag<HardEvent::MTE2_V>(0);
     WaitFlag<HardEvent::MTE2_V>(0);
-    for (uint32_t t = 0; t < C / 2; t += 8) {
+    for (uint32_t t = 0; t < C / 2 && r0 + t < rows8; t += 8) {
         float ct[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) ct[j] = SC_.GetValue(r0 + t + (uint32_t) j);
@@ -777,7 +727,7 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     CopyInColsF32(B_, pkG_, 0, c0_);           // Pk columns
     SyncMte2toV(0);
     SyncVtoS(0);   // SA_ (exp(c_t)) is vector-written
-    for (uint32_t t = 0; t < C; t += 8) {
+    for (uint32_t t = 0; t < rows8; t += 8) {
         float at[8], bt[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) { at[j] = SA_.GetValue(t + (uint32_t) j); bt[j] = SBeta_.GetValue(t + (uint32_t) j); }
@@ -790,28 +740,32 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
         }
     }
 
-    // 4-block solve: 16-row blocks, 4 x 120 = 480 Axpy, with three correction rounds on the Cube in f32 (one IterateAll each, no hi/lo split, no bf16 copy-out).
-    // dAll rows 16..63 must be zero before round 0 (they are rewritten every chunk)
-    SyncMte3toV(0);
-    Duplicate(T_, 0.0f, (C - C / 4) * h_d_);
-    SyncVtoMte3(0);
-    CopyOutColsF32N(dAllG_, T_, c0_, C / 4, C - C / 4);
-    // full f32 L for the correction A operand (one AIV writes it; both compute the same L)
-    if (sub_ == 1) DataCopy(lfG_, G_, E_CC);
+    constexpr uint32_t solve_rows = C / 4;
+    if (rows > solve_rows) {
+        // The Cube reads the full D tile. Zero the rows awaiting their solve.
+        SyncMte3toV(0);
+        Duplicate(T_, 0.0f, (C - solve_rows) * h_d_);
+        SyncVtoMte3(0);
+        CopyOutColsF32N(dAllG_, T_, c0_, solve_rows, C - solve_rows);
+        if (sub_ == 1) DataCopy(lfG_, G_, E_CC);
+    }
     SyncVtoS(1);
-    for (uint32_t b = 0; b < 4; ++b) {
-        const uint32_t r0b = (C / 4) * b;
-        SolveRows(r0b, r0b + C / 4);
-        if (b + 1 < 4) {
+    for (uint32_t row = 0; row < rows; row += solve_rows) {
+        const uint32_t next = row + solve_rows;
+        SolveRows(row, next < rows ? next : rows);
+        if (next < rows) {
             SyncVtoMte3(0);
-            CopyOutColsF32N(dAllG_, A_[r0b * h_d_], c0_, r0b, C / 4);
-            CrossCoreSetFlag<0x2, PIPE_MTE3>(11);   // block b solved + dAll written
-            CrossCoreWaitFlag<0x2>(12);             // c1 = L_{b+1} * dAll ready
-            CopyInColsF32N(T_, c1G_, c0_, 0, C / 4);
+            CopyOutColsF32N(dAllG_, A_[row * h_d_], c0_, row, solve_rows);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(11);
+            CrossCoreWaitFlag<0x2>(12);
+            CopyInColsF32N(T_, c1G_, c0_, 0, solve_rows);
             SyncMte2toV(0);
-            Sub(A_[(r0b + C / 4) * h_d_], A_[(r0b + C / 4) * h_d_], T_, (C / 4) * h_d_);
+            Sub(A_[next * h_d_], A_[next * h_d_], T_, solve_rows * h_d_);
             SyncVtoS(1);
         }
+    }
+    if (rows < C) {
+        Duplicate(A_[rows * h_d_], 0.0f, (C - rows) * h_d_);
     }
 
     // D -> bf16 hi/lo (T_ is free: it was the ks/K scratch)
@@ -1433,11 +1387,11 @@ private:
 
     // rows [0, rows) of `tile` get the strict (t > r) or inclusive (t >= r) triangular mask,
     // rows >= rows are all zero
-    __aicore__ inline void BuildTri(const LocalTensor<float> & tile, bool inclusive, uint32_t rows) {
+    __aicore__ inline void BuildTri(const LocalTensor<float> & tile, uint32_t rows) {
         const uint32_t c = params.c;
         Duplicate(tile, 0.0f, (int32_t) (c * c));
         for (uint32_t t = 0; t < rows; ++t) {
-            Duplicate(tile[t * c], 1.0f, (int32_t) (inclusive ? (t + 1u) : t));
+            Duplicate(tile[t * c], 1.0f, (int32_t) (t + 1));
         }
     }
 
@@ -1633,20 +1587,14 @@ private:
         Sub(dF, dF, tF, (int32_t) (c * c));
         Mins(dF, dF, 0.0f, (int32_t) (c * c));
         Exp(dF, dF, (int32_t) (c * c));
-        BuildTri(tF, false, rows);
+        BuildTri(tF, rows);
         PipeBarrier<PIPE_V>();
-        Mul(tF, dF, tF, (int32_t) (c * c));      // dec_strict
+        Mul(dF, dF, tF, (int32_t) (c * c));
 
-        // L = dec_strict .* G_kk
+        // Both Gram matrices use the inclusive decay. The solve reads only the strict lower triangle.
         DataCopy(ccF, gGkk, (int32_t) (c * c));
         PipeBarrier<PIPE_ALL>();
-        Mul(ccF, ccF, tF, (int32_t) (c * c));
-        PipeBarrier<PIPE_ALL>();
-
-        // Gqk_d = dec_incl .* G_qk
-        BuildTri(tF, true, rows);
-        PipeBarrier<PIPE_V>();
-        Mul(dF, dF, tF, (int32_t) (c * c));      // dec_incl
+        Mul(ccF, ccF, dF, (int32_t) (c * c));
         PipeBarrier<PIPE_ALL>();
         DataCopy(tF, gGqk, (int32_t) (c * c));
         PipeBarrier<PIPE_ALL>();

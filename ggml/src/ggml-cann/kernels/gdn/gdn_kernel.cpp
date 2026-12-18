@@ -588,7 +588,6 @@ public:
         row_split   = params.row_split > 0 ? params.row_split : 1;
         rows_per    = params.rows_per > 0 ? params.rows_per : s;
         chunk_rows  = params.chunk_rows > 0 ? params.chunk_rows : rows_per;
-        chunk_pad   = params.chunk_pad > 0 ? params.chunk_pad : AlignUp8(chunk_rows);
         n_pairs     = params.h * params.n_seqs;
         n_blocks    = n_pairs * row_split;
 
@@ -598,7 +597,6 @@ public:
         pipe.InitBuffer(g8_buf, params.bytes_g8);
         pipe.InitBuffer(expg8_buf, params.bytes_expg8);
         pipe.InitBuffer(sums_buf, params.bytes_sums);
-        pipe.InitBuffer(part_buf, params.bytes_part);
         // Keep the input queues at the tuned UB offsets.
         pipe.InitBuffer(delta8_buf, params.bytes_delta8 + 32);
 
@@ -658,12 +656,10 @@ private:
 
     // Sums the rows of a [rows, cols] tile.
     __aicore__ inline void RowSum(const LocalTensor<float> & dst, const LocalTensor<float> & src,
-            const LocalTensor<float> & part, uint32_t rows, uint32_t cols, bool pend) {
+            uint32_t rows, uint32_t cols) {
         // vcadd costs about seven cycles per repeat regardless of the mask width while an add costs
         // one, so fold everything above the first 64 columns onto them first. src is the throwaway
         // product tile in both call sites.
-        (void) part;
-        (void) pend;
         const int32_t stride = (int32_t) (s_pad / 8u);
         uint32_t      reduce_cols = cols;
         if (cols > VEC_F32_REPEAT) {
@@ -826,7 +822,6 @@ private:
 
         LocalTensor<float> prod   = prod_buf.Get<float>();
         LocalTensor<float> sums   = sums_buf.Get<float>();
-        LocalTensor<float> part   = part_buf.Get<float>();
         LocalTensor<float> delta8 = delta8_buf.Get<float>();
 
         for (uint32_t jl = 0; jl < rows_here; jl += chunk_rows) {
@@ -843,7 +838,7 @@ private:
 
             // delta = (v - M k) * beta
             RowMul(prod, m, k_loc, cr, s);
-            RowSum(sums, prod, part, cr, s, pend);
+            RowSum(sums, prod, cr, s);
             Sub(sums, v_loc[jl], sums, cr);
             Muls(sums, sums, beta_val, cr);
 
@@ -860,7 +855,7 @@ private:
             if (write_out) {
                 RowMul(prod, m, q_loc, cr, s);
                 LocalTensor<float> out = que_out.AllocTensor<float>();
-                RowSum(out, prod, part, cr, s, pend);
+                RowSum(out, prod, cr, s);
                 Muls(out, out, params.scale, cr);
                 que_out.EnQue(out);
                 out = que_out.DeQue<float>();
@@ -897,9 +892,7 @@ private:
     TBuf<TPosition::VECCALC> g8_buf;
     TBuf<TPosition::VECCALC> expg8_buf;
     TBuf<TPosition::VECCALC> sums_buf;
-    TBuf<TPosition::VECCALC> part_buf;
     TBuf<TPosition::VECCALC> delta8_buf;
-    TBuf<TPosition::VECCALC> reduce_tmp_buf;
 
     TQue<TPosition::VECIN, QUEUE_DEPTH> que_k;
     TQue<TPosition::VECIN, QUEUE_DEPTH> que_v;
@@ -927,7 +920,6 @@ private:
     uint32_t row_split  = 1;
     uint32_t rows_per   = 0;
     uint32_t chunk_rows = 0;
-    uint32_t chunk_pad  = 0;
     uint32_t n_pairs    = 0;
     uint32_t n_blocks   = 0;
 };
@@ -939,8 +931,7 @@ extern "C" __global__ __aicore__ void gdn_kernel(
         uint64_t p6, uint64_t p7, uint64_t p8, uint64_t p9, uint64_t p10, uint64_t p11,
         uint64_t p12, uint64_t p13, uint64_t p14, uint64_t p15, uint64_t p16, uint64_t p17,
         uint64_t p18, uint64_t p19, uint64_t p20, uint64_t p21, uint64_t p22, uint64_t p23,
-        uint64_t p24, uint64_t p25, uint64_t p26, uint64_t p27, uint64_t p28, uint64_t p29,
-        uint64_t p30
+        uint64_t p24, uint64_t p25, uint64_t p26, uint64_t p27, uint64_t p28
         ) {
     // 310P only accepts the combined AI Core task type
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
@@ -948,7 +939,7 @@ extern "C" __global__ __aicore__ void gdn_kernel(
     gdn_kernel_params params;
     const uint64_t words[GDN_KERNEL_PARAM_WORDS] = {
         p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14,
-        p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26, p27, p28, p29, p30
+        p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26, p27, p28
     };
     __builtin_memcpy(&params, words, sizeof(params));
 

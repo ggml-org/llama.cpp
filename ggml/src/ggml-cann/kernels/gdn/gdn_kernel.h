@@ -100,7 +100,6 @@ struct gdn_kernel_params {
     uint32_t row_split;     // blocks that split the s state rows of one (head, sequence) pair
     uint32_t rows_per;      // state rows per split; the last split may be shorter
     uint32_t chunk_rows;    // rows per vector pass
-    uint32_t chunk_pad;     // align_up(chunk_rows, 8)
 
     // output addressing
     uint32_t out_row_stride;   // s (direct) or s_pad (padded workspace)
@@ -117,9 +116,7 @@ struct gdn_kernel_params {
     uint32_t bytes_g8;
     uint32_t bytes_expg8;
     uint32_t bytes_sums;
-    uint32_t bytes_part;
     uint32_t bytes_delta8;
-    uint32_t bytes_reduce_tmp;
     uint32_t bytes_que_k;
     uint32_t bytes_que_v;
     uint32_t bytes_que_g;
@@ -139,10 +136,9 @@ struct gdn_kernel_params {
 
     float scale;
     uint32_t multi_pair;   // 1: the launch runs several pairs per block, so the pair drain is needed
-    uint32_t reserved2;
 };
 
-#define GDN_KERNEL_PARAM_WORDS 31u
+#define GDN_KERNEL_PARAM_WORDS 29u
 #endif
 
 #if (CANN_ARCH_910B || CANN_ARCH_310P) && defined(__cplusplus)
