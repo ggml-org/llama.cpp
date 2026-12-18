@@ -1,21 +1,6 @@
 #pragma once
 
-// This file defines tests for various GGML ops and backends.
-// For the forward pass it asserts that the results of multiple backends computing the same GGML ops are consistent.
-// For the backward pass it asserts that the gradients from backpropagation are consistent
-// with the gradients obtained via the method of finite differences ("grad" mode, this is optional).
-// It is also possible to check the performance ("perf" mode).
-//
-// this file has three sections: Section 1 does general setup, section 2 defines the GGML ops to be tested,
-// and section 3 defines which tests to run.
-// Quick start for adding a new GGML op: Go to section 2 and create a struct that inherits from test_case,
-// then go to section 3 and add an instantiation of your struct.
-
-
-// ##############################
-// ## Section 1: General Setup ##
-// ##############################
-
+// This file defines common test helpers.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -23,7 +8,6 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
-#include <atomic>
 #include <array>
 #include <cfloat>
 #include <cinttypes>
@@ -34,7 +18,6 @@
 #include <cstring>
 #include <ctime>
 #include <future>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -46,6 +29,39 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+
+static const ggml_type all_types[] = {
+    GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+    GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+    GGML_TYPE_Q8_0,
+    GGML_TYPE_Q1_0,
+    GGML_TYPE_Q2_0,
+    GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_F8_E4M3,
+    GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+    GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K,
+    GGML_TYPE_TQ2_0,
+    GGML_TYPE_TQ1_0,
+    GGML_TYPE_PTQ1_0,
+    GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+    GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+};
+
+static const ggml_type base_types[] = {
+    GGML_TYPE_F32, GGML_TYPE_F16,
+    GGML_TYPE_Q8_0, // for I8MM tests
+    GGML_TYPE_Q1_0,
+    GGML_TYPE_Q2_0,
+    GGML_TYPE_Q4_0,
+    GGML_TYPE_Q4_1, // for I8MM tests
+    GGML_TYPE_Q4_K,
+    GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_F8_E4M3,
+    GGML_TYPE_IQ2_XXS
+};
 
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1
@@ -1087,7 +1103,8 @@ struct sql_printer : public printer {
     }
 
     void print_header() override {
-        std::vector<std::string> fields = test_result::get_fields();
+        const auto & fields = test_result::get_fields();
+
         fprintf(fout, "CREATE TABLE IF NOT EXISTS test_backend_ops (\n");
         for (size_t i = 0; i < fields.size(); i++) {
             fprintf(fout, "  %s %s%s\n", fields[i].c_str(), get_sql_field_type(fields[i]).c_str(),
@@ -1097,8 +1114,9 @@ struct sql_printer : public printer {
     }
 
     void print_test_result(const test_result & result) override {
+        const auto & fields = test_result::get_fields();
+
         fprintf(fout, "INSERT INTO test_backend_ops (");
-        std::vector<std::string> fields = test_result::get_fields();
         for (size_t i = 0; i < fields.size(); i++) {
             fprintf(fout, "%s%s", fields[i].c_str(), i < fields.size() - 1 ? ", " : "");
         }
@@ -1113,8 +1131,8 @@ struct sql_printer : public printer {
 
 struct csv_printer : public printer {
     void print_header() override {
+        const std::vector<std::string> & fields = test_result::get_fields();
 
-        std::vector<std::string> fields     = test_result::get_fields();
         std::vector<std::string> fields_csv = get_fields_csv();
         for (size_t i = 0; i < fields.size(); i++) {
             if (std::find(std::begin(fields_csv), std::end(fields_csv), fields[i]) == std::end(fields_csv)) {
@@ -1126,9 +1144,9 @@ struct csv_printer : public printer {
     }
 
     void print_test_result(const test_result & result) override {
+        const auto & fields = test_result::get_fields();
 
         std::vector<std::string> values     = result.get_values();
-        std::vector<std::string> fields     = test_result::get_fields();
         std::vector<std::string> fields_csv = get_fields_csv();
 
         for (size_t i = 0; i < values.size(); i++) {
@@ -1140,7 +1158,7 @@ struct csv_printer : public printer {
             // Escape quotes and wrap in quotes for CSV
             std::string escaped_value = values[i];
             size_t pos = 0;
-            while ((pos = escaped_value.find("\"", pos)) != std::string::npos) {
+            while ((pos = escaped_value.find('\"', pos)) != std::string::npos) {
                 escaped_value.replace(pos, 1, "\"\"");
                 pos += 2;
             }
@@ -2437,39 +2455,3 @@ static inline std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAM
     return oss.str();
 }
 
-
-// ###########################################
-// ## Section 3: GGML Op Test Instantiation ##
-// ###########################################
-static const ggml_type all_types[] = {
-    GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
-    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
-    GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-    GGML_TYPE_Q8_0,
-    GGML_TYPE_Q1_0,
-    GGML_TYPE_Q2_0,
-    GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
-    GGML_TYPE_F8_E4M3,
-    GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-    GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
-    GGML_TYPE_Q6_K,
-    GGML_TYPE_TQ2_0,
-    GGML_TYPE_TQ1_0,
-    GGML_TYPE_PTQ1_0,
-    GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
-    GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
-    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
-};
-
-static const ggml_type base_types[] = {
-    GGML_TYPE_F32, GGML_TYPE_F16,
-    GGML_TYPE_Q8_0, // for I8MM tests
-    GGML_TYPE_Q1_0,
-    GGML_TYPE_Q2_0,
-    GGML_TYPE_Q4_0,
-    GGML_TYPE_Q4_1, // for I8MM tests
-    GGML_TYPE_Q4_K,
-    GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
-    GGML_TYPE_F8_E4M3,
-    GGML_TYPE_IQ2_XXS
-};

@@ -1,5 +1,6 @@
 #include "common.h"
 
+#include <fstream>
 
 // Deserializable generic test case
 struct input_tensor {
