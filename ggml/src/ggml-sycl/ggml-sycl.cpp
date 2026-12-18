@@ -464,7 +464,7 @@ static void ggml_check_sycl() try {
         }
         g_ggml_sycl_fa_dpas_q8_0_retile = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_Q8_0_RETILE", 0);
         if (g_ggml_sycl_fa_dpas_q8_0_retile != 0 && g_ggml_sycl_fa_dpas_q8_0_retile != 1) {
-            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_Q8_0_RETILE=%d: unsupported, upstream tiling kept (supported: 0, 1)\n",
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_Q8_0_RETILE=%d: unsupported, disabling (supported: 0, 1)\n",
                           g_ggml_sycl_fa_dpas_q8_0_retile);
             g_ggml_sycl_fa_dpas_q8_0_retile = 0;
         }

@@ -48,19 +48,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    const bool f16kv = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
-    if (f16kv) {
-        // Experimental F16-KV arm (GGML_SYCL_FA_DPAS_F16_KV=1, default 0 = off): decode shapes only.
-        // Reads the F16 cache directly with hf-hf DPAS (same instruction the P.V stage already
-        // uses) -- no cache-format change, no dequant; the F16 rows are the dpas b-operands.
-        if (!g_ggml_sycl_fa_dpas_f16_kv) {
-            return false;
-        }
-    } else if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) ||
-               V->type != K->type || (sinks && sinks->type != GGML_TYPE_F32)) {
-        return false;
-    }
-    if (Q->type != GGML_TYPE_F32 || (sinks && sinks->type != GGML_TYPE_F32)) {
+    const bool f16kv    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+    const bool quant_kv = (K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && V->type == K->type;
+    if (!(quant_kv || (f16kv && g_ggml_sycl_fa_dpas_f16_kv)) || Q->type != GGML_TYPE_F32 ||
+        (sinks && sinks->type != GGML_TYPE_F32)) {
         return false;
     }
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
@@ -76,8 +67,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     if (f16kv) {
-        // D=256 decode shapes: single token (ne01==1) or small verify batches (ne01*G <= 32 rows)
-        if (K->ne[0] != 256 || !(Q->ne[1] == 1 || Q->ne[1] * (Q->ne[2] / K->ne[2]) <= 32)) {
+        // D=256 decode: single token at G >= 6 (below that the default kernel wins on most B70 shapes) or ne01*G <= 32
+        const int64_t G = Q->ne[2] / K->ne[2];
+        if (K->ne[0] != 256 || (Q->ne[1] == 1 && G < 6) || Q->ne[1] * G > 32) {
             return false;
         }
     }
@@ -406,11 +398,10 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                 };
 
-                // start loading the rows of keys t0 .. t0 + NK - 1 into L1 while the current phase computes
+                // start loading the rows of keys t0 .. t0 + TK - 1 into L1 while the current phase computes
                 auto prefetch_rows = [&](const char * base, int64_t nb, int t0) {
                     constexpr int NL = RW * 4 / 64 + 1; // cache lines per row
-                    constexpr int NK = TK;
-                    for (int e = tid; e < NK * NL; e += FA_DPAS_WG) {
+                    for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
                             char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
@@ -568,12 +559,6 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const char *     vbp = Vh + (int64_t) (jv ? j : k_begin) * p.nb21;
                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
-                                                uint32_t wv[NQ + 1];
-                        uint32_t sc;
-                        uint32_t q[NQ];
-                        load_block(vr, vp, kg * 16 + lane, vb, wv);
-                        fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
-                        const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
                         fa_dpas_short8 va[XT];
                         if constexpr (F16) {
                             // plain f16 V: this sub-group owns dims w*DPS .. w*DPS+DPS (exclusive), 8 per x chunk;
@@ -597,6 +582,12 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                 }
                             }
                         } else {
+                        uint32_t wv[NQ + 1];
+                        uint32_t sc;
+                        uint32_t q[NQ];
+                        load_block(vr, vp, kg * 16 + lane, vb, wv);
+                        fa_dpas_split_block<NQ>(wv, (vb + vp) % 2 != 0, sc, q);
+                        const float dv = jv ? static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc)) : 0.0f;
 #pragma unroll
                         for (int x = 0; x < XT; ++x) {
 #pragma unroll
@@ -776,7 +767,7 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     // single token decode: staged K/V tiles are faster at long context.
     // GGML_SYCL_FA_DPAS_Q8_0_RETILE=1 re-tiles the Q8_0 arm: the staged tile halves to ~17.7 KB SLM
     // (64 keys per tile), doubling work-group co-residency -- measured +9.8-10.5% tg128 at 128k
-    // context on 27B models. 0 (default) keeps the upstream tiling.
+    // context on 27B models. 0 (default) keeps 128-key tiles.
     const bool retile = g_ggml_sycl_fa_dpas_q8_0_retile;
     if (Q8 && D == 256 && ne01 == 1 && G <= 16 && retile && aligned16) {
         fattn_dpas_case<256, 1, 4, 1, 1, Q8>(ctx, dst);
@@ -828,24 +819,16 @@ static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
 
-    const int D    = K->ne[0];
+    GGML_ASSERT(K->ne[0] == 256);
     const int G    = Q->ne[2] / K->ne[2];
     const int ne01 = Q->ne[1];
 
-    // GGML_SYCL_FA_DPAS_F16_KV=1 selects the single-token arm (default 0 = off, checked in supported()):
-    // staged 64-key tiles (KG=4, ST=1) -- measured best at deep KV
-    const bool f16_dpas = g_ggml_sycl_fa_dpas_f16_kv;
-    if (D == 256 && ne01 == 1 && G <= 16 && f16_dpas) {
+    // single token: staged 64-key tiles; else unstaged 32-row tiles, which split any row count over work-groups
+    if (ne01 == 1 && G <= 16) {
         fattn_dpas_case<256, 1, 4, 1, 1, false, true>(ctx, dst);
-        return;
-    }
-    // small verify batches (speculative decoding n_q = 2..5, or single token with more than 16 query
-    // heads per KV head): unstaged 32-row case
-    if (D == 256 && ne01 * G <= 32) {
+    } else {
         fattn_dpas_case<256, 2, 8, 2, 0, false, true>(ctx, dst);
-        return;
     }
-    GGML_ABORT("fattn-dpas f16: unsupported shape D=%d ne01=%d", (int) D, ne01);
 }
 
 void ggml_sycl_flash_attn_ext_dpas(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
