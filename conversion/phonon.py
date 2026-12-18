@@ -88,6 +88,12 @@ class _PhononTensors(ModelBase):
 class PhononTTSModel(_PhononTensors, PocketTTSModel):
     model_arch = gguf.MODEL_ARCH.POCKETTTS
 
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # "gelu" is the exact (erf) GELU, pocket-tts uses the tanh one
+        exact = self.hparams["flow_lm"].get("gelu", "erf") == "erf"
+        self.gguf_writer.add_hidden_act("gelu" if exact else "gelu_pytorch_tanh")
+
     def _embd_table(self, embed: Tensor) -> Tensor:
         table = super()._embd_table(embed)
         # the last row is <|audio_bos|>, it gets the condition like the generated latents
@@ -102,6 +108,7 @@ class PhononTTSMmprojModel(_PhononTensors, PocketTTSMmprojModel):
         super().set_gguf_parameters()
         self.gguf_writer.add_gen_audio_eos_threshold(self.global_config["eos_threshold"])
         self.gguf_writer.add_gen_audio_flow_time_rms_norm(self.global_config["flow_lm"].get("time_rms_norm") == "rms")
+        self.gguf_writer.add_gen_audio_gelu_erf(self.global_config["mimi"].get("gelu", "erf") == "erf")
         self.gguf_writer.add_gen_audio_default_voice("default")
 
     def gen_model_variant(self) -> str:

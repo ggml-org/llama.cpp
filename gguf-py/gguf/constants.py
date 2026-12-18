@@ -578,6 +578,7 @@ class Keys:
         SAMPLING_PENALTY_LAST_N = "clip.gen.audio.sampling.penalty_last_n"
         EOS_THRESHOLD           = "clip.gen.audio.eos_threshold"
         FLOW_TIME_RMS_NORM      = "clip.gen.audio.flow.time_rms_norm"
+        GELU_ERF                = "clip.gen.audio.gelu_erf"
 
         class Attention:
             HEAD_COUNT      = "clip.gen.audio.attention.head_count"

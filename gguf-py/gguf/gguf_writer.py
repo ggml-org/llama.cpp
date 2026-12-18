@@ -1866,6 +1866,9 @@ class GGUFWriter:
     def add_gen_audio_flow_time_rms_norm(self, value: bool) -> None:
         self.add_bool(Keys.ClipGenAudio.FLOW_TIME_RMS_NORM, value)
 
+    def add_gen_audio_gelu_erf(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.GELU_ERF, value)
+
     def add_gen_audio_head_count(self, value: int) -> None:
         self.add_uint32(Keys.ClipGenAudio.Attention.HEAD_COUNT, value)
 

@@ -115,6 +115,7 @@
 #define KEY_GEN_AUDIO_PENALTY_LAST_N "clip.gen.audio.sampling.penalty_last_n"
 #define KEY_GEN_AUDIO_EOS_THRESHOLD  "clip.gen.audio.eos_threshold"
 #define KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM "clip.gen.audio.flow.time_rms_norm"
+#define KEY_GEN_AUDIO_GELU_ERF       "clip.gen.audio.gelu_erf"
 #define KEY_AUDIO_SUBSMPL_FACTOR   "clip.audio.subsampling_factor"
 
 // nemotron transcribe
