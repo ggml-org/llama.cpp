@@ -38,7 +38,7 @@ static __global__ void flash_attn_ext_vec(
         const float m1,
         const uint32_t n_head_log2,
         const float logit_softcap,
-        const int32_t ne00, const uint3   ne01, const uint3   gqa_ratio, const int32_t ne03,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
                             const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
                             const int32_t s11,  const int32_t s12,  const int64_t s13,
@@ -61,7 +61,7 @@ static __global__ void flash_attn_ext_vec(
     if (use_logit_softcap && !(D == 128 || D == 256)) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
-            ne00, ne01, gqa_ratio, ne03,
+            ne00, ne01, ne02, ne03,
                   s01,  s02,  s03,
             ne10, ne11, ne12, ne13,
                   s11,  s12,  s13,
@@ -109,13 +109,13 @@ static __global__ void flash_attn_ext_vec(
 
     const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
 
-    const int ne02 = ne12*gqa_ratio.z; // With grouped query attention there are gqa_ratio > 1 Q matrices per K, V matrix.
     const int sequence = blockIdx.z / ne02;
     const int head = blockIdx.z - sequence*ne02;
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head) : bias;
+    const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += s03*sequence + s02* head              + s01*ic0;
-    K += s13*sequence + s12*int(fastdiv(head, gqa_ratio));
-    V += s23*sequence + s22*int(fastdiv(head, gqa_ratio));
+    K += s13*sequence + s12*(head / gqa_ratio);
+    V += s23*sequence + s22*(head / gqa_ratio);
 
     const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
@@ -557,7 +557,7 @@ static __global__ void flash_attn_ext_vec(
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
-        ne00, ne01, gqa_ratio, ne03,
+        ne00, ne01, ne02, ne03,
               s01,  s02,  s03,
         ne10, ne11, ne12, ne13,
               s11,  s12,  s13,
