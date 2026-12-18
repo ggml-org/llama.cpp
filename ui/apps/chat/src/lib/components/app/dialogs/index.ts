@@ -11,13 +11,6 @@
  */
 
 /**
- * **DialogMcpServers** - MCP servers dialog, opened with `uiStore.openMcpServers`
- *
- * Shows the pages extensions contribute to manage from Settings, the MCP servers among them.
- */
-export { default as DialogMcpServers } from './DialogMcpServers.svelte';
-
-/**
  * **DialogSettingsChat** - Chat settings shown in a modal dialog
  *
  * Wraps the full SettingsChat layout (sidebar, mobile header, fields, footer)

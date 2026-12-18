@@ -20,16 +20,13 @@
 	const isOff = $derived(!(enabled ?? toolsStore.isSourceEnabled(ToolSource.MCP)));
 </script>
 
-<div class="flex h-full flex-col gap-6">
-	{#if isOff}
-		<p class="text-body-sm text-muted-foreground">
-			MCP is off. Turn on Enable MCP in General to add and use MCP servers.
-		</p>
-	{:else}
+<!-- with MCP off, the section shows only its switch, so there is nothing here -->
+{#if !isOff}
+	<div class="flex h-full flex-col gap-6">
 		{#each pages as action (action.id)}
 			<section class="flex flex-1 flex-col" data-slot="settings-action-page">
 				<action.page {title} />
 			</section>
 		{/each}
-	{/if}
-</div>
+	</div>
+{/if}

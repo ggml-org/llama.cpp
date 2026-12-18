@@ -8,13 +8,13 @@
 		SettingsChatEssentials,
 		SettingsChatFields,
 		SettingsChatImportExportTab,
+		SettingsChatMcpServersTab,
 		SettingsChatMobileHeader,
 		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import type { SettingsFieldGroup } from '#lib/constants/index.ts';
 	import {
-		AGENT_ENABLED,
 		ICON_CLASS_SM,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
@@ -22,7 +22,6 @@
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
-		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
@@ -99,8 +98,7 @@
 		untrack(() => (advancedRevealed = false));
 	});
 
-	// the MCP servers have a dialog of their own, reached from the sidebar
-	const form = useSettingsForm(() => false);
+	const form = useSettingsForm();
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
 	// server that runs agents
@@ -217,12 +215,6 @@
 	);
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
-	);
-	// the feature switches, for any server: MCP works in a plain chat too
-	let featureFields = $derived(
-		(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []).filter((field) =>
-			isSettingShownOn(field, deviceStore.isMobile)
-		)
 	);
 
 	let fetchInitiated = false;
@@ -439,7 +431,7 @@
 					/>
 				{/if}
 
-				{@render essentials([...featureFields, ...textFields])}
+				{@render essentials(textFields)}
 
 				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
 				     a line so it does not read as part of the list -->
@@ -451,7 +443,9 @@
 			{:else}
 				{@render groups(activeGroups, activeSection)}
 
-				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
+				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+					<SettingsChatMcpServersTab />
+				{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 					<div class="flex justify-end gap-2">
 						<Button onclick={() => window.location.reload()} variant="outline">
 							<RefreshCw class="size-icon-md" />

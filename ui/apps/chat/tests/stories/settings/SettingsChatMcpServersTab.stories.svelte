@@ -42,7 +42,7 @@
 	template={frame}
 />
 
-<!-- with Enable MCP off, the page points to General -->
+<!-- with Enable MCP off, the section shows only its switch, so the page draws nothing -->
 <Story
 	args={{ enabled: false, registry: withServers }}
 	beforeEach={async () => {
@@ -50,7 +50,8 @@
 	}}
 	name="Off"
 	play={async ({ canvas }) => {
-		await expect(await canvas.findByText(/MCP is off/)).toBeVisible();
+		// the registry is active, so the page would be drawn by now if MCP were on
+		await expect(canvas.queryByText('Add your first MCP server')).toBeNull();
 	}}
 	template={frame}
 />

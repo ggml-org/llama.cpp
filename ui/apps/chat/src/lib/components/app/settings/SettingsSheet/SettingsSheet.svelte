@@ -1,10 +1,9 @@
 <!--
 	A phone's settings: a full-height sheet, laid out as the settings dialog is. Its first page has
-	the theme, the few settings most people change, and the feature switches with a row for the MCP
-	servers under Enable MCP. The other settings, the data's included, sit behind an Advanced
-	settings row, which pushes a page with a row per topic. A search on the first page shows the
-	settings it finds in place of it. A change applies as it is made, the native way, so there is
-	nothing to save.
+	the theme and the few settings most people change. The other settings, MCP and the data's
+	included, sit behind an Advanced settings row, which pushes a page with a row per topic. A
+	search on the first page shows the settings it finds in place of it. A change applies as it is
+	made, the native way, so there is nothing to save.
 -->
 <script lang="ts">
 	import {
@@ -26,34 +25,25 @@
 		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
-		AGENT_ENABLED,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
-		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
 		SETTINGS_SHEET_THEMES,
 		settingsAdvancedSections,
-		settingsChatSections,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
-	import { SettingsSheetPage, ToolSource } from '#lib/enums/index.ts';
+	import { SettingsSheetPage } from '#lib/enums/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
-	import {
-		deviceStore,
-		modelsStore,
-		serverStore,
-		settingsStore,
-		toolsStore
-	} from '#lib/stores/index.ts';
+	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
@@ -94,17 +84,7 @@
 		essentialFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
 
-	// the section with a page of its own on the first level, as in the settings dialog: the MCP
-	// servers, on a server that runs agents while Enable MCP is on, beside that switch
-	const mcpSections = $derived(
-		settingsChatSections(
-			agentMode.fromServer,
-			toolsStore.isSourceEnabled(ToolSource.MCP),
-			false
-		).filter((entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS)
-	);
-
-	const form = useSettingsForm(() => mcpSections.length > 0);
+	const form = useSettingsForm();
 
 	// every other setting, in sections by topic; a setting for another kind of device is left out
 	const advancedSections = $derived(
@@ -122,8 +102,7 @@
 	let showResetDialog = $state(false);
 
 	let slug = $derived(page.id === SettingsSheetPage.SECTION ? page.slug : undefined);
-	let advancedSection = $derived(advancedSections.find((entry) => entry.slug === slug));
-	let section = $derived(advancedSection ?? mcpSections.find((entry) => entry.slug === slug));
+	let section = $derived(advancedSections.find((entry) => entry.slug === slug));
 
 	const title = $derived.by(() => {
 		switch (page.id) {
@@ -140,7 +119,7 @@
 	let fetchInitiated = false;
 
 	$effect(() => {
-		if (open && serverStore.isRouterMode && advancedSection && !fetchInitiated) {
+		if (open && serverStore.isRouterMode && section && !fetchInitiated) {
 			fetchInitiated = true;
 
 			void modelsStore
@@ -176,8 +155,6 @@
 
 		if (advancedSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.ADVANCED });
-			openPage({ id: SettingsSheetPage.SECTION, slug });
-		} else if (mcpSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.SECTION, slug });
 		}
 
@@ -422,20 +399,6 @@
 		/>
 	{/if}
 
-	<!-- a chat-only build has no MCP -->
-	{#if AGENT_ENABLED}
-		<SettingsChatFieldsInset
-			fields={SETTINGS_FEATURE_FIELDS}
-			localConfig={config}
-			onConfigChange={commit}
-			title={SETTINGS_SHEET_TEXT.MCP}
-		>
-			{#each mcpSections as entry (entry.slug)}
-				{@render sectionRow(entry, SETTINGS_SHEET_TEXT.MANAGE_MCP_SERVERS)}
-			{/each}
-		</SettingsChatFieldsInset>
-	{/if}
-
 	<InsetList caption={SETTINGS_SHEET_TEXT.SAVED_NOTE}>
 		<InsetListRow
 			chevron
@@ -466,31 +429,32 @@
 {/snippet}
 
 {#snippet sectionPage(slug: string)}
-	{#if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-		<!-- the list comes from the extension registry, not from settings fields; its cards are the
-		     sheet's groups themselves, so no group surface wraps them -->
-		<SettingsChatMcpServersTab />
-	{:else if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
+	{#if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 		<SettingsChatImportExportTab inset />
 	{:else if slug === SETTINGS_SECTION_SLUGS.VOICE}
 		<SettingsChatVoiceTab
-			fields={advancedSection?.fields ?? []}
+			fields={section?.fields ?? []}
 			inset
 			localConfig={config}
 			onConfigChange={commit}
 			withPicker
 		/>
 	{:else}
-		{#each advancedSection?.groups ?? [] as group (group.title)}
+		<!-- a group named as its page needs no title, the sheet's header already says it -->
+		{#each section?.groups ?? [] as group (group.title)}
 			<SettingsChatFieldsInset
 				fields={group.fields}
 				localConfig={config}
 				onConfigChange={commit}
-				title={group.title}
+				title={group.title === section?.title ? undefined : group.title}
 			/>
 		{/each}
 
-		{#if slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
+		{#if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+			<!-- the list comes from the extension registry, not from settings fields; its cards are
+			     the sheet's groups themselves, so no group surface wraps them -->
+			<SettingsChatMcpServersTab />
+		{:else if slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 			<InsetList title={SETTINGS_SHEET_TEXT.APP}>
 				<InsetListRow icon={RefreshCw} onclick={() => window.location.reload()}>
 					{SETTINGS_SHEET_TEXT.RELOAD_APP}

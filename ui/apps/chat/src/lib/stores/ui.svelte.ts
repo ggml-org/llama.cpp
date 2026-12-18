@@ -120,9 +120,6 @@ class UiStore {
 	/** Set while the user drags the sidebar edge, so width transitions can step aside. */
 	isSidebarResizing = $state(false);
 
-	/** Open state of the MCP servers dialog. */
-	mcpServersOpen = $state(false);
-
 	/** Model the details drawer shows, a qualified id or a raw model name. */
 	modelDetailsFocus = $state<string | null>(null);
 
@@ -259,11 +256,6 @@ class UiStore {
 	/** Open the group picker, which calls `onSelect` with the picked group. */
 	openGroupPicker(options: GroupPickerOptions): void {
 		this.groupPicker = options;
-	}
-
-	/** Open the MCP servers dialog. */
-	openMcpServers(): void {
-		this.mcpServersOpen = true;
 	}
 
 	/** Open the model details drawer over the current page, without leaving it. */
