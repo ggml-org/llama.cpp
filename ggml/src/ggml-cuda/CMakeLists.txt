@@ -132,7 +132,7 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
-    option(GGML_CUDA_UNITY_BUILD "Use unity builds for CUDA sources" "${CMAKE_UNITY_BUILD}")
+    option(GGML_CUDA_UNITY_BUILD "Use unity builds for CUDA sources" OFF)
     set_target_properties(ggml-cuda PROPERTIES UNITY_BUILD "${GGML_CUDA_UNITY_BUILD}")
     if (GGML_CUDA_UNITY_BUILD)
         if (CMAKE_VERSION VERSION_LESS "3.31")
