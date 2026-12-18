@@ -10526,8 +10526,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 dequant_kv_sz <= ctx->device->max_buffer_size &&
                                 dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel / pack_div) && pack_fits(pack_v, v_nel / pack_div))) &&
-                                // Intel Xe1 regresses, see PR 25494
+                                // Intel Xe1 regresses, see PR 25494. F8 has no int8 FA path to lose.
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
+                                 (k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3) ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact));
     if (kv_rows && !use_dequant_kv) {
