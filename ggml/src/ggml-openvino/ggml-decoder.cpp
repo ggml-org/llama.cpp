@@ -1061,6 +1061,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                         break;
                     }
                 }
+            } else if (node->src[1]->view_src == node->view_src && node->view_src->op == GGML_OP_NONE &&
+                       ggml_is_contiguous(node->src[1]) && !is_recurrent_cache(node->view_src) &&
+                       strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0) {
+                // A contiguous block of a plain tensor at a static offset, as op_case 4 above
+                op_case = 4;
             }
         }
         break;
