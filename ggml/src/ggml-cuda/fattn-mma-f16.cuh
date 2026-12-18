@@ -1989,6 +1989,12 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
+#elif defined(RDNA3)
+    // with an indexed bias the Q heads are not grouped on RDNA3
+    if (bias_indexed && ncols2 > 1) {
+        NO_DEVICE_CODE;
+        return;
+    }
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 #ifdef VOLTA_MMA_AVAILABLE
     if (ncols1*ncols2 < 32) {
