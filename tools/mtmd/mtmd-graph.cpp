@@ -32,7 +32,8 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
         n_mmproj_embd(ctx->model.n_mmproj_embd()),
         eps(hparams.eps),
         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
-        flash_attn_type(ctx->flash_attn_type) {
+        flash_attn_type(ctx->flash_attn_type),
+        backend(ctx->backends.backend) {
     struct ggml_init_params params = {
         /*.mem_size   =*/ ctx->buf_compute_meta.size(),
         /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
@@ -60,7 +61,8 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
         n_mmproj_embd(parent.n_mmproj_embd),
         eps(parent.eps),
         kq_scale(parent.kq_scale),
-        flash_attn_type(parent.flash_attn_type) {
+        flash_attn_type(parent.flash_attn_type),
+        backend(parent.backend) {
     // reuse from parent
     ctx0 = parent.ctx0;
     gf   = parent.gf;
@@ -68,6 +70,19 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
 
 ggml_tensor * mtmd_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
     return ggml_mul_mat(ctx0, w, x);
+}
+
+ggml_tensor * mtmd_graph::build_conv_1d_dw(ggml_tensor * w, ggml_tensor * x, int s0, int p0, int d0) const {
+    if ((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) && x->type == GGML_TYPE_F32) {
+        ggml_tensor * knl = ggml_reshape_4d(ctx0, w, w->ne[0], 1, 1, w->ne[2]);
+        ggml_tensor * img = ggml_reshape_4d(ctx0, x, x->ne[0], 1, x->ne[1], x->ne[2]);
+        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx0, knl, img, s0, 1, p0, 0, d0, 1);
+
+        if (backend && ggml_backend_supports_op(backend, y)) {
+            return ggml_reshape_3d(ctx0, y, y->ne[0], y->ne[2], y->ne[3]);
+        }
+    }
+    return ggml_conv_1d_dw(ctx0, w, x, s0, p0, d0);
 }
 
 void mtmd_graph::cb(ggml_tensor * cur, const char * name, int il) const {

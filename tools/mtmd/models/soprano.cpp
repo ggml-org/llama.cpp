@@ -28,7 +28,7 @@ ggml_cgraph * mtmd_graph_soprano::build() {
         const int k = b.dwconv_w->ne[0];
         ggml_tensor * residual = cur;
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-        cur = ggml_conv_1d_dw(ctx0, b.dwconv_w, cur, 1, k / 2, 1);
+        cur = build_conv_1d_dw(b.dwconv_w, cur, 1, k / 2, 1);
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
         cur = ggml_add(ctx0, cur, b.dwconv_b);
         cur = build_norm(cur, b.norm_w, b.norm_b, NORM_TYPE_NORMAL, eps, il);

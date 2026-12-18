@@ -33,7 +33,7 @@ ggml_cgraph * mtmd_graph_muse_spark_audio::build() {
             // depthwise conv over time, pad on the left so it is causal
             ggml_tensor * conv = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
             conv = ggml_pad_ext(ctx0, conv, kernel - 1, 0, 0, 0, 0, 0, 0, 0);
-            conv = ggml_conv_1d_dw(ctx0, layer.conv_w, conv, 1, 0, 1);
+            conv = build_conv_1d_dw(layer.conv_w, conv, 1, 0, 1);
             conv = ggml_cont(ctx0, ggml_transpose(ctx0, conv));
             conv = ggml_add(ctx0, conv, layer.conv_b);
             cb(conv, "conv", bid);

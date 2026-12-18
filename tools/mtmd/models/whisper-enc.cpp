@@ -80,7 +80,7 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
     } else if (proj_type == PROJECTOR_TYPE_HIGGS_AUDIO) {
         // depthwise conv (k=3, s=2, p=1) over time, then linear-relu-linear
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
-        cur = ggml_conv_1d_dw(ctx0, model.downsample_conv_w, cur, 2, 1, 1);
+        cur = build_conv_1d_dw(model.downsample_conv_w, cur, 2, 1, 1);
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
         cur = ggml_add(ctx0, cur, model.downsample_conv_b);
 
