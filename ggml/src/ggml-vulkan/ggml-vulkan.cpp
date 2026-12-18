@@ -2523,9 +2523,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 l_mmq_wg_denoms = { 128, 256, 1 };
                 l_align         = 32;  //set as BK
             }
-            if (device->architecture == INTEL_XE2 && tm_s == 16 && tn_s == 16 &&
-                device->subgroup_size_control && device->subgroup_min_size <= 16) {
-                // SIMD16, one 16x16 accumulator per subgroup. The SIMD32 tile spills registers with f32 accumulators.
+            if (device->architecture == INTEL_XE2 && device->subgroup_size_control && device->subgroup_min_size <= 16) {
+                // SIMD16, 16x16 output per subgroup. The SIMD32 tile spills registers with f32 accumulators.
                 s_warptile = { 64, 32, 32, 16, 16, 16, 2, tm_s, tn_s, tk_s, 16 };
             }
         }
