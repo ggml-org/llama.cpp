@@ -94,6 +94,7 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual size_t get_free_size() const { return 0; }
 };
 
 template<typename T>
@@ -299,3 +300,6 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+// Returns true if the buffer is backed by zero-copy host-mapped pinned memory (CUDA*_Mapped).
+bool ggml_backend_buffer_is_cuda_mapped(ggml_backend_buffer_t buffer);
