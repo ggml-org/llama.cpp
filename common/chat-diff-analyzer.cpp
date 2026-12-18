@@ -49,6 +49,28 @@ static std::vector<std::function<void(const common_chat_template & tmpl, autopar
               LOG_DBG(ANSI_ORANGE "[Patch: old Qwen/Deepseek thinking template]\n" ANSI_RESET);
           }
       },
+      // EXAONE Deep - same as above, with <thought></thought>
+      [](const common_chat_template & tmpl, autoparser & analysis) -> void {
+          if (tmpl.src.find("content.split('</thought>')") != std::string::npos) {
+              analysis.reasoning.mode  = reasoning_mode::TAG_BASED;
+              analysis.reasoning.start = "<thought>\n";
+              analysis.reasoning.end   = "\n</thought>\n\n";
+              analysis.preserved_tokens.push_back("<thought>");
+              analysis.preserved_tokens.push_back("</thought>");
+              LOG_DBG(ANSI_ORANGE "[Patch: EXAONE Deep]\n" ANSI_RESET);
+          }
+      },
+      // EXAONE 4.0 - reasoning is not rendered in the history, so it can't be detected from the diff
+      [](const common_chat_template & tmpl, autoparser & analysis) -> void {
+          if (tmpl.src.find("if (not skip_think and loop.last) and reasoning_content is defined") != std::string::npos) {
+              analysis.reasoning.mode  = reasoning_mode::TAG_BASED;
+              analysis.reasoning.start = "<think>\n";
+              analysis.reasoning.end   = "\n</think>\n\n";
+              analysis.preserved_tokens.push_back("<think>");
+              analysis.preserved_tokens.push_back("</think>");
+              LOG_DBG(ANSI_ORANGE "[Patch: EXAONE 4.0]\n" ANSI_RESET);
+          }
+      },
       // Granite 3.3, with separate reasoning and content markers
       [](const common_chat_template & tmpl, autoparser & analysis) -> void {
           if (tmpl.src.find("Write your thoughts between <think></think> and write your response between "
