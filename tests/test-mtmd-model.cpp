@@ -4842,6 +4842,7 @@ static bool check_decode(run_ctx & rc, const test_model & tm, const mtmd_input_c
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     mtmd::input_chunks prefix(mtmd_input_chunks_init());
     mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+    const mtmd_input_chunk * black_chunk = nullptr;
     if (tm.test_batch) {
         std::vector<uint8_t> rgb(32*32*3, 0);
         mtmd::bitmap black(32, 32, rgb.data());
@@ -4858,9 +4859,18 @@ static bool check_decode(run_ctx & rc, const test_model & tm, const mtmd_input_c
         if (i == prefix.size() || mtmd_batch_add_chunk(batch.get(), prefix[i]) != 0) {
             return false;
         }
+        black_chunk = prefix[i];
     }
     if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
         return false;
+    }
+    if (black_chunk) {
+        mtmd::input_chunk_ptr copy(mtmd_input_chunk_copy(black_chunk));
+        mtmd::batch_ptr other(mtmd_batch_init(rc.ctx));
+        if (mtmd_batch_add_chunk(other.get(), black_chunk) != 0 || mtmd_batch_add_chunk(other.get(), copy.get()) != 0 ||
+                mtmd_batch_encode(other.get()) != 0 || !mtmd_batch_get_output_embd(other.get(), copy.get())) {
+            return false;
+        }
     }
     llama_batch_ext_ptr dst(llama_batch_ext_init(lctx.get()));
     if (llama_batch_ext_add_token(dst.get(), 0, 1) != 0 ||
@@ -4898,9 +4908,15 @@ static bool check_decode(run_ctx & rc, const test_model & tm, const mtmd_input_c
         return false;
     }
     mtmd_batch_clear(batch.get());
-    return nmse(logits[1], logits[0]) < 1e-5 &&
-        mtmd_batch_get_output_embd(batch.get(), chunk) == nullptr &&
-        mtmd_batch_transfer_output(batch.get(), chunk, dst.get(), 0, 1, 0, 1) < 0;
+    if (!(nmse(logits[1], logits[0]) < 1e-5) || mtmd_batch_get_output_embd(batch.get(), chunk) ||
+            mtmd_batch_transfer_output(batch.get(), chunk, dst.get(), 0, 1, 0, 1) >= 0) {
+        return false;
+    }
+    if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+        return false;
+    }
+    rows = mtmd_batch_get_output_embd(batch.get(), chunk);
+    return rows && nmse(ref, std::vector<float>(rows, rows + n)) < 1e-5;
 }
 
 // encode every media chunk of every input, concatenated

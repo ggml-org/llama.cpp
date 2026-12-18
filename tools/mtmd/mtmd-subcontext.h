@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
@@ -46,6 +47,12 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+
+    size_t output_size = 0;
+    std::shared_ptr<ggml_backend_buffer> output_buf;
+    ggml_tallocr output_alloc = {};
+
+    void reserve_output();
 
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
@@ -151,10 +158,15 @@ struct mtmd_output {
     std::vector<float> host;
     size_t n_elements = 0;
     ggml_context_ptr ctx;
-    ggml_backend_buffer_ptr buf;
+    std::shared_ptr<ggml_backend_buffer> buf;
     ggml_tensor * tensor = nullptr;
 
-    bool store(ggml_tensor * src);
+    void release_buffer() {
+        tensor = nullptr;
+        buf.reset();
+    }
+
+    bool store(mtmd_backends & backends, ggml_tensor * src);
     float * data();
 };
 

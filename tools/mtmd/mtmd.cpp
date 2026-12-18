@@ -1055,6 +1055,18 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio(ctx_params.warmup);
         }
+        if (backends->backend != backends->backend_cpu) {
+            if (batch_max_tokens > 0 && ((ctx_v && ctx_v->support_batch) || (ctx_a && ctx_a->support_batch))) {
+                const size_t row_size = sizeof(float) * (size_t) n_embd_mmproj;
+                if (row_size > SIZE_MAX / (size_t) batch_max_tokens) {
+                    throw std::runtime_error("mtmd output buffer too large");
+                }
+                backends->output_size = std::max(backends->output_size, row_size * batch_max_tokens);
+            }
+            if (ctx_params.warmup && !no_alloc) {
+                backends->reserve_output();
+            }
+        }
     }
 
     void init_vision() {
@@ -2838,7 +2850,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
     }
-    output.tensor = nullptr;
+    output.release_buffer();
     out_embd.clear();
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
         if (!ctx->ctx_v) {
@@ -2936,7 +2948,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
-        ctx->output.tensor = nullptr;
+        ctx->output.release_buffer();
         return mtmd_encode_impl(ctx, image_tokens, ctx->output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -2945,7 +2957,9 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
 }
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {
-    return ctx->output.data();
+    float * data = ctx->output.data();
+    ctx->output.release_buffer();
+    return data;
 }
 
 int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
@@ -4901,6 +4915,7 @@ void mtmd_batch_free(mtmd_batch * batch) {
 
 void mtmd_batch_clear(mtmd_batch * batch) {
     batch->entries.clear();
+    batch->output.release_buffer();
     batch->encoded = false;
 }
 
@@ -4935,6 +4950,7 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     auto & first_chunk = batch->entries[0];
     if (first_chunk->can_batch_with(*chunk)) {
         batch->entries.push_back(chunk);
+        batch->output.release_buffer();
         batch->encoded = false;
         return 0;
     }
@@ -5820,6 +5836,9 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+        if (ctx->backends->output_size) {
+            total_mem[ggml_backend_get_device(ctx->backends->backend)] += ctx->backends->output_size;
+        }
         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
             if (m) {
                 for (auto & [dev, size] : m->mem_weights) {
