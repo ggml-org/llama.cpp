@@ -52,6 +52,51 @@ template [[host_name("kernel_cpy_bf16_f32")]]  kernel kernel_cpy_t kernel_cpy_t_
 template [[host_name("kernel_cpy_bf16_bf16")]] kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  bfloat>;
 #endif
 
+template<typename T0, typename T1>
+kernel void kernel_cpy_transpose_t_t(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        threadgroup  float * tile [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i0b = tgpig[0]*32;
+    const int32_t i1b = tgpig[1]*32;
+    const int32_t i02 = tgpig[2] % args.ne02;
+    const int32_t i03 = tgpig[2] / args.ne02;
+
+    device const char * src = src0 + i03*args.nb03 + i02*args.nb02;
+    device       char * out = dst  + i03*args.nb3  + i02*args.nb2;
+
+    // read the 32x32 tile along dim 1 and write it along dim 0, so both are coalesced
+    // the tile rows have 33 floats to avoid bank conflicts
+    for (int32_t j = tpitg.y; j < 32; j += ntg.y) {
+        const int32_t i0 = i0b + j;
+        const int32_t i1 = i1b + tpitg.x;
+        if (i0 < args.ne00 && i1 < args.ne01) {
+            tile[j*33 + tpitg.x] = (float) *(device const T0 *)(src + i0*args.nb00 + i1*args.nb01);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int32_t j = tpitg.y; j < 32; j += ntg.y) {
+        const int32_t i0 = i0b + tpitg.x;
+        const int32_t i1 = i1b + j;
+        if (i0 < args.ne00 && i1 < args.ne01) {
+            *(device T1 *)(out + i0*args.nb0 + i1*args.nb1) = (T1) tile[tpitg.x*33 + j];
+        }
+    }
+}
+
+typedef decltype(kernel_cpy_transpose_t_t<float, float>) kernel_cpy_transpose_t;
+
+template [[host_name("kernel_cpy_transpose_f32_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, float>;
+template [[host_name("kernel_cpy_transpose_f32_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, half>;
+template [[host_name("kernel_cpy_transpose_f16_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  float>;
+template [[host_name("kernel_cpy_transpose_f16_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  half>;
+
 template<typename T1>
 kernel void kernel_cpy_f8_e4m3_t(
         constant ggml_metal_kargs_cpy & args,
