@@ -1,12 +1,28 @@
 <script lang="ts">
-	import { colorLevelBgClass, colorLevelValueTextClass } from './context-gauge';
+	import { colorLevelValueTextClass } from './context-gauge';
+	import ContextGaugeBreakdown from './ContextGaugeBreakdown.svelte';
 	import ContextGaugeDetails from './ContextGaugeDetails.svelte';
 	import ContextGaugeLoadModel from './ContextGaugeLoadModel.svelte';
 	import { gaugePopupClose } from './gauge-popup.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { FoldVertical, Loader2 } from '@lucide/svelte';
+	import {
+		AUTO_COMPACT_HINT,
+		AUTO_COMPACT_LABEL,
+		COMPACTION,
+		SETTINGS_KEYS
+	} from '#lib/constants/index.ts';
+	import { useContextBreakdown } from '#lib/hooks/use-context-breakdown.svelte.ts';
 	import { useContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
-	import { agenticStore, chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+	import {
+		agenticStore,
+		chatStore,
+		conversationsStore,
+		deviceStore,
+		settingsStore
+	} from '#lib/stores/index.ts';
 	import { formatParameters } from '#lib/utils/formatters.ts';
 
 	interface Props {
@@ -19,6 +35,7 @@
 	let { basic = false, inDrawer = false }: Props = $props();
 
 	const gauge = useContextGauge();
+	const breakdown = useContextBreakdown();
 
 	// The gauge hook wraps a processing state instance that only follows the
 	// live stream while its own monitoring flag is set, so the panel instance
@@ -36,6 +53,16 @@
 	// a phone's drawer: a button a thumb finds
 	const isTouchSized = $derived(inDrawer || deviceStore.isMobile);
 	const showCompactButton = $derived(chatStore.canCompact(conversationsStore.activeMessages));
+
+	// compacting on its own follows an agentic run, so the switch is the agent's
+	const hasAutoCompact = $derived(agentMode.fromServer);
+	const isAutoCompactOn = $derived(
+		settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] === true
+	);
+	const autoCompactBudget = $derived(
+		Number(settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]) ||
+			COMPACTION.DEFAULT_BUDGET_PERCENT
+	);
 
 	const activeConvId = $derived(conversationsStore.activeConversation?.id ?? null);
 
@@ -104,17 +131,7 @@
 			</span>
 		</div>
 
-		<!-- the gauge's own meter: blue while the context is simply being used, the warning's and
-		     then the danger's colour as it runs short -->
-		<div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-			<div
-				style:width="{gauge.contextPercent}%"
-				class={[
-					'h-full rounded-full transition-[width] duration-300',
-					colorLevelBgClass(gauge.colorLevel)
-				]}
-			></div>
-		</div>
+		<ContextGaugeBreakdown parts={breakdown.parts} used={breakdown.used} />
 	{:else}
 		<div class="text-caption text-muted-foreground max-md:text-body-sm">
 			No context info available
@@ -156,9 +173,29 @@
 
 	{@render body()}
 
-	<!-- apart from the numbers above: the button compacts now -->
-	{#if showCompactButton}
-		<div class="mt-2 flex flex-col">
+	<!-- apart from the numbers above: the switch says when it compacts by itself, the button does it now -->
+	{#if hasAutoCompact || showCompactButton}
+		<div class={['mt-2 flex flex-col', isTouchSized ? 'gap-5' : 'gap-3.5']}>
+			{#if hasAutoCompact}
+				<!-- the whole row is the switch's label, so a click anywhere on it flips the switch -->
+				<label class="flex cursor-pointer items-center gap-2">
+					<span class="min-w-0 truncate">
+						{AUTO_COMPACT_LABEL}
+						<span class="text-caption text-muted-foreground">
+							{AUTO_COMPACT_HINT(autoCompactBudget)}
+						</span>
+					</span>
+
+					<Switch
+						checked={isAutoCompactOn}
+						class="ml-auto"
+						onCheckedChange={(checked) =>
+							settingsStore.updateConfig(SETTINGS_KEYS.AGENTIC_AUTO_COMPACT, checked)}
+						size={isTouchSized ? 'lg' : 'sm'}
+					/>
+				</label>
+			{/if}
+
 			{@render compactAction()}
 		</div>
 	{/if}

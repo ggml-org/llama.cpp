@@ -10,6 +10,8 @@ import pytest
 import requests
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 # project root, used as the search directory for grep_search/file_glob_search
@@ -291,6 +293,7 @@ def test_tools_builtin_background_task_needs_a_conversation():
     assert "X-Conversation-Id" in err
 
 
+@pytest.mark.fresh_server
 def test_tools_builtin_background_task_output_and_events():
     global server
     server.start()
@@ -324,6 +327,7 @@ def test_tools_builtin_background_task_ending_early_returns_like_any_command():
     assert "task_id" not in res
 
 
+@pytest.mark.fresh_server
 def test_tools_builtin_background_task_has_no_timeout():
     global server
     server.start()
@@ -373,6 +377,7 @@ def test_tools_builtin_exec_moved_to_the_background_while_running():
     assert stopped.body["status"] == "stopped"
 
 
+@pytest.mark.fresh_server
 def test_tools_builtin_exec_moved_to_the_background_loses_its_timeout():
     global server
     server.start()
@@ -466,6 +471,7 @@ def test_tools_builtin_runtime_header(container_engine: str, container_id: str):
     assert "hello container" in exec_res["plain_text_response"]
 
 
+@pytest.mark.fresh_server
 def test_tools_builtin_runtime_header_refused_with_configured_runtime(container_engine: str, container_id: str):
     global server
     server.server_tools_runtime = f"{container_engine}-container:{container_id}"
@@ -519,6 +525,7 @@ def test_tools_builtin_runtime_header_rejects_container_option_injection(engine:
     assert "invalid container id" in str(res.body)
 
 
+@pytest.mark.fresh_server
 def test_tools_builtin_docker_runtime_cleans_up_spawned_container():
     # docker-only: this reads the container hostname to get the spawned id, which only docker
     # sets to the short id. podman is covered by the attach path above

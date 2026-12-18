@@ -6,8 +6,7 @@
 -->
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
-	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { Heart, HeartOff, Info, Mic, MicOff } from '@lucide/svelte';
 	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import {
@@ -23,7 +22,7 @@
 		MODELS_SELECTOR_NAME_CLASS,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
-	import { ServerModelStatus } from '#lib/enums/index.ts';
+	import { ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import {
 		modelsStore,
@@ -93,7 +92,7 @@
 	);
 	// the parameters, the quant and the drafts by default; the tags and aliases on request
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 	// the part this model plays in voice input, which its line above badges and this row's menu names
 	let voiceRole = $derived(voiceStore.roleOf(option.model));
@@ -185,7 +184,7 @@
 		aria-selected={isSelected || isHighlighted}
 		class={[
 			// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
-			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm transition focus:outline-none',
+			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm focus:outline-none',
 			// a file hanging under its model keeps a shorter line than a row standing on its own
 			standalone ? 'py-2' : 'py-1',
 			'cursor-pointer',
@@ -200,7 +199,9 @@
 			'focus:bg-accent',
 			// the row stays lit while its menu is open, as the sidebar's rows do
 			contextMenuOpen && !isSelected && !isHighlighted && 'bg-accent/50',
-			isLoaded ? 'text-popover-foreground' : 'text-muted-foreground'
+			isLoaded ? 'text-popover-foreground' : 'text-muted-foreground',
+			// a file the server is not loading waits in dim, the loaded one keeps the row's light
+			!standalone && !isLoaded && 'opacity-60'
 		]}
 		onclick={() => onSelect(option.id)}
 		onkeydown={onKeyDown}
@@ -231,9 +232,7 @@
 
 				<!-- the quant and the drafts as a file's row wears them, each draft with its own quant -->
 				{#if fileQuant}
-					<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">
-						{fileQuant}
-					</Badge>
+					<span class={MODEL_QUANT_BADGE_CLASS}>{fileQuant}</span>
 				{/if}
 
 				{#if draftBadges.length > 0}
@@ -245,7 +244,7 @@
 				<ModelCapabilities {option} />
 			{/if}
 		{:else}
-			<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">{quant}</Badge>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quant}</span>
 
 			{#if draftBadges.length > 0}
 				<!-- each draft wears its own quant, which is what tells two of them apart once the

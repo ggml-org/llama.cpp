@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createOpenAIClient, type InferenceEvent } from "../src/index.js";
+import { ContextOverflowError, createOpenAIClient, type InferenceEvent } from "../src/index.js";
 
 function sse(...chunks: unknown[]): string {
   return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
@@ -126,5 +126,27 @@ describe("createOpenAIClient", () => {
     const stream = createOpenAIClient({ baseUrl: "http://x", fetch }).stream({ messages: [] });
 
     await expect(collect(stream)).rejects.toThrow("HTTP 400: no model");
+  });
+
+  it("throws a request too large for the context as a context overflow", async () => {
+    const error = {
+      message: "request exceeds the available context size",
+      n_ctx: 4096,
+      n_prompt_tokens: 5000,
+      type: "exceed_context_size_error",
+    };
+    const { fetch } = fakeFetch(JSON.stringify({ error }), { status: 400 });
+    const stream = createOpenAIClient({ baseUrl: "http://x", fetch }).stream({ messages: [] });
+    const rejection = await collect(stream).catch((thrown: unknown) => thrown);
+
+    expect(rejection).toBeInstanceOf(ContextOverflowError);
+    expect(rejection).toMatchObject({ contextInfo: { n_ctx: 4096, n_prompt_tokens: 5000 } });
+  });
+
+  it("reports why the response ended", async () => {
+    const { fetch } = fakeFetch(sse(delta({ content: "cut" }), { choices: [{ delta: {}, finish_reason: "length" }] }));
+    const events = await collect(createOpenAIClient({ baseUrl: "http://x", fetch }).stream({ messages: [] }));
+
+    expect(events.at(-1)).toEqual({ reason: "length", type: "finish" });
   });
 });

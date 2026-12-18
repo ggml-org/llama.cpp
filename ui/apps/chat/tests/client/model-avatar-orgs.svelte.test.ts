@@ -2,11 +2,12 @@
 // family grouping (grouped lists leave the base org to the family heading), while a
 // caller that names one flag keeps control of what the avatar shows.
 
+import { activateMcp } from '../helpers/mcp';
 import ModelAvatar from '#lib/components/app/models/ModelAvatar.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/models.js';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
 // the base-model tag resolves the base org without a Hub lookup
@@ -22,8 +23,18 @@ const avatars = (container: HTMLElement) => container.querySelectorAll('img').le
 
 function setGrouping(grouped: boolean) {
 	settingsStore.updateConfig(SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY, grouped);
-	settingsStore.updateConfig(SETTINGS_KEYS.USE_HUGGING_FACE_HUB, true);
+	// the Hub's MCP server turns the Hub on, for the avatars
+	settingsStore.updateConfig(
+		SETTINGS_KEYS.MCP_SERVERS,
+		JSON.stringify([{ enabled: true, id: 'hf', url: 'https://huggingface.co/mcp' }])
+	);
 }
+
+// the Hub's MCP server counts while MCP is on and its tools are offered
+beforeAll(async () => {
+	settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
+	await activateMcp();
+});
 
 beforeEach(() => {
 	setGrouping(false);

@@ -1215,9 +1215,11 @@ struct ggml_webgpu_rope_pipeline_key {
     ggml_type type;
     bool      inplace;
     bool      has_ff;
+    bool      src_overlap;
 
     bool operator==(const ggml_webgpu_rope_pipeline_key & other) const {
-        return type == other.type && inplace == other.inplace && has_ff == other.has_ff;
+        return type == other.type && inplace == other.inplace && has_ff == other.has_ff &&
+               src_overlap == other.src_overlap;
     }
 };
 
@@ -1227,6 +1229,7 @@ struct ggml_webgpu_rope_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.type);
         ggml_webgpu_hash_combine(seed, key.inplace);
         ggml_webgpu_hash_combine(seed, key.has_ff);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -1311,6 +1314,8 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> arange_pipelines;              // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> count_equal_pipelines;         // key is src_overlap
     std::unordered_map<int, webgpu_pipeline> timestep_embedding_pipelines;  // key is fixed, no variants yet
+
+    std::unordered_map<int, webgpu_pipeline> rwkv_wkv7_pipelines;           // key is head size/slots
     std::unordered_map<int, webgpu_pipeline> pool1d_pipelines;
     std::unordered_map<int, webgpu_pipeline> pool2d_pipelines;              // key is ggml_op_pool
     std::unordered_map<ggml_webgpu_row_norm_pipeline_key, webgpu_pipeline, ggml_webgpu_row_norm_pipeline_key_hash>
@@ -2056,6 +2061,37 @@ class ggml_webgpu_shader_lib {
         return ssm_scan_pipelines[key];
     }
 
+    webgpu_pipeline get_rwkv_wkv7_pipeline(const ggml_webgpu_shader_lib_context & context,
+                                           const uint32_t (&slots)[8],
+                                           uint32_t binding_count) {
+        const uint32_t head_size = context.src2->ne[0];
+        int            key       = head_size == 128;
+        for (uint32_t slot : slots) {
+            key = (key << 3) | (int) slot;
+        }
+        auto it = rwkv_wkv7_pipelines.find(key);
+        if (it != rwkv_wkv7_pipelines.end()) {
+            return it->second;
+        }
+
+        std::vector<std::string> defines = { "HEAD_SIZE=" + std::to_string(head_size),
+                                             "BINDING_COUNT=" + std::to_string(binding_count) };
+        const char * names[] = { "R_BUF", "W_BUF", "K_BUF", "V_BUF", "A_BUF", "B_BUF", "STATE_BUF", "DST_BUF" };
+        for (size_t idx = 0; idx < 8; ++idx) {
+            defines.push_back(std::string(names[idx]) + "=storage_" + std::to_string(slots[idx]));
+        }
+        std::string variant = "rwkv_wkv7_f32_h" + std::to_string(head_size);
+        if (binding_count < 8) {
+            variant += "_s";
+            for (uint32_t slot : slots) {
+                variant += std::to_string(slot);
+            }
+        }
+        auto processed           = preprocessor.preprocess(wgsl_rwkv_wkv7, defines);
+        rwkv_wkv7_pipelines[key] = ggml_webgpu_create_pipeline(device, processed, variant);
+        return rwkv_wkv7_pipelines[key];
+    }
+
     webgpu_pipeline get_gated_delta_net_pipeline(const ggml_webgpu_shader_lib_context & context) {
         ggml_webgpu_gated_delta_net_pipeline_key key = {};
         key.type                                     = context.dst->type;
@@ -2773,6 +2809,7 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
                 defines.push_back("TYPE_BF16");
+                defines.push_back("SHMEM_F32");  // for the test `test_mul_mat_id_wide_range`
                 variant += "_bf16";
                 break;
             default:
@@ -3626,11 +3663,12 @@ class ggml_webgpu_shader_lib {
         return glu_pipelines[key];
     }
 
-    webgpu_pipeline get_rope_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_rope_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
         ggml_webgpu_rope_pipeline_key key = {};
         key.type                          = context.dst->type;
         key.inplace                       = ggml_webgpu_tensor_equal(context.src0, context.dst);
         key.has_ff                        = (context.src2 != nullptr);
+        key.src_overlap                   = src_overlap;
 
         auto it = rope_pipelines.find(key);
         if (it != rope_pipelines.end()) {
@@ -3661,6 +3699,11 @@ class ggml_webgpu_shader_lib {
         if (key.has_ff) {
             defines.push_back("FF_FUNC");
             variant += "_ff";
+        }
+
+        if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
         }
 
         defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));

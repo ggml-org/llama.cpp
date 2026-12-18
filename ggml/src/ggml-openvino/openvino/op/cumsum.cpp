@@ -16,7 +16,7 @@ namespace op {
 OutputVector translate_cumsum(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
 
-    auto x    = context.get_input(0);
+    auto x    = process_view_input_new(context, 0);
     auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {3});
     auto res  = std::make_shared<ov::op::v0::CumSum>(x, axis);
 

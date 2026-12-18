@@ -17,10 +17,11 @@
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
 		MODEL_TRIGGER_CONTENT_CLASS,
+		MODEL_TRIGGER_PADDING_CLASS,
 		MODELS_SHEET_QUICK_COUNT,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
+	import { KeyboardKey, ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
 	import { useModelsSelector } from '#lib/hooks/use-models-selector.svelte.ts';
 	import {
@@ -66,6 +67,7 @@
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
+				MODEL_TRIGGER_PADDING_CLASS,
 				triggerVariant !== 'ghost'
 					? undefined
 					: isMobile
@@ -77,19 +79,17 @@
 		})
 	);
 
-	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
-	// sheet's. A phone, where the selector is narrow, needs its own setting too
-	let showOrgName = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
-			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
+	// detailed names carry the organization everywhere in the selector: the trigger, the dropdown's
+	// rows and the sheet's; raw names already have it
+	let isDetailed = $derived(
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
+	let showOrgName = $derived(isDetailed);
 	let isOffline = $derived(!!serverStore.error);
 
-	// the button carries the model's name alone unless asked for more: the draft badges stay in
-	// the list, where there is room for them
-	let showTriggerBadges = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
-	);
+	// the button carries the model's name alone unless names are detailed: then quantization and
+	// draft badges as a pair too, the list keeps them regardless
+	let showTriggerBadges = $derived(isDetailed);
 
 	/** A phone's trigger: a finger's size, and the body text a phone reads. */
 	const MODEL_TRIGGER_PHONE_CLASS = $derived([
@@ -286,9 +286,10 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization={showTriggerBadges ? undefined : true}
+				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
 			<!-- in the model's column -->
@@ -307,7 +308,14 @@
 	{/if}
 {/snippet}
 
-{#if ms.loading && ms.options.length === 0 && ms.isMultiModel}
+<!-- a server still starting, before any model is known -->
+{#if serverStore.isConnecting && ms.options.length === 0}
+	<div class="flex items-center gap-2 text-caption text-muted-foreground" role="status">
+		<Loader2 class="size-icon-sm animate-spin" />
+
+		Connecting...
+	</div>
+{:else if ms.loading && ms.options.length === 0 && ms.isMultiModel}
 	<div class="flex items-center gap-2 text-caption text-muted-foreground">
 		<Loader2 class="size-icon-sm animate-spin" />
 
@@ -436,9 +444,10 @@
 							class="{MODEL_TRIGGER_CONTENT_CLASS} min-w-0 overflow-hidden"
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-							hideQuantization={showTriggerBadges ? undefined : true}
+							hideQuantization={!showTriggerBadges}
 							hideTags
 							modelId={selectedOption.model}
+							showDraftQuant
 						/>
 					{/if}
 				</button>

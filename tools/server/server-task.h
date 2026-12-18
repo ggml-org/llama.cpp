@@ -49,7 +49,10 @@ enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
-    STOP_TYPE_LIMIT,
+    STOP_TYPE_LIMIT_TOKEN,       // Output token budget exhausted.
+    STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
+    STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
+    STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
 };
 
 enum server_control_action {
@@ -145,6 +148,9 @@ struct task_result_state {
     // track output item / content block state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+
+    // transcriptions API: true if a non-space char was sent
+    bool asr_text_started = false;
 
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
@@ -512,6 +518,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
     bool text_block_started     = false;
+    bool asr_text_started       = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;
@@ -622,6 +629,9 @@ struct server_task_result_metrics : server_task_result {
     int n_tasks_deferred = 0;
 
     server_metrics metrics;
+
+    // all zeros when the disk prompt cache is disabled
+    server_prompt_cache_disk_stats cache_disk;
 
     virtual json to_json() override;
 
