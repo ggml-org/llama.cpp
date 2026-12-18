@@ -196,10 +196,10 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 
             // remaining iterations
             vint8m2_t slid_q = v_q;
-            for (size_t k = 16; k < vl; k += 16) {
+            for (size_t j = 16; j < vl; j += 16) {
                 slid_q = __riscv_vslidedown_vx_i8m2(slid_q, 16, vl);
 
-                sum_idx = (offset + k) / 16;
+                sum_idx = (offset + j) / 16;
                 chunk_m1 = __riscv_vget_v_i8m2_i8m1(slid_q, 0);
 
                 v_sum = __riscv_vwredsum_vs_i8m1_i16m1(chunk_m1, v_zero_sum, 16);
@@ -689,7 +689,7 @@ void ggml_vec_dot_q2_K_q8_K_xtheadvector(int n, float * GGML_RESTRICT s, size_t 
 #endif
 
 #if defined __riscv_v
-void ggml_vec_dot_q2_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q2_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -703,9 +703,6 @@ void ggml_vec_dot_q2_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, con
 
     float sumf = 0;
     uint8_t atmp[16];
-
-    uint8_t temp_01[32] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t * q2 = x[i].qs;
@@ -844,7 +841,7 @@ void ggml_vec_dot_q2_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, con
     *s = sumf;
 }
 
-void ggml_vec_dot_q2_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q2_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -857,7 +854,6 @@ void ggml_vec_dot_q2_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, con
     const int nb = n / QK_K;
 
     float sumf = 0;
-    uint8_t atmp[16];
 
     uint8_t temp_01[32] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
@@ -1104,7 +1100,7 @@ void ggml_vec_dot_q3_K_q8_K_xtheadvector(int n, float * GGML_RESTRICT s, size_t 
 #endif
 
 #if defined __riscv_v
-void ggml_vec_dot_q3_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q3_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1122,7 +1118,6 @@ void ggml_vec_dot_q3_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, con
 
     uint32_t utmp[4];
     float sumf = 0;
-    uint32_t aux[3];
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t * restrict q3 = x[i].qs;
@@ -1254,7 +1249,7 @@ void ggml_vec_dot_q3_K_q8_K_vl128(int n, float * GGML_RESTRICT s, size_t bs, con
     *s = sumf;
 }
 
-void ggml_vec_dot_q3_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q3_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1367,7 +1362,7 @@ void ggml_vec_dot_q3_K_q8_K_vl256(int n, float * GGML_RESTRICT s, size_t bs, con
     *s = sumf;
 }
 
-void ggml_vec_dot_q3_K_q8_K_vl512(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q3_K_q8_K_vl512(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1485,7 +1480,7 @@ void ggml_vec_dot_q3_K_q8_K_vl512(int n, float * GGML_RESTRICT s, size_t bs, con
     *s = sumf;
 }
 
-void ggml_vec_dot_q3_K_q8_K_vl1024(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+static void ggml_vec_dot_q3_K_q8_K_vl1024(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
@@ -6332,9 +6327,9 @@ static NOINLINE void ggml_vec_dot_tq2_0_q8_K_vl128(const int n, float * GGML_RES
                 // Unpack
                 vuint8m2_t t0 = __riscv_vand_vx_u8m2(vx_u8, 0x03, vl);
                 vint8m2_t vq = __riscv_vsub_vx_i8m2(__riscv_vreinterpret_v_u8m2_i8m2(t0), 1, vl);
-                vint8m2_t vy = __riscv_vle8_v_i8m2(py0, vl);
+                vint8m2_t vb = __riscv_vle8_v_i8m2(py0, vl);
                 // Accumulate
-                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vy, vl);
+                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vb, vl);
             }
             __asm__ volatile("" ::: "memory");
             // Process bits 3:2
@@ -6343,8 +6338,8 @@ static NOINLINE void ggml_vec_dot_tq2_0_q8_K_vl128(const int n, float * GGML_RES
                 t1 = __riscv_vand_vx_u8m2(t1, 0x03, vl);
                 vint8m2_t vq = __riscv_vsub_vx_i8m2(__riscv_vreinterpret_v_u8m2_i8m2(t1), 1, vl);
 
-                vint8m2_t vy = __riscv_vle8_v_i8m2(py1, vl);
-                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vy, vl);
+                vint8m2_t vb = __riscv_vle8_v_i8m2(py1, vl);
+                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vb, vl);
             }
             __asm__ volatile("" ::: "memory");
             // Process bits 5:4
@@ -6353,8 +6348,8 @@ static NOINLINE void ggml_vec_dot_tq2_0_q8_K_vl128(const int n, float * GGML_RES
                 t2 = __riscv_vand_vx_u8m2(t2, 0x03, vl);
                 vint8m2_t vq = __riscv_vsub_vx_i8m2(__riscv_vreinterpret_v_u8m2_i8m2(t2), 1, vl);
 
-                vint8m2_t vy = __riscv_vle8_v_i8m2(py2, vl);
-                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vy, vl);
+                vint8m2_t vb = __riscv_vle8_v_i8m2(py2, vl);
+                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vb, vl);
             }
             __asm__ volatile("" ::: "memory");
             // Process bits 7:6
@@ -6362,8 +6357,8 @@ static NOINLINE void ggml_vec_dot_tq2_0_q8_K_vl128(const int n, float * GGML_RES
                 vuint8m2_t t3 = __riscv_vsrl_vx_u8m2(vx_u8, 6, vl);
                 vint8m2_t vq = __riscv_vsub_vx_i8m2(__riscv_vreinterpret_v_u8m2_i8m2(t3), 1, vl);
 
-                vint8m2_t vy = __riscv_vle8_v_i8m2(py3, vl);
-                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vy, vl);
+                vint8m2_t vb = __riscv_vle8_v_i8m2(py3, vl);
+                vacc16 = __riscv_vwmacc_vv_i16m4(vacc16, vq, vb, vl);
             }
             __asm__ volatile("" ::: "memory");
             vl = __riscv_vsetvl_e16m4(32);
@@ -6592,5 +6587,35 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     }
 #else
     ggml_vec_dot_mxfp4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__riscv_v)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const ggml_fp8_e4m3_t * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vsum = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+    for (int pos = 0; pos < n; ) {
+        const size_t vl = __riscv_vsetvl_e32m4(n - pos);
+        const vuint8m1_t   vbits = __riscv_vle8_v_u8m1((const uint8_t *) (x + pos), vl);
+        const vuint32m4_t  vidx  = __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(vbits, vl), 2, vl);
+        const vfloat32m4_t vax   = __riscv_vluxei32_v_f32m4(ggml_table_f32_f8_e4m3, vidx, vl);
+        const vfloat32m4_t vay   = __riscv_vle32_v_f32m4(y + pos, vl);
+        vsum = __riscv_vfmacc_vv_f32m4_tu(vsum, vax, vay, vl);
+        pos += (int) vl;
+    }
+    const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
+    const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    *s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#else
+    ggml_vec_dot_f8_e4m3_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }

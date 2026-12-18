@@ -1,3 +1,8 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
 
@@ -55,7 +60,7 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
     }
 
     const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*ipart;
-    const int * x0 = ((int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
+    const int * x0 = ((const int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
     half2 * y2 = (half2 *) (y + i01*k + i0);
 
     __shared__ int vals[nint];
@@ -80,7 +85,9 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 
         const half * b0 = ((const half  *) vals) + (sizeof(block_q8_0)/sizeof(half)) * ((iy + 2*threadIdx.x)/QK8_0);
         const half    d = *b0;
-        const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
+        struct alignas(2) i8x2 { int8_t x, y; };
+        i8x2 qs;
+        ggml_cuda_memcpy_1<2>(&qs, (const int8_t *) (b0 + 1) + 2*(threadIdx.x % (QK8_0/2)));
 
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
     }

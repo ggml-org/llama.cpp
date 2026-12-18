@@ -494,7 +494,7 @@ extern char ** environ;
 
 // a pipe no concurrent spawn inherits
 static bool subprocess_pipe(int fd[2]) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_AIX)
     if (pipe(fd) != 0) {
         return false;
     }
@@ -2825,6 +2825,13 @@ struct server_mcp_tool : server_tool {
     }
 
     std::string type() const override { return "mcp"; }
+
+    // names the server, so a client can group its tools without splitting <server>_<tool>
+    json to_json() const override {
+        json res = server_tool::to_json();
+        res["mcp_server"] = server_name;
+        return res;
+    }
 
     json get_definition() const override {
         json schema = def.input_schema;

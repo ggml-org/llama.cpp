@@ -54,10 +54,10 @@ jobs:
         id: depends
         run: |
           apt update
-          apt install -y build-essential jq cmake python3 python3-venv python3-pip glslc libvulkan-dev spirv-headers libssl-dev ninja-build
+          apt install -y build-essential jq cmake python3 python3-venv python3-pip libvulkan-dev libssl-dev ninja-build
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -109,23 +109,10 @@ jobs:
         run: |
           sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update -y
-          sudo apt-get install -y build-essential mesa-vulkan-drivers libxcb-xinput0 libxcb-xinerama0 libxcb-cursor-dev libssl-dev
-
-      - name: Get latest Vulkan SDK version
-        id: vulkan_sdk_version
-        run: |
-          echo "VULKAN_SDK_VERSION=$(curl https://vulkan.lunarg.com/sdk/latest/linux.txt)" >> "$GITHUB_ENV"
-
-      - name: Setup Vulkan SDK
-        id: setup
-        uses: ./.github/actions/unarchive-tar
-        with:
-          url: https://sdk.lunarg.com/sdk/download/${{ env.VULKAN_SDK_VERSION }}/linux/vulkan_sdk.tar.xz
-          path: ./vulkan_sdk
-          strip: 1
+          sudo apt-get install -y build-essential libvulkan-dev mesa-vulkan-drivers libssl-dev
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -142,7 +129,6 @@ jobs:
       - name: Build
         id: cmake_build
         run: |
-          source ./vulkan_sdk/setup-env.sh
           cmake -B build \
             -DGGML_NATIVE=OFF \
             -DGGML_VULKAN=ON
@@ -174,11 +160,6 @@ jobs:
     name: windows / ${{ matrix.arch }}
     runs-on: windows-2025
 
-    cache-mode: write
-    permissions:
-      actions: write
-      contents: read
-
     strategy:
       matrix:
         include:
@@ -194,12 +175,11 @@ jobs:
         uses: actions/checkout@v6
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: cpu-windows-2025-${{ matrix.arch }}-vulkan
           variant: ccache
-          evict-old-files: 1d
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          restore: false
+          save: false
 
       - name: Install Vulkan SDK
         id: get_vulkan
@@ -207,7 +187,6 @@ jobs:
           curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
           & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install ${{ matrix.arch == 'arm64' && 'com.lunarg.vulkan.arm64' || '' }}
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
-          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
 
       - name: Install Ninja
         id: install_ninja
@@ -218,6 +197,15 @@ jobs:
         run: |
           choco install llvm --version=22.1.8
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
+        with:
+          key: vulkan-windows-2025-${{ matrix.arch }}
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
 
       - name: Build
         id: cmake_build
@@ -234,19 +222,21 @@ jobs:
             -DLLAMA_BUILD_BORINGSSL=ON
           cmake --build build --config Release -j ${env:NUMBER_OF_PROCESSORS}
 
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: vulkan-windows-2025-${{ matrix.arch }}
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
+
       - name: Test
         if: ${{ matrix.arch == 'x64' }}
         id: cmake_test
         run: |
           cd build
           ctest -L main -C Release --verbose --timeout 900
-
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          key: cpu-windows-2025-${{ matrix.arch }}-vulkan
-          older: 5m
-          min: 1
-          dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}

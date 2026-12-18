@@ -17,7 +17,7 @@ void llama_clef_head::load_hparams(llama_model_loader & ml, llama_hparams & hpar
     // used by the head
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
 
-    // the output is one score per token, see llama_batch_ext_set_decision_order()
+    // the output is one score per span, see llama_batch_ext_set_pool_span_type()
     hparams.n_embd_out_impl = 1;
 }
 
@@ -133,50 +133,47 @@ struct clef_spans {
     };
     std::vector<question> questions;
     std::vector<option>   options;
+    std::vector<int32_t>  span_option; // option index of each span, -1 if not an option
     bool valid = false;
 };
 
-// see llama_batch_ext_set_decision_order()
-// if the batch has no usable order, returns one empty question with one empty option
+// see llama_batch_ext_set_pool_span_type()
+// if no usable spans, return one empty question and one empty option
 static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
     clef_spans res;
     std::vector<bool> has_option;
 
-    // TODO: support multiple sequences
-    bool ok = ubatch.decision_order != nullptr && ubatch.token != nullptr && ubatch.n_seqs_unq == 1;
+    const auto spans = llama_ubatch_get_spans(ubatch);
 
-    const int32_t n_tokens = ubatch.n_tokens;
-    for (int32_t i = 0; ok && i < n_tokens;) {
-        const int32_t order = ubatch.decision_order[i];
-        int32_t end = i + 1;
-        while (end < n_tokens && ubatch.decision_order[end] == order) {
-            end++;
-        }
-        switch (order) {
-            case LLAMA_DECISION_ORDER_NONE:
-                break;
-            case LLAMA_DECISION_ORDER_QUESTION_NOUL:
-            case LLAMA_DECISION_ORDER_QUESTION_CHOICE:
-            case LLAMA_DECISION_ORDER_QUESTION_SCORE:
-                res.questions.push_back({ order - LLAMA_DECISION_ORDER_QUESTION_NOUL, i, end });
+    // TODO: support multiple sequences
+    bool ok = !spans.empty() && ubatch.token != nullptr && ubatch.n_seqs_unq == 1;
+
+    for (size_t i = 0; ok && i < spans.size(); i++) {
+        const auto & span = spans[i];
+        switch (span.type) {
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE:
+                res.questions.push_back({ span.type - LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL, span.start, span.end });
+                res.span_option.push_back(-1);
                 has_option.push_back(false);
                 break;
-            case LLAMA_DECISION_ORDER_OPTION:
+            case LLAMA_POOL_SPAN_TYPE_DECISION_OPTION:
                 ok = !res.questions.empty();
                 if (ok) {
-                    res.options.push_back({ (int32_t) res.questions.size() - 1, i, end });
+                    res.span_option.push_back(res.options.size());
+                    res.options.push_back({ (int32_t) res.questions.size() - 1, span.start, span.end });
                     has_option.back() = true;
                 }
                 break;
             default:
                 ok = false;
         }
-        i = end;
     }
 
     // the head reads the token ids of the spans, they cannot be embeddings
-    for (int32_t i = 0; ok && ubatch.is_mixed() && i < n_tokens; i++) {
-        ok = !ubatch.type[i] || ubatch.decision_order[i] == LLAMA_DECISION_ORDER_NONE;
+    for (int32_t i = 0; ok && ubatch.is_mixed() && i < (int32_t) ubatch.n_tokens; i++) {
+        ok = !ubatch.type[i] || ubatch.span[i] == 0;
     }
 
     // each question needs an option
@@ -186,20 +183,21 @@ static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
         res.options.clear();
         res.questions.push_back({ 0, 0, 0 });
         res.options.push_back({ 0, 0, 0 });
+        res.span_option.assign(spans.size(), -1);
     }
     return res;
 }
 
-// the head always has the max number of spans, so its graph depends only on n_tokens
-// each span has 1 token or more and each question has an option, so there is always a spare question for the padding options
-static size_t clef_n_questions(int64_t n_tokens) { return n_tokens / 2 + 1; }
-static size_t clef_n_options  (int64_t n_tokens) { return std::max<int64_t>(n_tokens - 1, 1); }
+// the head is sized for n_spans = min(n_tokens, LLAMA_MAX_DECISION_SPANS), so its graph depends only on n_tokens
+// n_spans counts questions and options, each question has an option, so there is always a spare question for the padding options
+static size_t clef_n_questions(int64_t n_spans) { return n_spans / 2 + 1; }
+static size_t clef_n_options  (int64_t n_spans) { return std::max<int64_t>(n_spans - 1, 1); }
 
 // pooling matrices and indices computed from the spans
 class llama_clef_head::input_decision : public llm_graph_input_i {
 public:
-    input_decision(const llama_ubatch & ubatch) :
-        n_tokens(ubatch.n_tokens), n_questions(clef_n_questions(n_tokens)), n_options(clef_n_options(n_tokens)) {}
+    input_decision(const llama_ubatch & ubatch, uint32_t n_spans) :
+        n_tokens(ubatch.n_tokens), n_questions(clef_n_questions(n_spans)), n_options(clef_n_options(n_spans)) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         // a batch of embeddings has no token ids, and no usable spans
@@ -209,6 +207,7 @@ public:
         auto spans = clef_get_spans(*ubatch);
         const int32_t n_q_used = spans.questions.size();
         GGML_ASSERT((size_t) n_q_used < n_questions && spans.options.size() <= n_options);
+        GGML_ASSERT(spans.span_option.size() <= (size_t) n_tokens);
 
         // the padding options belong to the first padding question, the questions do not read the padding questions
         spans.questions.resize(n_questions, { 0, 0, 0 });
@@ -220,9 +219,16 @@ public:
         }
         ggml_backend_tensor_set(question_mask, q_mask.data(), 0, ggml_nbytes(question_mask));
 
-        // the scores are NaN if the batch has a decision order that cannot be used
-        const float status_data = spans.valid || ubatch->decision_order == nullptr ? 0.0f : NAN;
+        // scores are NaN if the spans cannot be used
+        const float status_data = spans.valid || ubatch->span == nullptr ? 0.0f : NAN;
         ggml_backend_tensor_set(status, &status_data, 0, ggml_nbytes(status));
+
+        // row n_options is 0, used by non-option and padding spans
+        std::vector<int32_t> span_option_data(n_tokens, n_options);
+        for (size_t i = 0; i < spans.span_option.size(); i++) {
+            span_option_data[i] = spans.span_option[i] < 0 ? n_options : spans.span_option[i];
+        }
+        ggml_backend_tensor_set(span_option, span_option_data.data(), 0, ggml_nbytes(span_option));
 
         std::vector<float>   pool_q_data(n_tokens * n_questions, 0.0f);
         std::vector<int32_t> types(n_questions);
@@ -268,6 +274,7 @@ public:
     ggml_tensor * option_mask     = nullptr; // F32 [n_options, n_questions], 0 if the option belongs to the question, else -inf
     ggml_tensor * question_mask   = nullptr; // F32 [n_questions, n_questions], -inf for the padding questions
     ggml_tensor * status          = nullptr; // F32 [1], added to the scores: 0, or NaN on invalid input
+    ggml_tensor * span_option     = nullptr; // I32 [n_tokens], n_tokens is the max number of spans
 
     const int64_t n_tokens;
     const size_t  n_questions;
@@ -544,7 +551,7 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
     const int64_t n_embd   = hidden->ne[0];
     const int64_t n_tokens = hidden->ne[1];
 
-    auto inp_ptr = std::make_unique<input_decision>(ctx.ubatch);
+    auto inp_ptr = std::make_unique<input_decision>(ctx.ubatch, llm_graph_n_spans(ctx.cparams, ctx.ubatch.n_tokens));
     auto * inp   = inp_ptr.get();
     ctx.res->add_input(std::move(inp_ptr));
 
@@ -562,6 +569,8 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
     for (ggml_tensor * t : { inp->tokens, inp->pool_q, inp->pool_o, inp->question_type, inp->option_question, inp->option_mask, inp->question_mask, inp->status }) {
         ggml_set_input(t);
     }
+    inp->span_option = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->span_option);
 
     hidden = build_head_norm(ctx, hidden, hidden_norm);
 
@@ -658,10 +667,21 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
 
     ggml_tensor * cur = ggml_add(ctx0, ggml_mul(ctx0, prior, scale(0)), ggml_mul(ctx0, joint, scale(2)));
 
-    // row i of the output is the score of option i
+    // one row per span: the score of an option, 0 for a question
+    {
+        ggml_tensor * span = ggml_pad(ctx0, cur, 0, 1, 0, 0);
+        span = ggml_get_rows(ctx0, span, inp->span_option);
+        span = ggml_add(ctx0, span, inp->status);
+        ctx.cb(span, "result_decision", -1);
+
+        ctx.res->t_embd_span = span;
+
+        ggml_build_forward_expand(ctx.gf, span);
+    }
+
+    // unused without spans, kept so the graph is never empty
     cur = ggml_pad(ctx0, cur, 0, n_tokens - cur->ne[1], 0, 0);
     cur = ggml_add(ctx0, cur, inp->status);
-    ctx.cb(cur, "result_decision", -1);
 
     return cur;
 }

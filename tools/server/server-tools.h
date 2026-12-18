@@ -30,7 +30,7 @@ struct server_tool {
     // should_stop: true once the caller stopped waiting, e.g. the client dropped the connection; a null should_stop means "never stop"
     virtual json invoke(json params, stream * st = nullptr, const std::function<bool()> & should_stop = nullptr) const = 0;
 
-    json to_json() const;
+    virtual json to_json() const;
 };
 
 struct server_tools_runtime; // impl detail, defined in server-tools.cpp
