@@ -12,11 +12,11 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
 #else
     const std::string kernel_src = read_file("ssm_scan.cl");
 #endif
-    cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+    cl_program prog = nullptr;
 
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32 = clCreateKernel(prog, "kernel_ssm_scan_f32", &err), err));
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d128 = clCreateKernel(prog, "kernel_ssm_scan_f32_mamba2_d128", &err), err));
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d256 = clCreateKernel(prog, "kernel_ssm_scan_f32_mamba2_d256", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_ssm_scan_f32", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d128 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_ssm_scan_f32_mamba2_d128", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d256 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_ssm_scan_f32_mamba2_d256", &err), err));
 
     cl_kernel * kernels[] = {
         &backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d128,
@@ -42,7 +42,9 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
             *kernels[i] = nullptr;
         }
     }
-    CL_CHECK(clReleaseProgram(prog));
+    if (prog) {
+        CL_CHECK(clReleaseProgram(prog));
+    }
     GGML_LOG_CONT(".");
 }
 
