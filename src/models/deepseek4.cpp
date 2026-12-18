@@ -1,6 +1,7 @@
 #include "llama-hparams.h"
 #include "models.h"
 
+#include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsv4.h"
 
 #include <algorithm>
@@ -172,6 +173,49 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},             TENSOR_NOT_REQUIRED | flags);
         }
     }
+}
+
+llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        const llama_memory_i::layer_filter_cb filter_mtp = [&](int32_t il) {
+            return il >= (int32_t) hparams.n_layer();
+        };
+
+        return new llama_kv_cache_iswa(
+                *this,
+                params.no_alloc,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                params.swa_full,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                cparams.n_ubatch,
+                nullptr,
+                filter_mtp,
+                nullptr,
+                nullptr);
+    }
+
+    return new llama_kv_cache_dsv4(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            params.swa_full,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            cparams.n_ubatch,
+            cparams.n_rs_seq,
+            nullptr,
+            nullptr);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek4::build_arch_graph(const llm_graph_params & params) const {
