@@ -540,6 +540,8 @@ static inline void mul_mat_f_switch_ids(
                 sis1_fd, nch_fd);
             return;
         }
+    } else {
+        GGML_ASSERT(!ids_data || !ids_data->ids_src_compact);
     }
 
     mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
