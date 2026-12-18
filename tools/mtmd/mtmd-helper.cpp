@@ -660,7 +660,8 @@ mtmd_helper_video_seq::~mtmd_helper_video_seq() {
 }
 
 int32_t mtmd_helper_video_seq::ts_per_n_frames() const {
-    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL ? 2 : 0;
+    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI
+        || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL || tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER ? 2 : 0;
 }
 
 void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_helper_video_stream_info & src, float fps_target_arg) {
@@ -681,11 +682,14 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
         target_frames = n;
         fps_target    = (float) n / duration;
 
-        // same frames as the reference processors: round(linspace(0, n_frames - 1, n))
-        const double step = n > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
+        // same frames as the reference processors:
+        // MuseGlimmer uses float64 linspace truncation; Qwen3VL/LFM3 round to nearest integer
+        const double step = n > 1 && src.n_frames > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
         frame_indices.resize(n);
         for (int32_t i = 0; i < n; i++) {
-            frame_indices[i] = (int32_t) std::nearbyint(i * step);
+            frame_indices[i] = tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER
+                             ? (int32_t) (i * step)
+                             : (int32_t) std::nearbyint(i * step);
         }
         src_fps      = src.fps;
         n_src_frames = src.n_frames;
@@ -854,14 +858,25 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
         }
         if (idx % ts_per_n_frames == 0) {
             char ts_buf[64];
-            double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
-            if (!frame_indices.empty()) {
-                // stamp from the source frames; a short last group repeats its last frame
-                const size_t first = idx;
-                const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
-                ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
+            if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+                const double ts_s = !frame_indices.empty()
+                                  ? (double) frame_indices[idx] / src_fps
+                                  : (double) idx / info.fps;
+                if (idx == 0) {
+                    snprintf(ts_buf, sizeof(ts_buf), "Time: %.1fs", ts_s);
+                } else {
+                    snprintf(ts_buf, sizeof(ts_buf), "<|vid_frame_separator|>Time: %.1fs", ts_s);
+                }
+            } else {
+                double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
+                if (!frame_indices.empty()) {
+                    // stamp from the source frames; a short last group repeats its last frame
+                    const size_t first = idx;
+                    const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
+                    ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
+                }
+                snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
             }
-            snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
             pending_frame = frame;
             *out_text = mtmd_strdup(ts_buf);
             return *out_text ? 0 : -2;
@@ -981,6 +996,10 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
         return nullptr;
     }
 
+    if (src.n_frames <= 0 && src.duration > 0.0f && src.fps > 0.0f) {
+        // containers like WebM/VP9-in-MP4 may omit nb_frames while providing stream/format duration
+        src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
+    }
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
     ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
