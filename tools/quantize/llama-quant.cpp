@@ -3307,7 +3307,7 @@ static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type ds
 }
 
 // given a file type, get the default tensor type
-ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
+ggml_type ftype_get_default_type(const llama_ftype ftype) {
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: return GGML_TYPE_Q4_0;
         case LLAMA_FTYPE_MOSTLY_Q4_1: return GGML_TYPE_Q4_1;
@@ -3371,7 +3371,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     int nthread = params->nthread;
     if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
 
-    const ggml_type default_type = llama_ftype_get_default_type(ftype);
+    const ggml_type default_type = ftype_get_default_type(ftype);
     if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(format("invalid output file type %d\n", ftype)); }
 
     // mmap consistently increases speed on Linux, and also increases speed on Windows with
@@ -3934,7 +3934,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 }
 
 // interface implementation
-llama_model_quantize_params llama_model_quantize_default_params() {
+llama_model_quantize_params model_quantize_default_params() {
     llama_model_quantize_params result = {
         /*.nthread                     =*/ 0,
         /*.ftype                       =*/ LLAMA_FTYPE_MOSTLY_Q8_0,
@@ -3966,7 +3966,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
     return result;
 }
 
-uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params) {
+uint32_t model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params) {
     try { llama_model_quantize_impl(fname_inp, fname_out, params); }
     catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
@@ -3977,15 +3977,15 @@ uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, co
 }
 
 // Helper functions for external tools exposed in llama-ext.h
-quantize_state_impl * llama_quant_init(const llama_model * model, const llama_model_quantize_params * params) {
+quantize_state_impl * quant_init(const llama_model * model, const llama_model_quantize_params * params) {
     return new quantize_state_impl(*model, params);
 }
 
-void llama_quant_free(const quantize_state_impl * qs) {
+void quant_free(const quantize_state_impl * qs) {
     delete qs;
 }
 
-llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * desc) {
+llama_model * quant_model_from_metadata(const llama_quant_model_desc * desc) {
     struct llama_model_params mparams = llama_model_default_params();
     const auto arch = llm_arch_from_string(desc->architecture);
     auto * model = llama_model_create(arch, mparams);
@@ -4010,15 +4010,15 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
     return model;
 }
 
-bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
+bool quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
     return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
 }
 
-ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type) {
+ggml_type quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type) {
     return compatible_type_for(tensor, type);
 }
 
-void llama_quant_compute_types(
+void quant_compute_types(
     quantize_state_impl * qs,
     const llama_ftype ftype,
     ggml_tensor ** tensors,
@@ -4049,7 +4049,7 @@ void llama_quant_compute_types(
     llama_model_quantize_params local_params = *qs->params;
     local_params.ftype = ftype;
 
-    const ggml_type default_type = llama_ftype_get_default_type(ftype);
+    const ggml_type default_type = ftype_get_default_type(ftype);
 
     // compute types
     for (size_t i = 0; i < n_tensors; i++) { result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i]); }
