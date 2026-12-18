@@ -264,6 +264,38 @@ kernel void kernel_silu_back_f32(
 }
 
 template<typename T>
+kernel void kernel_sigmoid_back_impl(
+        constant ggml_metal_kargs_silu_back & args,
+        device const T * dy,
+        device const T * x,
+        device       T * dx,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.ne) {
+        return;
+    }
+
+    const float v = (float) x[gid];
+    const float s = 1.0f / (1.0f + exp(-v));
+    dx[gid] = (T) ((float) dy[gid] * s * (1.0f - s));
+}
+
+template [[host_name("kernel_sigmoid_back_f32")]]
+kernel void kernel_sigmoid_back_impl<float>(
+        constant ggml_metal_kargs_silu_back & args,
+        device const float * dy,
+        device const float * x,
+        device       float * dx,
+        uint gid [[thread_position_in_grid]]);
+
+template [[host_name("kernel_sigmoid_back_f16")]]
+kernel void kernel_sigmoid_back_impl<half>(
+        constant ggml_metal_kargs_silu_back & args,
+        device const half * dy,
+        device const half * x,
+        device       half * dx,
+        uint gid [[thread_position_in_grid]]);
+
+template<typename T>
 kernel void kernel_reglu(
         constant ggml_metal_kargs_glu & args,
         device const char * src0,
