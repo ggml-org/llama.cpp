@@ -603,6 +603,15 @@ static void test_expressions(testing & t) {
         "k"
     );
 
+    test_template(t, "dot notation (nested index)",
+        "{{ user.1.0 }}",
+        {{"user", json::array({
+            json::array({"a", "b"}),
+            json::array({"c", "d"})
+        })}},
+        "c"
+    );
+
     test_template(t, "negative float (not dot notation)",
         "{{ -1.0 }}",
         json::object(),
