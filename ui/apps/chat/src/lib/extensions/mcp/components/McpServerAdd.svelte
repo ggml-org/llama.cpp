@@ -3,8 +3,9 @@
 	import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 	import { HfLogo } from '@ggml-org/llama-huggingface/svelte';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
+	import * as Alert from '@ggml-org/llama-ui/ui/alert';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
+	import { Info, Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
 	import {
 		DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY,
 		DISMISSED_RECOMMENDED_MCP_SERVERS_LOCALSTORAGE_KEY,
@@ -20,6 +21,7 @@
 	import McpServerBackButton from '#lib/extensions/mcp/components/McpServerBackButton.svelte';
 	import {
 		MCP_ADD_SERVER_DEBOUNCE_MS,
+		MCP_SIGN_IN_TEXT as SIGN_IN_TEXT,
 		RECOMMENDED_MCP_SERVERS
 	} from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus, McpAuthMode } from '#lib/extensions/mcp/enums.ts';
@@ -113,6 +115,8 @@
 	let isSignedInNew = $derived(
 		usesHuggingFaceAccount ? huggingFaceAccountCanSignIn() : mcpOAuthFlow.isSignedIn(oauthServer)
 	);
+	// signed in before this dialog opened, e.g. to share traces
+	const hadHuggingFaceAccount = huggingFaceAccountCanSignIn();
 	let isSigningInNew = $derived(
 		usesHuggingFaceAccount ? huggingFace.isSigningInWithHf : mcpOAuthFlow.isSigningIn(newServerId)
 	);
@@ -444,6 +448,14 @@
 									</p>
 								{:else if needsClientIdNew}
 									<McpServerAddOAuthClient onSignIn={signInNewServer} server={oauthServer} />
+								{:else if isSignedInNew && usesHuggingFaceAccount && huggingFace.user && hadHuggingFaceAccount}
+									<Alert.Root>
+										<Info class="size-icon-md" />
+
+										<Alert.Title>{SIGN_IN_TEXT.signedInAs(huggingFace.user.name)}</Alert.Title>
+
+										<Alert.Description>{SIGN_IN_TEXT.HF_ALREADY_SIGNED_IN}</Alert.Description>
+									</Alert.Root>
 								{:else if isSignedInNew && usesHuggingFaceAccount && huggingFace.user}
 									<!-- whose account the server will use: its picture and name -->
 									<div class="flex items-center gap-2 text-body-sm">
