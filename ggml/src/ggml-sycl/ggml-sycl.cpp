@@ -7796,7 +7796,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0) {
+                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src0_type == GGML_TYPE_PRQ2_G32 || src0_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src0_type == GGML_TYPE_PRQ3     || src0_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 
@@ -7996,7 +7998,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
                     src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0 ||
-                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0) {
+                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src1_type == GGML_TYPE_PRQ2 ||
+                    src0_type == GGML_TYPE_PRQ2_G32 || src1_type == GGML_TYPE_PRQ2_G32 ||
+                    src0_type == GGML_TYPE_PRQ2_G16 || src1_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src1_type == GGML_TYPE_PRQ1 ||
+                    src0_type == GGML_TYPE_PRQ3  || src1_type == GGML_TYPE_PRQ3 ||
+                    src0_type == GGML_TYPE_PRQ3_G16 || src1_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 

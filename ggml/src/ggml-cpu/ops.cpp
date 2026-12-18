@@ -655,6 +655,7 @@ static void ggml_compute_forward_add_q_f32(
         if (quantize_row_q != NULL) {
             quantize_row_q(wdata, dst_row, ne00);
         } else {
+            GGML_ASSERT(dtype == GGML_TYPE_F32);
             memcpy(dst_row, wdata, ne0*nb0);
         }
     }
@@ -683,6 +684,12 @@ void ggml_compute_forward_add(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -1275,6 +1282,12 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -5039,6 +5052,12 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -5371,6 +5390,12 @@ void ggml_compute_forward_set(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -5598,6 +5623,12 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -6306,6 +6337,12 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:

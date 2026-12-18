@@ -75,6 +75,19 @@ static int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
+// the signed E4M3 scales at the start of a PRQ block, 0 for other types
+static size_t prq_n_scales(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_PRQ2:     return 1;
+        case GGML_TYPE_PRQ2_G32: return 4;
+        case GGML_TYPE_PRQ2_G16: return 8;
+        case GGML_TYPE_PRQ1:     return 1;
+        case GGML_TYPE_PRQ3:     return 1;
+        case GGML_TYPE_PRQ3_G16: return 8;
+        default:                 return 0;
+    }
+}
+
 static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     if (ggml_is_empty(tensor)) {
         return;
@@ -112,6 +125,18 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
 
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
+    } else if (prq_n_scales(tensor->type) > 0) {
+        // there is no quantization to PRQ: random seeds, scales of +-[1/8, 1/2) at the start of a block
+        std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
+        for (size_t i = 0; i < dataq.size(); i++) {
+            uint32_t bits;
+            memcpy(&bits, &data[i], sizeof(bits));
+            dataq[i] = (uint8_t) (bits >> 8);
+            if (i % ggml_type_size(tensor->type) < prq_n_scales(tensor->type)) {
+                dataq[i] = (dataq[i] & 0x80) | 0x20 | (dataq[i] & 0x0F);
+            }
+        }
+        ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
 
@@ -7051,7 +7076,7 @@ struct test_mul_mat : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -7486,7 +7511,7 @@ struct test_mul_mat_id : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT_ID) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -10851,7 +10876,7 @@ struct test_mul_mat_fusion : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // 4-bit activations on Blackwell, see test_mul_mat
-        if (type == GGML_TYPE_NVFP4 && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
+        if ((type == GGML_TYPE_NVFP4 || prq_n_scales(type) > 0) && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
         }
@@ -13566,6 +13591,8 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16,
+    GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -13587,6 +13614,8 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16,
+    GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_IQ2_XXS
 };
@@ -15368,6 +15397,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+    for (ggml_type type_a : {GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16, GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16}) {
+        test_cases.emplace_back(new test_mul_mat_w4a8(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_w4a4(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a8(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a4(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+    }
 
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
