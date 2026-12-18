@@ -2385,6 +2385,28 @@ void GgmlOvDecoder::compute_model_inputs() {
     }
 }
 
+// VIEW and RESHAPE nodes are not outputs, so a node that another graph reads only through one of them, such as
+// ffn_moe_topk = view(argsort) read by MUL_MAT_ID on the CPU, must be an output itself.
+static bool is_read_through_view_by_other_graph(ggml_cgraph * cgraph, const ggml_tensor * tensor) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * view = cgraph->nodes[i];
+        if ((view->op != GGML_OP_VIEW && view->op != GGML_OP_RESHAPE) || view->src[0] != tensor) {
+            continue;
+        }
+        int input_use_count = 0;
+        for (int j = 0; j < cgraph->n_nodes; j++) {
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                input_use_count += cgraph->nodes[j]->src[k] == view;
+            }
+        }
+        if (cgraph->use_counts[ggml_hash_find(&cgraph->visited_hash_set, view)] != input_use_count ||
+            is_read_through_view_by_other_graph(cgraph, view)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void GgmlOvDecoder::compute_model_outputs() {
     m_model_outputs.clear();
     m_model_output_names.clear();
@@ -2441,7 +2463,8 @@ void GgmlOvDecoder::compute_model_outputs() {
             // op tests (the naive path) can read any node of the graph, e.g. the intermediate sum of a fused
             // ADD + RMS_NORM + MUL, so every node is a model output there. An in-place node is written back
             // through its view_src, as when it has no consumer.
-            if (input_use_count == cur_node_use_count) {
+            if (input_use_count == cur_node_use_count &&
+                (::is_inplace_op(cur_node) || !is_read_through_view_by_other_graph(m_cgraph, cur_node))) {
                 if (!m_naive) {
                     cur_node = nullptr;
                 } else if (::is_inplace_op(cur_node)) {
