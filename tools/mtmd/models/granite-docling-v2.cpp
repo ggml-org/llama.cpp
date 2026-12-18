@@ -1,7 +1,5 @@
 #include "models.h"
 
-#include <string>
-
 /*
  * Granite Docling V2 vision graph, three stages:
  *   1. SigLIP-style ViT tower (LN, tanh-GELU FFN, learned pos).
@@ -31,20 +29,19 @@ ggml_cgraph * mtmd_graph_granite_docling_v2::build() {
     // --- Stage 1: ViT, collecting the full output of every tapped layer ---
     std::vector<ggml_tensor *> taps(hparams.feature_layers.size(), nullptr);
     build_vit_opts opts;
+    opts.callback_post_ffn = [&](ggml_tensor * cur, int il) {
+        for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
+            if (hparams.feature_layers[i] == il) {
+                taps[i] = cur;
+            }
+        }
+    };
 
     ggml_tensor * inp = build_inp();
     ggml_tensor * cur = build_vit(inp, n_patches, NORM_TYPE_NORMAL, FFN_GELU,
                                   model.position_embeddings, nullptr, opts);
 
     for (size_t i = 0; i < hparams.feature_layers.size(); ++i) {
-        const int il = hparams.feature_layers[i];
-        const std::string layer_suffix = "-" + std::to_string(il);
-        const std::string scaled_name = "layer_out_scaled" + layer_suffix;
-        taps[i] = ggml_get_tensor(ctx0, scaled_name.c_str());
-        if (taps[i] == nullptr) {
-            const std::string unscaled_name = "layer_out" + layer_suffix;
-            taps[i] = ggml_get_tensor(ctx0, unscaled_name.c_str());
-        }
         GGML_ASSERT(taps[i] != nullptr);
     }
 

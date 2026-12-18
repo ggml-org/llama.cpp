@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -3472,6 +3474,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
 
+    //
+    // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set
+    //
     if (debug_output_embeddings && embeddings != nullptr) {
         const int64_t n_embd = embeddings->ne[0];
         const int64_t n_tokens = embeddings->ne[1];
@@ -3480,6 +3485,27 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
         LOG_INF("\n=== MTMD_DEBUG_EMBEDDINGS ===\n");
         LOG_INF("Shape: [%lld, %lld]\n", (long long)n_embd, (long long)n_tokens);
+
+        // When the env var holds a path, dump the raw data: [int32 n_tokens][int32 n_embd][f32 data]
+        const char * dump_path = std::getenv("MTMD_DEBUG_EMBEDDINGS");
+        if (dump_path && strcmp(dump_path, "1") != 0) {
+            if (n_tokens > std::numeric_limits<int32_t>::max() || n_embd > std::numeric_limits<int32_t>::max()) {
+                LOG_WRN("%s: embedding dimensions do not fit the dump format\n", __func__);
+            } else {
+                FILE * f = fopen(dump_path, "wb");
+                if (f == nullptr) {
+                    LOG_WRN("%s: failed to open embedding dump path '%s'\n", __func__, dump_path);
+                } else {
+                    const int32_t hdr[2] = { static_cast<int32_t>(n_tokens), static_cast<int32_t>(n_embd) };
+                    bool dump_ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+                    dump_ok = fwrite(emb_data.data(), sizeof(float), emb_data.size(), f) == emb_data.size() && dump_ok;
+                    dump_ok = fclose(f) == 0 && dump_ok;
+                    if (!dump_ok) {
+                        LOG_WRN("%s: failed to write embedding dump path '%s'\n", __func__, dump_path);
+                    }
+                }
+            }
+        }
 
         // Print first few values of first token
         LOG_INF("Token 0 (first 16 values): ");

@@ -1423,7 +1423,7 @@ struct mtmd_context {
                     sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
                     tok_row_end        = {lookup_token("\n")};
                     tok_row_end_trail  = true;
-                    // the reference template emits "...\n" per row and then "\n<fake_token_around_image><global-img>", so the two newlines are adjacent and tokenize as a single "\n\n"
+                    // the overview prefix supplies the two newlines after the final tile row
                     tok_ov_img_start   = {lookup_token("\n\n"), lookup_token("<fake_token_around_image>"), lookup_token("<global-img>")};
                     tok_ov_img_end     = {lookup_token("<fake_token_around_image>")};
                     ov_img_first       = false;
@@ -2055,6 +2055,7 @@ struct mtmd_tokenizer {
                     ov_chunk = std::move(chunks.front());
                     chunks.erase(chunks.begin());
                 }
+                const bool overview_follows_tiles = ov_chunk.has_value() && !ctx->ov_img_first;
 
                 // add overview image (first)
                 if (ov_chunk && ctx->ov_img_first) {
@@ -2098,7 +2099,7 @@ struct mtmd_tokenizer {
                                 add_text(ctx->tok_sli_img_mid);
                             }
                         }
-                        if ((y != n_row - 1 || ctx->tok_row_end_trail)) {
+                        if (y != n_row - 1 || (ctx->tok_row_end_trail && !overview_follows_tiles)) {
                             add_text(ctx->tok_row_end);
                         }
                     }

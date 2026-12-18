@@ -1418,6 +1418,17 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
                     {
+                        if (hparams.feature_layers.empty()) {
+                            throw std::runtime_error(mtmd_format("%s: granite-docling-v2 requires feature layer indices\n", __func__));
+                        }
+                        for (const int32_t il : hparams.feature_layers) {
+                            if (il < 0 || il >= hparams.n_layer) {
+                                throw std::runtime_error(mtmd_format(
+                                    "%s: granite-docling-v2 feature layer index %d is out of range (n_layer: %d)\n",
+                                    __func__, il, hparams.n_layer));
+                            }
+                        }
+
                         // fixed-size tiles resized with bicubic (torchvision resample=3)
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.image_resize_pad  = PAD_NONE;
@@ -1426,15 +1437,6 @@ struct mtmd_model_loader {
                         hparams.image_pad_ov      = PAD_NONE;
                         hparams.n_merge = 2; // coarse path pixel shuffle, 2B default
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
-                        // fine path (500M); 0 means the checkpoint has no fine route
-                        get_u32(KEY_PROJ_FINE_SCALE_FACTOR, hparams.n_merge_fine, false);
-                        if (hparams.n_merge_fine > 0) {
-                            if (hparams.n_merge_fine >= hparams.n_merge) {
-                                throw std::runtime_error(mtmd_format(
-                                    "%s: fine scale factor (%d) must be smaller than the coarse one (%d)\n",
-                                    __func__, hparams.n_merge_fine, hparams.n_merge));
-                            }
-                        }
 
                         // crop_to_patches tiling budget, defaults mirror the HF image processor
                         hparams.preproc_max_patches = 32;
@@ -1471,9 +1473,6 @@ struct mtmd_model_loader {
                 }
                 if (hparams.n_merge <= 0 || hparams.n_merge >= 65536) {
                     throw std::runtime_error(mtmd_format("%s: n_merge (%d) must be greater than 0 and less than 65536\n", __func__, hparams.n_merge));
-                }
-                if (hparams.n_merge_fine < 0 || hparams.n_merge_fine >= 65536) {
-                    throw std::runtime_error(mtmd_format("%s: n_merge_fine (%d) must be between 0 and 65535\n", __func__, hparams.n_merge_fine));
                 }
                 if (hparams.attn_window_size > 4096) {
                     throw std::runtime_error(mtmd_format("%s: attn_window_size (%d) is too large (max 4096)\n", __func__, hparams.attn_window_size));
@@ -1789,25 +1788,17 @@ struct mtmd_model_loader {
             // mimovl per-head attention sink bias
             layer.attn_sinks = get_tensor(mtmd_format(TN_ATTN_SINKS, prefix, il), false);
 
-            // qwen3vl deepstack layer
-            layer.deepstack_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "weight"), false);
-            layer.deepstack_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "bias"), false);
-            layer.deepstack_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "weight"), false);
-            layer.deepstack_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "bias"), false);
-            layer.deepstack_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "weight"), false);
-            layer.deepstack_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "bias"), false);
+            // qwen3vl and granite-docling-v2 deepstack layer
+            const bool deepstack_required = model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2
+                                         && hparams.is_feature_layer(il);
+            layer.deepstack_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "weight"), deepstack_required);
+            layer.deepstack_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "bias"),   deepstack_required);
+            layer.deepstack_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "weight"), deepstack_required);
+            layer.deepstack_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "bias"),   deepstack_required);
+            layer.deepstack_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "weight"), deepstack_required);
+            layer.deepstack_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "bias"),   deepstack_required);
             if (layer.has_deepstack()) {
                 model.n_deepstack_layers++;
-            }
-
-            // granite-docling-v2 fine-route deepstack merger
-            if (model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2 && hparams.n_merge_fine > 0) {
-                layer.deepstack_fine_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_NORM, il, "weight"), false);
-                layer.deepstack_fine_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_NORM, il, "bias"),   false);
-                layer.deepstack_fine_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC1,  il, "weight"), false);
-                layer.deepstack_fine_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC1,  il, "bias"),   false);
-                layer.deepstack_fine_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC2,  il, "weight"), false);
-                layer.deepstack_fine_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FINE_FC2,  il, "bias"),   false);
             }
 
             // lfm3vl conv layers
@@ -1847,6 +1838,13 @@ struct mtmd_model_loader {
                     LOG_WRN("%s: ffn up/down are swapped\n", __func__);
                 }
             }
+        }
+
+        if (model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2 &&
+                static_cast<size_t>(model.n_deepstack_layers) != hparams.feature_layers.size()) {
+            throw std::runtime_error(mtmd_format(
+                "%s: granite-docling-v2 expected deepstack tensors for %zu feature layers, found %d\n",
+                __func__, hparams.feature_layers.size(), model.n_deepstack_layers));
         }
 
         // DAC-style residual unit: Snake, dilated conv, Snake, conv k = 1 (voxcpm2 AudioVAE)
@@ -4512,9 +4510,6 @@ struct mtmd_model_loader {
                     model.mm_post_fc_norm_w = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "weight"));
                     model.mm_post_fc_norm_b = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "bias"));
 
-                    if (hparams.n_merge_fine > 0) {
-                        model.mm_input_proj_fine_w = get_tensor(TN_MM_INP_PROJ_FINE);
-                    }
                 } break;
             case PROJECTOR_TYPE_SENSENOVA_U1:
                 {

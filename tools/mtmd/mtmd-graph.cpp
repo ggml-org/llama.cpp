@@ -313,6 +313,10 @@ ggml_tensor * mtmd_graph::build_vit(
             cb(cur, "layer_out_scaled", il);
         }
 
+        if (opts.callback_post_ffn) {
+            opts.callback_post_ffn(cur, il);
+        }
+
         inpL = cur;
     }
 
