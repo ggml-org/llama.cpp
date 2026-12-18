@@ -926,6 +926,9 @@ class GGUFWriter:
     def add_expert_gating_func(self, value: ExpertGatingFuncType) -> None:
         self.add_uint32(Keys.LLM.EXPERT_GATING_FUNC.format(arch=self.arch), value.value)
 
+    def add_router_bias_space(self, value: str) -> None:
+        self.add_string(Keys.LLM.ROUTER_BIAS_SPACE.format(arch=self.arch), value)
+
     def add_swiglu_clamp_exp(self, values: Sequence[float]) -> None:
         self.add_array(Keys.LLM.SWIGLU_CLAMP_EXP.format(arch=self.arch), values)
 
@@ -1126,6 +1129,9 @@ class GGUFWriter:
 
     def add_target_layers(self, value: Sequence[int]) -> None:
         self.add_array(Keys.LLM.TARGET_LAYERS.format(arch=self.arch), value)
+
+    def add_target_feature_tap(self, value: str) -> None:
+        self.add_string(Keys.LLM.TARGET_FEATURE_TAP.format(arch=self.arch), value)
 
     def add_target_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.TARGET_HIDDEN_SIZE.format(arch=self.arch), value)
@@ -1331,6 +1337,9 @@ class GGUFWriter:
 
     def add_ssm_conv_kernel(self, value: int) -> None:
         self.add_uint32(Keys.SSM.CONV_KERNEL.format(arch=self.arch), value)
+
+    def add_ssm_decay_min(self, value: float) -> None:
+        self.add_float32(Keys.SSM.DECAY_MIN.format(arch=self.arch), value)
 
     def add_ssm_inner_size(self, value: int) -> None:
         self.add_uint32(Keys.SSM.INNER_SIZE.format(arch=self.arch), value)
@@ -1557,6 +1566,9 @@ class GGUFWriter:
     def add_decision_score_bias(self, values: Sequence[float]) -> None:
         for i, value in enumerate(values):
             self.add_float32(Keys.Decision.SCORE_BIAS.format(arch=self.arch, n=len(values), i=i), value)
+
+    def add_decision_calibration(self, name: str, knots: Sequence[Sequence[float]]) -> None:
+        self.add_array(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), [float(v) for knot in knots for v in knot])
 
     # for vision models
 

@@ -940,6 +940,8 @@ struct mtmd_image_f32 {
         buf = new_buf;
     }
 
+    void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
+
     void from_u8(const mtmd_image_u8 & img) {
         auto size = img.get_size();
         nx_ = size.width;

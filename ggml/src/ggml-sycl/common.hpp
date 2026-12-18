@@ -268,7 +268,11 @@ typedef sycl::float2 dfloat2;
 
 #define MMVQ_MAX_BATCH_SIZE  8
 
-#if defined(GGML_SYCL_SUPPORT_XMX) && defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>)
+// GGML_SYCL_SUPPORT_XMX=OFF builds skip the XMX mat-vec kernels, as do spir64_gen builds for targets
+// without 16-wide DPAS (Xe-LPG, Xe-HPG) or mixed target lists, which cannot compile them
+#if defined(GGML_SYCL_SUPPORT_XMX) && defined(__INTEL_LLVM_COMPILER) && \
+    __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>) &&                 \
+    (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
 #    define GGML_SYCL_MMVQ_HAS_XMX
 #endif // GGML_SYCL_SUPPORT_XMX && __INTEL_LLVM_COMPILER
 
@@ -504,6 +508,7 @@ struct ggml_sycl_graph {
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
+    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
@@ -1200,7 +1205,7 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
         if (lane_id == 0) {
             shared_vals[warp_id] = val;
         }
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
         size_t nreduce = nwarps / WARP_SIZE;
         float tmp = 0.f;

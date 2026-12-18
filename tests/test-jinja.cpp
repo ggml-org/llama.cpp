@@ -579,6 +579,12 @@ static void test_expressions(testing & t) {
         "True"
     );
 
+    test_template(t, "array in array",
+        "{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}|{{ [1] in [[1], [2]] }}",
+        {{"x", json::array({"string", "null"})}},
+        "False|True|True"
+    );
+
     test_template(t, "dot notation",
         "{{ user.name }}",
         {{"user", {{"name", "Bob"}}}},
@@ -595,6 +601,15 @@ static void test_expressions(testing & t) {
         "{{ user.10 }}",
         {{"user", json::array({"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"})}},
         "k"
+    );
+
+    test_template(t, "dot notation (nested index)",
+        "{{ user.1.0 }}",
+        {{"user", json::array({
+            json::array({"a", "b"}),
+            json::array({"c", "d"})
+        })}},
+        "c"
     );
 
     test_template(t, "negative float (not dot notation)",
@@ -2902,6 +2917,12 @@ static void test_object_methods(testing & t) {
         "{% for v in obj.values() %}{{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"b", 2}}}},
         "1 2 "
+    );
+
+    test_template(t, "dictsort sanity check",
+        "{% set o_s = obj|dictsort %}{{ o_s.0[1] }}{{ obj.a }}",
+        {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
+        "33"
     );
 
     test_template(t, "dictsort ascending by key",

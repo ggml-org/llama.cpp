@@ -6,7 +6,7 @@ import re
 import sys
 import subprocess
 
-HTTPLIB_VERSION = "refs/tags/v0.70.0"
+HTTPLIB_VERSION = "refs/tags/v0.71.0"
 JSON_VERSION    = "v3.12.0"
 
 # Wuffs v0.4.0-alpha.12

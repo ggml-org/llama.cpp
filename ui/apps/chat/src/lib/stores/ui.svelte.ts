@@ -6,6 +6,7 @@
  * controls and the chat tab bar reacts to).
  */
 import {
+	MODELS_MANAGER_ENABLED,
 	ROUTES,
 	SETTINGS_KEYS,
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
@@ -18,7 +19,7 @@ import {
 } from '#lib/constants/index.ts';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
-import { isHuggingFaceHubOn } from '#lib/stores/huggingface.svelte.ts';
+import { isHuggingFaceModelSearchOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
@@ -142,12 +143,11 @@ class UiStore {
 	private revealTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/**
-	 * Whether Discover is available: the Hugging Face Hub API finds the models on the Hub, and the
-	 * models manager is where they are downloaded and loaded. Every Discover entry point hides
-	 * without both.
+	 * Whether Discover is available: the Search Hugging Face models setting asks for the models on
+	 * the Hub. Every Discover entry point hides without it.
 	 */
 	get isDiscoverEnabled(): boolean {
-		return isHuggingFaceHubOn() && this.isModelsManagerShown;
+		return isHuggingFaceModelSearchOn();
 	}
 
 	/** Whether the model details drawer is open. */
@@ -161,7 +161,9 @@ class UiStore {
 	 * already picks and loads models. The page itself stays reachable by its URL.
 	 */
 	get isModelsManagerShown(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER));
+		return (
+			MODELS_MANAGER_ENABLED && Boolean(settingsStore.getConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER))
+		);
 	}
 
 	/** Whether the models manager route is the current page. */
