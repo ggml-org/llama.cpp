@@ -421,6 +421,92 @@ void ggml_vec_dot_mkv2_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
     const block_mkv2 * GGML_RESTRICT x = vx;
     const float * GGML_RESTRICT y = vy;
 
+#if defined(__AVX512F__)
+    const __m512 lut = _mm512_setr_ps(
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3],
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3],
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3],
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3]);
+    const __m512i sh = _mm512_setr_epi32(
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    __m512 v_sum = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV2;
+        __m512 b_acc0 = _mm512_setzero_ps();
+        __m512 b_acc1 = _mm512_setzero_ps();
+        for (int w = 0; w < 4; w += 2) {
+            uint32_t w0, w1;
+            memcpy(&w0, x[i].qs + (w + 0) * 4, 4);
+            memcpy(&w1, x[i].qs + (w + 1) * 4, 4);
+            const __m512 c0 = _mm512_permutevar_ps(lut, _mm512_srlv_epi32(_mm512_set1_epi32((int)w0), sh));
+            const __m512 c1 = _mm512_permutevar_ps(lut, _mm512_srlv_epi32(_mm512_set1_epi32((int)w1), sh));
+            b_acc0 = _mm512_fmadd_ps(c0, _mm512_loadu_ps(yb + (w + 0) * 16), b_acc0);
+            b_acc1 = _mm512_fmadd_ps(c1, _mm512_loadu_ps(yb + (w + 1) * 16), b_acc1);
+        }
+        v_sum = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_add_ps(b_acc0, b_acc1), v_sum);
+    }
+    *s = _mm512_reduce_add_ps(v_sum);
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 lut = _mm256_setr_ps(
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3],
+        kvalues_mkv2[0], kvalues_mkv2[1], kvalues_mkv2[2], kvalues_mkv2[3]);
+    const __m256i sh_lo = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i sh_hi = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
+    __m256 v_sum = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV2;
+        __m256 b_acc0 = _mm256_setzero_ps();
+        __m256 b_acc1 = _mm256_setzero_ps();
+        for (int w = 0; w < 4; ++w) {
+            uint32_t word;
+            memcpy(&word, x[i].qs + w * 4, 4);
+            const __m256i vw = _mm256_set1_epi32((int)word);
+            const __m256 c0 = _mm256_permutevar_ps(lut, _mm256_srlv_epi32(vw, sh_lo));
+            const __m256 c1 = _mm256_permutevar_ps(lut, _mm256_srlv_epi32(vw, sh_hi));
+            b_acc0 = _mm256_fmadd_ps(c0, _mm256_loadu_ps(yb + w * 16 + 0), b_acc0);
+            b_acc1 = _mm256_fmadd_ps(c1, _mm256_loadu_ps(yb + w * 16 + 8), b_acc1);
+        }
+        v_sum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(b_acc0, b_acc1), v_sum);
+    }
+    const __m128 hi4 = _mm256_extractf128_ps(v_sum, 1);
+    __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(v_sum), hi4);
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+    *s = _mm_cvtss_f32(sum4);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const uint8x16_t lut_b = vreinterpretq_u8_f32(vld1q_f32(kvalues_mkv2));
+    const uint8_t boff_arr[16] = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+    const uint8x16_t boff = vld1q_u8(boff_arr);
+    float32x4_t v_sum = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV2;
+        float32x4_t b_acc0 = vdupq_n_f32(0.0f);
+        float32x4_t b_acc1 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < QK_MKV2 / 4; b += 2) {
+            const uint8_t bt0 = x[i].qs[b + 0];
+            const uint8_t bt1 = x[i].qs[b + 1];
+            const uint32_t q0 = (((uint32_t)(bt0 & 3u) << 2) * 0x01010101u);
+            const uint32_t q1 = (((uint32_t)((bt0 >> 2) & 3u) << 2) * 0x01010101u);
+            const uint32_t q2 = (((uint32_t)((bt0 >> 4) & 3u) << 2) * 0x01010101u);
+            const uint32_t q3 = (((uint32_t)((bt0 >> 6) & 3u) << 2) * 0x01010101u);
+            const uint32x4_t idx0_u32 = {q0, q1, q2, q3};
+            const float32x4_t c0 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_b, vaddq_u8(vreinterpretq_u8_u32(idx0_u32), boff)));
+            const uint32_t r0 = (((uint32_t)(bt1 & 3u) << 2) * 0x01010101u);
+            const uint32_t r1 = (((uint32_t)((bt1 >> 2) & 3u) << 2) * 0x01010101u);
+            const uint32_t r2 = (((uint32_t)((bt1 >> 4) & 3u) << 2) * 0x01010101u);
+            const uint32_t r3 = (((uint32_t)((bt1 >> 6) & 3u) << 2) * 0x01010101u);
+            const uint32x4_t idx1_u32 = {r0, r1, r2, r3};
+            const float32x4_t c1 = vreinterpretq_f32_u8(vqtbl1q_u8(lut_b, vaddq_u8(vreinterpretq_u8_u32(idx1_u32), boff)));
+            b_acc0 = vfmaq_f32(b_acc0, c0, vld1q_f32(yb + (b + 0) * 4));
+            b_acc1 = vfmaq_f32(b_acc1, c1, vld1q_f32(yb + (b + 1) * 4));
+        }
+        v_sum = vfmaq_f32(v_sum, vdupq_n_f32(d), vaddq_f32(b_acc0, b_acc1));
+    }
+    *s = vaddvq_f32(v_sum);
+#else
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
@@ -436,6 +522,7 @@ void ggml_vec_dot_mkv2_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
         sumf += d * acc;
     }
     *s = sumf;
+#endif
 }
 
 void ggml_vec_dot_mkv4_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -450,6 +537,111 @@ void ggml_vec_dot_mkv4_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
     const block_mkv4 * GGML_RESTRICT x = vx;
     const float * GGML_RESTRICT y = vy;
 
+#if defined(__AVX512F__)
+    const __m512 lut = _mm512_loadu_ps(kvalues_mkv4);
+    const __m512i sh = _mm512_setr_epi32(
+        0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
+    __m512 v_sum = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV4;
+        __m512 b_acc0 = _mm512_setzero_ps();
+        __m512 b_acc1 = _mm512_setzero_ps();
+        for (int w = 0; w < 8; w += 4) {
+            uint32_t w0, w1, w2, w3;
+            memcpy(&w0, x[i].qs + (w + 0) * 4, 4);
+            memcpy(&w1, x[i].qs + (w + 1) * 4, 4);
+            memcpy(&w2, x[i].qs + (w + 2) * 4, 4);
+            memcpy(&w3, x[i].qs + (w + 3) * 4, 4);
+            const __m512i v01 = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_set1_epi32((int)w0)),
+                _mm256_set1_epi32((int)w1), 1);
+            const __m512i v23 = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_set1_epi32((int)w2)),
+                _mm256_set1_epi32((int)w3), 1);
+            const __m512 c0 = _mm512_permutexvar_ps(_mm512_srlv_epi32(v01, sh), lut);
+            const __m512 c1 = _mm512_permutexvar_ps(_mm512_srlv_epi32(v23, sh), lut);
+            b_acc0 = _mm512_fmadd_ps(c0, _mm512_loadu_ps(yb + (w + 0) * 8), b_acc0);
+            b_acc1 = _mm512_fmadd_ps(c1, _mm512_loadu_ps(yb + (w + 2) * 8), b_acc1);
+        }
+        v_sum = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_add_ps(b_acc0, b_acc1), v_sum);
+    }
+    *s = _mm512_reduce_add_ps(v_sum);
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 lut_lo = _mm256_loadu_ps(kvalues_mkv4 + 0);
+    const __m256 lut_hi = _mm256_loadu_ps(kvalues_mkv4 + 8);
+    const __m256i sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    __m256 v_sum = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV4;
+        __m256 b_acc0 = _mm256_setzero_ps();
+        __m256 b_acc1 = _mm256_setzero_ps();
+        for (int w = 0; w < 8; w += 2) {
+            uint32_t w0, w1;
+            memcpy(&w0, x[i].qs + (w + 0) * 4, 4);
+            memcpy(&w1, x[i].qs + (w + 1) * 4, 4);
+            const __m256i idx0 = _mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh);
+            const __m256i idx1 = _mm256_srlv_epi32(_mm256_set1_epi32((int)w1), sh);
+            const __m256 c0 = _mm256_blendv_ps(
+                _mm256_permutevar8x32_ps(lut_lo, idx0),
+                _mm256_permutevar8x32_ps(lut_hi, idx0),
+                _mm256_castsi256_ps(_mm256_slli_epi32(idx0, 28)));
+            const __m256 c1 = _mm256_blendv_ps(
+                _mm256_permutevar8x32_ps(lut_lo, idx1),
+                _mm256_permutevar8x32_ps(lut_hi, idx1),
+                _mm256_castsi256_ps(_mm256_slli_epi32(idx1, 28)));
+            b_acc0 = _mm256_fmadd_ps(c0, _mm256_loadu_ps(yb + (w + 0) * 8), b_acc0);
+            b_acc1 = _mm256_fmadd_ps(c1, _mm256_loadu_ps(yb + (w + 1) * 8), b_acc1);
+        }
+        v_sum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(b_acc0, b_acc1), v_sum);
+    }
+    const __m128 hi4 = _mm256_extractf128_ps(v_sum, 1);
+    __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(v_sum), hi4);
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+    *s = _mm_cvtss_f32(sum4);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const uint8x16x4_t lut_tbl = {{
+        vreinterpretq_u8_f32(vld1q_f32(kvalues_mkv4 +  0)),
+        vreinterpretq_u8_f32(vld1q_f32(kvalues_mkv4 +  4)),
+        vreinterpretq_u8_f32(vld1q_f32(kvalues_mkv4 +  8)),
+        vreinterpretq_u8_f32(vld1q_f32(kvalues_mkv4 + 12)),
+    }};
+    const uint8_t boff_arr[16] = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+    const uint8x16_t boff = vld1q_u8(boff_arr);
+    float32x4_t v_sum = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float * yb = y + i * QK_MKV4;
+        float32x4_t b_acc0 = vdupq_n_f32(0.0f);
+        float32x4_t b_acc1 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < QK_MKV4 / 2; b += 4) {
+            const uint8_t b0 = x[i].qs[b + 0];
+            const uint8_t b1 = x[i].qs[b + 1];
+            const uint8_t b2 = x[i].qs[b + 2];
+            const uint8_t b3 = x[i].qs[b + 3];
+            const uint32x4_t idx0_u32 = {
+                ((uint32_t)(b0 & 0x0Fu) << 2) * 0x01010101u,
+                ((uint32_t)(b0 >> 4)    << 2) * 0x01010101u,
+                ((uint32_t)(b1 & 0x0Fu) << 2) * 0x01010101u,
+                ((uint32_t)(b1 >> 4)    << 2) * 0x01010101u,
+            };
+            const uint32x4_t idx1_u32 = {
+                ((uint32_t)(b2 & 0x0Fu) << 2) * 0x01010101u,
+                ((uint32_t)(b2 >> 4)    << 2) * 0x01010101u,
+                ((uint32_t)(b3 & 0x0Fu) << 2) * 0x01010101u,
+                ((uint32_t)(b3 >> 4)    << 2) * 0x01010101u,
+            };
+            const float32x4_t c0 = vreinterpretq_f32_u8(vqtbl4q_u8(lut_tbl, vaddq_u8(vreinterpretq_u8_u32(idx0_u32), boff)));
+            const float32x4_t c1 = vreinterpretq_f32_u8(vqtbl4q_u8(lut_tbl, vaddq_u8(vreinterpretq_u8_u32(idx1_u32), boff)));
+            b_acc0 = vfmaq_f32(b_acc0, c0, vld1q_f32(yb + b * 2 + 0));
+            b_acc1 = vfmaq_f32(b_acc1, c1, vld1q_f32(yb + b * 2 + 4));
+        }
+        v_sum = vfmaq_f32(v_sum, vdupq_n_f32(d), vaddq_f32(b_acc0, b_acc1));
+    }
+    *s = vaddvq_f32(v_sum);
+#else
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
@@ -463,6 +655,7 @@ void ggml_vec_dot_mkv4_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
         sumf += d * acc;
     }
     *s = sumf;
+#endif
 }
 
 void ggml_vec_dot_q5_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
