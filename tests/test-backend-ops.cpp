@@ -17005,6 +17005,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // large prefill batches with and without mask and sinks
+    for (int hs : { 64, 128, 512, }) {
+        for (bool mask : { true, false, }) {
+            for (bool sinks : { true, false, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 512, 300, mask, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
+    // small batches with a long KV
+    for (int hs : { 64, 128, 512, }) {
+        for (int nh : { 1, 8, }) {
+            for (int nb : { 1, 5, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {2, 1}, 8200, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
