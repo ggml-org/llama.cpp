@@ -7,6 +7,10 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#if defined(__k1om__)
+#include "arch/knc/knc-vec.h"
+#endif
+
 #if defined(GGML_USE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 #endif
@@ -317,6 +321,10 @@ inline static void ggml_vec_dot_f16_unroll(const int n, const int xs, float * GG
 }
 
 inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float v) {
+#if defined(__k1om__)
+    ggml_knc_vec_mad_f32(n, y, x, v);
+    return;
+#endif
 #if defined(GGML_SIMD)
     #if defined(__ARM_FEATURE_SVE)
 
@@ -439,6 +447,10 @@ inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const 
 // y (F32) += x (F16)*v
 // on AVX512, AVX with F16C, NEON and RVV, x is widened to F32 in-register and fused into the multiply-add
 inline static void ggml_vec_mad_f16_f32(const int n, float * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v) {
+#if defined(__k1om__)
+    ggml_knc_vec_mad_f16_f32(n, y, x, v);
+    return;
+#endif
     int i = 0;
 #if defined(__AVX512F__)
     const __m512 vx = _mm512_set1_ps(v);
@@ -735,6 +747,10 @@ inline static void ggml_vec_mad1_f32(const int n, float * y, const float * x, co
 
 //inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) { for (int i = 0; i < n; ++i) y[i] *= v;          }
 inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) {
+#if defined(__k1om__)
+    ggml_knc_vec_scale_f32(n, y, v);
+    return;
+#endif
 #if defined(GGML_USE_ACCELERATE)
     vDSP_vsmul(y, 1, &v, y, 1, n);
 #elif defined(GGML_SIMD)

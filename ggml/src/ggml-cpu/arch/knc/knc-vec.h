@@ -5,6 +5,8 @@
 
 #if defined(__k1om__)
 
+#include "ggml.h"
+
 // z[i] = x[i] + y[i]. z may be x or y.
 static inline void ggml_knc_vec_add_f32(const int n, float * z, const float * x, const float * y) {
     int i = 0;
@@ -78,6 +80,70 @@ static inline void ggml_knc_vec_scale_mul_f32(const int n, float * y, const floa
     }
     for (; i < n; ++i) {
         y[i] = x[i] * s * w[i];
+    }
+}
+
+// y[i] += x[i]*v, x in F16. Fused multiply-add, so the last bit may differ from the plain C version.
+static inline void ggml_knc_vec_mad_f16_f32(const int n, float * y, const ggml_fp16_t * x, const float v) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[V],\t%%zmm2\n\t"
+            "vloadunpacklps\t(%[X])%{float16%},\t%%zmm1\n\t"   // 16 values of x, f16 -> f32
+            "vloadunpackhps\t64(%[X])%{float16%},\t%%zmm1\n\t"
+            "vloadunpackld\t(%[Y]),\t%%zmm0\n\t"
+            "vloadunpackhd\t64(%[Y]),\t%%zmm0\n\t"
+            "vfmadd231ps\t%%zmm2,\t%%zmm1,\t%%zmm0\n\t"          // y += x*v
+            "vpackstorelps\t%%zmm0,\t(%[Y])\n\t"
+            "vpackstorehps\t%%zmm0,\t64(%[Y])\n\t"
+            :
+            : [X] "r" (x + i), [Y] "r" (y + i), [V] "m" (v)
+            : "zmm0", "zmm1", "zmm2", "memory");
+    }
+    for (; i < n; ++i) {
+        y[i] += ggml_fp16_to_fp32(x[i])*v;
+    }
+}
+
+// y[i] += x[i]*v. Fused multiply-add.
+static inline void ggml_knc_vec_mad_f32(const int n, float * y, const float * x, const float v) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[V],\t%%zmm2\n\t"
+            "vloadunpackld\t(%[X]),\t%%zmm1\n\t"
+            "vloadunpackhd\t64(%[X]),\t%%zmm1\n\t"
+            "vloadunpackld\t(%[Y]),\t%%zmm0\n\t"
+            "vloadunpackhd\t64(%[Y]),\t%%zmm0\n\t"
+            "vfmadd231ps\t%%zmm2,\t%%zmm1,\t%%zmm0\n\t"          // y += x*v
+            "vpackstorelps\t%%zmm0,\t(%[Y])\n\t"
+            "vpackstorehps\t%%zmm0,\t64(%[Y])\n\t"
+            :
+            : [X] "r" (x + i), [Y] "r" (y + i), [V] "m" (v)
+            : "zmm0", "zmm1", "zmm2", "memory");
+    }
+    for (; i < n; ++i) {
+        y[i] += x[i]*v;
+    }
+}
+
+// y[i] *= v.
+static inline void ggml_knc_vec_scale_f32(const int n, float * y, const float v) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[V],\t%%zmm2\n\t"
+            "vloadunpackld\t(%[Y]),\t%%zmm0\n\t"
+            "vloadunpackhd\t64(%[Y]),\t%%zmm0\n\t"
+            "vmulps\t%%zmm2,\t%%zmm0,\t%%zmm0\n\t"
+            "vpackstorelps\t%%zmm0,\t(%[Y])\n\t"
+            "vpackstorehps\t%%zmm0,\t64(%[Y])\n\t"
+            :
+            : [Y] "r" (y + i), [V] "m" (v)
+            : "zmm0", "zmm2", "memory");
+    }
+    for (; i < n; ++i) {
+        y[i] *= v;
     }
 }
 

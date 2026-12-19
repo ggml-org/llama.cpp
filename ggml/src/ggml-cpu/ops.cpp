@@ -9658,9 +9658,14 @@ static void ggml_flash_attn_ext_reduce_partials(
             const float scale_old = expf(M_final - M_new);
             const float scale_new = expf(M_chunk - M_new);
 
+#if defined(__k1om__)
+            ggml_vec_scale_f32(DV, VKQ_final, scale_old);
+            ggml_vec_mad_f32(DV, VKQ_final, VKQ_chunk, scale_new);
+#else
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ_final[d] = VKQ_final[d] * scale_old + VKQ_chunk[d] * scale_new;
             }
+#endif
             S_final = S_final * scale_old + S_chunk * scale_new;
             M_final = M_new;
         }
