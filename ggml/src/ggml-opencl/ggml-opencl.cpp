@@ -1279,16 +1279,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (ggml_get_op_params_i32(glu, 1) /* swapped */) {
             return false;
         }
-        // only the GLU ops implemented by glu_apply in gemv_noshuffle_q4_k_f32.cl
-        switch (ggml_get_glu_op(glu)) {
-            case GGML_GLU_OP_REGLU:
-            case GGML_GLU_OP_GEGLU:
-            case GGML_GLU_OP_SWIGLU:
-            case GGML_GLU_OP_GEGLU_ERF:
-            case GGML_GLU_OP_GEGLU_QUICK:
-                break;
-            default:
-                return false;
+        // SWIGLU only: with GEGLU (gemma-4 E4B Q4_K_M) the fused kernel's single-token perplexity is
+        // 442 vs 99 unfused on the Adreno 850, growing with the K split, while the op test passes
+        if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+            return false;
         }
         // the fused kernel reads the standard noshuffle image layout; the tiled
         // layout packs weights differently -> defer those to the per-op path
