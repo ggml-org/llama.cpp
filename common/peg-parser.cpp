@@ -821,17 +821,28 @@ struct parser_executor {
 
         const auto & matcher = p.matcher;
 
-        // Scan input and check for delimiters
+        // A delimiter-free scan can reuse its valid UTF-8 prefix after an append.
+        auto * progress = p.branches.empty() ? ctx.rest_progress : nullptr;
         size_t pos = start_pos;
-        size_t last_valid_pos = start_pos;
+        if (progress && progress->start == start_pos) {
+            pos = progress->end;
+        }
+        size_t last_valid_pos = pos;
         std::vector<common_peg_invalid_utf8> invalid_utf8;
+
+        auto need_more_input = [&] {
+            if (progress && invalid_utf8.empty()) {
+                *progress = { start_pos, last_valid_pos };
+            }
+            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+        };
 
         while (pos < ctx.input.size()) {
             auto step = matcher.next(ctx.input, ctx.tokens, pos);
 
             if (step.status == utf8_parse_result::INCOMPLETE && ctx.is_lenient()) {
                 // The rest of the sequence may still arrive, return what we have so far
-                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+                return need_more_input();
             }
 
             if (step.status != utf8_parse_result::SUCCESS) {
@@ -863,7 +874,7 @@ struct parser_executor {
 
         if (last_valid_pos == ctx.input.size() && ctx.is_lenient()) {
             // Reached the end of a partial stream, there might still be more input that we need to consume.
-            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+            return need_more_input();
         }
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
     }
