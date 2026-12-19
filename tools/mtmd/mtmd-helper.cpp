@@ -682,14 +682,22 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
         target_frames = n;
         fps_target    = (float) n / duration;
 
-        // same frames as the reference processors:
-        // MuseGlimmer uses float64 linspace truncation; Qwen3VL/LFM3 round to nearest integer
-        const double step = n > 1 && src.n_frames > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
+        const int32_t last = n > 1 && src.n_frames > 1 ? src.n_frames - 1 : 0;
         frame_indices.resize(n);
-        for (int32_t i = 0; i < n; i++) {
-            frame_indices[i] = tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER
-                             ? (int32_t) (i * step)
-                             : (int32_t) std::nearbyint(i * step);
+        if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+            // torch.linspace(...).long() computes each half from the nearest endpoint in float32.
+            const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
+            for (int32_t i = 0; i < n - 1; i++) {
+                frame_indices[i] = i < n / 2 ? (int32_t) (i * step)
+                                             : (int32_t) std::fma(-step, (float) (n - 1 - i), (float) last);
+            }
+            frame_indices.back() = last;
+        } else {
+            // Qwen3VL and LFM3 round to the nearest integer.
+            const double step = n > 1 ? (double) last / (n - 1) : 0.0;
+            for (int32_t i = 0; i < n; i++) {
+                frame_indices[i] = (int32_t) std::nearbyint(i * step);
+            }
         }
         src_fps      = src.fps;
         n_src_frames = src.n_frames;
