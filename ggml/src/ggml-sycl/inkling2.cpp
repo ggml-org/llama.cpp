@@ -737,6 +737,7 @@ static int match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_sycl_depth_mi
     const ggml_tensor * query = has_rep ? rep->src[0] : mm->src[1];
 
     if (mm->src[0] != cc || mm->src[1] != (has_rep ? rep : query) || sm->src[0] != mm || sm->src[1] || sm->src[2] ||
+        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
         ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != sm || op->src[0] != cc || op->src[1] != tr) {
         return 0;
     }
@@ -754,7 +755,7 @@ static int match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_sycl_depth_mi
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_SYCL_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 ||
-        (!has_rep && T != 1) || op->ne[0] != ne || op->ne[1] != Q || op->ne[2] != T || !ggml_is_contiguous(op)) {
+        (!has_rep && T != 1) || op->ne[0] != ne || op->ne[1] != Q || op->ne[2] != T || op->ne[3] != 1 || !ggml_is_contiguous(op)) {
         return 0;
     }
 
