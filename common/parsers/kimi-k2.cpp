@@ -20,9 +20,10 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         "</think>",
     };
 
-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     const std::string SECTION_BEGIN = "<|tool_calls_section_begin|>";
     const std::string SECTION_END   = "<|tool_calls_section_end|>";
@@ -69,6 +70,12 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
             p.optional(p.literal(THINK_END))) : p.eps();
         auto generation_prompt = p.literal(GEN_PROMPT);
 
+        if (has_response_format) {
+            // Close the optional reasoning block before the required JSON answer.
+            auto thinking = extract_reasoning ? p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END) : p.eps();
+            auto answer = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+            return generation_prompt + thinking + p.space() + answer + p.space() + end;
+        }
 
         // Content only parser (no tools)
         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -112,7 +119,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
     });
 
     if (include_grammar) {
-        data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });
