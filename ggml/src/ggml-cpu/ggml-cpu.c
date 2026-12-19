@@ -515,6 +515,7 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+    bool         has_cpumask;
 
     enum ggml_status ec;
 };
@@ -3482,6 +3483,11 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
 // Start processing new graph
 static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int n_threads)
 {
+    // Worker 0 is the caller, which can change even when the pool stays active.
+    if (threadpool->has_cpumask) {
+        ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+    }
+
     // Always take the mutex here because the worker threads are doing hybrid poll/wait
 
     ggml_mutex_lock(&threadpool->mutex);
@@ -3497,11 +3503,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_seq_cst);
 
     if (threadpool->pause) {
-       // Update main thread prio and affinity to match the threadpool settings
        ggml_thread_apply_priority(threadpool->prio);
-       if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
-           ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
-       }
 
        // resume does cond broadcast
        ggml_threadpool_resume_locked(threadpool);
@@ -3535,6 +3537,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
+        threadpool->has_cpumask      = ggml_thread_cpumask_is_valid(tpp->cpumask);
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
@@ -3576,9 +3579,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
 
     if (!threadpool->pause) {
-        // Update main thread prio and affinity at the start, otherwise we'll do it in resume
         ggml_thread_apply_priority(threadpool->prio);
-        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+        if (threadpool->has_cpumask) {
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
