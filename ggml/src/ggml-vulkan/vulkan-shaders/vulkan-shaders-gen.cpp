@@ -87,6 +87,13 @@ bool is_k_quant(const std::string& type_name) {
     return string_ends_with(type_name, "_k");
 }
 
+// Types with an integer dot product mat-vec shader (mul_mat_vecq.comp, activations quantized to q8_1).
+bool is_mmvq_type(const std::string& type_name) {
+    return is_legacy_quant(type_name) || type_name == "mxfp4" || is_k_quant(type_name) ||
+           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" ||
+           type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs" || type_name == "iq4_nl";
+}
+
 bool is_iq_quant(const std::string& type_name) {
     return string_starts_with(type_name, "iq");
 }
@@ -492,7 +499,7 @@ void process_shaders() {
         }
 
         // mul mat vec with integer dot product
-        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
+        if (is_mmvq_type(tname)) {
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
@@ -1009,7 +1016,7 @@ void write_output_files(const char * header, const char * source) {
 
     for (const std::string btype : {"f16", "f32", "q8_1"}) {
         for (const auto & type : type_names) {
-            if (btype == "q8_1" && !is_legacy_quant(type) && type != "mxfp4" && !is_k_quant(type) && type != "iq1_s" && type != "iq1_m" && type != "iq4_xs") {
+            if (btype == "q8_1" && !is_mmvq_type(type)) {
                 continue;
             }
             write_dmmv(type, btype, false, "");
