@@ -271,6 +271,58 @@ int main() {
         }
     }
 
+    // seq_keep clears cells on non-target streams when kv_unified is false
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+            std::vector<llama_token>    token(n, 1);
+            std::vector<llama_pos>      pos(n);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::iota(pos.begin(), pos.end(), p0);
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+
+            return sinfo.head();
+        };
+
+        GGML_ASSERT(add(0, 0, 8) == 0);
+        GGML_ASSERT(add(1, 0, 4) == 0);
+        GGML_ASSERT(kv.seq_pos_max(0) == 7 && kv.seq_pos_max(1) == 3);
+
+        kv.seq_keep(0);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(1) == -1 && kv.seq_pos_max(1) == -1);
+
+        // cleared stream resets allocator head to cell 0
+        GGML_ASSERT(add(1, 0, 2) == 0);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 1);
+
+        kv.seq_keep(1);
+        GGML_ASSERT(kv.seq_pos_min(0) == -1 && kv.seq_pos_max(0) == -1);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 1);
+        GGML_ASSERT(add(0, 0, 2) == 0);
+    }
+
     llama_backend_free();
     return 0;
 }
