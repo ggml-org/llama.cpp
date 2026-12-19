@@ -1223,7 +1223,8 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     if (it != cache.end()) {
         return it->second;
     }
-    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data);
+    const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1289,7 +1290,8 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data, epilogue, ep.tensors.size());
+    const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {

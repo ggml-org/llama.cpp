@@ -24,6 +24,32 @@
 #extension GL_EXT_shader_8bit_storage : require
 #endif
 
+// Qualcomm drivers miscompile unpack8() and pack32() on 8-bit vectors. On those devices the host
+// defines AVOID_8BIT_VECTORS, and the 8-bit vector types and these two builtins are replaced
+// with 32-bit integer code. FP8, FP4 and coopmat2 shaders need the real 8-bit types and keep them.
+#if defined(AVOID_8BIT_VECTORS) && !defined(DATA_A_F8_E4M3) && !defined(USE_OCP_FP4) && !defined(COOPMAT2)
+uvec4 avoid8_unpack8(const uint32_t w) {
+    return uvec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+}
+ivec4 avoid8_unpack8(const int32_t w) {
+    return ivec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+}
+uint32_t avoid8_pack32(const uvec4 v) {
+    return (v.x & 0xFFu) | ((v.y & 0xFFu) << 8) | ((v.z & 0xFFu) << 16) | (v.w << 24);
+}
+int32_t avoid8_pack32(const ivec4 v) {
+    return int32_t((uint(v.x) & 0xFFu) | ((uint(v.y) & 0xFFu) << 8) | ((uint(v.z) & 0xFFu) << 16) | (uint(v.w) << 24));
+}
+uint32_t avoid8_pack32(const u16vec2 v) { return pack32(v); }
+int32_t avoid8_pack32(const i16vec2 v) { return pack32(v); }
+#define unpack8 avoid8_unpack8
+#define pack32  avoid8_pack32
+#define i8vec2  ivec2
+#define u8vec2  uvec2
+#define i8vec4  ivec4
+#define u8vec4  uvec4
+#endif
+
 #if defined(DATA_A_F32)
 #define QUANT_K 1
 #define QUANT_R 1

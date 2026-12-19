@@ -1996,6 +1996,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
     const uint32_t fp_align  = fp_size;
     const uint32_t fp2_size  = 2u * fp_size;
     const uint32_t fp2_align = device->fp16 ? 4u : 8u;
+    // AVOID_8BIT_VECTORS turns the u8vec2 in the shared tile into a uvec2
+    const uint32_t u8v2      = device->avoid_8bit_vectors ? 8u : 2u;
 
     struct member { uint32_t size, align; };
     auto std430_size = [](std::initializer_list<member> members) {
@@ -2020,7 +2022,7 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
         case GGML_TYPE_MXFP4:   block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
         case GGML_TYPE_IQ4_NL:  block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
         case GGML_TYPE_NVFP4:   block_a_size = std430_size({{32, 4}, {fp2_size, fp2_align}});                 break; // qs[8] + d_scales(vec2)
-        case GGML_TYPE_Q2_K:    block_a_size = std430_size({{ 8, 4}, {2, 2}, {fp2_size, fp2_align}});         break; // qs[2] + scales(u8vec2) + dm(vec2)
+        case GGML_TYPE_Q2_K:    block_a_size = std430_size({{ 8, 4}, {u8v2, u8v2}, {fp2_size, fp2_align}});   break; // qs[2] + scales(u8vec2) + dm(vec2)
         case GGML_TYPE_Q3_K:    block_a_size = std430_size({{16, 4}, {fp2_size, fp2_align}});                 break; // qs[4] + d_scales(vec2)
         case GGML_TYPE_Q4_K:    block_a_size = std430_size({{16, 4}, {fp2_size, fp2_align}});                 break; // qs[4] + dm(vec2)
         case GGML_TYPE_Q5_K:    block_a_size = std430_size({{32, 4}, {fp2_size, fp2_align}});                 break; // qs[8] + dm(vec2)
@@ -2297,6 +2299,15 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, const
             }
         }, &result);
     return result;
+}
+
+// The recipe compiled for this device: one more NAME=VALUE line where 8-bit vectors are avoided.
+std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const char * data) {
+    std::string recipe(data, size);
+    if (device->avoid_8bit_vectors) {
+        recipe += "AVOID_8BIT_VECTORS=1\n";
+    }
+    return recipe;
 }
 
 // Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
@@ -5330,7 +5341,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // at the end to flip compile_pending/compiled and notify waiters.
     if (has_claimed_task) {
         auto & task = claimed_task;
-        const auto & shader = ggml_vk_cached_shader(task.shader_size, task.shader_data);
+        const std::string recipe = ggml_vk_shader_recipe(device, task.shader_size, task.shader_data);
+        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data());
         if (shader.spirv.empty()) {
             GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
         }
@@ -5576,6 +5588,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
+        // Qualcomm's proprietary driver miscompiles unpack8()/pack32() on 8-bit vectors, see types.glsl
+        const char * avoid_8bit = getenv("GGML_VK_AVOID_8BIT_VECTORS");
+        device->avoid_8bit_vectors = avoid_8bit ? strcmp(avoid_8bit, "0") != 0 : device->driver_id == vk::DriverId::eQualcommProprietary;
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
