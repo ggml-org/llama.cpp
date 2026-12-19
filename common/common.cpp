@@ -1472,7 +1472,8 @@ void common_moe_cache_fit(common_params & params) {
     // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
     // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
     // a draft context has compute buffers of its own when the cache keeps experts in those of the main context, which is taken as given for the larger ubatches
-    // its ubatch does not grow with the one of the main context, unless it is given: it has no cache, and its compute buffers would take memory from the cache
+    // its ubatch does not grow with the one of the main context, unless it is given: it has no MoE cache, so it uploads no experts per ubatch,
+    // and its larger compute buffers would take memory from the cache of the main context
     // a preset can set the ubatch and the batch size too
     static const int32_t n_ubatch_default = common_params().n_ubatch;
     static const int32_t n_batch_default  = common_params().n_batch;
