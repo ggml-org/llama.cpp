@@ -565,11 +565,26 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
-        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+        // last 90% of the nodes are encoded. the capture keeps the path below
+        // with an abort callback, use this path for any n_cb: the path below does not ask the callback outside a capture
+        if ((n_cb == 1 || ctx->abort_callback != NULL) && !use_capture) {
             const int n_nodes_chunk = 256;
+            const int n_in_flight   = 2; // with an abort callback, max chunks committed ahead of the GPU
+
+            const NSUInteger first = ctx->cmd_bufs_ext.count;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                if (ctx->abort_callback && i0 > 0) {
+                    const NSUInteger n_committed = ctx->cmd_bufs_ext.count - first;
+                    if (n_committed >= (NSUInteger) n_in_flight) {
+                        [ctx->cmd_bufs_ext[first + n_committed - n_in_flight] waitUntilCompleted];
+                    }
+                    if (ctx->abort_callback(ctx->abort_callback_data)) {
+                        GGML_LOG_INFO("%s: aborted at node %d of %d\n", __func__, i0, gf->n_nodes);
+                        return GGML_STATUS_ABORTED;
+                    }
+                }
+
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
