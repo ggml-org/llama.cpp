@@ -25,6 +25,10 @@
 // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
 #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
 
+// shuffle 32-bit elements within each 128-bit lane of a 512-bit vector
+#define MM512_SHUFFLE_EPI32X2(a, b, imm) \
+    _mm512_castps_si512(_mm512_shuffle_ps(_mm512_castsi512_ps(a), _mm512_castsi512_ps(b), imm))
+
 #if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 // multiply int8_t, add results pairwise twice
 static inline __m128i mul_sum_i8_pairs(const __m128i x, const __m128i y) {
@@ -2183,7 +2187,105 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     uint32_t utmp[4];
 
-#if defined __AVX2__
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
+    UNUSED(utmp);
+    UNUSED(kmask1);
+    UNUSED(kmask2);
+    UNUSED(kmask3);
+
+    // Unpack the 6-bit scales/minima into the layout expected by vpdpwssd.
+    // Each 32-bit lane duplicates mn[k] (lower half) or sc[k] (upper half),
+    // matching the bsums pair and the dot product pair of sub-block k.
+    static const uint8_t scales_idx[32] = {
+          4,  5,  6,  7, 31, 31, 31, 31, // sc[0..3]
+         12, 13, 14, 15,  4,  5,  6,  7, // sc[4..7]
+          8,  9, 10, 11, 31, 31, 31, 31, // mn[0..3]
+         12, 13, 14, 15,  8,  9, 10, 11, // mn[4..7]
+    };
+
+    static const uint32_t scales_mask[8] = { 0x3f3f3f3f, 0, 0x0f0f0f0f, 0xc0c0c0c0, 0x3f3f3f3f, 0, 0xf0f0f0f0, 0xc0c0c0c0 };
+
+    static const uint32_t scales_shifts[8] = { 0, 0, 0, 2, 0, 0, 4, 2 };
+
+    static const uint8_t scmn_idx[64] = {
+        16, 0,16, 0, 17, 0,17, 0, 18, 0,18, 0, 19, 0,19, 0,
+        24, 0,24, 0, 25, 0,25, 0, 26, 0,26, 0, 27, 0,27, 0,
+        0, 0, 0, 0,  1, 0, 1, 0,  2, 0, 2, 0,  3, 0, 3, 0,
+        8, 0, 8, 0,  9, 0, 9, 0, 10, 0,10, 0, 11, 0,11, 0,
+   };
+
+    static const uint16_t sum_idx[32] = {
+        0, 0,  0,  0, 0,  0,  0,  0, 0,  0,  0,  0, 0,  0,  0,  0,
+        0, 8, 16, 24, 1,  9, 17, 25, 4, 12, 20, 28, 5, 13, 21, 29,
+    };
+
+    static const uint8_t reduce_shidx[64] = {
+        0, 0, 0, 1, 0, 0, 4, 5, 0, 0, 8, 9, 0, 0, 12, 13,
+        0, 0, 0, 1, 0, 0, 4, 5, 0, 0, 8, 9, 0, 0, 12, 13,
+        0, 0, 0, 1, 0, 0, 4, 5, 0, 0, 8, 9, 0, 0, 12, 13,
+        0, 0, 0, 1, 0, 0, 4, 5, 0, 0, 8, 9, 0, 0, 12, 13,
+    };
+
+    const __m256i scales_idx_m   = _mm256_loadu_si256((const __m256i *) scales_idx);
+    const __m256i scales_mask_m  = _mm256_loadu_si256((const __m256i *) scales_mask);
+    const __m256i scales_shift_m = _mm256_loadu_si256((const __m256i *) scales_shifts);
+    const __m512i sum_idx_m      = _mm512_loadu_si512((const __m512i *) sum_idx);
+    const __m512i reduce_shidx_m = _mm512_loadu_si512((const __m512i *) reduce_shidx);
+    const __m512i scmn_idx_m     = _mm512_loadu_si512((const __m512i *) scmn_idx);
+
+    __m512 total_both = _mm512_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const block_q4_K * GGML_RESTRICT xi = x + i;
+        const block_q8_K * GGML_RESTRICT yi = y + i;
+
+        const __m128i d_dmin_scales = _mm_loadu_si128((const __m128i *) xi);
+
+        const __m256i permuted = _mm256_permutexvar_epi8(scales_idx_m, _mm256_castsi128_si256(d_dmin_scales));
+        const __m256i masked   = _mm256_and_si256(permuted, scales_mask_m);
+        const __m256i shifted  = _mm256_srlv_epi32(masked, scales_shift_m);
+        const __m256i mixed    = _mm256_or_si256(shifted, _mm256_srli_epi64(shifted, 32));
+
+        const __m512i scmn_m = _mm512_maskz_permutexvar_epi8(0x5555555555555555, scmn_idx_m, _mm512_castsi256_si512(mixed));
+
+        __m512i prodsum[4];
+        for (int j = 0; j < QK_K/64; ++j) {
+            // Broadcast 32 bytes so the low half yields low nibbles and the
+            // shifted high half yields high nibbles for dpbusd.
+            const __m512i q4 = _mm512_broadcast_i32x8(_mm256_loadu_si256((const __m256i *) (xi->qs + 32*j)));
+            const __m512i x_m = _mm512_and_epi32(_mm512_set1_epi16(0x0f0f), _mm512_mask_srli_epi16(q4, 0xffff0000, q4, 4));
+            prodsum[j] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), x_m, _mm512_loadu_si512((const __m512i *) (yi->qs + 64*j)));
+        }
+
+        // Truncate values to 16 bits and interleave them into two registers; 16*(u4*i8) is +/- 30720 so it fits
+        const __m512i psum_a0 = _mm512_mask_shuffle_epi8(prodsum[0], 0xcccccccccccccccc, prodsum[1], reduce_shidx_m);
+        const __m512i psum_a1 = _mm512_mask_shuffle_epi8(prodsum[2], 0xcccccccccccccccc, prodsum[3], reduce_shidx_m);
+
+        // Shuffle and sum into one vector, then shift right by 2*16 bits and add; top half of each 64-bits is unused
+        const __m512i psum_b0 = MM512_SHUFFLE_EPI32X2(psum_a0, psum_a1, 0x44);
+        const __m512i psum_b1 = MM512_SHUFFLE_EPI32X2(psum_a0, psum_a1, 0xbb);
+
+        const __m512i psum_c0 = _mm512_add_epi16(psum_b0, psum_b1);
+        const __m512i psum_c1 = _mm512_add_epi16(psum_c0, _mm512_srli_epi64(psum_c0, 32));
+
+        const __m128 d_dmin = _mm_mul_ps(_mm_cvtph_ps(d_dmin_scales), _mm_broadcast_ss(&yi->d));
+        // Lanes 0..7 scale the minimum sum by dmin, lanes 8..15 the main sum by d.
+        const __m512 d_dmin_bc = _mm512_permutexvar_ps(
+            _mm512_set_epi32(0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1),
+            _mm512_castps128_ps512(d_dmin));
+
+        const __m256i bsums = _mm256_loadu_si256((const __m256i *) yi->bsums);
+        const __m512i joined = _mm512_mask_permutexvar_epi16(_mm512_castsi256_si512(bsums), 0xffff0000, sum_idx_m, psum_c1);
+        const __m512i madded = _mm512_dpwssd_epi32(_mm512_setzero_si512(), scmn_m, joined);
+
+        total_both = _mm512_fmadd_ps(_mm512_cvtepi32_ps(madded), d_dmin_bc, total_both);
+    }
+
+    // The minimum term is accumulated separately in the lower half; subtract it here.
+    const __m256 total = _mm256_sub_ps(_mm512_extractf32x8_ps(total_both, 1), _mm512_castps512_ps256(total_both));
+    *s = hsum_float_8(total);
+
+#elif defined __AVX2__
 
     const __m256i m4 = _mm256_set1_epi8(0xF);
 
