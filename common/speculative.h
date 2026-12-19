@@ -73,6 +73,9 @@ struct common_speculative_draft_params {
     // the generated draft from the last _draft() call
     llama_tokens * result;
 
+    // probability of each proposed token, in draft order; ANS prunes the draft with it
+    std::vector<float> * result_p = nullptr;
+
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 

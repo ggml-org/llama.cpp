@@ -10,6 +10,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-prune.h"
 
 #include <algorithm>
 #include <cassert>
@@ -437,6 +438,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+                if (dp.result_p) {
+                    dp.result_p->emplace_back(cur_p->data[dp.result_q ? cur_p->selected : 0].p);
                 }
 
                 if ((params.n_max <= (int) result.size()) ||
@@ -885,6 +889,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1402,6 +1409,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1632,6 +1642,14 @@ public:
                         q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
                     result.push_back((llama_token) row[0]);
+                    if (dp.result_p) {
+                        const auto it = std::find_if(q.begin(), q.end(), [&](const llama_token_data & candidate) {
+                            return candidate.id == result.back();
+                        });
+                        if (it != q.end()) {
+                            dp.result_p->push_back(it->p);
+                        }
+                    }
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1675,6 +1693,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1794,7 +1815,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || dp.result_p) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1834,6 +1855,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (dp.result_p) {
+                    dp.result_p->push_back(probs[predecessor]);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1959,7 +1983,7 @@ public:
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f) {
+                if (params.p_min > 0.0f || dp.result_p) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1967,6 +1991,9 @@ public:
                     }
                     if (1.0f / sum < params.p_min) {
                         break;
+                    }
+                    if (dp.result_p) {
+                        dp.result_p->push_back(1.0f / sum);
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
@@ -2410,6 +2437,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+                if (dp.result_p) {
+                    dp.result_p->emplace_back(cur_p->data[dp.result_q ? cur_p->selected : 0].p);
                 }
 
                 if (params.n_max <= (int) result.size()) {
@@ -2944,6 +2974,7 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+    std::unique_ptr<common_speculative_pruner> pruner;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3546,6 +3577,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .pruner      = */ nullptr,
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3571,6 +3603,24 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         SPC_INF("synthetic acceptance: n_max = %zu, mean length = %.6f, rates = [%s]\n",
                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
+    }
+
+    if (!params.ans_widths.empty()) {
+        std::vector<int> valid_widths;
+        for (const int width : params.ans_widths) {
+            if (width <= params.draft.n_min || width > n_max_effective + 1) {
+                SPC_WRN("Invalid ANS width: %d, ignoring\n", width);
+            } else {
+                valid_widths.push_back(width);
+            }
+        }
+        if (!valid_widths.empty()) {
+            // ANS needs sorted, unique widths
+            std::sort(valid_widths.begin(), valid_widths.end());
+            valid_widths.erase(std::unique(valid_widths.begin(), valid_widths.end()), valid_widths.end());
+            result->pruner = std::make_unique<common_speculative_pruner>(valid_widths, n_seq);
+            SPC_INF("draft suffix pruning enabled with %d widths\n", (int) valid_widths.size());
+        }
     }
 
     return result.release();
@@ -3603,6 +3653,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+
+    if (spec->pruner) {
+        spec->pruner->begin(seq_id);
+    }
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
@@ -3634,6 +3688,9 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (dp.drafting) {
                 n_drafting++;
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
 
@@ -3664,6 +3721,10 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
+                // ANS needs a valid probability for each proposed token
+                const bool use_ans = spec->pruner && dp.result_p && dp.result_p->size() == result.size() &&
+                    std::all_of(dp.result_p->begin(), dp.result_p->end(), [](float p) { return p > 0.0f && p <= 1.0f; });
+
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
@@ -3672,6 +3733,21 @@ void common_speculative_draft(common_speculative * spec) {
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
+                        }
+                    }
+                }
+
+                if (use_ans) {
+                    // prune the draft suffix that the target will likely reject
+                    auto & probabilities = *dp.result_p;
+                    probabilities.resize(result.size());
+                    const size_t keep = spec->pruner->keep(seq_id, probabilities);
+                    if (keep < result.size()) {
+                        SPC_DBG("pruning draft from %zu to %zu tokens\n", result.size(), keep);
+                        result.resize(keep);
+                        probabilities.resize(keep);
+                        if (dp.result_q && dp.result_q->size() > keep) {
+                            dp.result_q->resize(keep);
                         }
                     }
                 }
@@ -3687,6 +3763,9 @@ void common_speculative_draft(common_speculative * spec) {
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
                 }
+            } else if (dp.result_p) {
+                // no draft from this implementation, the next one starts without its probabilities
+                dp.result_p->clear();
             }
 
             if (dp.drafting) {
@@ -3710,6 +3789,10 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    if (spec->pruner) {
+        spec->pruner->accept(seq_id, n_accepted);
+    }
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
