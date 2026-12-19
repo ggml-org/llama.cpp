@@ -65,3 +65,31 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
+
+## Speculative decoding
+
+Speculative decoding (for example `--spec-type draft-mtp`) checks a draft of several tokens in one small ubatch. The shared weights and the KV cache are read once for all of these tokens, but each token selects its own experts, so a step uploads more cache misses than a single token does. The draft context also takes device memory from the cache. With `--spec-type draft-mtp`, also give `--spec-draft-n-ubatch 512`: the draft context cannot share the compute buffers that the cache uses during generation, and at the full ubatch its own compute buffer is large.
+
+Speculative decoding is faster only when the uploads take a small part of the decode time. To find out, run the server without speculative decoding and read the statistics that it prints when it stops:
+
+```
+llama_moe_cache: ubatch <= 8: hits = ..., misses = ..., hit rate = ..., uploaded = ... MiB, 200.0 MiB per token
+```
+
+The upload share is the upload time per token divided by the time per token:
+
+```
+upload share = MiB per token x decode t/s / (upload GiB/s x 1024)
+```
+
+For example, 200 MiB per token at 60 t/s, with an upload speed of 30 GiB/s: 200 x 60 / (30 x 1024) = 39%. From pinned memory, a PCIe 5.0 x16 link uploads about 30 GiB/s and a PCIe 4.0 x16 link about half of that. `scripts/moe-cache-tune.py` measures the upload speed of your machine ("machine: uploads ... GiB/s").
+
+| upload share without speculative decoding | speculative decoding |
+|---|---|
+| less than about 30% | faster: `--spec-draft-n-max` 3 or 4 |
+| about 30% to 40% | about the same speed: `--spec-draft-n-max` 2 at most |
+| more than about 40% | slower: do not use it |
+
+These limits come from two MoE models with MTP on a PCIe 5.0 x16 link, where the draft was right about the first token 80% of the time. When fewer drafts are right (for example with sampled free-form text), the limits are lower. To be sure, compare the decode t/s with and without speculative decoding, both with `--moe-cache-fit`: each run then gets the cache that fits next to it.
+
+With speculative decoding on, "MiB per token" counts all the tokens that the ubatches check, including the draft tokens that are not accepted.
