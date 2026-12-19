@@ -114,6 +114,21 @@ struct mtmd_model_loader {
         }
     }
 
+    static int32_t patch_area_checked(const mtmd_hparams & hparams, const char * func) {
+        if (hparams.patch_size <= 0 || hparams.patch_size >= 65536) {
+            throw std::runtime_error(mtmd_format("%s: patch_size (%d) must be positive and less than 65536\n", func, hparams.patch_size));
+        }
+        if (hparams.n_merge <= 0 || hparams.n_merge >= 65536) {
+            throw std::runtime_error(mtmd_format("%s: n_merge (%d) must be greater than 0 and less than 65536\n", func, hparams.n_merge));
+        }
+        const int64_t merged_patch = (int64_t) hparams.patch_size * hparams.n_merge;
+        if (merged_patch > std::numeric_limits<int32_t>::max() / merged_patch) {
+            throw std::runtime_error(mtmd_format("%s: patch_area for patch_size (%d) and n_merge (%d) exceeds int32 range\n",
+                func, hparams.patch_size, hparams.n_merge));
+        }
+        return (int32_t) (merged_patch * merged_patch);
+    }
+
     void load_hparams(mtmd_model & model, mtmd_modality modality) {
         auto & hparams = model.hparams;
         std::string log_ffn_op; // for logging
@@ -607,7 +622,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS,  hparams.image_min_pixels);
                         hparams.dsv4_max_n_token  = 384;
                         hparams.dsv4_max_wh_ratio = 8;
-                        const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+                        const int patch_area = patch_area_checked(hparams, __func__);
                         // handle min/max token counts from CLI
                         if (hparams.custom_image_min_tokens > 0) {
                             hparams.image_min_pixels = hparams.custom_image_min_tokens * patch_area;
@@ -634,7 +649,7 @@ struct mtmd_model_loader {
                         // vision_max_n_token = 1024, vision_max_wh_ratio = null (converter asserts both)
                         hparams.dsv4_max_n_token  = 1024;
                         hparams.dsv4_max_wh_ratio = 0;
-                        const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+                        const int patch_area = patch_area_checked(hparams, __func__);
                         if (hparams.custom_image_min_tokens > 0) {
                             hparams.image_min_pixels = hparams.custom_image_min_tokens * patch_area;
                         }
@@ -773,7 +788,7 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: invalid image min/max pixels %d/%d\n", __func__, min_pixels, max_pixels));
                         }
                         get_u32(KEY_IMAGE_INPUT_MAX_PIXELS, hparams.image_input_max_pixels, false);
-                        const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+                        const int patch_area = patch_area_checked(hparams, __func__);
                         hparams.set_limit_image_tokens(min_pixels / patch_area, std::min(4096, max_pixels / patch_area));
                         hparams.set_default_max_tokens(46*46);
                     } break;
@@ -801,30 +816,51 @@ struct mtmd_model_loader {
 
                         // the graph indexes the three arrays by stage and model.layers by the running depth sum
                         const size_t n_stage = hparams.audio_patch_sizes.size();
-                        GGML_ASSERT(n_stage > 0);
-                        GGML_ASSERT(hparams.audio_hidden_sizes.size() == n_stage);
-                        GGML_ASSERT(hparams.audio_depths.size() == n_stage);
-                        GGML_ASSERT(hparams.n_mel_bins == 1);
-                        GGML_ASSERT(hparams.audio_conv_kernel_size >= 1);
+                        if (n_stage == 0 ||
+                                hparams.audio_hidden_sizes.size() != n_stage ||
+                                hparams.audio_depths.size() != n_stage ||
+                                hparams.n_mel_bins != 1 ||
+                                hparams.audio_conv_kernel_size < 1) {
+                            throw std::runtime_error(mtmd_format("%s: invalid muse spark audio hparams\n", __func__));
+                        }
+                        if (hparams.audio_sample_rate <= 0) {
+                            throw std::runtime_error(mtmd_format("%s: muse spark audio sample rate (%d) must be positive\n", __func__, hparams.audio_sample_rate));
+                        }
 
                         // receptive field: the causal depthwise convs of the blocks, each at the hop of its stage
-                        const int64_t k   = hparams.audio_conv_kernel_size;
-                        int64_t       hop = 1;
-                        int64_t       rf  = 0;
-                        int64_t n_blocks = 0;
+                        const int64_t k       = hparams.audio_conv_kernel_size;
+                        const int64_t max_rf  = int64_t(60) * hparams.audio_sample_rate;
+                        int64_t       hop     = 1;
+                        int64_t       rf      = 0;
+                        int64_t       n_blocks = 0;
                         for (size_t i = 0; i < n_stage; ++i) {
-                            GGML_ASSERT(hparams.audio_hidden_sizes[i] >= 1);
-                            GGML_ASSERT(hparams.audio_depths[i] >= 0);
-                            GGML_ASSERT(hparams.audio_patch_sizes[i] >= 1);
-                            n_blocks += hparams.audio_depths[i];
-                            hop *= hparams.audio_patch_sizes[i];
-                            GGML_ASSERT(hop <= (1 << 20));
-                            rf  += hparams.audio_depths[i] * (k - 1) * hop;
+                            const int64_t depth = hparams.audio_depths[i];
+                            const int64_t patch = hparams.audio_patch_sizes[i];
+                            if (hparams.audio_hidden_sizes[i] < 1 || depth < 0 || patch < 1) {
+                                throw std::runtime_error(mtmd_format("%s: invalid muse spark audio hparams\n", __func__));
+                            }
+                            if (depth > std::numeric_limits<int64_t>::max() - n_blocks) {
+                                throw std::runtime_error(mtmd_format("%s: muse spark audio block count overflow\n", __func__));
+                            }
+                            n_blocks += depth;
+                            if (hop > (1 << 20) / patch) {
+                                throw std::runtime_error(mtmd_format("%s: muse spark audio hop (%" PRId64 ") * patch (%" PRId64 ") exceeds %d\n",
+                                    __func__, hop, patch, 1 << 20));
+                            }
+                            hop *= patch;
+                            if (depth > 0 && k > 1) {
+                                // bound depth * (k - 1) * hop before multiplying so the sum cannot overflow
+                                const int64_t limit = max_rf - rf;
+                                if (depth > limit / (k - 1) || depth * (k - 1) > limit / hop) {
+                                    throw std::runtime_error(mtmd_format("%s: muse spark audio receptive field exceeds %" PRId64 " samples\n", __func__, max_rf));
+                                }
+                                rf += depth * (k - 1) * hop;
+                            }
                         }
                         if (n_blocks != hparams.n_layer) {
                             throw std::runtime_error(mtmd_format("%s: sum of audio depths (%" PRId64 ") does not match n_layer (%d)\n", __func__, n_blocks, hparams.n_layer));
                         }
-                        if (rf > 60 * hparams.audio_sample_rate) {
+                        if (rf > max_rf) {
                             throw std::runtime_error(mtmd_format("%s: muse spark audio receptive field of %" PRId64 " samples is too long\n", __func__, rf));
                         }
                         hparams.audio_chunk_len   = mtmd_graph_muse_spark_audio::chunk_seconds;
@@ -1504,6 +1540,9 @@ struct mtmd_model_loader {
                 }
                 if (hparams.n_merge <= 0 || hparams.n_merge >= 65536) {
                     throw std::runtime_error(mtmd_format("%s: n_merge (%d) must be greater than 0 and less than 65536\n", __func__, hparams.n_merge));
+                }
+                if (is_vision) {
+                    patch_area_checked(hparams, __func__);
                 }
                 if (hparams.attn_window_size > 4096) {
                     throw std::runtime_error(mtmd_format("%s: attn_window_size (%d) is too large (max 4096)\n", __func__, hparams.attn_window_size));
@@ -4993,7 +5032,7 @@ int mtmd_model::image_max_tokens() const {
     if (hparams.image_max_pixels <= 0) {
         return -1;
     }
-    const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+    const int patch_area = mtmd_model_loader::patch_area_checked(hparams, __func__);
     return hparams.image_max_pixels / patch_area;
 }
 

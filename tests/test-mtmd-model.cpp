@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <random>
 #include <regex>
 #include <string>
@@ -4746,6 +4747,70 @@ static std::string get_tmp_gguf_path() {
     return (std::filesystem::temp_directory_path() / ("test-mtmd-model-" + std::to_string(proc_id) + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
+// malformed projector metadata must be rejected through the normal model-load error path
+static bool test_malformed_hparams() {
+    bool ok = true;
+    auto check_rejected = [&](const char * name, const std::string & fname) {
+        mtmd_context_params params = mtmd_context_params_default();
+        params.use_gpu = false;
+        const mtmd_memory_usage usage = mtmd_get_memory_usage(fname.c_str(), params);
+        std::filesystem::remove(fname);
+        // backend_mem_usage is non-empty on a successful load and empty only when loading throws
+        const bool pass = usage.backend_mem_usage.empty();
+        printf("  %s: malformed %s metadata\n", pass ? "OK" : "FAIL", name);
+        ok = ok && pass;
+    };
+    auto check_accepted = [&](const char * name, const std::string & fname) {
+        mtmd_context_params params = mtmd_context_params_default();
+        params.use_gpu = false;
+        const mtmd_memory_usage usage = mtmd_get_memory_usage(fname.c_str(), params);
+        std::filesystem::remove(fname);
+        // positive control: a valid audio projector must load, so the sentinel is not vacuous
+        const bool pass = !usage.backend_mem_usage.empty();
+        printf("  %s: valid %s metadata\n", pass ? "OK" : "FAIL", name);
+        ok = ok && pass;
+    };
+
+    {
+        mmproj_writer w;
+        const enc_hparams hp;
+        add_vision_kv(w, PROJECTOR_TYPE_DEEPSEEK4V, hp, 16, 65535);
+        w.kv(KEY_PROJ_SCALE_FACTOR, uint32_t(65535));
+        w.kv(KEY_IMAGE_MIN_PIXELS, uint32_t(16));
+        const std::string fname = get_tmp_gguf_path();
+        gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+        check_rejected("deepseek4v patch_area", fname);
+    }
+
+    {
+        mmproj_writer w;
+        enc_hparams hp;
+        hp.n_layer = (uint32_t) std::numeric_limits<int32_t>::max();
+        add_audio_kv(w, PROJECTOR_TYPE_MUSE_SPARK_AUDIO, hp, 1);
+        w.kv(KEY_A_CONV_KERNEL_SIZE, (uint32_t) std::numeric_limits<int32_t>::max());
+        w.kv(KEY_A_HIDDEN_SIZES, std::vector<int32_t>{1});
+        w.kv(KEY_A_PATCH_SIZES, std::vector<int32_t>{1 << 20});
+        w.kv(KEY_A_DEPTHS, std::vector<int32_t>{std::numeric_limits<int32_t>::max()});
+        const std::string fname = get_tmp_gguf_path();
+        gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+        check_rejected("muse-spark-audio receptive field", fname);
+    }
+
+    {
+        mmproj_writer w;
+        test_model tm;
+        if (!make_mmproj(PROJECTOR_TYPE_MUSE_SPARK_AUDIO, w, tm)) {
+            printf("  FAIL: muse-spark-audio valid control\n");
+            return false;
+        }
+        const std::string fname = get_tmp_gguf_path();
+        gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+        check_accepted("muse-spark-audio", fname);
+    }
+
+    return ok;
+}
+
 struct backend_config {
     std::string name;
     ggml_backend_dev_t dev; // nullptr = CPU
@@ -4997,6 +5062,10 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     int n_skip = 0;
     int n_todo = 0;
+    if (filter.empty() || std::regex_search("malformed-hparams", std::regex(filter))) {
+        printf("malformed-hparams\n");
+        test_malformed_hparams() ? n_ok++ : n_fail++;
+    }
     for (const auto & [proj, name] : PROJECTOR_TYPE_NAMES) {
         if (!filter.empty() && !std::regex_search(name, std::regex(filter))) {
             continue;
