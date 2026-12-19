@@ -188,6 +188,8 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 params.no_alloc,
                 params.type_k,
                 params.type_v,
+                params.type_k_swa,
+                params.type_v_swa,
                 !cparams.flash_attn,
                 cparams.offload_kqv,
                 params.swa_full,
@@ -201,11 +203,23 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 nullptr);
     }
 
+    ggml_type type_k_swa = params.type_k_swa;
+    ggml_type type_v_swa = params.type_v_swa;
+
+    // the V4 graph concatenates the raw and the compressed KV as they are, V4.1 casts them to the same type
+    if (arch == LLM_ARCH_DEEPSEEK4 && type_k_swa != params.type_k) {
+        LLAMA_LOG_WARN("%s: ignoring the SWA cache type %s, using %s\n", __func__, ggml_type_name(type_k_swa), ggml_type_name(params.type_k));
+        type_k_swa = params.type_k;
+        type_v_swa = params.type_v;
+    }
+
     return new llama_kv_cache_dsv4(
             *this,
             params.no_alloc,
             params.type_k,
             params.type_v,
+            type_k_swa,
+            type_v_swa,
             !cparams.flash_attn,
             cparams.offload_kqv,
             params.swa_full,

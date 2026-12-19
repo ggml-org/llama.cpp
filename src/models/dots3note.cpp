@@ -185,6 +185,8 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
             params.no_alloc,
             params.type_k,
             params.type_v,
+            params.type_k_swa,
+            params.type_v_swa,
             !cparams.flash_attn,
             cparams.offload_kqv,
             params.swa_full,
