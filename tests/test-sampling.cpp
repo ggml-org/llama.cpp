@@ -1,4 +1,6 @@
 #include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
 #ifdef NDEBUG
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -335,10 +338,91 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+// Run a sampler chain as a backend (ggml) graph on the CPU backend and return the probability of each token id.
+static std::vector<float> backend_chain_probs(const std::vector<llama_sampler *> & chain, const std::vector<float> & logits) {
+    ggml_init_params ip = { 16 * 1024 * 1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, logits.size());
+    memcpy(t->data, logits.data(), logits.size() * sizeof(float));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    llama_sampler_data data = { t, nullptr, nullptr, nullptr };
+    for (auto * smpl : chain) {
+        GGML_ASSERT(smpl->iface->backend_init(smpl, ggml_backend_cpu_buffer_type(), 1));
+        smpl->iface->backend_apply(smpl, ctx, gf, &data);
+    }
+    ggml_tensor * probs = ggml_soft_max(ctx, data.logits);
+    ggml_build_forward_expand(gf, probs);
+    if (data.candidates) {
+        ggml_build_forward_expand(gf, data.candidates);
+    }
+    ggml_graph_compute_with_ctx(ctx, gf, 1);
+    std::vector<float> out(logits.size(), 0.0f);
+    for (int64_t i = 0; i < ggml_nelements(probs); ++i) {
+        const int32_t id = data.candidates ? ggml_get_i32_1d(data.candidates, i) : (int32_t) i;
+        out[id] += ggml_get_f32_1d(probs, i);
+    }
+    ggml_free(ctx);
+    return out;
+}
+
+// temp-ext normalizes the entropy by log(number of candidates). Backend top-p and min-p mask tokens
+// with -INFINITY instead of removing them, so the backend must count only the finite logits.
+static void test_temp_ext_backend_after_filter() {
+    std::vector<float> logits = { 5.0f, 4.6f, 4.3f, 4.0f };
+    for (int i = 0; i < 36; ++i) {
+        logits.push_back(-1.0f - 0.05f * i);
+    }
+
+    for (int filter = 0; filter < 2; ++filter) {
+        auto make_filter = [&]() {
+            return filter == 0 ? llama_sampler_init_min_p(0.05f, 0) : llama_sampler_init_top_p(0.95f, 0);
+        };
+        llama_sampler * cpu_filter     = make_filter();
+        llama_sampler * cpu_temp       = llama_sampler_init_temp_ext(1.0f, 0.75f, 1.0f);
+        llama_sampler * backend_filter = make_filter();
+        llama_sampler * backend_temp   = llama_sampler_init_temp_ext(1.0f, 0.75f, 1.0f);
+
+        std::vector<llama_token_data> cur;
+        for (llama_token id = 0; id < (llama_token) logits.size(); ++id) {
+            cur.push_back({ id, logits[id], 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(cpu_filter, &cur_p);
+        llama_sampler_apply(cpu_temp, &cur_p);
+        GGML_ASSERT(cur_p.size == 4);
+
+        float max_logit = -INFINITY;
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            max_logit = std::max(max_logit, cur_p.data[i].logit);
+        }
+        std::vector<float> expected(logits.size(), 0.0f);
+        float sum = 0.0f;
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            expected[cur_p.data[i].id] = expf(cur_p.data[i].logit - max_logit);
+            sum += expected[cur_p.data[i].id];
+        }
+
+        const std::vector<float> actual = backend_chain_probs({ backend_filter, backend_temp }, logits);
+        for (size_t id = 0; id < logits.size(); ++id) {
+            if (fabsf(expected[id] / sum - actual[id]) > 1e-4f) {
+                fprintf(stderr, "temp-ext after %s: token %zu cpu p = %f, backend p = %f\n",
+                        filter == 0 ? "min-p" : "top-p", id, expected[id] / sum, actual[id]);
+                GGML_ASSERT(false);
+            }
+        }
+
+        llama_sampler_free(cpu_filter);
+        llama_sampler_free(cpu_temp);
+        llama_sampler_free(backend_filter);
+        llama_sampler_free(backend_temp);
+    }
+}
+
 int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_temp_ext_backend_after_filter();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
