@@ -62,9 +62,8 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    // tool_choice none keeps the tools in the prompt, so the grammar must stop the model from calling one
-    // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || has_tools;
+    // when no tool may be called (none offered, or tool_choice none) the model can still address one, so the grammar is always on
+    auto include_grammar     = true;
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");

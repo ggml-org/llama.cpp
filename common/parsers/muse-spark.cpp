@@ -65,10 +65,9 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    // tool_choice none keeps the tools in the prompt, so the grammar must stop the model from calling one
-    auto forbid_tools        = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && !has_response_format;
-    // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || has_tools;
+    // when no tool may be called (none offered, or tool_choice none) the model can still address one, so the grammar must stop it
+    auto forbid_tools        = !may_call_tools && !has_response_format;
+    auto include_grammar     = has_response_format || has_tools || forbid_tools;
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
@@ -156,7 +155,8 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
             return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        // the end marker can arrive as text when special tokens are rendered
+        return p.zero_or_more(start + aside) + start + final_msg + p.optional(p.literal("<|eot|>"));
     });
 
     if (include_grammar) {

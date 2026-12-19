@@ -7853,6 +7853,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_grammar()
             .run();
 
+        // no tools offered: the grammar still covers the turn
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .expect_grammar()
+            .run();
+
         // A tool call as the first message of the turn: "<|start|>assistant" is the
         // generation prompt, so the output starts at " to=".
         tst.test(" to=special_function<|message|>" + call_markup)
@@ -8027,6 +8034,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
             .tools({ special_function_tool })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .expect_grammar()
+            .run();
+
+        // no tools offered: the grammar still covers the turn
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_assist)
             .expect_grammar()
