@@ -109,7 +109,7 @@ export class ChatService {
 			const url = model
 				? `${serverUrl(API_SLOTS.LIST)}?model=${encodeURIComponent(model)}`
 				: serverUrl(API_SLOTS.LIST);
-			const res = await fetch(url, { signal });
+			const res = await fetch(url, { headers: getAuthHeaders(), signal });
 
 			if (!res.ok) return true;
 
