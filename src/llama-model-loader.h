@@ -73,6 +73,9 @@ struct llama_model_loader {
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;
+    // tensors present in the file but skipped at load (e.g. MTP / nextn heads not enabled)
+    size_t n_skipped       = 0;
+    size_t n_skipped_nextn = 0;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;

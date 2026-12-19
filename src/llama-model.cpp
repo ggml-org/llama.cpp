@@ -2206,6 +2206,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // One line per cause when embedded MTP heads were skipped, instead of one warning per
+    // tensor buried in noise. The two causes need different words: "you did not ask for it"
+    // is a hint, "this build cannot use it" is a warning.
+    if (ml.n_skipped_nextn > 0) {
+        if (!ml.load_mtp) {
+            LLAMA_LOG_INFO("%s: model has %zu tensor(s) named *.nextn.*; they were skipped "
+                    "because MTP was not requested\n", __func__, ml.n_skipped_nextn);
+            LLAMA_LOG_INFO("%s: pass --spec-type draft-mtp to decode with the embedded drafter\n", __func__);
+        } else {
+            LLAMA_LOG_WARN("%s: model has %zu embedded MTP (nextn) tensor(s) that this build SKIPPED\n",
+                    __func__, ml.n_skipped_nextn);
+            LLAMA_LOG_WARN("%s: MTP was requested but this architecture has no MTP path here; "
+                    "the embedded drafter will not be used\n", __func__);
+        }
+    }
+
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
