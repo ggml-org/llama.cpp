@@ -233,3 +233,10 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// grammar sampler queries
+//
+
+// Returns true if the native grammar sampler is enforcing constraints.
+LLAMA_API bool llama_sampler_grammar_is_active(const struct llama_sampler * smpl);

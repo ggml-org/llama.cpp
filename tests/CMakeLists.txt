@@ -348,6 +348,15 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
+# LLGuidance requires a real tokenizer rather than the generated test vocabulary.
+if (LLAMA_LLGUIDANCE)
+    llama_build_and_test(test-common-sampler-metrics.cpp LABEL behavior ARGS -m "${MODEL_DEST}")
+    set_tests_properties(test-common-sampler-metrics PROPERTIES FIXTURES_REQUIRED test-download-model)
+else()
+    llama_build_and_test(test-common-sampler-metrics.cpp LABEL behavior ARGS -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-common-sampler-metrics PROPERTIES FIXTURES_REQUIRED speculative-model)
+endif()
+
 # the context state cases against a real model, the sweep above uses the generated dummy ones
 llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)
