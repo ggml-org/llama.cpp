@@ -1192,6 +1192,7 @@ class ModelBase:
             # torch.cat promotes packed codes to floats without decoding them
             dtypes = {t.dtype for t in tensors}
             if torch.int16 in dtypes and len(dtypes) > 1:
+                logger.warning(f"Dequantizing MXFP8 tensor {self._mxfp8_source!r} to fuse mixed-dtype weights")
                 tensors = [self._unpack_mxfp8(t) if t.dtype == torch.int16 else t for t in tensors]
                 if self._mxfp8_source is not None:
                     self._mxfp8_preserved.discard(self._mxfp8_source)
