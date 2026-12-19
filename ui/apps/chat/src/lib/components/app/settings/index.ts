@@ -58,9 +58,8 @@ export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsC
 /**
  * **SettingsChatMcpServersTab** - MCP section of the settings
  *
- * Shows the pages extensions add to Settings, such as the MCP servers: an empty
- * state until a server is added. While Enable MCP (General) is off it
- * says so instead.
+ * Shows the pages extensions add to Settings, such as the MCP servers: an empty state until a server is added.
+ * The host's `footer`, the Enable MCP switch, goes under each page's list, and alone while MCP is off.
  */
 export { default as SettingsChatMcpServersTab } from './SettingsChat/SettingsChatMcpServersTab.svelte';
 

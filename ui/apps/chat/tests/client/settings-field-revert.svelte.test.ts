@@ -1,7 +1,7 @@
 // Guards the field's commit and Revert: typed text reaches the config when the field is left -
 // and when the dialog closes under it - the Revert appears the moment a commit happens, without
 // the field being drawn again, and puts back the value the key stood at before the window's
-// first commit.
+// first commit. A switch has no Revert.
 
 import SettingsChatFields from '#lib/components/app/settings/SettingsChat/SettingsChatFields.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
@@ -39,51 +39,73 @@ function change(key: string, value: string | boolean): void {
 describe("a field's Revert", () => {
 	afterEach(() => {
 		settingsReverts.clear(KEY);
+		settingsReverts.clear(TEXT_KEY);
 		settingsStore.updateConfig(KEY, false);
+		delete settingsStore.config[TEXT_KEY];
 	});
 
-	it('appears the moment the switch is flipped, and puts the value back', async () => {
+	function renderText() {
+		settingsStore.updateConfig(TEXT_KEY, 'before');
+
+		const rendered = render(SettingsChatFields, {
+			fields: [textField],
+			localConfig: settingsStore.config,
+			onConfigChange: change
+		});
+		const input = rendered.container.querySelector('input');
+
+		if (!(input instanceof HTMLInputElement)) throw new Error('input not found');
+
+		return { input, rendered };
+	}
+
+	async function commit(input: HTMLInputElement, text: string) {
+		await userEvent.fill(input, text);
+		await userEvent.tab();
+	}
+
+	it('appears the moment a text field commits, and puts the value back', async () => {
+		const { input, rendered } = renderText();
+
+		await commit(input, 'after');
+
+		expect(settingsStore.config[TEXT_KEY]).toBe('after');
+
+		const revert = rendered.getByRole('button', { name: /Revert/ });
+
+		await expect.element(revert).toBeVisible();
+
+		await userEvent.click(revert);
+
+		expect(settingsStore.config[TEXT_KEY]).toBe('before');
+	});
+
+	it("goes back before the window's first commit, not to the middle of it", async () => {
+		const { input, rendered } = renderText();
+
+		await commit(input, 'one');
+		await commit(input, 'two');
+
+		const revert = rendered.getByRole('button', { name: /Revert/ });
+
+		await expect.element(revert).toBeVisible();
+
+		await userEvent.click(revert);
+
+		expect(settingsStore.config[TEXT_KEY]).toBe('before');
+	});
+
+	it('is not on a switch: flipping it back is enough', async () => {
 		const rendered = render(SettingsChatFields, {
 			fields: [field],
 			localConfig: settingsStore.config,
 			onConfigChange: change
 		});
-
-		expect(settingsStore.config[KEY]).toBe(false);
 
 		await userEvent.click(rendered.getByRole('switch'));
 
 		expect(settingsStore.config[KEY]).toBe(true);
-
-		const revert = rendered.getByRole('button', { name: /Revert/ });
-
-		await expect.element(revert).toBeVisible();
-
-		await userEvent.click(revert);
-
-		expect(settingsStore.config[KEY]).toBe(false);
-	});
-
-	it("goes back before the window's first commit, not to the middle of it", async () => {
-		const rendered = render(SettingsChatFields, {
-			fields: [field],
-			localConfig: settingsStore.config,
-			onConfigChange: change
-		});
-
-		// on, then off again: the window's value is the false it started at
-		await userEvent.click(rendered.getByRole('switch'));
-		await userEvent.click(rendered.getByRole('switch'));
-
-		expect(settingsStore.config[KEY]).toBe(false);
-
-		const revert = rendered.getByRole('button', { name: /Revert/ });
-
-		await expect.element(revert).toBeVisible();
-
-		await userEvent.click(revert);
-
-		expect(settingsStore.config[KEY]).toBe(false);
+		expect(rendered.container.textContent).not.toMatch(/Revert/);
 	});
 });
 

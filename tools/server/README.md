@@ -2373,6 +2373,7 @@ Note:
     - If a model is running but updated or removed from the source, it will be unloaded
     - If a model is not running, it will be added or updated according to the source
 2. When the model is loaded, the info from `/v1/models` is forwarded to router's `/v1/models`. This includes metadata about the model and the runtime instance.
+3. The top-level `context_length` of an entry is the per-request usable context window, i.e. the value clients should size their requests with: the slot context of the running instance, which is the allocated `--ctx-size` padded and split by `--parallel`, capped by `--kv-unified-per-slot` and by the trained maximum. A model that is not loaded reports the value computed from the configuration it will load with: its preset with the router's explicit command-line arguments applied on top, then the router's own settings for options that are still unset. In most setups the value therefore does not change when the model loads or unloads, but the value reported before load is not guaranteed to match. For example, when `--ctx-size` is unset, `--fit` may shrink the context to the free device memory at load time, so the value reported before load is an upper bound. When a preset `ctx-size`, `parallel` or `kv-unified-per-slot` is malformed or out of range (such as a negative value, `parallel = 0`, or a `--parallel` × `--kv-unified-per-slot` pool larger than `INT32_MAX`), `context_length` is left out instead of guessed, and it only appears if the model loads and reports its slot context.
 
 Each object in `data` has the same `architecture` object as [`GET /v1/models`](#get-v1models-openai-compatible-model-info-api) of a direct server. The server computes both arrays offline. It does not load the model, download files, or run inference. `output_modalities` comes from the GGUF metadata, plus `audio` when the projector file can generate speech. `input_modalities` comes from the projector file. A native decision model shows `decisions` before its first load, after unload, and while it sleeps:
 
@@ -2841,10 +2842,10 @@ Apart from error types supported by OAI, we also have custom types that are spec
 
 ### Custom default Llama Chat preferences
 
-You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and enable rendering Markdown in user messages with this command:
+You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and hide the generation statistics with this command:
 
 ```bash
-./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "renderUserContentAsMarkdown": true}'
+./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "showMessageStats": false}'
 ```
 
 You can also set the DPI used when parsing a PDF as images (default 108), e.g. 216 for dense tables:

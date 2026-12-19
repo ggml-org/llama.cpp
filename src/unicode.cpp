@@ -922,7 +922,7 @@ std::vector<size_t> unicode_split_kimi_k2(const std::vector<uint32_t> & cpts, co
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]
         auto _is_lower = [&] (const size_t pos) -> bool {
             const auto flags = _get_flags(pos);
-            return ((flags.is_letter && !flags.is_uppercase) || flags.is_accent_mark) && !_is_han(pos);
+            return ((flags.is_letter && !flags.is_uppercase && !flags.is_titlecase) || flags.is_accent_mark) && !_is_han(pos);
         };
 
         // [^\r\n\p{L}\p{N}]
@@ -1425,7 +1425,7 @@ std::vector<size_t> unicode_split_flint_words(const std::vector<uint32_t> & cpts
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
         auto _is_lower_class = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
-            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase && !f.is_titlecase);
         };
         auto _is_ps = [&] (const size_t pos) {
             const auto f = _get_flags(pos);

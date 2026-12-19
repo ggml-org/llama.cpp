@@ -23,11 +23,23 @@ def create_server():
 
 
 def run_completions(n_predict_vals):
-    tasks = [
-        (server.make_request, ("POST", "/completion", {"prompt": "A", "n_predict": n_predict}))
-        for n_predict in n_predict_vals
-    ]
-    return parallel_function_calls(tasks)
+    # the prompts of one request start together, separate requests may arrive too late to fill the pool
+    def run(n_predict):
+        n_prompts = n_predict_vals.count(n_predict)
+        res = server.make_request("POST", "/completion", {"prompt": ["A"] * n_prompts, "n_predict": n_predict})
+        bodies = res.body if isinstance(res.body, list) else [res.body] * n_prompts
+        results = []
+        for body in bodies:
+            result = ServerResponse()
+            result.headers = res.headers
+            result.status_code = res.status_code
+            result.body = body
+            results.append(result)
+        return results
+
+    lengths = sorted(set(n_predict_vals))
+    results = dict(zip(lengths, parallel_function_calls([(run, (n_predict,)) for n_predict in lengths])))
+    return [results[n_predict].pop() for n_predict in n_predict_vals]
 
 
 def get_preempt_metrics():
