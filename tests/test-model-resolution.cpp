@@ -49,6 +49,12 @@ static std::string g_context;
 
 static std::map<std::string, std::vector<std::string>> g_repos;
 
+// files of the repo "test/lfs", listed with an LFS oid and served with their bytes
+static const char * LFS_BODY = "gguf model bytes";
+static const char * LFS_OID  = "54b8bdba0292ea51a7f71d287163f7b10432e1943287532af222b15223a3c65a";
+static int g_lfs_damaged  = 0; // number of responses to damage
+static int g_lfs_requests = 0;
+
 static const char * COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 // the server lives in main, so its destructor runs before the static teardown
@@ -73,8 +79,23 @@ static void serve_repos(httplib::Server & server) {
             char oid[41];
             snprintf(oid, sizeof(oid), "%040lx", (unsigned long) ++i);
             files.push_back({{"type", "file"}, {"path", p}, {"size", 1}, {"oid", oid}});
+            if (req.matches[1] == "test/lfs") {
+                files.back()["lfs"] = {{"oid", LFS_OID}};
+            }
         }
         res.set_content(files.dump(), "application/json");
+    });
+    server.Get(R"(/test/(lfs|git)/resolve/.+)", [](const httplib::Request & req, httplib::Response & res) {
+        std::string body = LFS_BODY;
+        if (req.method == "GET") {
+            g_lfs_requests++;
+            if (g_lfs_damaged > 0) {
+                g_lfs_damaged--;
+                body.back() ^= 1;
+            }
+        }
+        res.set_header("Accept-Ranges", "bytes");
+        res.set_content(body, "application/octet-stream");
     });
 }
 
@@ -444,6 +465,63 @@ static void test_plan_partials() {
     REQUIRE(fs::path(parts[1].path).lexically_normal() == (blobs / "0000000000000000000000000000000000000003.downloadInProgress").lexically_normal());
 
     fs::remove_all(cache_dir / "models--test--partial");
+    g_repos.clear();
+}
+
+//
+// a downloaded blob is named after its sha256, so its bytes must match that name
+//
+
+static std::string download_blob(const std::string & repo, const std::string & partial) {
+    namespace fs = std::filesystem;
+
+    const auto plan = common_download_get_hf_plan(model_ref(repo), {});
+    const fs::path blob = plan.primary.local_path;
+    if (!partial.empty()) {
+        fs::create_directories(blob.parent_path());
+        std::ofstream(blob.string() + ".downloadInProgress", std::ios::binary) << partial;
+    }
+
+    g_lfs_requests = 0;
+    common_download_run_tasks({ common_download_task(plan.primary, {}) });
+
+    std::string body;
+    std::getline(std::ifstream(blob, std::ios::binary), body);
+    fs::remove_all(blob.parent_path().parent_path());
+    return body;
+}
+
+static void test_download_sha256() {
+    printf("test-model-resolution: download sha256\n");
+
+    g_repos.clear();
+    g_repos["test/lfs"] = { "model-Q4_0.gguf" };
+    g_repos["test/git"] = { "model-Q4_0.gguf" };
+
+    std::string body;
+
+    g_context = "damaged response";
+    g_lfs_damaged = 1;
+    body = download_blob("test/lfs", "");
+    REQUIRE_EQ(body, LFS_BODY);
+    REQUIRE(g_lfs_requests == 2);
+
+    g_context = "damaged partial";
+    body = download_blob("test/lfs", "GGUF");
+    REQUIRE_EQ(body, LFS_BODY);
+    REQUIRE(g_lfs_requests == 2);
+
+    g_context = "good partial";
+    body = download_blob("test/lfs", "gguf");
+    REQUIRE_EQ(body, LFS_BODY);
+    REQUIRE(g_lfs_requests == 1);
+
+    // the oid of a file outside LFS is a git hash, there is nothing to check
+    g_context = "file outside LFS";
+    body = download_blob("test/git", "");
+    REQUIRE_EQ(body, LFS_BODY);
+    REQUIRE(g_lfs_requests == 1);
+
     g_repos.clear();
 }
 
@@ -2950,6 +3028,7 @@ int main(void) {
 
     test_plan_resolution();
     test_plan_partials();
+    test_download_sha256();
     test_sidecar_removal();
     test_shared_removal();
     test_real_repos();
