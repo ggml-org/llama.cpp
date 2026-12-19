@@ -1783,9 +1783,15 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
         data.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
-        data.parser                    = build_chat_peg_parser([&data](common_chat_peg_builder &p) {
-            return p.literal(data.generation_prompt) << p.content(p.rest());
+        const std::string parser_generation_prompt = data.generation_prompt;
+        data.parser                    = build_chat_peg_parser([&parser_generation_prompt](common_chat_peg_builder &p) {
+            return p.literal(parser_generation_prompt) << p.content(p.rest());
         });
+        if (params.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !params.continue_msg.empty()) {
+            // the continued message is not in params.messages, so the prompt ends without it
+            data.generation_prompt += params.continue_msg.render_content();
+            data.prompt.append(data.generation_prompt);
+        }
         return data;
     }
 
