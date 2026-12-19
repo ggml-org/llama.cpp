@@ -320,6 +320,7 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    std::vector<completion_token_output> spec_replay_probs;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -489,6 +490,7 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+            spec_replay_probs.clear();
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -2336,6 +2338,12 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            if (slot.can_speculate() && task.params.post_sampling_probs && task.params.sampling.n_probs > 0 &&
+                    (use_backend_sampling || !common_speculative_get_synth_probs(spec.get()).empty())) {
+                send_error(task, "post_sampling_probs with speculative decoding requires host sampling and real verification", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
@@ -2531,11 +2539,12 @@ private:
         return slot.has_next_token; // continue
     }
 
-    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
+    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx,
+            const llama_token_data_array * post_candidates = nullptr) const {
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
-            const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
+            const auto * cur_p = post_candidates ? post_candidates : common_sampler_get_candidates(slot.smpl.get(), true);
             const size_t max_probs = cur_p->size;
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
@@ -5347,6 +5356,18 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // Replay keeps the verified scores and appends the newly sampled bonus score.
+            auto sampled_probs = std::exchange(slot.spec_replay_probs, {});
+            common_sampler_token_callback on_token;
+            if (slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs) {
+                on_token = [&](llama_token id, const llama_token_data_array & candidates) {
+                    auto & result = sampled_probs.emplace_back();
+                    result.tok  = id;
+                    result.prob = 0.0f;
+                    populate_token_probs(slot, result, true, params_base.special, /* idx */ -1, &candidates);
+                };
+            }
+
             // verify and try to accept the draft
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
@@ -5366,13 +5387,17 @@ private:
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    if (on_token) {
+                        on_token(accepted.back(), *common_sampler_get_candidates(slot.smpl.get(), true));
+                    }
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_token);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, on_token);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                GGML_ASSERT(!on_token || sampled_probs.size() == accepted.size());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -5391,6 +5416,7 @@ private:
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
+                        slot.spec_replay_probs = std::move(sampled_probs);
 
                         const auto & ckpt = slot.spec_ckpt;
 
@@ -5458,8 +5484,11 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (on_token) {
+                    GGML_ASSERT(sampled_probs[i].tok == result.tok);
+                    result.prob = sampled_probs[i].prob;
+                    result.probs = std::move(sampled_probs[i].probs);
+                } else if (slot.task->params.sampling.n_probs > 0) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 
