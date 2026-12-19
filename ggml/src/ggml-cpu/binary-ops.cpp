@@ -1,5 +1,10 @@
 #include "binary-ops.h"
 
+#if defined(__k1om__)
+#include "arch/knc/knc-vec.h"
+#include <type_traits>
+#endif
+
 #if defined(GGML_USE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 
@@ -99,6 +104,14 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
                 if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
                     if (vDSP_op != nullptr) {
                         vDSP_op(src1_ptr, 1, src0_ptr + r*ne10, 1, dst_ptr + r*ne10, 1, ne10);
+                        continue;
+                    }
+                }
+#endif
+#if defined(__k1om__)
+                if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+                    if (op == op_add) {
+                        ggml_knc_vec_add_f32(ne10, dst_ptr + r*ne10, src0_ptr + r*ne10, src1_ptr);
                         continue;
                     }
                 }

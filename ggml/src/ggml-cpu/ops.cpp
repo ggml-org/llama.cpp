@@ -8,6 +8,10 @@
 #include "unary-ops.h"
 #include "vec.h"
 
+#if defined(__k1om__)
+#include "arch/knc/knc-vec.h"
+#endif
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -4306,11 +4310,15 @@ static void ggml_compute_forward_rms_norm_f32(
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
+#if defined(__k1om__)
+                ggml_float sum = ggml_knc_vec_sumsq_f32((int) ne00, x);
+#else
                 ggml_float sum = 0.0;
                 // worth switching to explicit SIMD?
                 for (int64_t i00 = 0; i00 < ne00; i00++) {
                     sum += (ggml_float)(x[i00] * x[i00]);
                 }
+#endif
 
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
@@ -4326,6 +4334,12 @@ static void ggml_compute_forward_rms_norm_f32(
                     const int64_t i13 = i03 % ne13;
                     const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
+#if defined(__k1om__)
+                    if (nb10 == sizeof(float)) {
+                        ggml_knc_vec_scale_mul_f32((int) ne00, y, x, scale, w);
+                        continue;
+                    }
+#endif
                     for (int64_t i00 = 0; i00 < ne00; i00++) {
                         y[i00] = x[i00] * scale * w[i00];
                     }
