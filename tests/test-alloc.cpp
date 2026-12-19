@@ -24,6 +24,7 @@ struct dummy_backend_context {
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
+    bool fail_alloc                     = false;
 
     size_t peak = 0; // largest allocated_total() after an allocation
 
@@ -43,7 +44,10 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 }
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    dummy_backend_context * ctx = (dummy_backend_context *) buft->context;
+    if (ctx->fail_alloc) {
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     ctx->peak                      = std::max(ctx->peak, ctx->allocated_total());
@@ -1279,6 +1283,110 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+static void test_shared_buffer_realloc_oom() {
+    // case 1: aliased slots {a, a}, reallocation fails on slot 0
+    {
+        dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_a.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_set_output(x1);
+            ggml_build_forward_expand(graph, x1);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[1] = { 0 };
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 16);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+        }
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 32);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_set_output(x1);
+            ggml_build_forward_expand(graph, x1);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[1] = { 0 };
+            backend_a.context->fail_alloc = true;
+            GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 0);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+
+            // retry after OOM succeeds
+            backend_a.context->fail_alloc = false;
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 32);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+        }
+
+        // fail again and free immediately to verify no double-free on teardown
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 64);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_set_output(x1);
+            ggml_build_forward_expand(graph, x1);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[1] = { 0 };
+            backend_a.context->fail_alloc = true;
+            GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+        }
+        galloc.reset();
+        GGML_ASSERT(backend_a.context->buffers.empty());
+    }
+
+    // case 2: aliased slots {a, b, a}, slot 0 reallocates and slot 1 fails
+    {
+        dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+        dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[3] = { &backend_a.buffer_type, &backend_b.buffer_type, &backend_a.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 3));
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_cont(ctx, x0);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[2] = { 1, 2 };
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 16);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 16);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 2) == 0);
+        }
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 32);
+            ggml_tensor * x1 = ggml_cont(ctx, x0);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[2] = { 1, 2 };
+            backend_b.context->fail_alloc = true;
+            GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 32);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+            GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 2) == 0);
+        }
+        galloc.reset();
+        GGML_ASSERT(backend_a.context->buffers.empty());
+        GGML_ASSERT(backend_b.context->buffers.empty());
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1474,5 +1582,6 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_shared_buffer_realloc_oom", test_shared_buffer_realloc_oom);
     return 0;
 }

@@ -971,11 +971,16 @@ static bool ggml_gallocr_reserve_n_impl(
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
+        bool aliased = false;
         for (int j = 0; j < i; j++) {
             if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
                 galloc->buffers[i] = galloc->buffers[j];
+                aliased = true;
                 break;
             }
+        }
+        if (aliased) {
+            continue;
         }
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
@@ -1018,10 +1023,16 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->pool->gen++;
             if (!no_alloc) {
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-                if (galloc->buffers[i] == NULL) {
-                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    return false;
+            }
+            // keep aliased slots in sync so early OOM returns do not leave dangling pointers
+            for (int k = i + 1; k < galloc->n_buffers; k++) {
+                if (galloc->buf_tallocs[k] == galloc->buf_tallocs[i]) {
+                    galloc->buffers[k] = galloc->buffers[i];
                 }
+            }
+            if (!no_alloc && galloc->buffers[i] == NULL) {
+                GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                return false;
             }
         }
     }
