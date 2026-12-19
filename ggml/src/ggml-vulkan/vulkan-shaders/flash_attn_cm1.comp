@@ -84,7 +84,6 @@ shared ACC_TYPE slope[Br];
 const uint32_t osh_stride = col_sgs * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 
-// bitwise: glslang emits invalid SPIR-V for && / || chains of spec constants here
 // double-buffered V loads only pay off with split subgroups
 const bool direct_v = !(SHMEM_STAGING != 0 || USE_DECODE_V || KV_bounds_check || GATHER_KV || sg_split == 1);
 
