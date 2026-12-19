@@ -1553,7 +1553,8 @@ private:
             input_offset += norm_res.consumed_input;
         }
 
-        if (shall_append_space) {
+        // For space-only fragments the dummy prefix can go at either end.
+        if (shall_append_space || (shall_prepend_space && !is_space_prepended && !normalized->empty())) {
             normalized->append(space);
         }
     }
