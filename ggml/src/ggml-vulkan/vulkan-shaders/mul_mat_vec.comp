@@ -50,9 +50,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
     const uint iybs = col - col%QUANT_K; // y block start index
     uint ibi = first_row*p.ncols;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
         const uint ib = (ibi + col)/QUANT_K; // block index
-        ibi += p.ncols;
+        ibi += n + 1 < num_rows ? p.ncols : 0;
         vec4 v = dequantize4(ib, iqs, a_offset);
         vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
         const vec2 dm = get_dm(ib, a_offset);
@@ -91,9 +91,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 
         const vec4 b = load_b(j, iybs, iqs, lastiter, OOB_y, OOB_z, OOB_w);
         uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
-            ibi += p.ncols;
+            ibi += n + 1 < num_rows ? p.ncols : 0;
 
             if (!OOB_w) {
                 const vec4 v = dequantize4(ib, iqs, a_offset);
@@ -128,9 +128,9 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
         const vec4 b = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
 
         uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
-            ibi += p.ncols;
+            ibi += n + 1 < num_rows ? p.ncols : 0;
 
             const vec4 v = dequantize4_aligned(ib, iqs, a_offset);
 

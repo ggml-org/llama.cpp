@@ -43,10 +43,8 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if MMVQ_USE_HOIST
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
-    uint ibi = first_row*p.ncols;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-        ibi += p.ncols;
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        const uint a_block_idx = ((first_row + min(n, num_rows - 1))*p.ncols + col)/QUANT_K_Q8_1 + a_offset;
         a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
     }
 #endif
@@ -86,14 +84,12 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #endif
 
 #if MMVQ_USE_HOIST
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             temp[j][n] += dot_a_tile(a_tiles[n]);
         }
 #else
-        uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-            ibi += p.ncols;
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint a_block_idx = ((first_row + min(n, num_rows - 1))*p.ncols + col)/QUANT_K_Q8_1 + a_offset;
             temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
         }
 #endif
@@ -110,7 +106,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             temp[j][n] = FLOAT_TYPE(0.0f);
         }
     }
@@ -163,13 +159,6 @@ void main() {
         if (first_row >= p.stride_d) {
             return;
         }
-#if MMVQ_USE_HOIST
-        // Pass the known tail size to allow unrolling.
-        if (NUM_ROWS == 2u) {
-            compute_outputs(first_row, 1u);
-            return;
-        }
-#endif
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }

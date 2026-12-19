@@ -13,8 +13,8 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + y_offset;
 
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        const uint ib0 = a_offset + (first_row + min(n, num_rows - 1))*num_blocks_per_row;
         if (i >= num_blocks_per_row) {
             continue;
         }
