@@ -401,6 +401,7 @@ class Keys:
         TEMPERATURE        = "{arch}.decision.temperature.{name}"  # name: "<type>" or "<type>.<n_opt bucket>"
         SCORE_BIAS         = "{arch}.decision.score_bias.{n}.{i}"  # added to the logit of level i of a score question with n levels
         CALIBRATION        = "{arch}.decision.calibration.{name}"  # [raw, calibrated, raw, calibrated, ...], the knots of a monotone map
+        NOUL_FALSE_FIRST   = "{arch}.decision.noul_false_first"  # the prompt of a noul question lists false before true
 
     class Tokenizer:
         MODEL                = "tokenizer.ggml.model"

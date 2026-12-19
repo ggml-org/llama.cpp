@@ -2,6 +2,8 @@
 #include "unicode.h"
 #include "value.h"
 
+#include "python-repr-ranges.h"
+
 // for converting from JSON to jinja values
 #include "json.h"
 
@@ -1998,19 +2000,89 @@ std::string value_to_json(const value & val, int indent, const std::string_view 
     return oss.str();
 }
 
+// Python's str.isprintable(), from the ranges generated in
+// python-repr-ranges.h.
+static bool is_python_printable(uint32_t cpt) {
+    size_t lo = 0;
+    size_t hi = sizeof(python_nonprintable_ranges) / sizeof(python_nonprintable_ranges[0]);
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const auto & range = python_nonprintable_ranges[mid];
+        if (cpt < range.first) {
+            hi = mid;
+        } else if (cpt > range.last) {
+            lo = mid + 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Python's repr() of a string: single quotes unless the text has a single
+// quote but no double quote, with backslashes, the quote and non-printable
+// characters escaped.
+static std::string python_repr_string(const std::string & val_str) {
+    const bool has_single = val_str.find('\'') != std::string::npos;
+    const bool has_double = val_str.find('"') != std::string::npos;
+    const char quote = has_single && !has_double ? '"' : '\'';
+    std::string out(1, quote);
+    for (size_t i = 0; i < val_str.size();) {
+        const auto parsed = common_parse_utf8_codepoint(val_str, i);
+        if (parsed.status != utf8_parse_result::SUCCESS) {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned char>(val_str[i]));
+            out += buf;
+            i++;
+            continue;
+        }
+        const uint32_t cpt = parsed.codepoint;
+        i += parsed.bytes_consumed;
+        if (cpt < 0x80) {
+            const char c = static_cast<char>(cpt);
+            switch (c) {
+                case '\\': out += "\\\\"; break;
+                case '\t': out += "\\t"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                default:
+                    if (c == quote) {
+                        out += '\\';
+                        out += c;
+                    } else if (cpt < 0x20 || cpt == 0x7f) {
+                        char buf[5];
+                        snprintf(buf, sizeof(buf), "\\x%02x", cpt);
+                        out += buf;
+                    } else {
+                        out += c;
+                    }
+            }
+        } else if (is_python_printable(cpt)) {
+            out.append(val_str, i - parsed.bytes_consumed, parsed.bytes_consumed);
+        } else if (cpt <= 0xff) {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02x", cpt);
+            out += buf;
+        } else if (cpt <= 0xffff) {
+            char buf[7];
+            snprintf(buf, sizeof(buf), "\\u%04x", cpt);
+            out += buf;
+        } else {
+            char buf[11];
+            snprintf(buf, sizeof(buf), "\\U%08x", cpt);
+            out += buf;
+        }
+    }
+    out += quote;
+    return out;
+}
+
 // TODO: avoid circular references
 std::string value_to_string_repr(const value & val) {
     if (is_val<value_string>(val)) {
-        const std::string val_str = val->as_string().str();
-
-        if (val_str.find('\'') != std::string::npos) {
-            return value_to_json(val);
-        } else {
-            return "'" + val_str + "'";
-        }
-    } else {
-        return val->as_repr();
+        return python_repr_string(val->as_string().str());
     }
+    return val->as_repr();
 }
 
 // stats utility

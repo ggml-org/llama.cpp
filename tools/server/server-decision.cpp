@@ -232,7 +232,23 @@ void server_decision_context::init(const llama_model * model) {
             canonical_legend = true;
         }
         if (model_type == COMMON_DECISION_TYPE_GRANITE_SWITCH) {
-            noul_true_first = true;
+            noul_true_first = decision_meta_str(model, prefix + "noul_false_first") != "true";
+            // `labels: letters` writes no label list, so the full pool above stays in force.
+            // An explicit list is written to GGUF and replaces the pool with exactly those labels.
+            if (llama_model_decision_label(model, 0) != nullptr) {
+                labels.clear();
+                label_texts.clear();
+                for (uint32_t i = 0; llama_model_decision_label(model, i) != nullptr; i++) {
+                    const std::string text = llama_model_decision_label(model, i);
+                    const auto toks = common_tokenize(vocab, text, false, false);
+                    if (toks.size() != 1 || std::find(labels.begin(), labels.end(), toks[0]) != labels.end()) {
+                        throw std::runtime_error(string_format("decision label \"%s\" is not a single distinct token", text.c_str()));
+                    }
+                    labels.push_back(toks[0]);
+                    label_texts.push_back(text);
+                }
+                n_options_max = labels.size();
+            }
         }
     } else if (model_type == COMMON_DECISION_TYPE_KEV) {
         // the hidden state of an option is read at the token that ends it
@@ -1754,8 +1770,16 @@ std::string server_decision_context::render(
     jinja::context ctx(tmpl->source());
     jinja::global_from_json(ctx, inp, false);
     jinja::runtime runtime(ctx);
-    const jinja::value results = runtime.execute(tmpl->prog);
-    return jinja::runtime::gather_string_parts(results)->as_string().str();
+    try {
+        const jinja::value results = runtime.execute(tmpl->prog);
+        return jinja::runtime::gather_string_parts(results)->as_string().str();
+    } catch (const jinja::rethrown_exception & e) {
+        // raise_exception() of the template, for example a question type that the model does not answer
+        if (std::string(e.what()).find("Jinja Exception: ") != std::string::npos) {
+            throw std::invalid_argument(e.what());
+        }
+        throw;
+    }
 }
 
 void server_decision_context::fill_task(

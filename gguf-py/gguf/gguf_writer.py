@@ -1570,6 +1570,9 @@ class GGUFWriter:
     def add_decision_calibration(self, name: str, knots: Sequence[Sequence[float]]) -> None:
         self.add_array(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), [float(v) for knot in knots for v in knot])
 
+    def add_decision_noul_false_first(self, value: bool) -> None:
+        self.add_bool(Keys.Decision.NOUL_FALSE_FIRST.format(arch=self.arch), value)
+
     # for vision models
 
     def add_clip_has_vision_encoder(self, value: bool) -> None:
