@@ -85,6 +85,48 @@ MAKE_TEST(test_image_preprocessor_longest_edge) {
     }
 }
 
+MAKE_TEST(test_pixtral_resize_opencv) {
+    mtmd_model model = {};
+    auto & hp = model.hparams;
+    hp.image_longest_edge = 1540;
+    hp.patch_size = 14;
+    hp.n_merge = 2;
+    hp.image_floor_before_align = true;
+    auto target = [&](int w, int h) {
+        return mtmd_image_preprocessor_longest_edge::get_target_size(hp, {w, h});
+    };
+    t.assert_equal("floor before alignment", 84, target(2000, 110).height);
+    hp.image_floor_before_align = false;
+    hp.image_round_half_even = true;
+    t.assert_equal("round before alignment", 112, target(2000, 110).height);
+    t.assert_equal("round 84.5 to even", 84, target(3080, 169).height);
+    t.assert_equal("thin image", 28, target(4000, 1).height);
+
+    hp.patch_size = 2;
+    hp.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+    for (int c = 0; c < 3; ++c) {
+        hp.image_mean[c] = 0.0f;
+        hp.image_std[c] = 1.0f;
+    }
+
+    mtmd_image_preprocessor_longest_edge preproc(&model);
+    mtmd_image_u8 img;
+    img.set_size({2, 2}, false);
+    img.set_pixel(1, 0, {255, 0, 0});
+    img.set_pixel(0, 1, {255, 0, 0});
+    const auto out = preproc.preprocess(img);
+    const auto & pixels = out.entries.at(0).get_ro_buf();
+    // cv2.resize(..., interpolation=cv2.INTER_CUBIC) on a float32 checkerboard
+    const float expected[] = {-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
+    for (int x = 0; x < 4; ++x) {
+        t.assert_true("red " + std::to_string(x), std::abs(pixels.at(3*x) - expected[x]) < 1e-6f);
+    }
+
+    img.set_size({2, 2}, true);
+    const auto placeholder = preproc.preprocess(img);
+    t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
+}
+
 MAKE_TEST(test_image_preprocessor_dyn_size) {
     // { patch_size, image size, expected size }
     // a side that is an even number plus .5 merged patches rounds down, like Python round() in smart_resize
