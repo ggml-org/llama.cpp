@@ -26,6 +26,9 @@ import {
 import { createSubscriber, SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 const CHANNEL_NAME = 'llama-mcp-oauth';
+/** The window a sign-in opens in, named so a second click reuses it. */
+const POPUP_NAME = 'llama-mcp-sign-in';
+const POPUP_FEATURES = 'popup,width=520,height=720';
 /** The callback's own query parameters, cleared from the address once read. */
 const CALLBACK_PARAMS = [
 	MCP_OAUTH_CALLBACK_PARAM,
@@ -186,6 +189,17 @@ class McpOAuthFlow {
 		return this.errors.get(serverId) ?? null;
 	}
 
+	/** Forget all that is kept for a server: its tokens, revoked where allowed, and its client. */
+	async forget(server: McpOAuthServer): Promise<void> {
+		try {
+			await this.signOut(server);
+		} catch (error) {
+			console.warn(`[mcp] Could not sign out of ${server.id}:`, error);
+		} finally {
+			mcpOAuthStorage.remove(server.id);
+		}
+	}
+
 	/** Whether the browser holds tokens for the server at this URL. */
 	isSignedIn(server: McpOAuthServer): boolean {
 		trackStorage();
@@ -295,6 +309,11 @@ class McpOAuthFlow {
 
 			this.publish({ error: errorMessage(error), ok: false, serverId: server.id });
 		}
+	}
+
+	/** Start a sign-in in a popup of its own. For a click: a popup opened later is blocked. */
+	signInWithPopup(server: McpOAuthServer): void {
+		void this.signIn(server, window.open('', POPUP_NAME, POPUP_FEATURES));
 	}
 
 	/** Forget the server's tokens, revoking them where the authorization server allows it. */

@@ -36,6 +36,7 @@ const bool FLIP            = (Flags & 64) != 0;
 const bool FLIP_DIRECT     = (Flags & 128) != 0;
 const bool USE_BIAS        = BiasBins != 0;
 const bool USE_KV_ROWS     = (Flags & 512) != 0;
+const bool KV_INTERLEAVE   = (Flags & 1024) != 0;
 const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths

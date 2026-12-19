@@ -16,7 +16,8 @@
 		CHAT_FORM_PANEL_GAP_PX,
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
-		MODEL_TRIGGER_CONTENT_CLASS
+		MODEL_TRIGGER_CONTENT_CLASS,
+		MODEL_TRIGGER_PADDING_CLASS
 	} from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
 	import type { UseModelsSelectorReturn } from '#lib/hooks/use-models-selector.svelte.ts';
@@ -75,6 +76,7 @@
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
+				MODEL_TRIGGER_PADDING_CLASS,
 				triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined
 			],
 			size: 'xs',

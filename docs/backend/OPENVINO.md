@@ -84,7 +84,7 @@ sudo apt-get install -y ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers i
 
 ### Install OpenVINO Runtime
 
-Install OpenVINO Runtime 2026.5 from an archive file: [Linux](https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-linux.html) | [Windows](https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-windows.html). The CI and the cookbook build scripts use this version.
+Install OpenVINO Runtime 2026.5.1 from an archive file: [Linux](https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-linux.html) | [Windows](https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-windows.html). The CI and the cookbook build scripts use this version.
 
 - Windows: install OpenVINO in a path without spaces, such as `C:\Intel\openvino`. Some CMake and Ninja toolchains have quoting problems with `C:\Program Files (x86)\...`.
 - Run the setupvars script of your shell in each new shell, also before you start the binaries: `setupvars.sh` in bash, `setupvars.bat` in Command Prompt, `& "C:\Intel\openvino\setupvars.ps1"` in PowerShell.
@@ -191,12 +191,17 @@ The backend runs GGUF files with these weight types:
 - `Q5_K`
 - `Q6_K`
 - `Q2_0`
+- `Q3_K`
+- `IQ4_NL`
+- `IQ4_XS`
+- `IQ3_XXS`
+- `IQ3_S`
 
-`Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` tensors.
+`Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` or `Q8_0` tensors (for example Qwen3.5).
 
 How each device stores quantized weights:
 
-- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `GGML_OPENVINO_REQUANT_KQUANT` can select 4-bit layouts instead.
+- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q3_K` weights keep their values, with one scale per 16 weights. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights become 4-bit (`Q4_1_64`). `GGML_OPENVINO_REQUANT_KQUANT` can select other layouts.
 - NPU: `Q2_0` weights stay 2-bit and `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this, see [Advanced tuning](#advanced-tuning).
 
 Exceptions (token embedding, output weight, GPU MoE experts, NPU host gather) and the layout names: [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
@@ -223,8 +228,8 @@ The table shows the test status of each model on each device. The backend is exp
 - **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files, and pass at a cosine similarity of at least 0.99 with the ggml CPU backend. The reranking models run with `llama-embedding --pooling rank` and `llama-server --rerank`, and pass when the scores rank the documents as the ggml CPU backend does.
 - **Vision models:** each cell shows the status with text input. Image input fails on the NPU, see [Known Limitations](#known-limitations).
 - **Execution mode:** stateless (default) on every device.
-- **Validation system:** Intel(R) Core(TM) Ultra X7 358H (Panther Lake) | 64 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.0 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
-- **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM, with the same software versions.
+- **Validation system:** Intel(R) Core(TM) Ultra 7 258V (Lunar Lake) | 32 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.1 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
+- **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM | OpenVINO 2026.5.0, with the same drivers.
 - See [Known Limitations](#known-limitations) for context on observed failures.
 
 <details open>
@@ -266,7 +271,7 @@ The table shows the test status of each model on each device. The backend is exp
 |  |  |  |  |
 | [ibm-granite/granite-4.0-350m-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF) | ✓ | ✓ | ✓ |
 | [ibm-granite/granite-4.0-micro-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-micro-GGUF) | ✓ | ✓ | ✓ |
-| [ibm-granite/granite-4.0-1b-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF) | ✓ | ✓ | ✓ |
+| [ibm-granite/granite-4.0-1b-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF) | ✓ | ✓ | ~ |
 | [ibm-research/granite-3.2-8b-instruct-Q4_K_M](https://huggingface.co/ibm-research/granite-3.2-8b-instruct-GGUF) | ✓ | ✓ | ✓ |
 |  |  |  |  |
 | [HuggingFaceTB/smollm2-1.7b-instruct-q4_k_m](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF) | ✓ | ✓ | ✓ |
@@ -300,7 +305,7 @@ Value rules:
 - A value that is not valid stops the backend. A `GGML_OPENVINO_*` name that the backend does not know gives a warning.
 - `-lv 4` logs the variables in effect, on the `settings from the environment` line.
 
-Example messages for a value that is not valid and for an unknown name:
+Example messages for a value that is not valid and for an unknown (misspelled) name:
 
 ```text
 ggml-openvino: GGML_OPENVINO_EXACT_ZERO_POINT=yes is not valid, use 1 (on) or 0 (off)
@@ -376,12 +381,13 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | KV-only prefill for Gemma 3n, Gemma 4 E2B and Gemma 4 E4B. `0` turns it off. |
 | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c` | Layout of a `Q6_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
-| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | auto | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. Unset: see the notes. |
-| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto` | Where RoPE computes cos and sin: `host`, `device`, `device_f32` or `auto`. |
-| `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | auto | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. Unset: on for the Lunar Lake NPU, off elsewhere. |
-| `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | auto | Build grouped-query attention from separate MatMul operations. Unset: on for GPU, off for CPU and NPU. |
-| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Requantize `Q6_K` and `Q5_K` weights to a 4-bit layout instead of `Q8_0_C`. |
+| `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | `group-128`, `int8` for `Q8_0` weights | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. See the notes. |
+| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `host` on NPU, `device` on CPU and GPU | Where RoPE computes cos and sin: `host`, `device` or `device_f32`. |
+| `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | `1` on the Lunar Lake NPU, else `0` | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. |
+| `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | `1` on GPU, `0` on CPU and NPU | Build grouped-query attention from separate MatMul operations. |
+| `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the requantized layout of quantized weights. See the notes. |
 | `GGML_OPENVINO_EXACT_ZERO_POINT` | CPU, GPU | Boolean | `0` | Keep the exact zero point of asymmetric weights, not an integer one. Higher accuracy, lower speed. |
+| `GGML_OPENVINO_ZP_CORRECTION` | GPU | Boolean | `0` | Keep the integer zero point of asymmetric weights and add its rounding error back with a small extra MatMul. Higher accuracy, lower speed, and faster than `GGML_OPENVINO_EXACT_ZERO_POINT`. |
 
 Notes:
 
@@ -396,27 +402,27 @@ Notes:
   - unset: `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights use `group-128`.
   - `group-128`: every quantized weight 4-bit, `Q8_0` included (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). Faster decode for `Q8_0` weights, lower accuracy.
   - `channel-wise`: every quantized weight `Q4_0_C`. Lower accuracy than `group-128`.
-  - `int8`: the quantized weights become 8-bit (`Q8_0_C`), `Q4_K` and `Q6_K` included. Higher accuracy, for example for `Q4_K_M` embedding models. Slower decode.
+  - `int8`: the quantized weights become 8-bit (`Q8_0_C`), `Q4_K` and `Q6_K` included. Higher accuracy, for example for `Q4_K_M` embedding models and small models (see [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision)). Slower decode.
   - `Q2_0` weights, the token embedding and the output weight keep their own layouts, and weights with fewer than 16 rows (the classifier head of a reranking model) become `F16`, whatever the value. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
   - Measurements and commands: [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
 - `GGML_OPENVINO_ROPE_SINCOS`: f16 angles lose accuracy at long positions.
   - `host`: f32 tables on the host. Static graphs (NPU) only, normal and NeoX RoPE only.
   - `device`: on the device.
   - `device_f32`: on the device, with the angle in f32. For long prompts on the GPU.
-  - `auto`: `host` on the NPU, `device` elsewhere.
 - `GGML_OPENVINO_REQUANT_KQUANT` values:
   - `q4_asym64`: `Q6_K` and `Q5_K` to `Q4_1_64` (4-bit, asymmetric, group size 64).
-  - `q4_asym64_all`: also `Q4_K`, `Q8_0`, `Q5_1` and `Q5_0`.
+  - `q4_asym64_all`: also `Q4_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K`.
   - `q4_sym128`: `Q6_K` and `Q5_K` to `Q4_0_128` (4-bit, symmetric, group size 128).
-  - `q4_sym128_all`: also `Q4_K`.
-  - `native`: no requantization.
+  - `q4_sym128_all`: also `Q4_K`, `Q3_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S`.
+  - `native`: no requantization. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `q4_asym64_all` in detail (recommended for Qwen3.6-35B-A3B `Q4_K_M`):
-  - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1` and `Q5_0` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
+  - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
   - `token_embd.weight` and `output.weight` keep symmetric channel-wise INT8.
   - `Q8_0`, `Q5_1` and `Q5_0` rows whose width is not a multiple of 64 also use channel-wise INT8.
   - For these source types, it follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`.
   - It requantizes the GGUF values, not the original floating-point model. Floating-point weights stay unchanged.
 - `GGML_OPENVINO_EXACT_ZERO_POINT`: the asymmetric weights are `Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `native`. MoE expert weights always use the exact zero point.
+- `GGML_OPENVINO_ZP_CORRECTION`: the same asymmetric weights, dense ones only, where `MUL_MAT` reads the weight directly. A `GET_ROWS` of the weight (a tied token embedding) keeps the integer zero point. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
 
 </details>
 
@@ -444,6 +450,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Audio input is a work in progress. Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
+- Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
 
 ### GPU
 
@@ -462,7 +469,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - **Workaround:** set `-b` to the `-c` value. See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - With OpenVINO 2026.5, `GGML_OPENVINO_ENABLE_KV_4D=0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`).
   - **Workaround:** keep `GGML_OPENVINO_ENABLE_KV_4D` unset. It is then on with OpenVINO 2026.5 or later. See [KV cache binding](../../ggml/src/ggml-openvino/dev_doc/README.md#kv-cache-binding).
-- Qwen MTP serving in cache-only mode (`GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1`) needs the OpenVINO dynamic output-binding fix [openvino#39354](https://github.com/openvinotoolkit/openvino/pull/39354). The fix is on the OpenVINO master branch. It is not in a release yet.
+- Qwen MTP serving in cache-only mode (`GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1`) needs OpenVINO 2026.5.1 or later, which has the dynamic output-binding fix [openvino#39354](https://github.com/openvinotoolkit/openvino/pull/39354).
   - Imported MTP graphs need the fix even though the backend removes the recurrent cache Results. See [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 
 ### NPU
@@ -477,7 +484,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - Flash attention must stay on, which is the default (`-fa auto`). With `-fa off`, the run fails on the NPU. llama-server with the unified KV cache turns flash attention off by itself, and that case runs.
-- `Q8_0` weights stay 8-bit on the NPU. Compared with 4-bit weights, decode is 17-26% slower, prompt processing is 25-62% faster, and the perplexity is closer to the CPU. This also applies to the `Q8_0` tensors of some `Q4_K_M` files (for example Qwen3.5). With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after the update compiles each NPU model again, because the cache key holds the rule.
+- `Q8_0` weights stay 8-bit on the NPU. Compared with 4-bit weights, decode is slower, prompt processing is faster, and the perplexity is closer to the CPU. This also applies to the `Q8_0` tensors of some `Q4_K_M` files (for example Qwen3.5). The NPU weight layout is part of the compiled model cache key, so a change of `GGML_OPENVINO_NPU_REQUANT_POLICY` compiles each NPU model again.
   - **Workaround:** for faster decode, `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128`. See [NPU weight precision](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-weight-precision).
 - `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
   - **Workaround:** use a `Q8_0` file, or `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` (0.997 and 0.994). See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).

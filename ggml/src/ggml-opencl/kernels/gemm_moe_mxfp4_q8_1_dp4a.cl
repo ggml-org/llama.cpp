@@ -80,11 +80,22 @@ kernel void kernel_gemm_moe_mxfp4_q8_1_dp4a(
 
     const uint num_blocks = ne00 >> 5;          // blocks-of-32 per token
     const uint row_idx    = row + lid;
+    const uint row_load   = min(row_idx, ne01 - 1);
 
     const uint ne00_u = ne00 >> 2;   // ne00 in uint (int8x4) units
 
+#ifdef MOE_LM_PAD
+    __local uint sh_qa_store[TILESIZE_N * 8 + 2 * MOE_LM_PAD];
+    __local uint (*sh_qa)[8] = (__local uint (*)[8])(sh_qa_store + 2 * MOE_LM_PAD);
+#else
     __local uint sh_qa[TILESIZE_N][8]; // 32 tokens x 8 uints (32 int8) = 1 KiB
+#endif
+#ifdef MOE_LM_PAD
+    __local half sh_d_store[TILESIZE_N + 4 * MOE_LM_PAD];
+    __local half * sh_d = sh_d_store + 4 * MOE_LM_PAD;
+#else
     __local half sh_d[TILESIZE_N];
+#endif
 
     // Real token count for this tile.
     // Real tokens are packed contiguously at the tile start; padded slots hold
@@ -118,16 +129,16 @@ kernel void kernel_gemm_moe_mxfp4_q8_1_dp4a(
         const uint sub = step >> 5;        // 32-block index along K
 
         // e8m0 block scale for this WI's row, this 32-block (folded x0.5)
-        const uint e_offset = row_idx + sub * ne01 + expert_id * num_blocks * ne01;
+        const uint e_offset = row_load + sub * ne01 + expert_id * num_blocks * ne01;
         const float blk_scale = 0.5f * e8m0_to_fp32(src0_e[e_offset]);
 
         // repack this WI's 32 weight nibbles into 8 dp4a uints
-        const uint qoff0 = row + ((ne01 * step) >> 3)        + ((expert_id * ne00 * ne01) >> 3);
-        const uint qoff1 = row + ((ne01 * (step + 16)) >> 3) + ((expert_id * ne00 * ne01) >> 3);
-        const uint r0 = read_imageui(src0_q, qoff0 + lid).x;
-        const uint r1 = read_imageui(src0_q, qoff0 + lid + ne01).x;
-        const uint r2 = read_imageui(src0_q, qoff1 + lid).x;
-        const uint r3 = read_imageui(src0_q, qoff1 + lid + ne01).x;
+        const uint qoff0 = row_load + ((ne01 * step) >> 3)        + ((expert_id * ne00 * ne01) >> 3);
+        const uint qoff1 = row_load + ((ne01 * (step + 16)) >> 3) + ((expert_id * ne00 * ne01) >> 3);
+        const uint r0 = read_imageui(src0_q, qoff0).x;
+        const uint r1 = read_imageui(src0_q, qoff0 + ne01).x;
+        const uint r2 = read_imageui(src0_q, qoff1).x;
+        const uint r3 = read_imageui(src0_q, qoff1 + ne01).x;
         uint qw[8];
         qw[0] = mxfp4_pack((ushort)(r0));        qw[1] = mxfp4_pack((ushort)(r0 >> 16));
         qw[2] = mxfp4_pack((ushort)(r1));        qw[3] = mxfp4_pack((ushort)(r1 >> 16));
@@ -159,10 +170,6 @@ kernel void kernel_gemm_moe_mxfp4_q8_1_dp4a(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (row_idx >= ne01) {
-        return;
-    }
-
     // scatter results to original output rows (reuse sh_src2 from the top)
     __local uint out_idx[TILESIZE_N];
     if (lid < TILESIZE_N) {
@@ -174,15 +181,19 @@ kernel void kernel_gemm_moe_mxfp4_q8_1_dp4a(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const uint m_offset = row + lid;
+    const uint m_offset = row_idx;
     if (n_real == TILESIZE_N) {
-        #pragma unroll
-        for (int t = 1; t < TILESIZE_N; ++t) {
-            write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+        if (row_idx < ne01) {
+            #pragma unroll
+            for (int t = 1; t < TILESIZE_N; ++t) {
+                write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+            }
         }
         barrier(CLK_GLOBAL_MEM_FENCE);
-        write_imagef(dst, out_idx[0] + m_offset, acc[0]);
-    } else {
+        if (row_idx < ne01) {
+            write_imagef(dst, out_idx[0] + m_offset, acc[0]);
+        }
+    } else if (row_idx < ne01) {
         for (int t = 0; t < n_real; ++t) {
             write_imagef(dst, out_idx[t] + m_offset, acc[t]);
         }

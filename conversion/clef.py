@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 from .base import ModelBase, gguf, logger
 from .qwen import Qwen3_5TextModel
 from .qwen3vl import Qwen3OmniMmprojModel, Qwen3OmniMoeTextModel, Qwen3VLVisionModel
+from .qwen4exp import Qwen4ExpTextModel, Qwen4ExpVisionModel
 
 
 def _is_clef_checkpoint(dir_model: Path) -> bool:
@@ -24,9 +25,14 @@ def _is_clef_checkpoint(dir_model: Path) -> bool:
 def _load_clef_hparams(dir_model: Path) -> dict[str, Any]:
     logger.info("gguf: detected Clef checkpoint")
     hparams = ModelBase.load_hparams(dir_model, False, guess=False)
-    # clef-omni has the same head on the Qwen3-Omni thinker
-    is_omni = "thinker_config" in hparams
-    hparams["architectures"] = ["ClefOmniModel" if is_omni else "ClefModel"]
+    # clef-omni has the same head on the Qwen3-Omni thinker, clef-2 on Qwen4 MoE
+    arch = (hparams.get("architectures") or [""])[0]
+    if "thinker_config" in hparams:
+        hparams["architectures"] = ["ClefOmniModel"]
+    elif arch.startswith("Qwen4"):
+        hparams["architectures"] = ["Clef2Model"]
+    else:
+        hparams["architectures"] = ["ClefModel"]
     with open(dir_model / "joint_head_config.json", encoding="utf-8") as f:
         hparams["decision"] = json.load(f)
     return hparams
@@ -188,3 +194,20 @@ class ClefOmniMmprojModel(Qwen3OmniMmprojModel):
         super().set_gguf_parameters()
         self.gguf_writer.add_vision_min_pixels(self._IMAGE_MIN_PIXELS)
         self.gguf_writer.add_vision_max_pixels(self._IMAGE_MAX_PIXELS)
+
+
+@ModelBase.register("Clef2Model")
+class Clef2Model(_ClefHeadMixin, Qwen4ExpTextModel):
+    model_arch = gguf.MODEL_ARCH.CLEF2
+    no_mtp = True  # the head does not use the MTP block
+
+    def set_vocab(self):
+        # the repo has tiktoken.model only, the same as Qwen/Qwen4-35B-A3B
+        if not (self.dir_model / "tokenizer.json").is_file() and not (self.dir_model / "tokenizer-compat" / "tokenizer.json").is_file():
+            raise FileNotFoundError("tokenizer.json not found, copy the tokenizer-compat directory of Qwen/Qwen4-35B-A3B into the model directory")
+        super().set_vocab()
+
+
+@ModelBase.register("Clef2Model")
+class Clef2VisionModel(Qwen4ExpVisionModel):
+    pass

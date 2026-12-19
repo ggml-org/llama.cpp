@@ -6,8 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 bool htp_rows_stride(const int64_t * ne, const size_t * nb, size_t * stride) {
     size_t s = 0, next = 0;
@@ -466,16 +465,27 @@ static void htp_collapse_opnode_tensors(
     }
 
     switch (node.opcode) {
-        case HTP_OP_MUL_MAT:
-            if (htp_matmul_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0])) {
+        case HTP_OP_MUL_MAT: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (htp_matmul_can_collapse(&in_mat[0], &in_mat[1], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[1]  = true;
                 out_dirty[0] = true;
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
-        case HTP_OP_MUL_MAT_ADD:
-            if (htp_matmul_add_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &out_mat[0])) {
+        }
+        case HTP_OP_MUL_MAT_ADD: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
+            if (htp_matmul_add_can_collapse(&in_mat[0], &in_mat[1], &in_mat[2], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[1]    = htp_tensor_collapse_rows(&in_mat[1]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[1]  = true;
@@ -484,12 +494,19 @@ static void htp_collapse_opnode_tensors(
                     in_mat[2]   = htp_tensor_collapse_rows(&in_mat[2]);
                     in_dirty[2] = true;
                 }
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
+        }
         case HTP_OP_MUL_MAT_NX: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
             const size_t n_w = n_out;
-            bool can_collapse = true;
-            for (size_t i = 0; i < n_w; ++i) {
+            bool can_collapse = !g_idx || ggml_is_contiguous_2(&in_mat[g_idx]);
+            for (size_t i = 0; i < n_w && can_collapse; ++i) {
                 if (!htp_matmul_can_collapse(&in_mat[i], &in_mat[n_w], &out_mat[i])) {
                     can_collapse = false;
                     break;
@@ -502,18 +519,30 @@ static void htp_collapse_opnode_tensors(
                     out_mat[i]   = htp_tensor_collapse_rows(&out_mat[i]);
                     out_dirty[i] = true;
                 }
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
         }
-        case HTP_OP_MUL_MAT_NX_GLU:
+        case HTP_OP_MUL_MAT_NX_GLU: {
+            const auto * kp = node.kparams<htp_mm_kernel_params>();
+            const size_t g_idx = kp->norm_glu_op ? (size_t) kp->norm_w_idx + 1 : 0;
             if (htp_matmul_can_collapse(&in_mat[0], &in_mat[2], &out_mat[0]) &&
-                htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0])) {
+                htp_matmul_can_collapse(&in_mat[1], &in_mat[2], &out_mat[0]) &&
+                (!g_idx || ggml_is_contiguous_2(&in_mat[g_idx]))) {
                 in_mat[2]    = htp_tensor_collapse_rows(&in_mat[2]);
                 out_mat[0]   = htp_tensor_collapse_rows(&out_mat[0]);
                 in_dirty[2]  = true;
                 out_dirty[0] = true;
+                if (g_idx) {
+                    in_mat[g_idx]   = htp_tensor_collapse_rows(&in_mat[g_idx]);
+                    in_dirty[g_idx] = true;
+                }
             }
             break;
+        }
         case HTP_OP_UPSCALE:
             if ((in_mat[0].ne[3] > 1 || out_mat[0].ne[3] > 1) &&
                 in_mat[0].ne[2] == out_mat[0].ne[2] && in_mat[0].ne[3] == out_mat[0].ne[3] &&
@@ -584,28 +613,49 @@ static void htp_collapse_opnode_tensors(
     }
 }
 
+static bool htp_op_may_collapse(uint32_t opcode) {
+    if ((htp_op_is_unary(opcode) && htp_unary_is_elementwise(opcode)) || htp_op_is_glu(opcode)) {
+        return true;
+    }
+    switch (opcode) {
+        case HTP_OP_MUL_MAT:
+        case HTP_OP_MUL_MAT_ADD:
+        case HTP_OP_MUL_MAT_NX:
+        case HTP_OP_MUL_MAT_NX_GLU:
+        case HTP_OP_UPSCALE:
+        case HTP_OP_DSV4_HC_PRE:
+        case HTP_OP_DSV4_HC_POST:
+        case HTP_OP_LIGHTNING_INDEXER:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & node, struct ggml_tensor * scratch) {
-    const uint32_t n_hvx = htp_session_n_hvx(sess);
-    const size_t   n_in  = node.inputs.size();
-    const size_t   n_out = node.outputs.size();
+    const size_t n_in  = node.inputs.size();
+    const size_t n_out = node.outputs.size();
 
-    ggml_tensor in_mat[HTP_OP_MAX_INPUTS]     = {};
-    ggml_tensor out_mat[HTP_OP_MAX_OUTPUTS]   = {};
-    bool        in_dirty[HTP_OP_MAX_INPUTS]   = {};
-    bool        out_dirty[HTP_OP_MAX_OUTPUTS] = {};
-
+    bool any_f16 = false;
     for (size_t i = 0; i < n_in; ++i) {
-        if (node.inputs[i]) {
-            in_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.inputs[i]);
-            in_mat[i]   = htp_tensor_lower_f16(node.inputs[i]);
+        if (node.inputs[i] && htp_tensor_is_stored_f16(node.inputs[i])) {
+            any_f16 = true;
+            break;
         }
     }
-    for (size_t i = 0; i < n_out; ++i) {
-        out_dirty[i] = ggml_hexagon_tensor_is_lowered_f16(node.outputs[i]);
-        out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
+    if (!any_f16) {
+        for (size_t i = 0; i < n_out; ++i) {
+            if (htp_tensor_is_stored_f16(node.outputs[i])) {
+                any_f16 = true;
+                break;
+            }
+        }
     }
 
-    htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
+    const bool may_collapse = htp_op_may_collapse(node.opcode);
+    if (!any_f16 && !may_collapse) {
+        return;
+    }
 
     size_t n_scratch = 0;
     auto commit_tensor = [&](const ggml_tensor & m) -> const ggml_tensor * {
@@ -616,7 +666,53 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
         return node.add_dummy(m);
     };
 
-    const ggml_tensor * orig_in[HTP_OP_MAX_INPUTS] = {};
+    if (!may_collapse) {
+        const ggml_tensor * orig_in[HTP_OP_MAX_INPUTS];
+        bool                in_dirty[HTP_OP_MAX_INPUTS];
+        for (size_t i = 0; i < n_in; ++i) {
+            orig_in[i]  = node.inputs[i];
+            in_dirty[i] = orig_in[i] && htp_tensor_is_stored_f16(orig_in[i]);
+            if (in_dirty[i]) {
+                node.inputs[i] = commit_tensor(htp_tensor_lower_f16(orig_in[i]));
+            }
+        }
+        for (size_t j = 0; j < n_out; ++j) {
+            if (!htp_tensor_is_stored_f16(node.outputs[j])) {
+                continue;
+            }
+            const ggml_tensor * reused = nullptr;
+            for (size_t i = 0; i < n_in; ++i) {
+                if (orig_in[i] == node.outputs[j] && in_dirty[i]) {
+                    reused = node.inputs[i];
+                    break;
+                }
+            }
+            node.outputs[j] = reused ? reused : commit_tensor(htp_tensor_lower_f16(node.outputs[j]));
+        }
+        return;
+    }
+
+    const uint32_t n_hvx = htp_session_n_hvx(sess);
+
+    ggml_tensor in_mat[HTP_OP_MAX_INPUTS];
+    ggml_tensor out_mat[HTP_OP_MAX_OUTPUTS];
+    bool        in_dirty[HTP_OP_MAX_INPUTS]   = {};
+    bool        out_dirty[HTP_OP_MAX_OUTPUTS] = {};
+
+    for (size_t i = 0; i < n_in; ++i) {
+        if (node.inputs[i]) {
+            in_dirty[i] = htp_tensor_is_stored_f16(node.inputs[i]);
+            in_mat[i]   = htp_tensor_lower_f16(node.inputs[i]);
+        }
+    }
+    for (size_t i = 0; i < n_out; ++i) {
+        out_dirty[i] = htp_tensor_is_stored_f16(node.outputs[i]);
+        out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
+    }
+
+    htp_collapse_opnode_tensors(n_hvx, node, in_mat, out_mat, in_dirty, out_dirty);
+
+    const ggml_tensor * orig_in[HTP_OP_MAX_INPUTS];
     for (size_t i = 0; i < n_in; ++i) {
         orig_in[i] = node.inputs[i];
         if (in_dirty[i]) {
@@ -645,8 +741,8 @@ static bool htp_lower_is_view(const ggml_tensor * tensor) {
     return tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_PERMUTE || tensor->op == GGML_OP_TRANSPOSE;
 }
 
-static bool htp_lower_is_root_candidate(const ggml_tensor * root, const std::unordered_set<const ggml_tensor *> & produced) {
-    return produced.count(root) && root->type == GGML_TYPE_F32 && root->buffer &&
+static bool htp_lower_is_root_candidate(const ggml_tensor * root, bool is_produced) {
+    return is_produced && root->type == GGML_TYPE_F32 && root->buffer &&
            !ggml_backend_buffer_is_host(root->buffer) &&
            ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
            (root->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_PARAM)) == 0;
@@ -659,15 +755,32 @@ static bool htp_lower_is_partial_write(const ggml_tensor * tensor) {
     return tensor->op == GGML_OP_CPY && !ggml_is_contiguous(tensor);
 }
 
+struct htp_lower_tensor_info {
+    int node_idx      = -1;
+    int internal_uses = 0;
+};
+
+struct htp_lower_class_link {
+    const ggml_tensor * tensor;
+    int                 next;
+};
+
+struct htp_lower_user_link {
+    uint32_t node_idx;
+    int      next;
+};
+
 static bool htp_lower_safe_class(
     const ggml_cgraph * graph,
     const ggml_tensor * root,
-    const std::vector<const ggml_tensor *> & tensors,
-    const std::unordered_map<const ggml_tensor *, int> & node_idx,
-    const std::unordered_map<const ggml_tensor *, int> & internal_uses
+    int class_head,
+    const std::vector<htp_lower_class_link> & class_links,
+    const htp_ptr_map & tensor_map,
+    const std::vector<htp_lower_tensor_info> & tinfos
 ) {
     int total_internal_uses = 0;
-    for (const ggml_tensor * tensor : tensors) {
+    for (int link = class_head; link >= 0; link = class_links[link].next) {
+        const ggml_tensor * tensor = class_links[link].tensor;
         if (tensor->type != GGML_TYPE_F32) {
             return false;
         }
@@ -683,13 +796,12 @@ static bool htp_lower_safe_class(
                 return false;
             }
         }
-        auto it = node_idx.find(tensor);
-        if (it == node_idx.end() || htp_lower_is_partial_write(tensor)) {
+        const int tid = tensor_map.find(tensor);
+        if (tid < 0 || tinfos[tid].node_idx < 0 || htp_lower_is_partial_write(tensor)) {
             return false;
         }
-        const int total_uses = ggml_node_get_use_count(graph, it->second);
-        auto uit = internal_uses.find(tensor);
-        const int uses = (uit != internal_uses.end()) ? uit->second : 0;
+        const int total_uses = ggml_node_get_use_count(graph, tinfos[tid].node_idx);
+        const int uses       = tinfos[tid].internal_uses;
         if (uses != total_uses) {
             return false;
         }
@@ -790,8 +902,12 @@ static bool htp_lower_is_seed_owner(const htp_opnode & owner, const ggml_tensor 
         case HTP_OP_RMS_NORM_MUL_GLU:
         case HTP_OP_REPEAT:
             return true;
-        case HTP_OP_SSM_CONV:
-            return owner.outputs[0] == root;
+        case HTP_OP_SSM_CONV: {
+            const auto * kp = owner.kparams<htp_ssm_conv_kernel_params>();
+            const bool is_state = (kp->flags & HTP_SSM_CONV_FLAG_HAS_DST_STATE) &&
+                                  owner.outputs.size() > 1 && owner.outputs[1] == root;
+            return !is_state;
+        }
         case HTP_OP_GET_ROWS:
             return owner.inputs[0]->type != GGML_TYPE_F32 || ggml_hexagon_tensor_is_tiled(owner.inputs[0]);
         default:
@@ -800,24 +916,43 @@ static bool htp_lower_is_seed_owner(const htp_opnode & owner, const ggml_tensor 
 }
 
 struct htp_lower_ctx {
-    std::vector<htp_opnode> &                                    nodes;
-    std::vector<const ggml_tensor *>                             roots;
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> classes;
-    std::unordered_map<const ggml_tensor *, size_t>              owner_idx;
-    std::unordered_map<const ggml_tensor *, std::vector<size_t>> root_users;
-    std::unordered_map<const ggml_tensor *, bool>                root_safe_class;
+    std::vector<htp_opnode> &              nodes;
+    htp_ptr_map                            root_map;
+    std::vector<const ggml_tensor *>       roots;
+    std::vector<int>                       class_head;
+    std::vector<htp_lower_class_link>      class_links;
+    std::vector<int>                       owner_idx;
+    std::vector<int>                       user_head;
+    std::vector<int>                       user_tail;
+    std::vector<htp_lower_user_link>       user_links;
+    std::vector<uint8_t>                   root_safe_class;
 
-    htp_opnode * find_owner(const ggml_tensor * r) {
-        auto it = owner_idx.find(r);
-        return (it != owner_idx.end()) ? &nodes[it->second] : nullptr;
+    uint32_t get_or_add_root(const ggml_tensor * root) {
+        bool inserted = false;
+        const uint32_t rid = root_map.find_or_insert(root, (uint32_t) roots.size(), inserted);
+        if (inserted) {
+            roots.push_back(root);
+            class_head.push_back(-1);
+            owner_idx.push_back(-1);
+            user_head.push_back(-1);
+            user_tail.push_back(-1);
+            root_safe_class.push_back(0);
+        }
+        return rid;
+    }
+
+    const htp_opnode * find_owner_rid(int rid) const {
+        if (rid < 0 || owner_idx[rid] < 0) {
+            return nullptr;
+        }
+        return &nodes[owner_idx[rid]];
     }
 
     const htp_opnode * find_owner(const ggml_tensor * r) const {
-        auto it = owner_idx.find(r);
-        return (it != owner_idx.end()) ? &nodes[it->second] : nullptr;
+        return find_owner_rid(root_map.find(r));
     }
 
-    bool respect_prec_hints(const htp_opnode & owner, const ggml_tensor * r) const {
+    bool respect_prec_hints(const htp_opnode & owner, uint32_t rid, const ggml_tensor * r) const {
         if (htp_lower_is_mm_opcode(owner.opcode)) {
             uint32_t w_idx = 0;
             const ggml_tensor * orig_mm = htp_lower_orig_mm_for_output(owner, r, &w_idx);
@@ -850,16 +985,16 @@ struct htp_lower_ctx {
                 }
             }
         }
-        auto uit = root_users.find(r);
-        if (uit == root_users.end()) {
+        int ulink = user_head[rid];
+        if (ulink < 0) {
             return true;
         }
         auto blocks_src1 = [](const ggml_tensor * orig_mm) -> bool {
             const ggml_prec src1_prec = ggml_prec_get_src(orig_mm, 1);
             return src1_prec == GGML_PREC_BF16 || src1_prec == GGML_PREC_F32;
         };
-        for (size_t idx : uit->second) {
-            const htp_opnode & node = nodes[idx];
+        for (; ulink >= 0; ulink = user_links[ulink].next) {
+            const htp_opnode & node = nodes[user_links[ulink].node_idx];
             if (!htp_lower_is_mm_opcode(node.opcode)) {
                 continue;
             }
@@ -881,19 +1016,19 @@ struct htp_lower_ctx {
         return true;
     }
 
-    bool safe_gdn_output(const htp_opnode & owner, const ggml_tensor * root) const {
+    bool safe_gdn_output(const htp_opnode & owner, uint32_t rid, const ggml_tensor * root) const {
         if (owner.outputs.size() != 2 || root != owner.outputs[0]) {
             return false;
         }
-        auto uit = root_users.find(root);
-        if (uit == root_users.end()) {
+        int ulink = user_head[rid];
+        if (ulink < 0) {
             return false;
         }
         const ggml_tensor * v = owner.inputs[2];
         const size_t tail_off = (size_t) v->ne[0] * v->ne[1] * v->ne[2] * v->ne[3] * sizeof(float);
         bool has_consumer = false;
-        for (size_t idx : uit->second) {
-            for (const ggml_tensor * input : nodes[idx].inputs) {
+        for (; ulink >= 0; ulink = user_links[ulink].next) {
+            for (const ggml_tensor * input : nodes[user_links[ulink].node_idx].inputs) {
                 if (!input || htp_tensor_root(input) != root) {
                     continue;
                 }
@@ -907,26 +1042,31 @@ struct htp_lower_ctx {
         return has_consumer;
     }
 
-    bool can_lower(const ggml_tensor * r, const htp_opnode ** out_owner = nullptr) const {
+    bool can_lower_rid(int rid, const htp_opnode ** out_owner = nullptr) const {
+        if (rid < 0 || !root_safe_class[rid]) {
+            return false;
+        }
+        const ggml_tensor * r = roots[rid];
         if (ggml_hexagon_tensor_is_lowered_f16(r)) {
             return false;
         }
-        auto sit = root_safe_class.find(r);
-        if (sit == root_safe_class.end() || !sit->second) {
-            return false;
-        }
-        const htp_opnode * owner = find_owner(r);
+        const htp_opnode * owner = find_owner_rid(rid);
         if (!owner) {
             return false;
         }
-        if (!respect_prec_hints(*owner, r)) {
+        if (!respect_prec_hints(*owner, (uint32_t) rid, r)) {
             return false;
         }
-        if (owner->opcode == HTP_OP_GATED_DELTA_NET && !safe_gdn_output(*owner, r)) {
+        if (owner->opcode == HTP_OP_GATED_DELTA_NET && !safe_gdn_output(*owner, (uint32_t) rid, r)) {
             return false;
         }
-        if (owner->opcode == HTP_OP_SSM_CONV && r != owner->outputs[0]) {
-            return false;
+        if (owner->opcode == HTP_OP_SSM_CONV) {
+            const auto * kp = owner->kparams<htp_ssm_conv_kernel_params>();
+            const bool is_state = (kp->flags & HTP_SSM_CONV_FLAG_HAS_DST_STATE) &&
+                                  owner->outputs.size() > 1 && r == owner->outputs[1];
+            if (is_state) {
+                return false;
+            }
         }
         if (out_owner) {
             *out_owner = owner;
@@ -991,36 +1131,48 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         return;
     }
 
-    htp_lower_ctx ctx{ nodes, {}, {}, {}, {}, {} };
-    std::unordered_set<const ggml_tensor *> seen;
-    std::unordered_map<const ggml_tensor *, int> node_idx;
-    std::unordered_map<const ggml_tensor *, int> internal_uses;
-    std::unordered_set<const ggml_tensor *> produced;
+    const size_t n_graph = (size_t) std::max(graph->n_nodes, 0);
 
-    auto add_to_class = [&](const ggml_tensor * tensor) {
-        if (!tensor || !seen.insert(tensor).second) {
-            return;
+    htp_lower_ctx ctx{ nodes, {}, {}, {}, {}, {}, {}, {}, {}, {} };
+    ctx.root_map.init(std::max<size_t>(n_graph, 64));
+    ctx.roots.reserve(n_graph);
+    ctx.class_head.reserve(n_graph);
+    ctx.class_links.reserve(n_graph * 2);
+    ctx.owner_idx.reserve(n_graph);
+    ctx.user_head.reserve(n_graph);
+    ctx.user_tail.reserve(n_graph);
+    ctx.user_links.reserve(nodes.size() * 4);
+    ctx.root_safe_class.reserve(n_graph);
+
+    htp_ptr_map tensor_map;
+    tensor_map.init(std::max<size_t>(n_graph * 2, 64));
+    std::vector<htp_lower_tensor_info> tinfos;
+    tinfos.reserve(n_graph * 2);
+
+    auto register_tensor = [&](const ggml_tensor * tensor) -> uint32_t {
+        bool inserted = false;
+        const uint32_t tid = tensor_map.find_or_insert(tensor, (uint32_t) tinfos.size(), inserted);
+        if (inserted) {
+            tinfos.push_back({});
+            ggml_hexagon_tensor_clear_flags(const_cast<ggml_tensor *>(tensor), HTP_TENSOR_LOWERED_F16);
+            const ggml_tensor * root = htp_tensor_root(tensor);
+            const uint32_t rid = ctx.get_or_add_root(root);
+            ctx.class_links.push_back({ tensor, ctx.class_head[rid] });
+            ctx.class_head[rid] = (int) ctx.class_links.size() - 1;
         }
-        ggml_hexagon_tensor_clear_flags(const_cast<ggml_tensor *>(tensor), HTP_TENSOR_LOWERED_F16);
-        const ggml_tensor * root = htp_tensor_root(tensor);
-        auto & cls = ctx.classes[root];
-        if (cls.empty()) {
-            ctx.roots.push_back(root);
-        }
-        cls.push_back(tensor);
+        return tid;
     };
 
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * tensor = graph->nodes[i];
-        node_idx[tensor] = i;
-        produced.insert(tensor);
+        const uint32_t tid = register_tensor(tensor);
+        tinfos[tid].node_idx = i;
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (tensor->src[j]) {
-                ++internal_uses[tensor->src[j]];
+                const uint32_t sid = register_tensor(tensor->src[j]);
+                ++tinfos[sid].internal_uses;
             }
-            add_to_class(tensor->src[j]);
         }
-        add_to_class(tensor);
     }
 
     for (size_t idx = 0; idx < nodes.size(); ++idx) {
@@ -1029,16 +1181,32 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
             if (!t) {
                 return;
             }
-            auto & vec = ctx.root_users[htp_tensor_root(t)];
-            if (vec.empty() || vec.back() != idx) {
-                vec.push_back(idx);
+            const int rid = ctx.root_map.find(htp_tensor_root(t));
+            if (rid < 0) {
+                return;
+            }
+            const int tail = ctx.user_tail[rid];
+            if (tail < 0 || ctx.user_links[tail].node_idx != (uint32_t) idx) {
+                const int link = (int) ctx.user_links.size();
+                ctx.user_links.push_back({ (uint32_t) idx, -1 });
+                if (tail < 0) {
+                    ctx.user_head[rid] = link;
+                } else {
+                    ctx.user_links[tail].next = link;
+                }
+                ctx.user_tail[rid] = link;
             }
         };
         for (const ggml_tensor * inp : node.inputs) {
             add_user(inp);
         }
         for (const ggml_tensor * out : node.outputs) {
-            ctx.owner_idx.emplace(out, idx);
+            if (!out->view_src) {
+                const int rid = ctx.root_map.find(out);
+                if (rid >= 0 && ctx.owner_idx[rid] < 0) {
+                    ctx.owner_idx[rid] = (int) idx;
+                }
+            }
             add_user(out);
         }
     }
@@ -1048,11 +1216,15 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
     size_t n_lowered_mm    = 0;
     size_t bytes_saved     = 0;
 
-    for (const ggml_tensor * root : ctx.roots) {
-        const bool safe = htp_lower_is_root_candidate(root, produced) &&
-                          htp_lower_safe_class(graph, root, ctx.classes[root], node_idx, internal_uses);
-        ctx.root_safe_class[root] = safe;
-        if (safe && ctx.find_owner(root)) {
+    const size_t n_roots = ctx.roots.size();
+    for (size_t rid = 0; rid < n_roots; ++rid) {
+        const ggml_tensor * root = ctx.roots[rid];
+        const int tid = tensor_map.find(root);
+        const bool is_produced = tid >= 0 && tinfos[tid].node_idx >= 0;
+        const bool safe = htp_lower_is_root_candidate(root, is_produced) &&
+                          htp_lower_safe_class(graph, root, ctx.class_head[rid], ctx.class_links, tensor_map, tinfos);
+        ctx.root_safe_class[rid] = safe ? 1 : 0;
+        if (opt_verbose && safe && ctx.owner_idx[rid] >= 0) {
             ++n_candidates;
         }
     }
@@ -1082,16 +1254,12 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         return false;
     };
 
-    auto is_f16_consumer_seed = [&](const ggml_tensor * r, const htp_opnode & owner) -> bool {
+    auto is_f16_consumer_seed = [&](uint32_t rid, const htp_opnode & owner) -> bool {
         if (has_real_inputs(owner)) {
             return false;
         }
-        auto uit = ctx.root_users.find(r);
-        if (uit == ctx.root_users.end()) {
-            return false;
-        }
-        for (size_t idx : uit->second) {
-            const htp_opnode & user = nodes[idx];
+        for (int ulink = ctx.user_head[rid]; ulink >= 0; ulink = ctx.user_links[ulink].next) {
+            const htp_opnode & user = nodes[ctx.user_links[ulink].node_idx];
             if (&user == &owner) {
                 continue;
             }
@@ -1111,42 +1279,43 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         int32_t      kernel_params[HTP_OP_MAX_KERN_PARAMS];
     };
 
-    std::vector<int> touched_pos(nodes.size(), -1);
+    std::vector<int>        touched_pos(nodes.size(), -1);
+    std::vector<uint32_t>   tx_roots;
+    std::vector<saved_node> touched;
 
-    auto try_lower_root = [&](const ggml_tensor * root) {
-        std::vector<const ggml_tensor *> tx_roots;
-        std::vector<saved_node>          touched;
+    auto try_lower_root = [&](uint32_t root_rid) {
+        tx_roots.clear();
+        touched.clear();
 
-        auto apply_root = [&](const ggml_tensor * r) -> bool {
+        auto apply_root = [&](uint32_t rid) -> bool {
+            const ggml_tensor * r = ctx.roots[rid];
             if (ggml_hexagon_tensor_is_lowered_f16(r)) {
                 return false;
             }
-            tx_roots.push_back(r);
-            for (const ggml_tensor * tensor : ctx.classes[r]) {
-                ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(tensor), HTP_TENSOR_LOWERED_F16);
+            tx_roots.push_back(rid);
+            for (int link = ctx.class_head[rid]; link >= 0; link = ctx.class_links[link].next) {
+                ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(ctx.class_links[link].tensor), HTP_TENSOR_LOWERED_F16);
             }
 
-            auto uit = ctx.root_users.find(r);
-            if (uit != ctx.root_users.end()) {
-                for (size_t idx : uit->second) {
-                    const int pos = touched_pos[idx];
-                    if (pos < 0) {
-                        touched_pos[idx] = (int) touched.size();
-                        saved_node s;
-                        s.idx   = idx;
-                        s.node  = &nodes[idx];
-                        s.dirty = true;
-                        memcpy(s.kernel_params, nodes[idx].kernel_params, sizeof(s.kernel_params));
-                        touched.push_back(s);
-                    } else {
-                        touched[pos].dirty = true;
-                    }
+            for (int ulink = ctx.user_head[rid]; ulink >= 0; ulink = ctx.user_links[ulink].next) {
+                const size_t idx = ctx.user_links[ulink].node_idx;
+                const int pos = touched_pos[idx];
+                if (pos < 0) {
+                    touched_pos[idx] = (int) touched.size();
+                    saved_node s;
+                    s.idx   = idx;
+                    s.node  = &nodes[idx];
+                    s.dirty = true;
+                    memcpy(s.kernel_params, nodes[idx].kernel_params, sizeof(s.kernel_params));
+                    touched.push_back(s);
+                } else {
+                    touched[pos].dirty = true;
                 }
             }
             return true;
         };
 
-        apply_root(root);
+        apply_root(root_rid);
 
         bool solved = false;
         while (true) {
@@ -1163,8 +1332,8 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                 }
                 solved = false;
                 for (const ggml_tensor * out : tnode->outputs) {
-                    const ggml_tensor * out_root = htp_tensor_root(out);
-                    if (ctx.can_lower(out_root) && apply_root(out_root)) {
+                    const int out_rid = ctx.root_map.find(htp_tensor_root(out));
+                    if (ctx.can_lower_rid(out_rid) && apply_root((uint32_t) out_rid)) {
                         expanded = true;
                     }
                 }
@@ -1172,8 +1341,8 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
                     break;
                 }
                 for (const ggml_tensor * inp : tnode->inputs) {
-                    const ggml_tensor * inp_root = inp ? htp_tensor_root(inp) : nullptr;
-                    if (inp_root && ctx.can_lower(inp_root) && apply_root(inp_root)) {
+                    const int inp_rid = inp ? ctx.root_map.find(htp_tensor_root(inp)) : -1;
+                    if (ctx.can_lower_rid(inp_rid) && apply_root((uint32_t) inp_rid)) {
                         expanded = true;
                     }
                 }
@@ -1191,9 +1360,9 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         }
 
         if (!solved) {
-            for (const ggml_tensor * r : tx_roots) {
-                for (const ggml_tensor * tensor : ctx.classes[r]) {
-                    ggml_hexagon_tensor_clear_flags(const_cast<ggml_tensor *>(tensor), HTP_TENSOR_LOWERED_F16);
+            for (uint32_t rid : tx_roots) {
+                for (int link = ctx.class_head[rid]; link >= 0; link = ctx.class_links[link].next) {
+                    ggml_hexagon_tensor_clear_flags(const_cast<ggml_tensor *>(ctx.class_links[link].tensor), HTP_TENSOR_LOWERED_F16);
                 }
             }
             for (saved_node & s : touched) {
@@ -1202,27 +1371,29 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
             return;
         }
 
-        for (const ggml_tensor * r : tx_roots) {
-            ++n_lowered_roots;
-            bytes_saved += ggml_nbytes(r) / 2;
-            const htp_opnode * owner = ctx.find_owner(r);
-            if (owner && htp_lower_is_mm_opcode(owner->opcode)) {
-                ++n_lowered_mm;
+        if (opt_verbose) {
+            for (uint32_t rid : tx_roots) {
+                ++n_lowered_roots;
+                bytes_saved += ggml_nbytes(ctx.roots[rid]) / 2;
+                const htp_opnode * owner = ctx.find_owner_rid((int) rid);
+                if (owner && htp_lower_is_mm_opcode(owner->opcode)) {
+                    ++n_lowered_mm;
+                }
             }
         }
     };
 
-    for (const ggml_tensor * root : ctx.roots) {
+    for (size_t rid = 0; rid < n_roots; ++rid) {
         const htp_opnode * owner = nullptr;
-        if (ctx.can_lower(root, &owner) && is_selected_root(root, *owner)) {
-            try_lower_root(root);
+        if (ctx.can_lower_rid((int) rid, &owner) && is_selected_root(ctx.roots[rid], *owner)) {
+            try_lower_root((uint32_t) rid);
         }
     }
 
-    for (const ggml_tensor * root : ctx.roots) {
+    for (size_t rid = 0; rid < n_roots; ++rid) {
         const htp_opnode * owner = nullptr;
-        if (ctx.can_lower(root, &owner) && is_f16_consumer_seed(root, *owner)) {
-            try_lower_root(root);
+        if (ctx.can_lower_rid((int) rid, &owner) && is_f16_consumer_seed((uint32_t) rid, *owner)) {
+            try_lower_root((uint32_t) rid);
         }
     }
 

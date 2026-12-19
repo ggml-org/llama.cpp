@@ -4,6 +4,13 @@
 #include <climits>
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// Default for the dense dp4a prefill GEMMs (q4_0, iq4_nl, q8_0, q4_K, q5_K): X2E and A8X.
+// A8X includes the Adreno 850 (E17 compiler): MUL_MAT passes with every dense dp4a GEMM
+// forced on there with driver 0891.17.1 / E17.52.10.18, so no compiler exception is made.
+static bool ggml_cl_dense_dp4a_default_on(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+}
+
 static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backend_ctx) {
     static const char * const env = getenv("GGML_OPENCL_COOPK_DP4A");
     if (env && *env && atoi(env) == 0) {
@@ -16,9 +23,6 @@ static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backe
         if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN ||
             backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X ||
             backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
-            return false;
-        }
-        if (backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E17) {
             return false;
         }
     }
@@ -592,6 +596,32 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             GGML_LOG_CONT(".");
         }
     }
+}
+#endif
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+static void load_a7_dp4a_gemm(ggml_backend_opencl_context * backend_ctx, ggml_cl_a7_dp4a_gemm & g, const char * name,
+                              int tile_words, bool tn_first, int k_align, int order, int bias) {
+    size_t bin_size = 0;
+    const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel(name, &bin_size);
+    if (!kernel_bin || bin_size == 0) {
+        return;
+    }
+    cl_int err;
+    cl_program bin_prog = build_program_from_binary(backend_ctx->context, backend_ctx->device, kernel_bin, "", bin_size);
+    CL_CHECK((g.gemm = clCreateKernel(bin_prog, (std::string("kernel_") + name).c_str(), &err), err));
+    CL_CHECK(clReleaseProgram(bin_prog));
+    GGML_LOG_CONT(".");
+
+    std::vector<uint32_t> cm_zeros(128 + 2 * tile_words, 0);
+    CL_CHECK((g.cm = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+        cm_zeros.size() * sizeof(uint32_t), cm_zeros.data(), &err), err));
+
+    g.tile_words = tile_words;
+    g.tn_first   = tn_first;
+    g.k_align    = k_align;
+    g.order      = order;
+    g.bias       = bias;
 }
 #endif
 
@@ -2166,6 +2196,20 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #endif
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
+        if (use_adreno_bin_kernels(backend_ctx)) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_quant_b_q8_1_dp4a_a7 = clCreateKernel(prog, "kernel_quant_b_q8_1_dp4a_a7", &err), err));
+            ggml_cl_a7_dp4a_gemm & g_q4_0 = backend_ctx->mul_mat.a7_dp4a_q4_0;
+            load_a7_dp4a_gemm(backend_ctx, g_q4_0, "gemm_noshuffle_q4_0_q8_1_dp4a_ila_a7", 320, false, 32, 0, 8);
+            if (g_q4_0.gemm) {
+                cl_uint zero = 0;
+                CL_CHECK(clSetKernelArg(g_q4_0.gemm,  9, sizeof(cl_uint), &zero));
+                CL_CHECK(clSetKernelArg(g_q4_0.gemm, 10, sizeof(cl_uint), &zero));
+            }
+            load_a7_dp4a_gemm(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_K, "gemm_noshuffle_q4_k_q8_1_dp4a_ila_a7", 320, false, 256, 0, 0);
+            load_a7_dp4a_gemm(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q6_K, "gemm_noshuffle_q6_k_q8_1_dp4a_ila_a7", 384, true,  256, 2, 32);
+            load_a7_dp4a_gemm(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q5_K, "gemm_noshuffle_q5_k_q8_1_dp4a_ila_a7", 320, false, 256, 0, 0);
+            load_a7_dp4a_gemm(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q8_0, "gemm_noshuffle_q8_0_q8_1_dp4a_ila_a7", 320, true,  256, 1, 128);
+        }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -2290,6 +2334,11 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     std::string CL_moe_compile_opts = std::string("-cl-std=") + opencl_c_std +
             " -cl-mad-enable "
             " -cl-fast-relaxed-math";
+    // The MoE GEMMs (f32 and dp4a) get wrong values from the start of their local tiles on
+    // the E17 compiler (Adreno 850); see MOE_LM_PAD in those kernels.
+    if (adreno_e17_compiler_quirks(backend_ctx)) {
+        CL_moe_compile_opts += " -DMOE_LM_PAD=1";
+    }
 
     // gemv_noshuffle_q4_k_f32_o4 - 4-output-per-WI variant for the long-vocab
     // q4_K lm_head/embed GEMV (shares one activation read across 4 output rows).
@@ -2484,6 +2533,23 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         GGML_LOG_CONT(".");
     }
 
+    // gemm_moe_f16_f32_ns (f16 / bf16 experts)
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_f16_f32_ns.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_f16_f32_ns.cl");
+#endif
+        cl_program prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_f16_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_f16_f32_ns", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
     // gemv_moe_q5_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2619,6 +2685,15 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_moe_q4_k_q8_1_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+
+        // Two-rows-per-lane build (-DMOE_RB2), taken where the 128-row tile divides ne01.
+        // GGML_OPENCL_MOE_RB2=0 opts out.
+        if (!(getenv("GGML_OPENCL_MOE_RB2") && getenv("GGML_OPENCL_MOE_RB2")[0] == '0')) {
+            const std::string o_rb2 = CL_moe_compile_opts + " -DMOE_RB2";
+            cl_program p_rb2 = build_program_from_source(backend_ctx, kernel_src.c_str(), o_rb2.c_str());
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 = clCreateKernel(p_rb2, "kernel_gemm_moe_q4_k_q8_1_dp4a", &err), err));
+            CL_CHECK(clReleaseProgram(p_rb2));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -2847,6 +2922,25 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_moe_q4_0_q8_1_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+
+        const std::string opts_q41 = CL_moe_compile_opts + " -DMOE_Q41";
+        cl_program prog_q41 =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q41.c_str());
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a = clCreateKernel(prog_q41, "kernel_gemm_moe_q4_1_q8_1_dp4a", &err), err));
+        CL_CHECK(clReleaseProgram(prog_q41));
+
+        // Two-rows-per-lane builds of both (-DMOE_RB2), taken where the 128-row tile divides ne01.
+        // GGML_OPENCL_MOE_RB2=0 opts out.
+        if (!(getenv("GGML_OPENCL_MOE_RB2") && getenv("GGML_OPENCL_MOE_RB2")[0] == '0')) {
+            const std::string o40 = CL_moe_compile_opts + " -DMOE_RB2";
+            const std::string o41 = CL_moe_compile_opts + " -DMOE_RB2 -DMOE_Q41";
+            cl_program p40 = build_program_from_source(backend_ctx, kernel_src.c_str(), o40.c_str());
+            cl_program p41 = build_program_from_source(backend_ctx, kernel_src.c_str(), o41.c_str());
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_rb2 = clCreateKernel(p40, "kernel_gemm_moe_q4_0_q8_1_dp4a", &err), err));
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_rb2 = clCreateKernel(p41, "kernel_gemm_moe_q4_1_q8_1_dp4a", &err), err));
+            CL_CHECK(clReleaseProgram(p40));
+            CL_CHECK(clReleaseProgram(p41));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -3562,27 +3656,16 @@ void ggml_cl_mul_mat_f16_f32_adreno_xmem(
 
     backend_ctx->prealloc_adreno_xmem_const.allocate(backend_ctx->context, xmem_bytes);
 
-    cl_int err = CL_SUCCESS;
     cl_image_format fmt = {};
     fmt.image_channel_order = CL_RGBA;
     fmt.image_channel_data_type = CL_HALF_FLOAT;
 
-    cl_image_desc desc_src = {};
-    desc_src.image_type = CL_MEM_OBJECT_IMAGE2D;
-    desc_src.image_width = static_cast<size_t>(N);
-    desc_src.image_height = static_cast<size_t>(kpack);
-    cl_mem src_img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc_src, nullptr, &err);
-    CL_CHECK(err);
-
-    cl_image_desc desc_dst = {};
-    desc_dst.image_type = CL_MEM_OBJECT_IMAGE2D;
-    desc_dst.image_width = static_cast<size_t>(N);
-    desc_dst.image_height = static_cast<size_t>(npack);
-    cl_mem dst_img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc_dst, nullptr, &err);
-    CL_CHECK(err);
-
-    cl_mem weights = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, weight_bytes, nullptr, &err);
-    CL_CHECK(err);
+    // Scratch kept in the context: a fresh buffer the size of the packed weight on every call
+    // costs far more host time than the GEMM itself takes on the GPU.
+    cl_mem src_img = backend_ctx->adreno_xmem_src_img.get(backend_ctx->context, fmt, static_cast<size_t>(N), static_cast<size_t>(kpack));
+    cl_mem dst_img = backend_ctx->adreno_xmem_dst_img.get(backend_ctx->context, fmt, static_cast<size_t>(N), static_cast<size_t>(npack));
+    backend_ctx->prealloc_adreno_xmem_weight.allocate(backend_ctx->context, weight_bytes);
+    cl_mem weights = backend_ctx->prealloc_adreno_xmem_weight.buffer;
 
     cl_kernel prepack = backend_ctx->mul_mat.kernel_adreno_xmem_prepack_weight_f16;
     CL_CHECK(clSetKernelArg(prepack, 0, sizeof(cl_mem),   &weights));
@@ -3643,14 +3726,8 @@ void ggml_cl_mul_mat_f16_f32_adreno_xmem(
         CEIL_DIV(static_cast<size_t>(npack), store_lws[1])*store_lws[1]
     };
     backend_ctx->enqueue_ndrange_kernel(store_dst, 2, store_gws, store_lws, dst);
-
-    CL_CHECK(clReleaseMemObject(weights));
-    CL_CHECK(clReleaseMemObject(dst_img));
-    CL_CHECK(clReleaseMemObject(src_img));
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 bool ggml_cl_mul_mat_f16_f32_attn_adreno(
         ggml_backend_t backend,
         const ggml_tensor * src0,
@@ -3659,6 +3736,10 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
 ) {
     const enum ggml_type src0t = (src0->type == GGML_TYPE_BF16) ? GGML_TYPE_F16 : src0->type;
     const enum ggml_type src1t = src1->type;
+
+    if (src0t != GGML_TYPE_F16 || src1t != GGML_TYPE_F32) {
+        return false;
+    }
 
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -3679,7 +3760,7 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
     const int r2 = ne12 / ne02;
     const int r3 = ne13 / ne03;
 
-    if(src0t == GGML_TYPE_F16 && src1t == GGML_TYPE_F32){
+    {
         // Two tiling assumptions these kernels make but nothing enforced:
         //
         //   ne00 % TILESIZE_K(16): the K loop has no tail, so a K that does not
@@ -3980,7 +4061,6 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
 
     return false;
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool is_kq) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
@@ -4117,7 +4197,6 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
     CL_CHECK(clReleaseMemObject(D_sub_buffer));
 }
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q1_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -4310,9 +4389,7 @@ void ggml_cl_mul_mat_q1_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_sub_buf));
     }
 }
-#endif
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static bool ggml_cl_mul_mat_q2_0_dp4a(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     ggml_tensor_extra_cl_q2_0 * extra0 = (ggml_tensor_extra_cl_q2_0 *)src0->extra;
@@ -4475,6 +4552,112 @@ void ggml_cl_mul_mat_q2_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 }
 
 
+struct ggml_cl_a7_dp4a_plane {
+    cl_mem           buf;
+    cl_channel_order order;
+    cl_channel_type  type;
+    size_t           width;
+};
+
+static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, ggml_cl_a7_dp4a_gemm & g,
+                                    std::initializer_list<ggml_cl_a7_dp4a_plane> planes,
+                                    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t M = src0->ne[1];
+    const int64_t K = src0->ne[0];
+    const int64_t N = src1->ne[1];
+
+    if (!g.gemm || src0->view_src != nullptr || N < 32 || M % 2 != 0 || K % g.k_align != 0 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t)M * sizeof(float)) {
+        return false;
+    }
+
+    cl_mem  imgs[5] = {};
+    cl_uint n_img   = 0;
+    GGML_ASSERT(planes.size() <= 5);
+    for (const ggml_cl_a7_dp4a_plane & p : planes) {
+        if (p.width > backend_ctx->image_max_buffer_size) {
+            break;
+        }
+        cl_image_format fmt  = { p.order, p.type };
+        cl_image_desc   desc = {};
+        desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+        desc.image_width = p.width;
+        desc.buffer      = p.buf;
+        cl_int err;
+        cl_mem img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err);
+        if (err != CL_SUCCESS) {
+            break;
+        }
+        imgs[n_img++] = img;
+    }
+    if (n_img != planes.size()) {
+        for (cl_uint i = 0; i < n_img; i++) {
+            CL_CHECK(clReleaseMemObject(imgs[i]));
+        }
+        return false;
+    }
+
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    cl_ulong offsetd = extrad->offset + dst->view_offs;
+    cl_ulong nb11    = src1->nb[1];
+
+    cl_int nb  = (cl_int)(K / 32);
+    cl_int nt  = (cl_int)CEIL_DIV(N, 32);
+    cl_int n_i = (cl_int)N;
+
+    ggml_cl_buffer & qb = backend_ctx->prealloc_act_trans;
+    qb.allocate(backend_ctx->context, (size_t)nt * nb * g.tile_words * sizeof(cl_uint));
+
+    cl_kernel qk = backend_ctx->mul_mat.kernel_quant_b_q8_1_dp4a_a7;
+    CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem),   &qb.buffer));
+    CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_int),   &n_i));
+    CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int),   &nb));
+    CL_CHECK(clSetKernelArg(qk, 5, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(qk, 6, sizeof(cl_int),   &g.tile_words));
+    CL_CHECK(clSetKernelArg(qk, 7, sizeof(cl_int),   &g.order));
+    CL_CHECK(clSetKernelArg(qk, 8, sizeof(cl_int),   &g.bias));
+    size_t q_gws[3] = { 256, (size_t)nb, (size_t)nt };
+    size_t q_lws[3] = { 256, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(qk, 3, q_gws, q_lws, dst);
+
+    cl_mem   c_buf = extrad->data_device;
+    cl_ulong c_off = offsetd / sizeof(float);
+    cl_uint  Mu = (cl_uint)M;
+    cl_uint  Nu = (cl_uint)N;
+    cl_uint  Ku = (cl_uint)K;
+
+    cl_uint arg = 0;
+    for (cl_uint i = 0; i < n_img; i++) {
+        CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_mem), &imgs[i]));
+    }
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_mem),   &qb.buffer));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_mem),   &g.cm));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_mem),   &c_buf));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_uint),  &Mu));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_uint),  &Nu));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_uint),  &Ku));
+    CL_CHECK(clSetKernelArg(g.gemm, arg++, sizeof(cl_ulong), &c_off));
+
+    size_t g_lws[3] = { 64, 4, 1 };
+    size_t g_gws[3];
+    if (g.tn_first) {
+        g_gws[0] = 64; g_gws[1] = (size_t)nt * 4; g_gws[2] = (size_t)CEIL_DIV(M, 512);
+    } else {
+        g_gws[0] = 64; g_gws[1] = (size_t)CEIL_DIV(CEIL_DIV(M, 128), 4) * 4; g_gws[2] = (size_t)nt;
+    }
+    backend_ctx->enqueue_ndrange_kernel(g.gemm, 3, g_gws, g_lws, dst);
+
+    for (cl_uint i = 0; i < n_img; i++) {
+        CL_CHECK(clReleaseMemObject(imgs[i]));
+    }
+    return true;
+}
+
 static bool ggml_cl_mul_mat_coopmat(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel,
                                     std::initializer_list<cl_mem> weights,
                                     const ggml_tensor * src1, ggml_tensor * dst, int K, int M, int N) {
@@ -4593,6 +4776,12 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
         cl_mem a_img = extra0_q4_0->q_img;
         cl_mem s_img = extra0_q4_0->d_img;
         GGML_ASSERT(a_img && s_img && "ILA Q4_0 weight images missing; set_tensor should have built them");
+
+        if (ggml_cl_mul_mat_a7_dp4a(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_0, {
+                { extra0_q4_0->q, CL_R, CL_UNSIGNED_INT32, (size_t)M * K / 8 },
+                { extra0_q4_0->d, CL_R, CL_HALF_FLOAT,     (size_t)M * K / 32 } }, src0, src1, dst)) {
+            return;
+        }
 
         static const char * q4_0_bin_dp4a_env = getenv("GGML_OPENCL_Q4_0_BIN_DP4A");
                      bool   q4_0_bin_dp4a_on  = q4_0_bin_dp4a_env
@@ -5005,11 +5194,11 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
         static const char * q4_0_act_vload4_env = getenv("GGML_OPENCL_Q4_0_DP4A_ACT_VLOAD4");
         const bool q4_0_act_vload4_on = q4_0_act_vload4_env == nullptr || atoi(q4_0_act_vload4_env) != 0;
-        // Enable dense prefill by default on X2E when the uint4 activation tile is enabled.
+        // Enable dense prefill by default on X2E/A8X when the uint4 activation tile is enabled.
         static const char * q4_0_dense_dp4a_env = getenv("GGML_OPENCL_Q4_0_DENSE_DP4A");
         bool q4_0_dense_dp4a_on = q4_0_dense_dp4a_env
             ? (atoi(q4_0_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && q4_0_act_vload4_on);
+            : (ggml_cl_dense_dp4a_default_on(backend_ctx) && q4_0_act_vload4_on);
         // dot prod has to be available
         q4_0_dense_dp4a_on = backend_ctx->has_integer_dot && q4_0_dense_dp4a_on;
 
@@ -5173,9 +5362,7 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -5350,9 +5537,7 @@ void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_img_trans));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -5611,9 +5796,7 @@ void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q5_1_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -5788,9 +5971,7 @@ void ggml_cl_mul_mat_q5_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -5878,7 +6059,7 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
         static const char * iq4nl_dense_dp4a_env = getenv("GGML_OPENCL_IQ4NL_DENSE_DP4A");
         bool iq4nl_dense_dp4a_on = iq4nl_dense_dp4a_env
             ? (atoi(iq4nl_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         iq4nl_dense_dp4a_on = backend_ctx->has_integer_dot && iq4nl_dense_dp4a_on;
 
@@ -6007,9 +6188,7 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
         CL_CHECK(clReleaseMemObject(b_img_trans));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -6298,7 +6477,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             ? true
             : q8_dense_dp4a_env
             ? (atoi(q8_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && !q8_bin_loaded);
+            : (ggml_cl_dense_dp4a_default_on(backend_ctx) && !q8_bin_loaded);
         // dot prod has to be available
         q8_dense_dp4a_on = backend_ctx->has_integer_dot && q8_dense_dp4a_on;
 
@@ -6376,6 +6555,12 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         }
 
         const bool have_a8 = (backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_bin != nullptr);
+
+        if (ggml_cl_mul_mat_a7_dp4a(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q8_0, {
+                { extra0_q8_0->q, CL_RG, CL_UNSIGNED_INT32, (size_t)M * K / 8 },
+                { extra0_q8_0->d, CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 64 } }, src0, src1, dst)) {
+            return;
+        }
 
         if (!have_a8 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_32b_trans_ila_a7_bin && M >= 64) {
             const int gemm_tile_n = 32;
@@ -6632,9 +6817,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static bool ggml_cl_coopk_c8_image(
         ggml_backend_opencl_context * backend_ctx,
         ggml_cl_buffer & buffer,
@@ -7004,6 +7187,14 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
             return;
         }
 
+        if (ggml_cl_mul_mat_a7_dp4a(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_K, {
+                { extra0_q4_k->q,  CL_RG, CL_UNSIGNED_INT32, (size_t)M * K / 16 },
+                { extra0_q4_k->d,  CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 512 },
+                { extra0_q4_k->dm, CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 512 },
+                { extra0_q4_k->s,  CL_R,  CL_UNSIGNED_INT16, (size_t)M * K / 256 * 6 } }, src0, src1, dst)) {
+            return;
+        }
+
         if (!have_a8) {
             cl_mem b_src_sub = nullptr;
             cl_mem b_pad_sub = nullptr;
@@ -7135,9 +7326,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
         CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -7579,7 +7768,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             ? true
             : q4k_dense_dp4a_env
             ? (atoi(q4k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
 
         // dp4 has to be available
         q4k_dense_dp4a_on = backend_ctx->has_integer_dot && q4k_dense_dp4a_on;
@@ -7771,9 +7960,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_img_trans));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -7919,6 +8106,15 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
         int N_pad = CEIL_DIV(N, gemm_tile_n) * gemm_tile_n;
 
         const bool have_a8 = backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_f32_32b_trans_ila_a8_bin != nullptr;
+
+        if (ggml_cl_mul_mat_a7_dp4a(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q5_K, {
+                { extra0_q5_k->q,  CL_RG, CL_UNSIGNED_INT32, (size_t)M * K / 16 },
+                { extra0_q5_k->qh, CL_R,  CL_UNSIGNED_INT16, (size_t)M * K / 16 },
+                { extra0_q5_k->d,  CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 512 },
+                { extra0_q5_k->dm, CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 512 },
+                { extra0_q5_k->s,  CL_R,  CL_UNSIGNED_INT16, (size_t)M * K / 256 * 6 } }, src0, src1, dst)) {
+            return;
+        }
 
         if (!have_a8) {
             cl_mem b_src_sub = nullptr;
@@ -8246,7 +8442,7 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         static const char * q5k_dense_dp4a_env = getenv("GGML_OPENCL_Q5K_DENSE_DP4A");
                      bool   q5k_dense_dp4a_on  = q5k_dense_dp4a_env
             ? (atoi(q5k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         q5k_dense_dp4a_on = backend_ctx->has_integer_dot && q5k_dense_dp4a_on;
 
@@ -8332,9 +8528,7 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_img_trans));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -8565,6 +8759,14 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
             return;
         }
 
+        if (ggml_cl_mul_mat_a7_dp4a(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q6_K, {
+                { extra0_q6_K->ql, CL_RG, CL_UNSIGNED_INT32, (size_t)M * K / 16 },
+                { extra0_q6_K->qh, CL_RG, CL_UNSIGNED_INT32, (size_t)M * K / 32 },
+                { extra0_q6_K->s,  CL_R,  CL_UNSIGNED_INT32, (size_t)M * K / 64 },
+                { extra0_q6_K->d,  CL_RG, CL_HALF_FLOAT,     (size_t)M * K / 512 } }, src0, src1, dst)) {
+            return;
+        }
+
         if (!have_a8) {
             cl_mem b_src_sub = nullptr;
             cl_mem b_pad_sub = nullptr;
@@ -8695,9 +8897,7 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
         CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -8989,7 +9189,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         static const char * q6k_dense_dp4a_env = getenv("GGML_OPENCL_Q6K_DENSE_DP4A");
                      bool   q6k_dense_dp4a_on  = (q6k_dense_dp4a_env != nullptr)
                                                    ? (atoi(q6k_dense_dp4a_env) != 0)
-                                                   : (backend_ctx->adreno_gen != ADRENO_GPU_GEN::X1E);
+                                                   : ggml_cl_dense_dp4a_default_on(backend_ctx);
         // dot prod has to be available
         q6k_dense_dp4a_on = backend_ctx->has_integer_dot && q6k_dense_dp4a_on;
 
@@ -9147,9 +9347,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_img_trans));
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static bool ggml_cl_mul_mat_q2_K_dp4a(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     ggml_tensor_extra_cl_q2_K * extra0 = (ggml_tensor_extra_cl_q2_K *)src0->extra;
