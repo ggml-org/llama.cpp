@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
-#include <optional>
 
 namespace {
 
@@ -247,36 +246,32 @@ class gemma4_schema_parser {
             return p_.rule(name, p_.tag(gemma4::DICT, p_.literal("{") + ws + p_.literal("}")));
         }
 
-        std::optional<common_peg_parser> rest;
-        std::optional<common_peg_parser> first;
-        if (node.additional_properties) {
-            auto kv = p_.ref("gemma4-dict-kv");
-            rest    = p_.zero_or_more(p_.literal(",") + ws + kv);
-            first   = p_.optional(kv + *rest);
-        }
-
-        auto then_rest = [&](const common_peg_parser & parser) {
-            return rest ? parser + *rest : parser;
-        };
-
-        for (size_t i = props.size(); i-- > 0;) {
+        std::vector<common_peg_parser> required;
+        std::vector<common_peg_parser> optional;
+        for (size_t i = 0; i < props.size(); i++) {
             const auto & prop = *props[i];
             auto kv = p_.tag(gemma4::DICT_KV, key(prop.name) + ws + visit(*prop.schema, name + "-" + std::to_string(i)));
-
-            common_peg_parser rest_i  = then_rest(p_.literal(",") + ws + kv);
-            common_peg_parser first_i = then_rest(kv);
-            if (!prop.required) {
-                rest_i  = then_rest(p_.optional(p_.literal(",") + ws + kv));
-                first_i = first ? (first_i | *first) : p_.optional(first_i);
-            }
-
-            if (i > 0) {
-                rest = p_.rule(name + "-rest-" + std::to_string(i), rest_i);
-            }
-            first = first_i;
+            (prop.required ? required : optional).push_back(kv);
         }
 
-        return p_.rule(name, p_.tag(gemma4::DICT, p_.literal("{") + ws + *first + ws + p_.literal("}")));
+        // Models do not always write keys in the sorted order. Accept optional keys at any position, or a late one is lost.
+        // Required keys cannot be lost, so they stay in the sorted order.
+        auto sep    = p_.literal(",") + ws;
+        auto before = p_.eps();
+        auto extra  = p_.ref("gemma4-dict-kv");
+        if (!optional.empty()) {
+            auto any_optional = p_.rule(name + "-optional", p_.choice(optional));
+            before = p_.zero_or_more(any_optional + sep);
+            extra  = node.additional_properties ? extra : any_optional;
+        }
+        auto after = node.additional_properties || !optional.empty() ? p_.zero_or_more(sep + extra) : p_.eps();
+
+        auto members = required.empty() ? p_.optional(extra + after) : p_.sequence();
+        for (size_t i = 0; i < required.size(); i++) {
+            members = members + before + required[i] + (i + 1 < required.size() ? sep : after);
+        }
+
+        return p_.rule(name, p_.tag(gemma4::DICT, p_.literal("{") + ws + members + ws + p_.literal("}")));
     }
 };
 
