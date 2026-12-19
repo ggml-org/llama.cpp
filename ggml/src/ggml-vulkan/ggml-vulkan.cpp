@@ -3979,9 +3979,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_type    type;
         const char * name;
         size_t       len;
-        const void * data;
+        const char * data;
         size_t       len_f32;  // f32 destination, absent for i32
-        const void * data_f32;
+        const char * data_f32;
     };
     const vk_get_rows_shader get_rows_shaders[] = {
         { GGML_TYPE_F32,       "f32",       get_rows_f32_len,     get_rows_f32_data,     get_rows_f32_f32_len,     get_rows_f32_f32_data     },
