@@ -1163,6 +1163,11 @@ struct mtmd_context {
                     vid_end = "<|vid_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_TINYCNN:
+                {
+                    // fixed 64x64 input, plain /255 normalization (mean 0, std 1)
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_LFM3VL:
                 {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
