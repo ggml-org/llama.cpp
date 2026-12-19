@@ -49,7 +49,7 @@ static __global__ void cross_entropy_loss_f32(
         const float logit_i = use_shared ? tmp[i] : logits[int64_t(i)*s00];
         loss += (logit_i - max_logit - sum) * labels[int64_t(i)*s10];
     }
-    loss = -warp_reduce_sum<WARP_SIZE, true>(loss) / (float)k;
+    loss = -warp_reduce_sum<WARP_SIZE, warp_reduce_result::FIRST_LANE>(loss) / (float)k;
 
     if (threadIdx.x != 0) {
         return;
