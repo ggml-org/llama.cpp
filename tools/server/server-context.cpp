@@ -315,6 +315,10 @@ struct server_slot {
 
     llama_tokens spec_draft;
 
+    // experimental tree drafter: sibling-branch draft and fork shape (0 chain, 1 breadth fork, 2 depth fork)
+    llama_tokens spec_hedge;
+    int spec_shape = 0;
+
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
@@ -487,6 +491,8 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_hedge.clear();   // experimental tree drafter
+            spec_shape = 0;       // experimental tree drafter
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -695,7 +701,7 @@ struct server_slot {
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
                     sampled, n_ctx, prompt.n_tokens(), truncated);
-        } else {
+        } else if (spec_shape == 0 || spec_hedge.empty()) {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
                     sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
 
@@ -711,6 +717,40 @@ struct server_slot {
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+        } else {
+            // experimental tree verify: duplicate the frontier row on the sibling sequence and branch
+            // under it; both branches extend past the frontier argmax in one verify ubatch
+            SLT_DBG(*this, "generate_draft_fork: id=%d, #tokens=%zu, #draft=%zu, #hedge=%zu, shape=%d, pos_next=%d\n",
+                    sampled, prompt.tokens.size(), spec_draft.size(), spec_hedge.size(), spec_shape, prompt.tokens.pos_next());
+
+            GGML_ASSERT(spec_i_batch.empty());
+
+            const llama_seq_id s0 = this->id;
+            const llama_seq_id s1 = this->id + 1;
+            const llama_pos    p0 = prompt.tokens.pos_next();
+
+            // share the whole prefix with the sibling; the KV cache keeps one buffer per
+            // sequence (kv_unified = false), so a cross-stream copy must cover the full buffer
+            // (a ~40 MiB device copy, enqueued into the next update); the recurrent tail is
+            // shared copy-on-write and migrates when the ubatch is applied
+            mem.seq_cp(s0, s1, 0, -1);
+
+            // branch 1 rows (the slot sequence)
+            spec_i_batch.push_back(batch.size());
+            add_ok &= batch.add(s0, sampled, p0, true, false);
+            llama_pos pos = p0 + 1;
+            for (auto token : spec_draft) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(s0, token, pos++, true, false);
+            }
+
+            // branch 2 rows (the sibling sequence); the frontier duplicate needs no logits
+            add_ok &= batch.add(s1, sampled, p0, false, false);
+            pos = p0 + 1;
+            for (auto token : spec_hedge) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(s1, token, pos++, true, false);
             }
         }
 
@@ -3752,6 +3792,8 @@ private:
     int64_t n_decode      = 0;
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
+    int64_t spec_tree_t0        = 0; // experimental tree drafter : verify-round split timings (experimental tree drafter)
+    int64_t spec_tree_draft_us  = 0;
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -3933,6 +3975,7 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
+                spec_tree_t0 = ggml_time_us(); // experimental tree drafter
                 batch.render(off, n_tokens);
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
@@ -4214,6 +4257,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_hedge = */ &slot.spec_hedge,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
@@ -4227,12 +4271,15 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_spec_tree_d0 = ggml_time_us(); // experimental tree drafter
                 common_speculative_draft(spec.get());
+                spec_tree_draft_us = ggml_time_us() - t_spec_tree_d0; // experimental tree drafter
             });
         }
 
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
+            slot.spec_shape = common_speculative_get_draft_params(spec.get(), slot.id).shape; // experimental tree drafter
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
@@ -5347,9 +5394,74 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // experimental tree verify: branches fork under a duplicated frontier row; the losing
+            // branch's rows die and the winning branch (either sequence) continues the stream
+            if (slot.spec_shape > 0 && !slot.spec_hedge.empty()) {
+                const size_t n_chain = slot.spec_draft.size();
+                const size_t n_hedge = slot.spec_hedge.size();
+                GGML_ASSERT(spec_i_batch.size() == 1 + n_chain + n_hedge);
+
+                const int64_t t_spec_tree_v = ggml_time_us(); // experimental tree drafter
+
+                llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0]);
+                std::vector<llama_token> branch;
+                int winner = -1; // 0 = chain branch, 1 = hedge branch, -1 = both missed
+                for (size_t i = 0; i < n_chain; ++i) {
+                    if (id != slot.spec_draft[i]) break;
+                    common_sampler_accept(slot.smpl.get(), slot.spec_draft[i], true);
+                    branch.push_back(slot.spec_draft[i]);
+                    winner = 0;
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[1 + i]);
+                }
+                if (branch.empty()) {
+                    // the chain died on its first token: try the hedge against the same
+                    // frontier sample (the two branches are siblings at the frontier)
+                    for (size_t i = 0; i < n_hedge; ++i) {
+                        if (id != slot.spec_hedge[i]) break;
+                        common_sampler_accept(slot.smpl.get(), slot.spec_hedge[i], true);
+                        branch.push_back(slot.spec_hedge[i]);
+                        winner = 1;
+                        id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[1 + n_chain + i]);
+                    }
+                }
+
+                common_sampler_accept(slot.smpl.get(), id, true);
+
+                std::vector<llama_token> accepted(branch);
+                accepted.push_back(id);
+                GGML_ASSERT(accepted.size() >= 1);
+
+                const llama_seq_id s0 = slot.id;
+                const llama_seq_id s1 = slot.id + 1;
+                const llama_pos    p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_chain - 1;
+
+                if (winner == 1) {
+                    // hedge won: roll the sibling back to its accepted prefix, then replace
+                    // the slot stream with it wholesale (full-buffer copies, see above)
+                    if (branch.size() < n_hedge) {
+                        slot.mem.seq_rm(s1, p0 + 1 + branch.size(), -1);
+                    }
+                    slot.mem.seq_cp(s1, s0, 0, -1);
+                    slot.mem.seq_rm(s1, 0, -1);
+                } else {
+                    slot.mem.seq_rm(s1, 0, -1);                     // clear the sibling sequence
+                }
+
+                SLT_INF(slot, "SPCTREE: shape=%d nacc=%zu verify_ms=%.3f walk_ms=%.3f draft_us=%lld winner=%d\n",
+                        slot.spec_shape, branch.size(), (t_spec_tree_v - spec_tree_t0) / 1000.0, (ggml_time_us() - t_spec_tree_v) / 1000.0,
+                        (long long) spec_tree_draft_us, winner);
+                spec_tree_draft_us = 0; // experimental tree drafter: consumed
+
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                slot.spec_draft = std::move(accepted);
+                slot.spec_shape = 0;
+                slot.spec_hedge.clear();
+            } else
             // verify and try to accept the draft
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+
+                const int64_t t_spec_tree_v = ggml_time_us(); // experimental tree drafter
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5417,6 +5529,14 @@ private:
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
+                {
+                    const int64_t t_spec_tree_r = ggml_time_us(); // experimental tree drafter
+                    SLT_INF(slot, "SPCTREE: shape=0 nacc=%zu verify_ms=%.3f walk_ms=%.3f draft_us=%lld winner=-1\n",
+                            accepted.size() - 1, (t_spec_tree_v - spec_tree_t0) / 1000.0, (t_spec_tree_r - t_spec_tree_v) / 1000.0,
+                            (long long) spec_tree_draft_us);
+                    spec_tree_draft_us = 0; // experimental tree drafter: consumed
+                }
+
                 slot.spec_draft = std::move(accepted);
             }
 
@@ -5448,6 +5568,9 @@ private:
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
+            slot.spec_shape = 0; // experimental tree drafter
+            slot.spec_hedge.clear(); // experimental tree drafter
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
