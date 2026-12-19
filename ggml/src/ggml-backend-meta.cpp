@@ -522,13 +522,15 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
-static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
-        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_state(
+        const struct ggml_tensor * tensor,
+        const std::vector<ggml_backend_meta_split_state> & src_ss,
+        const ggml_backend_meta_split_state * view_src_ss,
+        bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
-    ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
 
     auto split_states_equal = [&](const ggml_backend_meta_split_state & a, const ggml_backend_meta_split_state & b) -> bool {
         if (a.axis != b.axis) {
@@ -915,110 +917,101 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
     };
 
-    auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
-        if (ggml_nelements(tensor) == 0) {
-            return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
-        }
-        if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-            const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-            ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
-            if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
-                const int64_t granularity = ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
-                int64_t ne_sum = 0;
-                int64_t ne_dev[GGML_BACKEND_META_MAX_DEVICES] = {0};
-                for (size_t s = 0; s < ret.n_segments; s++) {
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        GGML_ASSERT(ret.ne[s*n_bufs + j] % granularity == 0);
-                        const int64_t ne_sj = ret.ne[s*n_bufs + j] * ret.nr[s];
-                        ne_sum += ne_sj;
-                        ne_dev[j] += ne_sj;
-                    }
+    if (ggml_nelements(tensor) == 0) {
+        return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+    }
+    if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+        const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+        ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
+        if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
+            const int64_t granularity = ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
+            int64_t ne_sum = 0;
+            int64_t ne_dev[GGML_BACKEND_META_MAX_DEVICES] = {0};
+            for (size_t s = 0; s < ret.n_segments; s++) {
+                for (size_t j = 0; j < n_bufs; j++) {
+                    GGML_ASSERT(ret.ne[s*n_bufs + j] % granularity == 0);
+                    const int64_t ne_sj = ret.ne[s*n_bufs + j] * ret.nr[s];
+                    ne_sum += ne_sj;
+                    ne_dev[j] += ne_sj;
                 }
-                GGML_ASSERT(ne_sum == tensor->ne[ret.axis]);
-                // override split state with NONE if all data is on the same device:
-                if (n_bufs > 1) {
-                    size_t n_active_devs = 0;
-                    size_t j_single = 0;
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        if (ne_dev[j] > 0) {
-                            n_active_devs++;
-                            j_single = j;
-                        }
-                    }
-                    if (n_active_devs == 1) {
-                        ret.axis = GGML_BACKEND_SPLIT_AXIS_NONE;
-                        memset(ret.ne, 0, sizeof(ret.ne));
-                        ret.ne[j_single] = 1;
-                        ret.nr[0] = 1;
-                        ret.n_segments = 1;
-                    }
-                }
-            } else if (ret.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || ret.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || ret.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
-                GGML_ASSERT(ret.n_segments == 1);
-                GGML_ASSERT(ret.nr[0] == 1);
             }
-            return ret;
+            GGML_ASSERT(ne_sum == tensor->ne[ret.axis]);
+            // override split state with NONE if all data is on the same device:
+            if (n_bufs > 1) {
+                size_t n_active_devs = 0;
+                size_t j_single = 0;
+                for (size_t j = 0; j < n_bufs; j++) {
+                    if (ne_dev[j] > 0) {
+                        n_active_devs++;
+                        j_single = j;
+                    }
+                }
+                if (n_active_devs == 1) {
+                    ret.axis = GGML_BACKEND_SPLIT_AXIS_NONE;
+                    memset(ret.ne, 0, sizeof(ret.ne));
+                    ret.ne[j_single] = 1;
+                    ret.nr[0] = 1;
+                    ret.n_segments = 1;
+                }
+            }
+        } else if (ret.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || ret.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL || ret.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            GGML_ASSERT(ret.n_segments == 1);
+            GGML_ASSERT(ret.nr[0] == 1);
         }
+        return ret;
+    }
 
-        std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
-        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                continue;
-            }
-            src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
-            GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+    bool has_none_axis = false;
+    bool all_axes_none_or_mirrored = true;
+    ggml_backend_meta_split_state single_dev_ss = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+    for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+        if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+            continue;
         }
-
-        bool has_none_axis = false;
-        bool all_axes_none_or_mirrored = true;
-        ggml_backend_meta_split_state single_dev_ss = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
-        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                continue;
-            }
-            if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
-                if (!has_none_axis) {
-                    single_dev_ss = src_ss[i];
-                    has_none_axis = true;
-                } else if (!split_states_equal(src_ss[i], single_dev_ss)) {
-                    all_axes_none_or_mirrored = false;
-                    break;
-                }
-            } else if (src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            if (!has_none_axis) {
+                single_dev_ss = src_ss[i];
+                has_none_axis = true;
+            } else if (!split_states_equal(src_ss[i], single_dev_ss)) {
                 all_axes_none_or_mirrored = false;
                 break;
             }
+        } else if (src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            all_axes_none_or_mirrored = false;
+            break;
         }
-        if (has_none_axis) {
-            // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
-            GGML_ASSERT(all_axes_none_or_mirrored);
-            if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
-                // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
-                //   therefore if src1 is already NONE, then we should transition back to PARTIAL/MIRRORED
-                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
-                    return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
-                }
-            } else if (tensor->op == GGML_OP_CPY) {
-                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
-            } else if (tensor->op == GGML_OP_SET_ROWS) {
-                GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
-            } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
-                GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+    }
+    if (has_none_axis) {
+        // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
+        GGML_ASSERT(all_axes_none_or_mirrored);
+        if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
+            // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
+            //   therefore if src1 is already NONE, then we should transition back to PARTIAL/MIRRORED
+            if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+                return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
             }
-            return single_dev_ss;
+        } else if (tensor->op == GGML_OP_CPY) {
+            GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+        } else if (tensor->op == GGML_OP_SET_ROWS) {
+            GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+        } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
+            GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
         }
+        return single_dev_ss;
+    }
 
-        ggml_backend_meta_split_state split_state;
-        switch (tensor->op) {
-            case GGML_OP_NONE: {
-                if (tensor->view_src != nullptr) {
-                    // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
-                } else {
-                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-                }
-            } break;
+    ggml_backend_meta_split_state split_state;
+    switch (tensor->op) {
+        case GGML_OP_NONE: {
+            if (tensor->view_src != nullptr) {
+                // full-tensor view created with ggml_view_tensor, transparent for the split state
+                GGML_ASSERT(view_src_ss != nullptr);
+                split_state = *view_src_ss;
+            } else {
+                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
+        } break;
             case GGML_OP_DUP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1219,107 +1212,46 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
             } break;
         }
-        if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
-            bool first_src_split_by_axis = true;
-            const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+    if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
+        bool first_src_split_by_axis = true;
 
-            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-                if (tensor->src[i] == nullptr || src_ss[i].axis < 0 || src_ss[i].axis >= GGML_MAX_DIMS) {
-                    continue;
-                }
-                if (first_src_split_by_axis) {
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        // Take over ratio from src:
-                        for (size_t s = 0; s < src_ss[i].n_segments; s++) {
-                            split_state.ne[s*n_bufs + j] = 0;
-                        }
-                        for (size_t s = 0; s < src_ss[i].n_segments; s++) {
-                            split_state.ne[j] += src_ss[i].ne[s*n_bufs + j] * src_ss[i].nr[s];
-                        }
-                        split_state.ne[j] *= tensor->ne[split_state.axis];
-                        if (split_state.ne[j] != 0 || tensor->src[i]->ne[src_ss[i].axis] != 0) {
-                            const int64_t div = tensor->src[i]->ne[src_ss[i].axis] * split_state.nr[0];
-                            GGML_ASSERT(split_state.ne[j] % div == 0);
-                            split_state.ne[j] /= div;
-                        }
-                    }
-                } else {
-                    GGML_ASSERT(split_state.n_segments == 1);
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        // Assert that ratio is consistent:
-                        int64_t sum = 0;
-                        for (size_t s = 0; s < src_ss[i].n_segments; s++) {
-                            sum += src_ss[i].ne[s*n_bufs + j] * src_ss[i].nr[s];
-                        }
-                        GGML_ASSERT(split_state.ne[j]*split_state.nr[0] * tensor->src[i]->ne[src_ss[i].axis]
-                                                                 == sum * tensor->ne[split_state.axis]);
-                    }
-                }
-                first_src_split_by_axis = false;
+        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            if (tensor->src[i] == nullptr || src_ss[i].axis < 0 || src_ss[i].axis >= GGML_MAX_DIMS) {
+                continue;
             }
-            GGML_ASSERT(!first_src_split_by_axis);
-        }
-        return split_state;
-    };
-
-    const std::pair key = std::make_pair(tensor, assume_sync);
-    auto it = buf_ctx->split_state_cache.find(key);
-    if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
-        buf_ctx->split_state_cache.clear();
-        it = buf_ctx->split_state_cache.end();
-    }
-
-    if (it == buf_ctx->split_state_cache.end()) {
-        buf_ctx->split_state_cache[key].first = calculate_split_state();
-        memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
-        if (buf_ctx->debug > 0) {
-            std::string srcs_info;
-            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-                if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                    continue;
-                }
-                if (!srcs_info.empty()) {
-                    srcs_info += ", ";
-                }
-                const ggml_backend_meta_split_state split_state =
-                        ggml_backend_meta_get_split_state(tensor->src[i], true);
-                GGML_ASSERT(split_state.n_segments == 1);
-                const char * axis_name = ggml_backend_meta_split_axis_name(split_state.axis);
-                std::string ne_info;
+            if (first_src_split_by_axis) {
                 for (size_t j = 0; j < n_bufs; j++) {
-                    if (!ne_info.empty()) {
-                        ne_info += ", ";
+                    // Take over ratio from src:
+                    for (size_t s = 0; s < src_ss[i].n_segments; s++) {
+                        split_state.ne[s*n_bufs + j] = 0;
                     }
-                    ne_info += std::to_string(split_state.ne[j]) + "x" + std::to_string(split_state.nr[0]);
+                    for (size_t s = 0; s < src_ss[i].n_segments; s++) {
+                        split_state.ne[j] += src_ss[i].ne[s*n_bufs + j] * src_ss[i].nr[s];
+                    }
+                    split_state.ne[j] *= tensor->ne[split_state.axis];
+                    if (split_state.ne[j] != 0 || tensor->src[i]->ne[src_ss[i].axis] != 0) {
+                        const int64_t div = tensor->src[i]->ne[src_ss[i].axis] * split_state.nr[0];
+                        GGML_ASSERT(split_state.ne[j] % div == 0);
+                        split_state.ne[j] /= div;
+                    }
                 }
-                srcs_info += std::string(tensor->src[i]->name) + "[" + ggml_op_name(tensor->src[i]->op) + ", " + axis_name + ", {" + ne_info + "}]";
-            }
-            std::string ne_info;
-            for (size_t j = 0; j < n_bufs; j++) {
-                if (!ne_info.empty()) {
-                    ne_info += ", ";
+            } else {
+                GGML_ASSERT(split_state.n_segments == 1);
+                for (size_t j = 0; j < n_bufs; j++) {
+                    // Assert that ratio is consistent:
+                    int64_t sum = 0;
+                    for (size_t s = 0; s < src_ss[i].n_segments; s++) {
+                        sum += src_ss[i].ne[s*n_bufs + j] * src_ss[i].nr[s];
+                    }
+                    GGML_ASSERT(split_state.ne[j]*split_state.nr[0] * tensor->src[i]->ne[src_ss[i].axis]
+                                                             == sum * tensor->ne[split_state.axis]);
                 }
-                const ggml_backend_meta_split_state & ss = buf_ctx->split_state_cache[key].first;
-                ne_info += std::to_string(ss.ne[j]) + "x" + std::to_string(ss.nr[0]);
             }
-            GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), tensor->name, ggml_op_name(tensor->op),
-                ggml_backend_meta_split_axis_name(buf_ctx->split_state_cache[key].first.axis), ne_info.c_str());
+            first_src_split_by_axis = false;
         }
+        GGML_ASSERT(!first_src_split_by_axis);
     }
-
-    ggml_backend_meta_split_state ret = buf_ctx->split_state_cache[key].first;
-#ifndef NDEBUG
-    if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
-        int64_t ne_ret = 0;
-        for (size_t s = 0; s < ret.n_segments; s++) {
-            for (size_t j = 0; j < n_bufs; j++) {
-                ne_ret += ret.ne[s*n_bufs + j] * ret.nr[s];
-            }
-        }
-        assert(ne_ret == tensor->ne[int(ret.axis)]);
-    }
-#endif // NDEBUG
-    return ret;
+    return split_state;
 }
 
 static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
@@ -1327,19 +1259,187 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync) {
-    // [TAG_META_HOST_VIEWS]
-    // TODO: technically, this check should not be needed if the backend scheduler correctly prevents assigning
-    //       such host-buffer views to the meta backend. figure out how to update the scheduler logic to achieve that
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/30217
-    if (!ggml_backend_buffer_is_meta(tensor->buffer)) {
-        GGML_ASSERT(ggml_backend_meta_is_host_view(tensor));
+    auto lookup_cached = [&](const ggml_tensor * t, bool sync, ggml_backend_meta_split_state & out) -> bool {
+        // [TAG_META_HOST_VIEWS]
+        // TODO: technically, this check should not be needed if the backend scheduler correctly prevents assigning
+        //       such host-buffer views to the meta backend. figure out how to update the scheduler logic to achieve that
+        //       ref: https://github.com/ggml-org/llama.cpp/pull/30217
+        if (!ggml_backend_buffer_is_meta(t->buffer)) {
+            GGML_ASSERT(ggml_backend_meta_is_host_view(t));
 
-        // the view is not allocated in the meta buffer, it is not split across the sub-devices
-        return { GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1 };
+            // the view is not allocated in the meta buffer, it is not split across the sub-devices
+            out = { GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1 };
+            return true;
+        }
+
+        ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) t->buffer->context;
+        const std::pair<const ggml_tensor *, bool> key(t, sync);
+        auto it = buf_ctx->split_state_cache.find(key);
+        if (it == buf_ctx->split_state_cache.end()) {
+            return false;
+        }
+        if (memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) != 0) {
+            buf_ctx->split_state_cache.clear();
+            return false;
+        }
+        out = it->second.first;
+        return true;
+    };
+
+    auto check_split_state = [&](const ggml_tensor * t, const ggml_backend_meta_split_state & ret) {
+#ifndef NDEBUG
+        if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
+            const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(t->buffer);
+            int64_t ne_ret = 0;
+            for (size_t s = 0; s < ret.n_segments; s++) {
+                for (size_t j = 0; j < n_bufs; j++) {
+                    ne_ret += ret.ne[s*n_bufs + j] * ret.nr[s];
+                }
+            }
+            assert(ne_ret == t->ne[int(ret.axis)]);
+        }
+#else
+        GGML_UNUSED(t);
+        GGML_UNUSED(ret);
+#endif // NDEBUG
+    };
+
+    ggml_backend_meta_split_state ret;
+    if (lookup_cached(tensor, assume_sync, ret)) {
+        check_split_state(tensor, ret);
+        return ret;
     }
 
-    ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
-    return ggml_backend_meta_get_split_state(buf_ctx->get_simple_tensor_container(tensor), tensor, assume_sync);
+    // Iterative post-order traversal on the heap avoids stack overflow on deep graphs.
+    struct work_item {
+        const ggml_tensor * tensor;
+        bool assume_sync;
+        bool expanded;
+    };
+
+    std::vector<work_item> stack;
+    std::map<std::pair<const ggml_tensor *, bool>, ggml_backend_meta_split_state> local_cache;
+    stack.push_back({tensor, assume_sync, false});
+
+    while (!stack.empty()) {
+        const work_item item = stack.back();
+        const ggml_tensor * cur = item.tensor;
+        const std::pair<const ggml_tensor *, bool> key(cur, item.assume_sync);
+
+        if (local_cache.find(key) != local_cache.end()) {
+            stack.pop_back();
+            continue;
+        }
+
+        if (!item.expanded) {
+            ggml_backend_meta_split_state cached_ss;
+            if (lookup_cached(cur, item.assume_sync, cached_ss)) {
+                local_cache.emplace(key, cached_ss);
+                stack.pop_back();
+                continue;
+            }
+        }
+
+        const bool is_leaf = (ggml_nelements(cur) == 0) ||
+                (ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && cur->view_src == nullptr);
+
+        if (!item.expanded && !is_leaf) {
+            stack.back().expanded = true;
+            if (cur->op == GGML_OP_NONE && cur->view_src != nullptr) {
+                const std::pair<const ggml_tensor *, bool> vkey(cur->view_src, item.assume_sync);
+                if (local_cache.find(vkey) == local_cache.end()) {
+                    stack.push_back({cur->view_src, item.assume_sync, false});
+                }
+            }
+            for (int i = GGML_MAX_SRC - 1; i >= 0; i--) {
+                const ggml_tensor * src = cur->src[i];
+                if (src == nullptr || src == cur) {
+                    continue;
+                }
+                const std::pair<const ggml_tensor *, bool> skey(src, true);
+                if (local_cache.find(skey) == local_cache.end()) {
+                    stack.push_back({src, true, false});
+                }
+            }
+            continue;
+        }
+
+        stack.pop_back();
+
+        std::vector<ggml_backend_meta_split_state> src_ss;
+        const ggml_backend_meta_split_state * view_src_ss_ptr = nullptr;
+        if (!is_leaf) {
+            src_ss.assign(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (cur->src[i] == nullptr || cur->src[i] == cur) {
+                    continue;
+                }
+                auto src_it = local_cache.find(std::make_pair(cur->src[i], true));
+                GGML_ASSERT(src_it != local_cache.end());
+                src_ss[i] = src_it->second;
+                GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+            }
+            if (cur->op == GGML_OP_NONE && cur->view_src != nullptr) {
+                auto view_it = local_cache.find(std::make_pair(cur->view_src, item.assume_sync));
+                GGML_ASSERT(view_it != local_cache.end());
+                view_src_ss_ptr = &view_it->second;
+            }
+        }
+
+        ggml_backend_meta_split_state split_state = ggml_backend_meta_calculate_split_state(
+                cur, src_ss, view_src_ss_ptr, item.assume_sync);
+
+        ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) cur->buffer->context;
+        auto & cache_entry = buf_ctx->split_state_cache[key];
+        cache_entry.first = split_state;
+        memcpy(cache_entry.second, cur, sizeof(cache_entry.second));
+        local_cache.emplace(key, split_state);
+
+        if (buf_ctx->debug > 0) {
+            const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(cur->buffer);
+            std::string srcs_info;
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (cur->src[i] == nullptr || cur->src[i] == cur) {
+                    continue;
+                }
+                if (!srcs_info.empty()) {
+                    srcs_info += ", ";
+                }
+                ggml_backend_meta_split_state src_split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+                auto src_it = local_cache.find(std::make_pair(cur->src[i], true));
+                if (src_it != local_cache.end()) {
+                    src_split_state = src_it->second;
+                } else {
+                    lookup_cached(cur->src[i], true, src_split_state);
+                }
+                GGML_ASSERT(src_split_state.n_segments == 1);
+                const char * axis_name = ggml_backend_meta_split_axis_name(src_split_state.axis);
+                std::string ne_info;
+                for (size_t j = 0; j < n_bufs; j++) {
+                    if (!ne_info.empty()) {
+                        ne_info += ", ";
+                    }
+                    ne_info += std::to_string(src_split_state.ne[j]) + "x" + std::to_string(src_split_state.nr[0]);
+                }
+                srcs_info += std::string(cur->src[i]->name) + "[" + ggml_op_name(cur->src[i]->op) + ", " + axis_name + ", {" + ne_info + "}]";
+            }
+            std::string ne_info;
+            for (size_t j = 0; j < n_bufs; j++) {
+                if (!ne_info.empty()) {
+                    ne_info += ", ";
+                }
+                ne_info += std::to_string(split_state.ne[j]) + "x" + std::to_string(split_state.nr[0]);
+            }
+            GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), cur->name, ggml_op_name(cur->op),
+                ggml_backend_meta_split_axis_name(split_state.axis), ne_info.c_str());
+        }
+    }
+
+    auto root_it = local_cache.find(std::make_pair(tensor, assume_sync));
+    GGML_ASSERT(root_it != local_cache.end());
+    ret = root_it->second;
+    check_split_state(tensor, ret);
+    return ret;
 }
 
 static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -1352,7 +1452,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
 
-    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(stc, tensor, /*assume_sync =*/ true);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
     GGML_ASSERT(ggml_nelements(tensor) == 0 || split_state.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
     GGML_ASSERT(split_state.n_segments <= 16);
 

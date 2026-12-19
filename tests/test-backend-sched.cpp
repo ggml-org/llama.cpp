@@ -1386,6 +1386,157 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+struct test_meta_split_ud {
+    size_t n_devs;
+    bool   split_axis_0;
+};
+
+static ggml_backend_meta_split_state test_meta_get_split_state(const ggml_tensor * tensor, void * userdata) {
+    const test_meta_split_ud * ud = (const test_meta_split_ud *) userdata;
+    if (ud != nullptr && ud->split_axis_0 && ud->n_devs > 1) {
+        ggml_backend_meta_split_state ss = { GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1 };
+        const int64_t per_dev = tensor->ne[0] / (int64_t) ud->n_devs;
+        for (size_t j = 0; j < ud->n_devs; j++) {
+            ss.ne[j] = per_dev;
+        }
+        return ss;
+    }
+    return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+}
+
+// Reproduces stack overflow in ggml_backend_meta_get_split_state on deep op chains
+// when split_state_cache is cleared mid-graph (e.g. at the tail of a deep chain).
+static test_result test_meta_deep_graph(const std::vector<ggml_backend_t> & non_cpu_backends, ggml_backend_t cpu,
+        int depth, bool split_axis_0, bool with_views, bool use_device_host_buft) {
+    if (non_cpu_backends.empty()) {
+        return skip("no non-CPU backend available");
+    }
+
+    // Group devices from the first non-CPU backend's registry (up to 2 devices).
+    ggml_backend_dev_t first_dev = ggml_backend_get_device(non_cpu_backends[0]);
+    ggml_backend_reg_t first_reg = ggml_backend_dev_backend_reg(first_dev);
+    std::vector<ggml_backend_dev_t> meta_devs;
+    for (ggml_backend_t b : non_cpu_backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (ggml_backend_dev_backend_reg(dev) == first_reg) {
+            meta_devs.push_back(dev);
+            if (meta_devs.size() == 2) {
+                break;
+            }
+        }
+    }
+
+    test_meta_split_ud ud = { meta_devs.size(), split_axis_0 };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(meta_devs.data(), meta_devs.size(), test_meta_get_split_state, &ud);
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    if (!meta_backend) {
+        return fail("failed to initialize meta backend");
+    }
+
+    const size_t graph_size = (size_t) (with_views ? 2 * depth : depth) + 16;
+    ggml_backend_sched_ptr sched = create_test_scheduler({ meta_backend.get(), cpu }, graph_size, use_device_host_buft);
+
+    const int64_t ne = 16 * (int64_t) meta_devs.size();
+
+    ggml_init_params w_params = {
+        /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr w_ctx(ggml_init(w_params));
+    ggml_tensor * weight = ggml_new_tensor_1d(w_ctx.get(), GGML_TYPE_F32, ne);
+    ggml_backend_buffer_ptr w_buf(ggml_backend_alloc_ctx_tensors_from_buft(
+            w_ctx.get(), ggml_backend_get_default_buffer_type(meta_backend.get())));
+    if (!w_buf) {
+        return fail("failed to allocate meta weight buffer");
+    }
+    std::vector<float> w_data(ne, 1.0f);
+    ggml_backend_tensor_set(weight, w_data.data(), 0, ne * sizeof(float));
+
+    const size_t n_slots = (size_t) (with_views ? 2 * depth : depth) + 16;
+    const size_t ctx_mem_size = n_slots * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+    std::vector<uint8_t> ctx_mem(ctx_mem_size);
+
+    // Pass 1: seed split_state_cache at a late tensor slot so Pass 2 triggers a cache clear at the tail of the deep chain.
+    const int n_chain_tensors = with_views ? 2 * depth : depth;
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ctx_mem_size,
+            /*.mem_buffer =*/ ctx_mem.data(),
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        for (int k = 0; k < n_chain_tensors; k++) {
+            ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ne);
+        }
+        ggml_tensor * dummy_in  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ne);
+        ggml_tensor * dummy_out = ggml_scale(ctx.get(), dummy_in, 1.0f);
+        ggml_cgraph * gf        = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        ggml_build_forward_expand(gf, dummy_out);
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), dummy_out, meta_backend.get());
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("pass 1: failed to allocate graph");
+        }
+        std::vector<float> init_data(ne, 1.0f);
+        ggml_backend_tensor_set(dummy_in, init_data.data(), 0, ne * sizeof(float));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("pass 1: failed to compute graph");
+        }
+    }
+
+    // Pass 2: build a chain of `depth` ops in the same buffer so the tail collides with Pass 1's cached address.
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ctx_mem_size,
+            /*.mem_buffer =*/ ctx_mem.data(),
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * cur = ggml_add(ctx.get(), weight, weight);
+        ggml_cgraph * gf  = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        std::vector<ggml_tensor *> nodes;
+        nodes.reserve(n_chain_tensors + 2);
+        nodes.push_back(cur);
+        for (int k = 0; k < depth; k++) {
+            if (with_views) {
+                ggml_build_forward_expand(gf, cur);
+                cur = ggml_view_tensor(ctx.get(), cur);
+                nodes.push_back(cur);
+            }
+            cur = ggml_scale(ctx.get(), cur, 1.0f);
+            nodes.push_back(cur);
+        }
+        cur = ggml_scale(ctx.get(), cur, 2.0f);
+        nodes.push_back(cur);
+        ggml_set_output(cur);
+
+        ggml_build_forward_expand(gf, cur);
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, meta_backend.get());
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("pass 2: failed to allocate graph");
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("pass 2: failed to compute graph");
+        }
+
+        std::vector<float> out_data(ne, 0.0f);
+        ggml_backend_tensor_get(cur, out_data.data(), 0, ne * sizeof(float));
+        for (int64_t i = 0; i < ne; i++) {
+            if (out_data[i] != 4.0f) {
+                return fail("out[%" PRId64 "] = %f, expected 4.0", i, out_data[i]);
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1587,6 +1738,16 @@ int main(int argc, char ** argv) {
         }
 
         log_maybe("\n");
+    }
+
+    {
+        std::vector<ggml_backend_t> non_cpu(backend_ptrs.begin(), backend_ptrs.begin() + n_non_cpu_backends);
+        for (int depth : { 300, 1000 }) {
+            case_begin("test_meta_deep_graph mirrored+views depth = %4d", depth);
+            case_end(test_meta_deep_graph(non_cpu, cpu, depth, /*split_axis_0 =*/ false, /*with_views =*/ true, false));
+            case_begin("test_meta_deep_graph split_axis_0   depth = %4d", depth);
+            case_end(test_meta_deep_graph(non_cpu, cpu, depth, /*split_axis_0 =*/ true,  /*with_views =*/ false, false));
+        }
     }
 
     if (print_log || n_ok + n_skip != n_test) {
