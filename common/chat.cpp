@@ -1412,6 +1412,9 @@ static void func_args_not_string(json & messages) {
                             throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
                         }
                     }
+                    if (!args.is_object()) {
+                        throw std::invalid_argument("Tool call arguments must be a JSON object, got: " + args.dump_safe());
+                    }
                 }
             }
         }

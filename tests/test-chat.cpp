@@ -9826,6 +9826,47 @@ static void test_qwen4_chat_session() {
     }
 }
 
+static void test_tool_call_arguments_object_validation() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    auto apply = [&](const std::string & arguments) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user, message_with_tool_calls("special_function", arguments) };
+        inputs.tools    = { special_function_tool };
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    const std::string prompt = apply(R"({"arg1": 1})");
+    assert_contains(prompt, "<parameter=arg1>\n1\n</parameter>");
+
+    for (const std::string & arguments : { R"([1,2])", R"(42)", R"(true)", R"("hello")", R"(null)" }) {
+        bool rejected = false;
+        try {
+            apply(arguments);
+        } catch (const std::invalid_argument & e) {
+            rejected = std::string(e.what()).find("must be a JSON object") != std::string::npos;
+        }
+        assert_equals(true, rejected);
+    }
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+        {"role": "user", "content": "check"},
+        {"role": "assistant", "tool_calls": [
+            {"type": "function", "function": {"name": "special_function", "arguments": [1,2]}}
+        ]}
+    ])"));
+    inputs.tools = { special_function_tool };
+    bool rejected = false;
+    try {
+        common_chat_templates_apply(tmpls.get(), inputs);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    assert_equals(true, rejected);
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10163,6 +10204,7 @@ int main(int argc, char ** argv) {
         test_prompt_parts();
         test_chat_session();
         test_qwen4_chat_session();
+        test_tool_call_arguments_object_validation();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
