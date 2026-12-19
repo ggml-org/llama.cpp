@@ -8,13 +8,14 @@
 // A is f16 with k contiguous (the K cache for KQ, the transposed V cache for KQV), row stride nb01 and
 // head stride nb02 in bytes. B is f32 with k contiguous, packed per head into f16 64x16 tiles by
 // kernel_pack_b_f16_attn_coopmat. dst is contiguous f32 [ne12][N][M]. One 64x64 C tile per wave.
+// The accumulator is f32: a K.Q sum can exceed the f16 range.
 
 typedef half mat_a_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 64, 16, CLK_COOPERATIVE_MATRIX_A_QCOM)));
 typedef half mat_b_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 16, 64, CLK_COOPERATIVE_MATRIX_B_QCOM)));
-typedef half mat_c_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 64, 64, CLK_COOPERATIVE_MATRIX_ACCUMULATOR_QCOM)));
+typedef float mat_c_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 64, 64, CLK_COOPERATIVE_MATRIX_ACCUMULATOR_QCOM)));
 
 typedef half half1024 __attribute__((ext_vector_type(1024)));
-typedef half half4096 __attribute__((ext_vector_type(4096)));
+typedef float float4096 __attribute__((ext_vector_type(4096)));
 
 typedef union {
     half1024 v;
@@ -22,12 +23,12 @@ typedef union {
 } a_row_t;
 
 typedef union {
-    half4096 v;
+    float4096 v;
     struct {
-        half16 h0;
-        half16 h1;
-        half16 h2;
-        half16 h3;
+        float16 f0;
+        float16 f1;
+        float16 f2;
+        float16 f3;
     } s;
 } c_row_t;
 
@@ -83,8 +84,7 @@ kernel void kernel_pack_b_f16_attn_coopmat(
     }
 }
 
-inline void store_c16(global float * p, half16 h, int j0, int nv, int M) {
-    float16 f = convert_float16(h);
+inline void store_c16(global float * p, float16 f, int j0, int nv, int M) {
     if (j0 +  0 < nv) p[(ulong)(j0 +  0) * M] = f.s0;
     if (j0 +  1 < nv) p[(ulong)(j0 +  1) * M] = f.s1;
     if (j0 +  2 < nv) p[(ulong)(j0 +  2) * M] = f.s2;
@@ -132,7 +132,7 @@ kernel void kernel_mul_mm_f16_f32_attn_coopmat(
     global const half * ap = (global const half *)(src0 + offset0 + (ulong)(h / r2) * nb02 + (ulong)(row + lane) * nb01);
     global const half * bp = src1 + ((ulong)h * n_tiles + tn) * (K / 16) * 1024;
 
-    mat_c_t acc = qcom_coop_mat_init(0.0);
+    mat_c_t acc = qcom_coop_mat_init(0.0f);
 
 #pragma unroll 2
     for (int k0 = 0; k0 < K; k0 += 16) {
@@ -145,12 +145,12 @@ kernel void kernel_mul_mm_f16_f32_attn_coopmat(
     }
 
     c_row_t uc;
-    uc.v = __builtin_astype(acc, half4096);
+    uc.v = __builtin_astype(acc, float4096);
 
     global float * p = (global float *)(dst + offsetd) + ((ulong)h * N + (ulong)tn * 64) * M + row + lane;
     const int nv = N - tn * 64;
-    store_c16(p, uc.s.h0,  0, nv, M);
-    store_c16(p, uc.s.h1, 16, nv, M);
-    store_c16(p, uc.s.h2, 32, nv, M);
-    store_c16(p, uc.s.h3, 48, nv, M);
+    store_c16(p, uc.s.f0,  0, nv, M);
+    store_c16(p, uc.s.f1, 16, nv, M);
+    store_c16(p, uc.s.f2, 32, nv, M);
+    store_c16(p, uc.s.f3, 48, nv, M);
 }
