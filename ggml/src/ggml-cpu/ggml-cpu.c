@@ -1322,6 +1322,40 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 #endif
 
+#if defined(__k1om__)
+    // KNC, Q5_K one row at a time (token generation, or the last column of an odd prompt): the 8 bit values
+    // of each column are first copied once into an aligned per-thread buffer, so the 1a kernel multiplies
+    // straight from memory, for every weight row of this chunk.
+    if (type == GGML_TYPE_Q5_K && num_rows_per_vec_dot == 1 && ne12 == 1 && ne13 == 1 &&
+        src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
+        void ggml_vec_dot_q5_K_q8_K_1a(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT yq);
+        void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq);
+        static __thread uint8_t * knc_yq1      = NULL;   // per thread, grown when needed, never freed
+        static __thread size_t    knc_yq1_size = 0;
+        const int    nbk     = (int) (ne00 / ggml_blck_size(vec_dot_type));
+        const size_t yq_need = (size_t) nbk * 256;       // 256 values per block
+        if (yq_need > knc_yq1_size) {
+            void * p = NULL;
+            if (posix_memalign(&p, 64, yq_need) == 0) {
+                free(knc_yq1);
+                knc_yq1      = (uint8_t *) p;
+                knc_yq1_size = yq_need;
+            }
+        }
+        if (knc_yq1 != NULL && knc_yq1_size >= yq_need) {
+            for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+                const char * src1_col = (const char *) wdata + ir1*row_size;
+                float *      dst_col  = (float *) ((char *) dst->data + ir1*nb1);
+                ggml_knc_pack_q8_K_qs_1(src1_col, nbk, knc_yq1);
+                for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                    ggml_vec_dot_q5_K_q8_K_1a(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
