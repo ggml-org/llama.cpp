@@ -1890,7 +1890,13 @@ static void ggml_compute_forward_mul_mat_id(
         int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
         int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+        // few chunks (e.g. token generation): use small chunks and take all of them from the counter, so faster threads do more work
+        const bool dynamic = !disable_chunking && nchunk0 * nchunk1 < nth * 4;
+
+        if (dynamic) {
+            nchunk0 = (nr0 + 15) / 16;
+            nchunk1 = (nr1 + 15) / 16;
+        } else if (disable_chunking) {
             nchunk0 = nr0 > nr1 ? nth : 1;
             nchunk1 = nr0 > nr1 ? 1 : nth;
         }
@@ -1898,9 +1904,12 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
         const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
-        int current_chunk = ith;
-
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+
+        // the counter starts at nth
+        const int chunk_base = dynamic ? nth : 0;
+
+        int current_chunk = dynamic ? atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base : ith;
 
         while (current_chunk < nchunk0 * nchunk1) {
             const int64_t ith0 = current_chunk % nchunk0;
@@ -1918,11 +1927,11 @@ static void ggml_compute_forward_mul_mat_id(
                 src0_cur, matrix_rows, row_size, src1_cont, wdata
             );
 
-            if (nth >= nchunk0 * nchunk1) {
+            if (!dynamic && nth >= nchunk0 * nchunk1) {
                 break;
             }
 
-            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base;
         }
     }
 
