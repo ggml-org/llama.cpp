@@ -19,7 +19,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             // index for data_a
             uint ibi = a_offset + first_row * num_blocks_per_row + i;
 
-            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
                 const float d = float(data_a[ibi].d);
                 const uint qh = data_a[ibi].qh[ib32];
 
@@ -48,7 +48,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
                 FLOAT_TYPE sum = dot(sum_v, vec4(1.0));
 
                 temp[j][n] = fma(dl, sum, temp[j][n]);
-                ibi += num_blocks_per_row;
+                ibi += n + 1 < num_rows ? num_blocks_per_row : 0;
             }
         }
     }
