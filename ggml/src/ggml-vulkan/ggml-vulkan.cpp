@@ -159,14 +159,13 @@ bool ggml_vk_lightning_indexer_k_type_supported(ggml_type type) {
 }
 
 // needs to stay aligned with the shared arrays in lightning_indexer.comp
-static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
+static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device, uint32_t bk) {
     const uint32_t head_size = 128;
-    const uint32_t BK = 64;
     const uint32_t BT = 8;
     // FLOAT_TYPE is float16_t in the FLOAT16 variant and float otherwise
     const uint32_t float_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
 
-    const uint32_t k_tile  = BK * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK * K_STRIDE]
+    const uint32_t k_tile  = bk * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK * K_STRIDE]
     const uint32_t q_tile  = BT * head_size * float_type_size;       // FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4]
     const uint32_t w_tile  = BT * sizeof(float);                     // float w_tile[BT]
     const uint32_t kvalues = 16 * float_type_size;                   // FLOAT_TYPE kvalues_iq4nl[16]
@@ -174,7 +173,7 @@ static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
     const uint32_t total_size = k_tile + q_tile + w_tile + kvalues;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
-    VK_LOG_DEBUG("ggml_vk_lightning_indexer_shmem_support(fp16=" << device->fp16 << ", total_size=" << total_size << ", supported=" << supported);
+    VK_LOG_DEBUG("ggml_vk_lightning_indexer_shmem_support(fp16=" << device->fp16 << ", BK=" << bk << ", total_size=" << total_size << ", supported=" << supported);
 
     return supported;
 }
@@ -4702,11 +4701,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
-    for (ggml_type k_type : lightning_indexer_k_types) {
-        const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-        const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
-        const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+    const bool li_bk32 = !ggml_vk_lightning_indexer_shmem_support(device, 64);
+    if (!li_bk32 || ggml_vk_lightning_indexer_shmem_support(device, 32)) {
+        const uint32_t bk = li_bk32 ? 32 : 64;
+        const size_t li_len = li_bk32
+            ? (device->fp16 ? lightning_indexer_f32_bk32_len : lightning_indexer_f32_bk32_fp32_len)
+            : (device->fp16 ? lightning_indexer_f32_len : lightning_indexer_f32_fp32_len);
+        const char * li_data = li_bk32
+            ? (device->fp16 ? lightning_indexer_f32_bk32_data : lightning_indexer_f32_bk32_fp32_data)
+            : (device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data);
+        for (ggml_type k_type : lightning_indexer_k_types) {
+            const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {bk, 8, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        }
     }
 
     {
@@ -13050,10 +13057,6 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
-
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
@@ -13079,7 +13082,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
-        pc, {n_tiles_kv, n_tiles_t, n_streams});
+        pc, {n_kv, n_tokens, n_streams});
 }
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -19225,7 +19228,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
+                if (!ggml_vk_lightning_indexer_k_type_supported(k->type)) {
+                    return false;
+                }
+                const vk_pipeline & pipeline = device->pipeline_lightning_indexer_f32[k->type];
+                if (!pipeline || CEIL_DIV(k->ne[2], pipeline->wg_denoms[0]) > device->properties.limits.maxComputeWorkGroupCount[0]) {
                     return false;
                 }
 
