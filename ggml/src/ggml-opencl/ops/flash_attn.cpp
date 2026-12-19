@@ -3913,15 +3913,17 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         kn = fk.prefill;
         dv_waves = 2;
     }
-    // int8 scores (GGML_OPENCL_FA_COOPMAT_I8=1, head 128 and 256, f16 K/V or K/V dequantized above, no softcap):
-    // the score GEMM runs in int8 on the matrix unit, about twice the f16 rate. A pre-pass moves a per-dim
-    // gain from K to Q so one int8 scale per kv head is enough for K, packs K and scales Q; it reads K twice
-    // and Q twice, which is not paid back on a short KV at head 128 (GGML_OPENCL_FA_COOPMAT_I8_MIN_KV).
+    // int8 scores (head 128 and 256, f16 K/V or K/V dequantized above, no softcap; GGML_OPENCL_FA_COOPMAT_I8=0
+    // turns them off): the score GEMM runs in int8 on the matrix unit, about twice the f16 rate. A pre-pass
+    // moves a per-dim gain from K to Q so one int8 scale per kv head is enough for K, packs K and scales Q; it
+    // reads K twice and Q twice. Head 128 only gains from 256 query rows and 2048 KV rows, head 256 from 128
+    // query rows and 256 KV rows (GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the query one).
     cl_mem buf_q = eq->data_device;
     const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
     static const int i8_min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
-    const bool i8 = f8.i8 != nullptr && !use_vec && F == 1 && n_q >= 64 && softcap == 0.0f &&
+    const bool i8 = f8.i8 != nullptr && !use_vec && F == 1 && softcap == 0.0f &&
                     (k->type == GGML_TYPE_F16 || qdeq) && (dv != 256 || split256) &&
+                    n_q >= (i8_min_kv >= 0 ? 64 : dv == 256 ? 128 : 256) &&
                     n_kv >= (i8_min_kv >= 0 ? i8_min_kv : dv == 256 ? 256 : 2048);
     if (i8) {
         const int dk = (int) q->ne[0];
