@@ -421,6 +421,66 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
+    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V; 80, 96, 112 on the 128
+    // tile (80, 112 f16 only); DK/DV 96/64, 192/128, 320/256, 576/512); GGML_OPENCL_FA_COOPMAT=0 skips it.
+    // The softmax is exp-bound, -cl-fast-relaxed-math is 1.6x at the same error.
+    if (const char * e = getenv("GGML_OPENCL_FA_COOPMAT"); !(e && e[0] == '0')) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "flash_attn_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("flash_attn_coopmat.cl");
+#endif
+        static const char * kv_defs[3] = { "", " -DFA_KV_Q8_0", " -DFA_KV_Q4_0" };
+        // same order as ggml_cl_fa_coopmat_hd_idx
+        static const int hds[11][2] = { { 64, 64 }, { 128, 128 }, { 256, 256 }, { 512, 512 }, { 80, 80 }, { 96, 96 }, { 112, 112 },
+                                        { 96, 64 }, { 192, 128 }, { 320, 256 }, { 576, 512 } };
+        for (int i = 0; i < 33; i++) {
+            const int ti = i / 11, hi = i % 11;
+            const int hd = hds[hi][0], dv = hds[hi][1];
+            auto & fk = backend_ctx->fa.fa_coopmat[ti][hi];
+            if (ti == 0 && hd == 512) {
+                continue; // f16 DK 512 goes to the generic kernels
+            }
+            if (ti != 0 && (hi == 4 || hi == 6)) {
+                continue; // 80, 112: f16 K/V only (not a whole number of q8_0 / q4_0 blocks)
+            }
+            // 80, 96, 112 run on the 128 tile
+            const int dk = hd % 64 == 0 ? hd : 128;
+            const std::string hd_opts = opts + " -cl-fast-relaxed-math" + kv_defs[ti] + " -DDK=" + std::to_string(dk) +
+                (dk != hd ? " -DDR=" + std::to_string(hd) : "") + (dv != hd ? " -DDVO=" + std::to_string(dv) : "");
+            auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr, cl_kernel * kv = nullptr, cl_kernel * kd = nullptr) {
+                cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hd_opts + defs, false);
+                if (prog) {
+                    CL_CHECK((*kn = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
+                    if (kr) {
+                        CL_CHECK((*kr = clCreateKernel(prog, "kernel_fa_coopmat_reduce", &err), err));
+                    }
+                    if (kv) {
+                        CL_CHECK((*kv = clCreateKernel(prog, "kernel_fa_vec_dec", &err), err));
+                    }
+                    if (kd) {
+                        CL_CHECK((*kd = clCreateKernel(prog, "kernel_fa_coopmat_deq", &err), err));
+                    }
+                    CL_CHECK(clReleaseProgram(prog));
+                    GGML_LOG_CONT(".");
+                }
+            };
+            // DV 512 with f16 K/V (MLA 576/512): the 4 DV waves share one S instead of each computing Q.K over
+            // all 576 dims. Youtu-LLM-2B pp512 @ d4096 on the 850: 121 -> 181 t/s
+            fk.shared_s = ti == 0 && dv == 512;
+            const char * shs = fk.shared_s ? " -DFA_SHARED_S" : "";
+            build(shs, &fk.plain, &fk.reduce, dk <= 128 ? &fk.vec : nullptr, ti != 0 ? &fk.deq : nullptr);
+            // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
+            build((std::string(" -DFA_STREAM_P") + shs).c_str(), &fk.sb, nullptr);
+            if (hd == 256) {
+                build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
+            }
+            fk.ndv = dv == 512 ? 4 : 1;
+        }
+    }
+
     // gemm_noshuffle_q5_k_f32_coopmat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS

@@ -816,6 +816,17 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // check Adreno large buffer support
     backend_ctx->adreno_has_large_buffer = strstr(ext_buffer.data(), "cl_qcom_large_buffer") != NULL;
 
+    // cooperative matrix (Adreno 850): decides FLASH_ATTN_EXT support before the kernels are built
+    {
+        const char * e = getenv("GGML_OPENCL_FA_COOPMAT");
+        backend_ctx->fa_coopmat_possible =
+            strstr(ext_buffer.data(), "cl_qcom_kernel_cooperative_matrix") != NULL &&
+            strstr(backend_ctx->device_name.c_str(), "850") != NULL && !(e && e[0] == '0');
+        GGML_LOG_INFO("ggml_opencl: cl_qcom_kernel_cooperative_matrix %s, coopmat FA %s\n",
+            strstr(ext_buffer.data(), "cl_qcom_kernel_cooperative_matrix") ? "present" : "absent",
+            backend_ctx->fa_coopmat_possible ? "on" : "off");
+    }
+
     // subgroup shuffle support (N_SPLIT>1 FA kernel)
     backend_ctx->has_qcom_subgroup_shuffle = strstr(ext_buffer.data(), "cl_qcom_subgroup_shuffle") != NULL;
     backend_ctx->has_khr_subgroup_shuffle = strstr(ext_buffer.data(), "cl_khr_subgroup_shuffle") != NULL;
@@ -1897,7 +1908,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     op->src[0]->ne[1] >= 32768) {   // vocab-scale weight; no FFN/attn weight is this tall
                     return false;
                 }
-                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                // a permuted src1 is copied to a contiguous buffer
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
             } else if (op->src[0]->type == GGML_TYPE_Q8_0) {
                 // ggml_cl_mul_mat_q8_0_f32_adreno now honors src1/dst view_offs (the
                 // activation sub-buffer starts at offset1 and the kernels take offsetd),
@@ -2043,6 +2055,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return true;
             }
 #endif
+            // the coopmat FA kernel builds on E17 (850), unlike the generic FA programs below
+            if (ggml_cl_fa_coopmat_can_use(backend_ctx, op)) {
+                return true;
+            }
             // Some E17 compilers crash while building FA kernels.
             if (adreno_e17_compiler_quirks(backend_ctx)) {
                 return false;

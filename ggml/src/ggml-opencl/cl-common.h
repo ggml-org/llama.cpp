@@ -340,6 +340,25 @@ struct ggml_opencl_fa_kernels {
     std::set<std::tuple<int, int, int>>           f32_f16_mq_decode_attempted;
     ggml_cl_buffer fd_partial;
     cl_uint compute_units = 0;
+    // fused coopmat flash attention (Adreno 850), built in load_cl_kernels_coopmat
+    // fused coopmat FA, one set per K/V type (f16, q8_0, q4_0) and head size DK = DV = 64, 128, 256, 512
+    // (+ 80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 for f16)
+    // (indices ggml_cl_fa_coopmat_kv_idx, ggml_cl_fa_coopmat_hd_idx)
+    struct fa_coopmat_kernels {
+        cl_kernel plain   = nullptr;
+        cl_kernel sb      = nullptr;   // small-batch build (FA_STREAM_P)
+        cl_kernel reduce  = nullptr;
+        cl_kernel prefill = nullptr;   // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
+        cl_kernel vec     = nullptr;   // single-token decode without the matrix unit (head <= 128)
+        cl_kernel deq     = nullptr;   // q8_0 / q4_0: K/V to f16 for the f16 prefill build
+        int       ndv     = 1;         // waves per 64 rows of plain / sb (DV = 512 splits O over them)
+        bool      shared_s = false;    // those waves form one work group and share S (FA_SHARED_S)
+    } fa_coopmat[3][11];
+    ggml_cl_buffer prealloc_fa_cm_part_o;
+    ggml_cl_buffer prealloc_fa_cm_part_ml;
+    ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
+    ggml_cl_buffer prealloc_fa_cm_k16;         // q8_0 / q4_0 prefill: K and V dequantized to f16
+    ggml_cl_buffer prealloc_fa_cm_v16;
     // kv-head-coalesced vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec_mq;
     // kv-head-coalesced + flash-decoding split
@@ -541,6 +560,7 @@ struct ggml_backend_opencl_context {
     cl_uint fuse_moe_bias_combine;
 
     bool adreno_has_large_buffer;
+    bool fa_coopmat_possible = false;
     bool adreno_use_large_buffer;
     bool adreno_use_bin_kernels;
     get_adreno_bin_kernel_func_t get_adreno_bin_kernel_func = nullptr;
@@ -628,6 +648,7 @@ struct ggml_backend_opencl_context {
     // prealloc buffers for src0 and src1
     ggml_cl_buffer prealloc_src0;
     ggml_cl_buffer prealloc_src1;
+    ggml_cl_buffer prealloc_src1_cont; // permuted f32 src1 of a quantized matmul
     ggml_cl_buffer prealloc_top_k;
     ggml_cl_buffer prealloc_cumsum;
     ggml_cl_buffer prealloc_transpose;
