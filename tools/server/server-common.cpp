@@ -169,6 +169,18 @@ json server_slot_stats::to_json() const {
     return base;
 }
 
+json server_slot_stats_snapshot::to_json() const {
+    json base = stats.to_json();
+
+    if (has_sampler_metrics) {
+        base["sampling_n"]         = sampler_metrics.sampling_n;
+        base["grammar_n_checked"]  = sampler_metrics.grammar_n_checked;
+        base["grammar_n_rejected"] = sampler_metrics.grammar_n_rejected;
+    }
+
+    return base;
+}
+
 //
 // random string / id
 //

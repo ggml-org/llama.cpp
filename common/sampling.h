@@ -34,6 +34,16 @@
 
 struct common_sampler;
 
+// Cumulative sampler measurements, independent of sampler state restoration.
+// Reset preserves measurements.
+// Cloning starts a new set of measurements.
+// Copying sampler state preserves the destination's measurements.
+struct common_sampler_metrics {
+    uint64_t sampling_n         = 0; // sampling invocations, not emitted tokens
+    uint64_t grammar_n_checked  = 0; // active candidate-first grammar checks
+    uint64_t grammar_n_rejected = 0; // initial candidates rejected by those checks
+};
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases
@@ -48,6 +58,9 @@ void                    common_sampler_accept(struct common_sampler * gsmpl, lla
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+
+// Returns false if performance measurement is unavailable.
+bool common_sampler_get_metrics(const struct common_sampler * gsmpl, common_sampler_metrics & metrics);
 
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
@@ -126,6 +139,9 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
+
+// Returns true if the LLGuidance sampler is enforcing constraints.
+bool llama_sampler_llg_is_active(const llama_sampler * smpl);
 
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }

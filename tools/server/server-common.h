@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "subproc.h"
+#include "sampling.h"
 
 #include "json.h"
 
@@ -545,6 +546,18 @@ struct server_prompt_cache_disk_stats {
     // current state of the directory, the files of other models included
     uint64_t n_files = 0;
     uint64_t size    = 0; // in bytes
+};
+
+struct server_slot_stats_snapshot {
+    server_slot_stats stats;
+    common_sampler_metrics sampler_metrics = {};
+    bool has_sampler_metrics = false;
+
+    bool is_set() const {
+        return stats.is_set();
+    }
+
+    json to_json() const;
 };
 
 // shared between server_context_impl and server_task_result_*

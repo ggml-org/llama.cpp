@@ -227,3 +227,130 @@ def test_metrics_embedding_prompt_is_counted():
     assert metrics["llamacpp:prompt_tokens_total"][1] > 0
     assert metrics["llamacpp:n_decode_total"][1] > 0
     assert metrics["llamacpp:tokens_predicted_total"][1] == 0
+
+
+def check_sampler_metrics(timings, constrained):
+    sampled = timings["sampling_n"]
+    checked = timings["grammar_n_checked"]
+    rejected = timings["grammar_n_rejected"]
+
+    assert all(type(n) is int for n in (sampled, checked, rejected))
+    assert 0 <= rejected <= checked <= sampled
+    assert sampled == timings["predicted_n"]
+
+    if constrained:
+        assert checked == sampled
+    else:
+        assert checked == rejected == 0
+
+    return sampled, checked, rejected
+
+
+def test_sampler_metrics_requests():
+    server.n_slots = 1
+    server.start()
+
+    # Reuse the same slot across constrained and unconstrained requests.
+    for n_predict, constrained in [(8, True), (4, False), (12, True)]:
+        request = {
+            "prompt": "I believe",
+            "temperature": 0.0,
+            "n_predict": n_predict,
+            "ignore_eos": not constrained,
+            "cache_prompt": False,
+        }
+
+        if constrained:
+            request["grammar"] = 'root ::= "a"{256}'
+
+        res = server.make_request("POST", "/completion", data=request)
+        assert res.status_code == 200
+
+        sampled, _, _ = check_sampler_metrics(
+            res.body["timings"], constrained
+        )
+        assert sampled == n_predict
+
+        if constrained:
+            assert res.body["content"] and set(res.body["content"]) == {"a"}
+
+
+def test_sampler_metrics_streaming():
+    server.n_slots = 1
+    server.start()
+
+    request = {
+        "prompt": "I believe",
+        "temperature": 0.0,
+        "n_predict": 8,
+        "ignore_eos": False,
+        "cache_prompt": False,
+        "grammar": 'root ::= "a"{256}',
+    }
+
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    expected = check_sampler_metrics(res.body["timings"], True)
+
+    previous = (0, 0, 0)
+    content = ""
+    final = None
+    partial_count = 0
+
+    for chunk in server.make_stream_request(
+        "POST", "/completion",
+        data={**request, "stream": True, "timings_per_token": True},
+    ):
+        current = check_sampler_metrics(chunk["timings"], True)
+        assert all(a >= b for a, b in zip(current, previous))
+        previous = current
+
+        if chunk["stop"]:
+            final = current
+        else:
+            partial_count += 1
+            content += chunk["content"]
+
+    assert partial_count > 1
+    assert final is not None
+    assert final == expected
+    assert final[0] == request["n_predict"]
+    assert content == res.body["content"]
+
+
+def test_sampler_metrics_parallel():
+    server.n_slots = 2
+    server.server_continuous_batching = True
+    server.start()
+
+    def complete(n_predict, constrained):
+        request = {
+            "prompt": "I believe",
+            "temperature": 0.0,
+            "n_predict": n_predict,
+            "ignore_eos": not constrained,
+            "cache_prompt": False,
+        }
+
+        if constrained:
+            request["grammar"] = 'root ::= "a"{256}'
+
+        res = server.make_request("POST", "/completion", data=request)
+        assert res.status_code == 200
+
+        sampled, _, _ = check_sampler_metrics(
+            res.body["timings"], constrained
+        )
+        assert sampled == n_predict
+
+        if constrained:
+            assert res.body["content"] and set(res.body["content"]) == {"a"}
+
+        return sampled
+
+    results = parallel_function_calls([
+        (complete, (32, True)),
+        (complete, (48, False)),
+    ])
+
+    assert results == [32, 48]

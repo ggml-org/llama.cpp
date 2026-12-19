@@ -1615,6 +1615,16 @@ This provides information on the performance of the server. It also allows calcu
 
 The total number of tokens in context is equal to `prompt_n + cache_n + predicted_n`
 
+When sampler performance measurement is enabled, the `timings` object also includes:
+
+- `sampling_n`: Number of sampling invocations, which may differ from the number of generated tokens.
+- `grammar_n_checked`: Number of active candidate-first grammar checks.
+- `grammar_n_rejected`: Number of initial candidates rejected by those checks.
+
+Grammar-first sampling and inactive grammars do not contribute to the grammar check counters.
+
+The ratio of `grammar_n_rejected` to `grammar_n_checked` measures the frequency of grammar intervention during candidate-first sampling. This ratio is undefined when `grammar_n_checked` is zero.
+
 The response also includes a standard `usage` object:
 
 ```js

@@ -421,7 +421,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool stream;
     bool include_usage;
-    server_slot_stats stats;
+    server_slot_stats_snapshot stats;
     std::string prompt;
 
     bool truncated;
@@ -504,7 +504,7 @@ struct server_task_result_cmpl_partial : server_task_result {
                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
     bool audio_commit_drained = false; // realtime: non-final commit has fully decoded
     completion_token_output prob_output;
-    server_slot_stats stats;
+    server_slot_stats_snapshot stats;
     result_prompt_progress progress;
 
     // response formatting

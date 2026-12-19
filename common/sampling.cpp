@@ -5,6 +5,8 @@
 #include "log.h"
 #include "reasoning-budget.h"
 
+#include "../src/llama-ext.h"
+
 #include "ggml.h"
 
 #include <algorithm>
@@ -170,6 +172,8 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    common_sampler_metrics metrics = {};
 };
 
 std::string common_params_sampling::print() const {
@@ -555,6 +559,17 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+
+    // Preserve destination sampler metrics: restoring sampler state does not undo sampling work.
+}
+
+bool common_sampler_get_metrics(const struct common_sampler * gsmpl, common_sampler_metrics & metrics) {
+    if (!gsmpl || gsmpl->params.no_perf) {
+        return false;
+    }
+
+    metrics = gsmpl->metrics;
+    return true;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -617,6 +632,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
 
+    if (!gsmpl->params.no_perf) {
+        ++gsmpl->metrics.sampling_n;
+    }
+
     llama_token id = LLAMA_TOKEN_NULL;
 
     auto & grmr  = gsmpl->grmr;
@@ -671,6 +690,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &single_token_data_array);
 
         const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+
+        // measure grammar checks and grammar rejections
+        if (!gsmpl->params.no_perf &&
+                (llama_sampler_grammar_is_active(grmr) || llama_sampler_llg_is_active(grmr))) {
+            ++gsmpl->metrics.grammar_n_checked;
+            if (!is_valid) {
+                ++gsmpl->metrics.grammar_n_rejected;
+            }
+        }
+
         if (is_valid) {
             return id;
         }
