@@ -1185,6 +1185,15 @@ void GGML_Q5K_Q8K_BLOCK_FMA_1A (const block_q5_K * x, const block_q8_K * y, cons
 			  "cc", "ecx", "k1", "k2", "r8", "r9", "r11", "memory");
 }
 
+// Prefetch for the pack functions below: y was just written by the threads that converted it to Q8_K, so
+// it is in other cores' caches, and an in-order core waits ~250 cycles on every line it fetches from there.
+// S points at the qs of the current block: the next block into L1, the block 4 ahead into L2.
+#define GGML_KNC_PACK_PF \
+  "vprefetch0\t292(%[S])\n\t"  "vprefetch0\t356(%[S])\n\t"  "vprefetch0\t420(%[S])\n\t" \
+  "vprefetch0\t484(%[S])\n\t"  "vprefetch0\t548(%[S])\n\t" \
+  "vprefetch1\t1168(%[S])\n\t" "vprefetch1\t1232(%[S])\n\t" "vprefetch1\t1296(%[S])\n\t" \
+  "vprefetch1\t1360(%[S])\n\t" "vprefetch1\t1424(%[S])\n\t"
+
 // Copy the 8 bit values (qs) of one Q8_K column into yq, 64 byte aligned: block b at yq + b*256.
 void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq);
 void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq)
@@ -1193,6 +1202,7 @@ void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq)
   uint8_t *       dst = (uint8_t *) yq;
   for (int b = 0; b < nb; ++b, src += sizeof(block_q8_K), dst += 256) {
     __asm__ __volatile__ (
+			  GGML_KNC_PACK_PF
 			  "vloadunpackld\t(%[S]),\t%%zmm0\n\t"
 			  "vloadunpackhd\t64(%[S]),\t%%zmm0\n\t"
 			  "vloadunpackld\t64(%[S]),\t%%zmm1\n\t"
@@ -1742,6 +1752,7 @@ void ggml_knc_pack_q8_K_qs_4(const void * vy, size_t by, int nb, void * yq)
     uint8_t *       dst = (uint8_t *) yq + c * 256;
     for (int b = 0; b < nb; ++b, src += sizeof(block_q8_K), dst += 1024) {
       __asm__ __volatile__ (
+			    GGML_KNC_PACK_PF
 			    "vloadunpackld\t(%[S]),\t%%zmm0\n\t"          // 256 bytes at any 4 byte alignment,
 			    "vloadunpackhd\t64(%[S]),\t%%zmm0\n\t"
 			    "vloadunpackld\t64(%[S]),\t%%zmm1\n\t"
@@ -2193,6 +2204,7 @@ void ggml_knc_pack_q8_K_qs_8(const void * vy, size_t by, int nb, void * yq)
     uint8_t *       dst = (uint8_t *) yq + c * 256;
     for (int b = 0; b < nb; ++b, src += sizeof(block_q8_K), dst += 2048) {
       __asm__ __volatile__ (
+			    GGML_KNC_PACK_PF
 			    "vloadunpackld\t(%[S]),\t%%zmm0\n\t"
 			    "vloadunpackhd\t64(%[S]),\t%%zmm0\n\t"
 			    "vloadunpackld\t64(%[S]),\t%%zmm1\n\t"
