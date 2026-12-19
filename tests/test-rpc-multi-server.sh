@@ -28,7 +28,8 @@ wait_for_port() {
     return 1
 }
 
-# the TOP_K alloc size check needs a device whose alloc size depends on src0, e.g. Metal
+# the TOP_K and FLASH_ATTN_EXT alloc size checks need a device whose alloc size depends on srcs,
+# e.g. Metal (TOP_K) or CUDA/HIP/SYCL (FLASH_ATTN_EXT with quantized K/V)
 "$server" --device "${TEST_RPC_DEVICE:-CPU}" --host 127.0.0.1 --port "$port_a" >"$test_dir/server-a.log" 2>&1 &
 pid_a=$!
 "$server" --device CPU --host 127.0.0.1 --port "$port_b" >"$test_dir/server-b.log" 2>&1 &
