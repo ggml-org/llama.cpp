@@ -29,19 +29,22 @@ static int ggml_sycl_fattn_vec_get_nthreads_device(gpu_arch arch) {
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
 
+// use_kv_rows: K/V rows are read through KV_rows (src[5]); a separate variant so that the kernels without it are unchanged
 template <int D,
           int ncols,
           int type_K,
           int type_V,
           bool use_logit_softcap,
           int warp_size,
-          int nthreads>  // D == head size
+          int nthreads,
+          bool use_kv_rows>  // D == head size
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,
                         const char* __restrict__ mask,
                         const char* __restrict__ sinks,
                         const int* __restrict__ KV_max,
+                        const int32_t* __restrict__ KV_rows,
                         float* __restrict__ dst,
                         sycl::float2* __restrict__ dst_meta,
                         const float scale,
@@ -81,7 +84,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (use_logit_softcap && !(D == 128 || D == 256)) {
-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
                   nb01, nb02, nb03,
@@ -290,15 +293,20 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 #endif // GGML_SYCL_F16
     }
 
+    // with kv_rows K and V stay at row 0: each row is read at its listed index, -1 marks padding
+    [[maybe_unused]] const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
     const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
-    K += item_ct1.get_group(1) * nthreads * nb11;
-    V += item_ct1.get_group(1) * nthreads * nb21;
+    if constexpr (!use_kv_rows) {
+        K += item_ct1.get_group(1) * nthreads * nb11;
+        V += item_ct1.get_group(1) * nthreads * nb21;
+    }
     maskh += item_ct1.get_group(1) * nthreads;
     for (int k_VKQ_0 = item_ct1.get_group(1) * nthreads; k_VKQ_0 < k_VKQ_max;
          k_VKQ_0 += item_ct1.get_group_range(1) * nthreads,
              // Increment pointers after each loop:
-         K += item_ct1.get_group_range(1) * nthreads * nb11, V += item_ct1.get_group_range(1) * nthreads * nb21,
-             maskh += item_ct1.get_group_range(1) * nthreads) {
+         K += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb11,
+         V += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb21,
+         maskh += item_ct1.get_group_range(1) * nthreads) {
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]={}; // KQ in registers.
         float KQ_max_new[ncols]={};
@@ -313,10 +321,19 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = item_ct1.get_local_id(1) * warp_size +
                              (nthreads_KQ == warp_size ? 0 : (item_ct1.get_local_id(2) & ~(nthreads_KQ - 1))) + i_KQ_0;
+            [[maybe_unused]] int r = -1;
+            if constexpr (use_kv_rows) {
+                r = rows[k_VKQ_0 + i_KQ];
+            }
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                float sum;
+                if constexpr (use_kv_rows) {
+                    sum = r >= 0 ? vec_dot_KQ(K + int64_t(r) * nb11, Q_reg[j], Q_i32[j], Q_ds[j]) : 0.0f;
+                } else {
+                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                }
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
 
                 if (use_logit_softcap) {
@@ -377,6 +394,13 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
             const int k = item_ct1.get_local_id(1) * warp_size + k0 +
                           (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V);
+            [[maybe_unused]] int r = -1;
+            if constexpr (use_kv_rows) {
+                r = rows[k_VKQ_0 + k];
+                if (r < 0) {
+                    continue;
+                }
+            }
 
 #ifdef GGML_SYCL_F16
             sycl::half2 KQ_k[ncols];
@@ -387,7 +411,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 sycl::half2 tmp[V_rows_per_thread / 2];
-                dequantize_V(V + k * nb21, tmp,
+                dequantize_V(use_kv_rows ? V + int64_t(r) * nb21 : V + k * nb21, tmp,
                              2 * i_VKQ_0 + (nthreads_V == warp_size ? item_ct1.get_local_id(2) :
                                                                       item_ct1.get_local_id(2) % nthreads_V) *
                                                V_rows_per_thread);
@@ -408,7 +432,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 sycl::float2 tmp[V_rows_per_thread/2];
-                dequantize_V(V + k*nb21, tmp,
+                dequantize_V(use_kv_rows ? V + int64_t(r) * nb21 : V + k*nb21, tmp,
                     2*i_VKQ_0 + (nthreads_V == warp_size ? item_ct1.get_local_id(2) : item_ct1.get_local_id(2) % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
@@ -564,7 +588,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                  item_ct1.get_group(1)] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               nb01, nb02, nb03,
@@ -582,7 +606,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
 
 
-template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap>
+template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap, bool use_kv_rows>
 void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     constexpr int warp_size = WARP_16_SIZE; //better performance than WARP_32_SIZE
@@ -602,7 +626,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
             constexpr int nwarps = nthreads_hw / warp_size;
             launch_fattn<D, cols_per_block, 1,
                          flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                            use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
+                                            use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
                 ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
             return;
         }
@@ -612,7 +636,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr int nwarps = nthreads_hw / warp_size;
     launch_fattn<D, cols_per_block, 1,
                  flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
+                                    use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
         ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
 }
 
@@ -624,14 +648,21 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
+    // the kv_rows variant exists for one query per sequence without softcap, see ggml_sycl_get_best_fattn_kernel
+    if (dst->src[5] != nullptr) {
+        GGML_ASSERT(Q->ne[1] == 1 && logit_softcap == 0.0f);
+        ggml_sycl_flash_attn_ext_vec_case_impl<D, 1, type_K, type_V, false, true>(ctx, dst);
+        return;
+    }
+
     if (Q->ne[1] == 1) {
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
+            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
         } else {
             constexpr bool use_logit_softcap = true;
-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
+            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
         }
         return;
     }
@@ -639,10 +670,10 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
     constexpr int cols_per_block = 2;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
+        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
     } else {
         constexpr bool use_logit_softcap = true;
-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
+        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
     }
 }
 
