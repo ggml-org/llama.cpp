@@ -852,6 +852,62 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// a ubatch does not compute all window rows of the layers after the last KV source
+// the later ubatches of the same batch must not read these rows
+struct case_skipped_rows : ctx_test {
+    const char * name() const override { return "skipped_rows"; }
+
+    const char * description() const override {
+        return "a short last ubatch does not read the DeepSeek V4.1 window rows that were not computed";
+    }
+
+    bool uses_fill() const override { return true; }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // up to 32 tokens use the small-batch attention graph
+        for (const llama_pos n_last : { 2, 16, 32 }) {
+            llama_tokens tokens;
+            for (llama_pos pos = 0; pos < 64 + n_last; ++pos) {
+                tokens.push_back(gen_token(n_vocab, 0, pos));
+            }
+
+            // the reference computes the batch in a single ubatch
+            std::vector<float> logits_ref;
+            std::vector<float> logits;
+
+            for (const uint32_t n_ubatch : { 128u, 64u }) {
+                ctx_opts opts;
+                opts.n_ctx     = 256;
+                opts.n_batch   = 128;
+                opts.n_ubatch  = n_ubatch;
+                opts.n_seq_max = 1;
+
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                CTX_REQUIRE(decode_tokens(ctx.get(), tokens), "decode failed");
+                CTX_REQUIRE(get_current_logits(ctx.get(), n_ubatch == 128 ? logits_ref : logits), "missing logits");
+            }
+
+            const logits_diff diff = compare_logits(logits_ref.data(), logits.data(), logits.size());
+
+            TLOG_INF("%s: last ubatch of %d tokens, nmse %g\n", __func__, n_last, diff.nmse());
+
+            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                    "a last ubatch of " + std::to_string(n_last) + " tokens changed the logits: nmse " + std::to_string(diff.nmse()));
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -869,6 +925,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_skipped_rows>());
 
     return cases;
 }
