@@ -83,7 +83,10 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-suffix",   COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX},
+    {"ngram-skipgram", COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM},
+    {"ngram-tree",     COMMON_SPECULATIVE_TYPE_NGRAM_TREE}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2557,6 +2560,232 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     }
 };
 
+// experimental: suffix-automaton longest-match history drafter.
+// Keeps an online suffix automaton per sequence over prompt + generated tokens,
+// giving true longest-match lookup (fallback chain size_n -> 1) at O(match
+// length) per call; drafts the tokens following the closest occurrence.
+struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
+    common_params_speculative_ngram_suffix params;
+
+    // per-sequence automaton state
+    std::vector<common_suffix_automaton> sam;
+
+    common_speculative_impl_ngram_suffix(
+            const common_params_speculative_ngram_suffix & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.size_m)
+        , params(params)
+        , sam(n_seq)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'ngram-suffix'\n");
+        SPC_TRC("- size_n=%d, size_m=%d, min_len=%d\n",
+                this->params.size_n, this->params.size_m, this->params.min_len);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
+
+        sam[seq_id].reset();
+        sam[seq_id].ingest(prompt, prompt.size());
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        // TODO: implement
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            *dp.result = common_ngram_suffix_draft(params, sam[seq_id], *dp.prompt, dp.id_last);
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // noop
+    }
+};
+
+// experimental: one-gap skip-gram fallback drafter.
+// When the longest exact match is shorter than the suffix drafter's minimum,
+// this tier aligns the current 2-gram pair (last history token, sampled) as a
+// one-gap skip-gram "x ? y" and proposes the token that followed the closest
+// such pair in the token history.
+struct common_speculative_impl_ngram_skipgram : public common_speculative_impl {
+    // per-sequence skip-gram index
+    std::vector<common_skipgram_map> sgmap;
+
+    common_speculative_impl_ngram_skipgram(uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM, n_seq, 1)
+        , sgmap(n_seq)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'ngram-skipgram'\n");
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
+
+        sgmap[seq_id].reset();
+        sgmap[seq_id].ingest(prompt, prompt.size());
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        // TODO: implement
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            *dp.result = common_ngram_skipgram_draft(sgmap[seq_id], *dp.prompt, dp.id_last);
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // noop
+    }
+};
+
+// experimental: top-k distinct continuation drafter verified as a shallow
+// tree. The frontier token (the target argmax cached from the previous round, slot.sampled) is
+// duplicated on a sibling sequence and both candidate branches extend past it in one verify
+// ubatch; the existing RS rollback machinery recovers the state of the losing branch.
+struct common_speculative_impl_ngram_tree : public common_speculative_impl {
+    common_params_speculative_ngram_tree params;
+
+    std::vector<int> streak; // consecutive verify rounds with >= 1 accepted draft, per sequence
+
+    common_speculative_impl_ngram_tree(
+            const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_TREE, n_seq,
+              params.ngram_tree.adaptive ? 4 : 2 * params.ngram_tree.depth)
+        , params(params.ngram_tree)
+        , streak(n_seq, 0)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'ngram-tree'\n");
+        SPC_TRC("- depth=%d, adaptive=%d\n", this->params.depth, (int) this->params.adaptive);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        streak[seq_id] = 0;
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    // most recent occurrences first among equal counts; single pass over the history
+    static void top_continuations(const llama_tokens & toks, llama_token key,
+            int n_want, llama_tokens & out) {
+        out.clear();
+        std::map<llama_token, std::pair<int32_t, int32_t>> table; // next -> {count, last pos}
+        const int64_t n = (int64_t) toks.size();
+        for (int64_t i = 0; i + 1 < n; ++i) {
+            if (toks[i] == key) {
+                auto & e = table[toks[i + 1]];
+                e.first  += 1;
+                e.second  = (int32_t) i;
+            }
+        }
+        std::vector<std::pair<llama_token, std::pair<int32_t, int32_t>>> cands(table.begin(), table.end());
+        std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+            if (a.second.first != b.second.first) {
+                return a.second.first > b.second.first; // count desc
+            }
+            return a.second.second > b.second.second;   // most recent first
+        });
+        for (size_t i = 0; i < cands.size() && (int) out.size() < n_want; ++i) {
+            out.push_back(cands[i].first);
+        }
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            const llama_tokens & toks   = *dp.prompt;
+            const llama_token    frontier = dp.id_last;
+
+            llama_tokens tops;
+            top_continuations(toks, frontier, 2 * params.depth, tops);
+
+            if (tops.empty()) {
+                // no continuation known for the frontier: decline, plain decode round
+                *dp.result = {};
+                if (dp.result_hedge) {
+                    dp.result_hedge->clear();
+                }
+                dp.shape = 0;
+                continue;
+            }
+
+            int shape;
+            if (params.chain_only) {
+                shape = 0;
+            } else if (params.adaptive) {
+                shape = streak[seq_id] >= 2 ? 2 : (streak[seq_id] == 1 ? 1 : 0);
+            } else {
+                shape = params.depth >= 2 ? 2 : 1;
+            }
+            if (tops.size() < 2) {
+                shape = 0; // a fork needs two distinct continuations
+            }
+
+            llama_tokens chain;
+            llama_tokens hedge;
+            if (shape == 0) {
+                chain.push_back(tops[0]);
+                llama_tokens nxt;
+                top_continuations(toks, tops[0], 1, nxt);
+                if (!nxt.empty()) {
+                    chain.push_back(nxt[0]);
+                }
+            } else if (shape == 1) {
+                chain.push_back(tops[0]);
+                hedge.push_back(tops[1]);
+            } else {
+                chain.push_back(tops[0]);
+                hedge.push_back(tops[1]);
+                llama_tokens nxt0, nxt1;
+                top_continuations(toks, tops[0], 1, nxt0);
+                top_continuations(toks, tops[1], 1, nxt1);
+                if (!nxt0.empty()) {
+                    chain.push_back(nxt0[0]);
+                }
+                if (!nxt1.empty()) {
+                    hedge.push_back(nxt1[0]);
+                }
+            }
+
+            dp.shape = shape;
+            *dp.result = chain;
+            if (dp.result_hedge) {
+                *dp.result_hedge = hedge;
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        streak[seq_id] = n_accepted > 0 ? streak[seq_id] + 1 : 0;
+    }
+};
+
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
     // n_seq configs
     std::vector<common_ngram_map> config;
@@ -3004,6 +3233,9 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_TREE:     return "ngram-tree";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:   return "ngram-suffix";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM: return "ngram-skipgram";
         default:                                     return "unknown";
     }
 }
@@ -3094,6 +3326,16 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_TREE:
+                n_max = std::max(n_max, 1 + (spec->ngram_tree.adaptive
+                    ? 4 : 2 * (int32_t) spec->ngram_tree.depth));
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+                n_max = std::max(n_max, (int32_t) spec->ngram_suffix.size_m);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM:
+                n_max = std::max(n_max, (int32_t) 1); // skip-gram drafts a single token
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
                 n_max = std::max(n_max, (int32_t) spec->ngram_map_k.size_m);
@@ -3396,15 +3638,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 16); // includes the experimental ngram-suffix, ngram-skipgram and ngram-tree types
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_TREE); // experimental tree drafter
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3490,6 +3735,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(std::move(state));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX: {
+                auto state = std::make_unique<common_speculative_impl_ngram_suffix>(
+                    /* .params = */ config.params.ngram_suffix,
+                    /* .n_seq  = */ n_seq);
+                impls.push_back(std::move(state));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM: {
+                impls.push_back(
+                        std::make_unique<common_speculative_impl_ngram_skipgram>(n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_TREE: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_tree>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K: {
                 impls.push_back(
                         std::make_unique<common_speculative_impl_ngram_map_k>(
@@ -3530,6 +3791,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM:
                 return false;
             default:
                 return true;

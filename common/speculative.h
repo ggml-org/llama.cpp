@@ -76,9 +76,17 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // experimental tree drafter: sibling-branch draft, verified as a fork under the same frontier row
+    llama_tokens * result_hedge = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // experimental tree drafter: fork shape produced by the last draft() call:
+    // 0 = linear chain (result only), 1 = breadth fork (result + hedge, depth 1),
+    // 2 = depth fork (result chain and hedge chain)
+    int shape = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
