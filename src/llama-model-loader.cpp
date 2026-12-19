@@ -455,6 +455,10 @@ namespace GGUFMeta {
         uint32_t tmp;
         const bool found = get_key(kid, tmp, required);
         if (found) {
+            // UNSPECIFIED (-1) is stored as 0xFFFFFFFF by llama-model-saver
+            if (tmp > LLAMA_POOLING_TYPE_RANK && tmp != (uint32_t) LLAMA_POOLING_TYPE_UNSPECIFIED) {
+                throw std::runtime_error(format("invalid pooling type %u for key %s", tmp, llm_kv(kid).c_str()));
+            }
             result = (enum llama_pooling_type) tmp;
         } else {
             result = LLAMA_POOLING_TYPE_UNSPECIFIED;
