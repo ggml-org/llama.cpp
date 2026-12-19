@@ -3237,39 +3237,53 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mm_pipelines(key, tc, name, shaders, pc_size, pc, spec, true);
         };
 
+        // With f32 accumulators the large tile (index 2) uses all registers and spills, for F16, BF16 and
+        // the quantized types. These kernels cause intermittent device loss on NVIDIA (RTX 5090, drivers
+        // 617.14 and 621.47). Don't use the large tile with f32 accumulators; the medium tile does not spill.
+        std::vector<vk_tile_config> tc_mm_f32acc = tc_mm;
+        std::vector<vk_tile_config> tc_mmq_f32acc = tc_mmq;
+        std::vector<vk_tile_config> tc_mmq_k_f32acc = tc_mmq_k;
+        for (auto * tc : {&tc_mm_f32acc, &tc_mmq_f32acc, &tc_mmq_k_f32acc}) {
+            tc->erase(tc->begin() + 2);
+        }
+
         // F16 x F16
         create_cm2_pipelines({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", MATMUL_SHADERS(matmul_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
-        create_cm2_pipelines({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f16",        MATMUL_SHADERS(matmul_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
+        create_cm2_pipelines({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm_f32acc, "matmul_f16",        MATMUL_SHADERS(matmul_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
         if (device->coopmat_bf16_support) {
-            create_cm2_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", MATMUL_SHADERS(matmul_bf16_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
+            create_cm2_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm_f32acc, "matmul_bf16", MATMUL_SHADERS(matmul_bf16_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
         }
         for (const auto type : non_lut_quant_types) {
             // regression in unified shader on Ampere
             if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
                 continue;
             }
-            auto& tc = ((type >= GGML_TYPE_Q2_K && type <= GGML_TYPE_Q6_K) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0) ? tc_mmq_k : tc_mmq;
+            const bool is_k = (type >= GGML_TYPE_Q2_K && type <= GGML_TYPE_Q6_K) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0;
+            auto& tc        = is_k ? tc_mmq_k        : tc_mmq;
+            auto& tc_f32acc = is_k ? tc_mmq_k_f32acc : tc_mmq_f32acc;
             spec_fn_t qs = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a, (uint32_t)type); };
             create_cm2_pipelines({type, GGML_TYPE_F16, false, true},  tc, "matmul_quant_f16_f16acc", MATMUL_SHADERS(matmul_quant_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, qs);
-            create_cm2_pipelines({type, GGML_TYPE_F16, false, false}, tc, "matmul_quant_f16",        MATMUL_SHADERS(matmul_quant_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, qs);
+            create_cm2_pipelines({type, GGML_TYPE_F16, false, false}, tc_f32acc, "matmul_quant_f16",        MATMUL_SHADERS(matmul_quant_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, qs);
         }
         create_cm2_pipelines({GGML_TYPE_Q4_K, GGML_TYPE_F16, false, true},  tc_mmq_k, "matmul_q4_k_f16_f16acc", MATMUL_SHADERS(matmul_q4_k_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
-        create_cm2_pipelines({GGML_TYPE_Q4_K, GGML_TYPE_F16, false, false}, tc_mmq_k, "matmul_q4_k_f16",        MATMUL_SHADERS(matmul_q4_k_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
+        create_cm2_pipelines({GGML_TYPE_Q4_K, GGML_TYPE_F16, false, false}, tc_mmq_k_f32acc, "matmul_q4_k_f16",        MATMUL_SHADERS(matmul_q4_k_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
         create_cm2_pipelines({GGML_TYPE_Q5_K, GGML_TYPE_F16, false, true},  tc_mmq_k, "matmul_q5_k_f16_f16acc", MATMUL_SHADERS(matmul_q5_k_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
-        create_cm2_pipelines({GGML_TYPE_Q5_K, GGML_TYPE_F16, false, false}, tc_mmq_k, "matmul_q5_k_f16",        MATMUL_SHADERS(matmul_q5_k_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
+        create_cm2_pipelines({GGML_TYPE_Q5_K, GGML_TYPE_F16, false, false}, tc_mmq_k_f32acc, "matmul_q5_k_f16",        MATMUL_SHADERS(matmul_q5_k_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec);
 #define X_CM2(TYPE, tstr) \
         { auto tc = filter_tc(tc_mmq, TYPE, false); \
+          auto tc_f32acc = filter_tc(tc_mmq_f32acc, TYPE, false); \
           if (!tc.empty()) { \
               create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, true},  tc, "matmul_" #tstr "_f16_f16acc", MATMUL_SHADERS(matmul_##tstr##_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
-              create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, false}, tc, "matmul_" #tstr "_f16",        MATMUL_SHADERS(matmul_##tstr##_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
+              create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, false}, tc_f32acc, "matmul_" #tstr "_f16",        MATMUL_SHADERS(matmul_##tstr##_f16_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
           } }
         FOR_EACH_LUT_TYPE_NONFP4(X_CM2)
         if (device->ocp_fp4) {
 #define X_CM2_OCP(TYPE, tstr) \
             { auto tc = filter_tc(tc_mmq, TYPE, false); \
+              auto tc_f32acc = filter_tc(tc_mmq_f32acc, TYPE, false); \
               if (!tc.empty()) { \
                   create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, true},  tc, "matmul_" #tstr "_f16_ocp_f16acc", MATMUL_SHADERS(matmul_##tstr##_f16_ocp_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
-                  create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, false}, tc, "matmul_" #tstr "_f16_ocp",        MATMUL_SHADERS(matmul_##tstr##_f16_ocp_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
+                  create_cm2_pipelines({TYPE, GGML_TYPE_F16, false, false}, tc_f32acc, "matmul_" #tstr "_f16_ocp",        MATMUL_SHADERS(matmul_##tstr##_f16_ocp_cm2),        sizeof(vk_mat_mat_push_constants), 3, cm2_spec); \
               } }
             FOR_EACH_LUT_FP4_TYPE(X_CM2_OCP)
 #undef X_CM2_OCP
@@ -3280,7 +3294,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef X_CM2
 
         create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, true},  tc_mmq, "matmul_f8_e4m3_f16_f16acc", MATMUL_SHADERS(matmul_f8_e4m3_f16_f16acc_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec, true);
-        create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, false}, tc_mmq, "matmul_f8_e4m3_f16", MATMUL_SHADERS(matmul_f8_e4m3_f16_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec, true);
+        create_mm_pipelines({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, false}, tc_mmq_f32acc, "matmul_f8_e4m3_f16", MATMUL_SHADERS(matmul_f8_e4m3_f16_cm2), sizeof(vk_mat_mat_push_constants), 3, cm2_spec, true);
 
         GGML_ASSERT(device->subgroup_ballot);
 
