@@ -1272,6 +1272,7 @@ struct ggml_backend_sched {
     size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
 
     int debug_realloc;
+    bool plan_invalidated; // true after a backend switch or graph size change replaces the reserved worst-case plan
 
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
@@ -2218,8 +2219,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation
+        // likewise, after a backend switch or graph size change replaces the reserved worst-case plan,
+        // a re-plan of a later graph is only a real reallocation if buffers grow
         const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
-        if (!shared) {
+        const bool check_after_reserve = shared || (!backend_ids_changed && !graph_size_changed && sched->plan_invalidated);
+        if (!check_after_reserve) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
 
@@ -2229,14 +2233,18 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        const size_t size_prev = check_after_reserve ? ggml_backend_sched_get_buffers_size(sched) : 0;
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
 
-        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+        if (backend_ids_changed || graph_size_changed) {
+            sched->plan_invalidated = true;
+        }
+
+        if (check_after_reserve && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
@@ -2663,6 +2671,8 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
+
+    sched->plan_invalidated = false;
 
     ggml_backend_sched_reset(sched);
 
