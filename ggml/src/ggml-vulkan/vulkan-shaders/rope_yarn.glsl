@@ -26,8 +26,16 @@ void rope_yarn_rotation(const float theta_extrap, const uint i0, const float fre
     if (is_back) {
         theta = -theta;
     }
-    cos_theta = cos(theta) * mscale;
-    sin_theta = sin(theta) * mscale;
+    // Range-reduce theta into [-pi, pi] using 2-part Cody-Waite constants for 2*pi.
+    // Vulkan/SPIR-V GLSL.std.450 only guarantees Sin/Cos precision on [-pi, pi], and
+    // Intel Xe / Mesa ANV hardware trig breaks sharply for |theta| >= 32768*pi (~102943.7).
+    const float inv_two_pi = 0.15915494309189535f;
+    const float two_pi_hi  = 6.2831854820251465f;
+    const float two_pi_lo  = -1.7484555314695172e-7f;
+    const float k = round(theta * inv_two_pi);
+    const float theta_red = fma(-k, two_pi_lo, fma(-k, two_pi_hi, theta));
+    cos_theta = cos(theta_red) * mscale;
+    sin_theta = sin(theta_red) * mscale;
 }
 
 #endif // ROPE_YARN_GLSL
