@@ -939,6 +939,13 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
     return free_slots;
 }
 
+int32_t server_slot_sched::get_prompt_batch_limit(int32_t n_batch, int32_t n_decode, int32_t n_batch_prefill) {
+    if (n_batch_prefill == 0 || n_decode == 0 || n_decode >= n_batch) {
+        return n_batch;
+    }
+    return n_decode + std::min(n_batch_prefill, n_batch - n_decode);
+}
+
 std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const {
     std::vector<int> res;
     for (const auto * slot : get_free_slot_infos(slots, n_slots_needed, exclude_id_slot)) {

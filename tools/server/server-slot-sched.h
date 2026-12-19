@@ -267,6 +267,9 @@ struct server_slot_sched {
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
 
+    // limit the total batch size after adding prompt tokens to the decode tokens
+    static int32_t get_prompt_batch_limit(int32_t n_batch, int32_t n_decode, int32_t n_batch_prefill);
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
