@@ -198,6 +198,25 @@ common_json::~common_json() {
     as_json(this).~basic_json();
 }
 
+// nlohmann appends the raw input as "; last read: '...'".
+// The closing quote is the last one, so a trailing "; expected <token>" stays.
+static std::string common_json_error_message(const std::exception & e) {
+    std::string message = e.what();
+    const std::string marker = "; last read: '";
+    const auto begin = message.find(marker);
+    if (begin == std::string::npos) {
+        return message;
+    }
+
+    const auto close = message.rfind('\'');
+    if (close == std::string::npos || close < begin + marker.size()) {
+        return message;
+    }
+
+    message.erase(begin, close - begin + 1);
+    return message;
+}
+
 common_json common_json::parse(const std::string & text) {
     try {
         // the assignment moves the parsed tree in, it does not copy
@@ -205,7 +224,7 @@ common_json common_json::parse(const std::string & text) {
         as_json(&out) = ordered_json::parse(text);
         return out;
     } catch (const std::exception & e) {
-        throw common_json_error(e.what());
+        throw common_json_error(common_json_error_message(e));
     }
 }
 
