@@ -635,7 +635,7 @@ static bool ggml_cl_moe_gemm_iq_aos(ggml_backend_t backend, const ggml_tensor * 
     const cl_ulong nb01 = src0->nb[1];
     const cl_ulong nb02 = src0->nb[2];
 
-    if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) {
+    if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) {
         return false;
     }
     const unsigned short map_ratio = (unsigned short) (ne20 / ne11);
