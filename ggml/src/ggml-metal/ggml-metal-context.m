@@ -75,6 +75,12 @@ struct ggml_metal {
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
 
+    // coalesced output-extraction readbacks: pending get_tensor_async blits accumulate in this one command buffer until it is flushed (committed) by ggml_metal_flush_readbacks; see that function for the rationale
+    id<MTLCommandBuffer>      cmd_buf_rd;
+    id<MTLBlitCommandEncoder> enc_rd;
+    int                       n_rd;
+    size_t                    n_rd_bytes;
+
     // abort ggml_metal_graph_compute if callback returns true
     ggml_abort_callback abort_callback;
     void *              abort_callback_data;
@@ -185,6 +191,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         res->buf_refs     = [[NSMutableArray alloc] init];
 
         res->cmd_buf_last = nil;
+        res->cmd_buf_rd   = nil;
+        res->enc_rd       = nil;
+        res->n_rd         = 0;
+        res->n_rd_bytes   = 0;
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
@@ -192,7 +202,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     }
 }
 
+static void ggml_metal_flush_readbacks(ggml_metal_t ctx);
+
 void ggml_metal_free(ggml_metal_t ctx) {
+    ggml_metal_flush_readbacks(ctx);
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
@@ -251,7 +264,34 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }
 
+// commit the pending coalesced readback buffer, if any.
+//
+// get_tensor_async no longer commits one command buffer per readback: the blits of one output extraction (h_nextn rows, sampled token, candidates) share a single buffer.
+// The flush must run before any other command buffer is committed on this context so that Metal queue order keeps matching program order; after the flush, cmd_buf_last names that one buffer, so ggml_metal_synchronize waits on the graph plus all of its readbacks together instead of on whichever small trailing blit happened to be submitted last.
+static void ggml_metal_flush_readbacks(ggml_metal_t ctx) {
+    if (ctx->cmd_buf_rd == nil) {
+        return;
+    }
+
+    [ctx->enc_rd endEncoding];
+    [ctx->enc_rd release];
+    ctx->enc_rd = nil;
+
+    [ctx->cmd_buf_rd commit];
+
+    [ctx->cmd_bufs_ext addObject:ctx->cmd_buf_rd];
+    ctx->cmd_buf_last = ctx->cmd_buf_rd;
+
+    // the creation retain and the array retain are both released in ggml_metal_synchronize
+
+    ctx->cmd_buf_rd = nil;
+    ctx->n_rd       = 0;
+    ctx->n_rd_bytes = 0;
+}
+
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    ggml_metal_flush_readbacks(ctx);
+
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
@@ -325,6 +365,8 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     @autoreleasepool {
+        ggml_metal_flush_readbacks(ctx);
+
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_src = [device newBufferWithBytes:data
@@ -386,37 +428,42 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 
         bid_src.offs += offset;
 
-        // queue the copy operation into the queue of the Metal context
-        // this will be queued at the end, after any currently ongoing GPU operations
-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+        // encode the copy into the context's coalesced readback command buffer instead of committing a dedicated buffer per readback.
+        // The buffer is committed by ggml_metal_flush_readbacks before the next non-readback operation on this context (and at the latest by ggml_metal_synchronize), so ordering is preserved and callers still find their data after a synchronize.
+        if (ctx->cmd_buf_rd == nil) {
+            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+            ctx->cmd_buf_rd = [[queue commandBuffer] retain];
+            ctx->enc_rd     = [[ctx->cmd_buf_rd blitCommandEncoder] retain];
+            ctx->n_rd       = 0;
+            ctx->n_rd_bytes = 0;
+        }
 
-        [encoder copyFromBuffer:bid_src.metal
-                   sourceOffset:bid_src.offs
-                       toBuffer:buf_dst
-              destinationOffset:0
-                           size:size];
-
-        [encoder endEncoding];
-        [cmd_buf commit];
+        [ctx->enc_rd copyFromBuffer:bid_src.metal
+                       sourceOffset:bid_src.offs
+                           toBuffer:buf_dst
+                  destinationOffset:0
+                               size:size];
 
         [ctx->buf_refs addObject:buf_dst];
         [buf_dst release];
 
-        // do not wait here for completion
-        //[cmd_buf waitUntilCompleted];
+        ctx->n_rd       += 1;
+        ctx->n_rd_bytes += size;
 
-        // instead, remember a reference to the command buffer and wait for it later if needed
-        [ctx->cmd_bufs_ext addObject:cmd_buf];
-        ctx->cmd_buf_last = cmd_buf;
-
-        [cmd_buf retain];
+        // bound the deferral window: flush large accumulations eagerly
+        if (ctx->n_rd >= 256 || ctx->n_rd_bytes >= (size_t) 64 << 20) {
+            ggml_metal_flush_readbacks(ctx);
+        }
     }
 }
 
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
     @autoreleasepool {
+        ggml_metal_flush_readbacks(ctx_src);
+        if (ctx_dst != ctx_src) {
+            ggml_metal_flush_readbacks(ctx_dst);
+        }
+
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
 
@@ -472,6 +519,8 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 }
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    ggml_metal_flush_readbacks(ctx);
+
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
@@ -738,6 +787,8 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
+        ggml_metal_flush_readbacks(ctx);
+
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
 
@@ -754,6 +805,8 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
+        ggml_metal_flush_readbacks(ctx);
+
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
 
