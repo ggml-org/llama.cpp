@@ -6533,6 +6533,23 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             assert_not_contains(prompt, "tool_reference");
         }
 
+        // a template without tool_reference support gets the tool name as text instead of the part
+        {
+            auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+                {"role": "user", "content": "Buy the blue one"},
+                {"role": "assistant", "tool_calls": [{"id": "c0", "type": "function",
+                 "function": {"name": "tool_search", "arguments": "{\"query\": \"buy\"}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "name": "tool_search", "content": [{"type": "tool_reference", "name": "buy"}]}
+            ])"));
+            inputs.tools                 = deferred_tools;
+            inputs.add_generation_prompt = true;
+            const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+            assert_contains(prompt, "<|im_start|>tool\nbuy\n<|im_end|>");
+            assert_not_contains(prompt, "tool_reference");
+        }
+
         tst.test(
                "<tool_call>\n"
                "<function=buy>\n"

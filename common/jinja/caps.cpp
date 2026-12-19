@@ -116,6 +116,7 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_preserve_reasoning", supports_preserve_reasoning},
         {"supports_reasoning_effort", supports_reasoning_effort},
         {"supports_object_arguments", supports_object_arguments},
+        {"supports_tool_reference", supports_tool_reference},
     };
 }
 
@@ -516,6 +517,92 @@ caps caps_get(jinja::program & prog) {
             }
         }
     );
+
+    if (result.supports_tool_calls && result.supports_typed_content) {
+        JJ_DEBUG("%s\n", ">>> Running capability check: tool reference");
+
+        // case: a tool result that names a deferred tool
+        caps_try_execute(
+            prog,
+            [&]() {
+                json args = json(R"({"query": "value"})");
+                if (result.supports_object_arguments) {
+                    args = json{{"query", "value"}};
+                }
+
+                // messages
+                return json::array({
+                    {
+                        {"role", "user"},
+                        {"content", "User message"},
+                    },
+                    {
+                        {"role", "assistant"},
+                        {"content", ""},
+                        {"tool_calls", json::array({
+                            {
+                                {"id", "call00001"},
+                                {"type", "function"},
+                                {"function", {
+                                    {"name", "tool1"},
+                                    {"arguments", args}
+                                }}
+                            }
+                        })}
+                    },
+                    {
+                        {"role", "tool"},
+                        {"content", json::array({
+                            {
+                                {"type", "tool_reference"},
+                                {"name", "tool2"}
+                            }
+                        })},
+                        {"tool_call_id", "call00001"}
+                    },
+                });
+            },
+            nullptr, // ctx_fn
+            [&]() {
+                // tools
+                return json::array({
+                    {
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "tool1"},
+                            {"description", "Tool description"},
+                            {"parameters", {
+                                {"type", "object"},
+                                {"properties", {
+                                    {"query", {{"type", "string"}}},
+                                }},
+                            }},
+                        }},
+                    },
+                    {
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "tool2"},
+                            {"description", "Tool description"},
+                            {"defer_loading", true},
+                            {"parameters", {
+                                {"type", "object"},
+                                {"properties", json::object()},
+                            }},
+                        }},
+                    },
+                });
+            },
+            [&](context &, bool success, value & messages, value &, const std::string &) {
+                if (!success) {
+                    return; // the template rejects the part
+                }
+                auto & name = messages->at(2)->at("content")->at(0)->at("name");
+                caps_print_stats(name, "messages[2].content[0].name");
+                result.supports_tool_reference = name->stats.used;
+            }
+        );
+    }
 
     JJ_DEBUG("%s\n", ">>> Running capability check: preserve reasoning");
 
