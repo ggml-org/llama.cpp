@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::array<ggml_type, 30> all_types = {
+const std::array<ggml_type, 31> all_types = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
@@ -32,6 +32,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_MXFP8_E4M3,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -44,7 +45,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
 };
 
-const std::array<ggml_type, 12> base_types = {
+const std::array<ggml_type, 13> base_types = {
     GGML_TYPE_F32, GGML_TYPE_F16,
     GGML_TYPE_Q8_0, // for I8MM tests
     GGML_TYPE_Q1_0,
@@ -53,6 +54,7 @@ const std::array<ggml_type, 12> base_types = {
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_MXFP8_E4M3,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_IQ2_XXS
 };

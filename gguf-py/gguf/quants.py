@@ -98,10 +98,11 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
-    GGMLQuantizationType.MXFP4:  (),                                                  # noop
-    GGMLQuantizationType.NVFP4:  (),                                                  # noop
-    GGMLQuantizationType.F8_E4M3: (),                                                 # noop
-    GGMLQuantizationType.I8:      (),                                                 # noop
+    GGMLQuantizationType.MXFP4:      (),                                              # noop
+    GGMLQuantizationType.MXFP8_E4M3: (),                                              # noop
+    GGMLQuantizationType.NVFP4:      (),                                              # noop
+    GGMLQuantizationType.F8_E4M3:    (),                                              # noop
+    GGMLQuantizationType.I8:         (),                                              # noop
 }
 
 
@@ -929,6 +930,18 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         )
         values = np.where(magnitude == 0x7F, np.nan, sign * values)
         return values.astype(np.float32, copy=False)
+
+
+class MXFP8_E4M3(__Quant, qtype=GGMLQuantizationType.MXFP8_E4M3):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        e, qs = np.hsplit(blocks, [1])
+        values = F8_E4M3.dequantize_blocks(qs)
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            scale = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127)
+            scale[e == 0xFF] = np.nan
+            return (scale * values).astype(np.float32, copy=False)
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
