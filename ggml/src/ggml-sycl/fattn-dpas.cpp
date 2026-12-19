@@ -655,7 +655,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                     }
 #pragma unroll 1
-                    for (int kg = PIPE ? w / NB : 0; kg < ((ALLPV || w < NPV) ? KG : 0); kg += KSUB) {
+                    for (int kg = PIPE ? w / NB : 0; kg < ((PIPE || ALLPV || w < NPV) ? KG : 0); kg += KSUB) {
                         const int  j  = t0 + kg * 16 + lane;
                         bool       jv;
                         const int  jr = kv_row(j, jv);
