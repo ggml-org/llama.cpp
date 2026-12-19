@@ -174,6 +174,18 @@ static void test_whitespace_control(testing & t) {
         "    hello\n"
     );
 
+    test_template(t, "lstrip_blocks keeps text before tag on first line",
+        "a {% if true %}x{% endif %}",
+        json::object(),
+        "a x"
+    );
+
+    test_template(t, "lstrip_blocks keeps newline at start of template",
+        "\n{% if true %}x{% endif %}",
+        json::object(),
+        "\nx"
+    );
+
     test_template(t, "for loop with trim_blocks",
         "{% for i in items %}\n"
         "{{ i }}\n"
