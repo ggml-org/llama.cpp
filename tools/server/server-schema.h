@@ -18,7 +18,6 @@ namespace server_schema {
 struct field_eval_context {
     task_params & params;
     const llama_vocab * vocab = nullptr;
-    const std::vector<llama_logit_bias> * logit_bias_eog = nullptr;
     field_eval_context(task_params & params) : params(params) {}
 };
 
