@@ -90,7 +90,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                                           p.tool_arg_close(p.literal("</atem:parameter>")));
 
             auto tool_choice = p.choice();
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
                 const auto &      function = tool.at("function");
                 const std::string name     = function.at("name");
 
