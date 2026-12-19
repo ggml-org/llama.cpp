@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2736,7 +2737,7 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
-const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type, const int format, const size_t nbytes) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
@@ -2750,7 +2751,8 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
     // written in the current graph_compute call, for all rows of src1
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
-            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FORMAT) != format || ggml_nbytes(scratch) < nbytes) {
         return nullptr;
     }
 
@@ -2789,10 +2791,11 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ or dense MMQ
     struct producer_info {
         int norm; // the RMS_NORM, the MUL is norm + 1
         int last; // the last node that may read the converted rows, -1 if none
+        int format = 0;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2830,6 +2833,33 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         auto it = producers.find(ggml_cuda_convert_producer(src1));
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            if (ggml_nrows(it->first) > MMVQ_MAX_BATCH_SIZE) {
+                switch (src0->type) {
+                    case GGML_TYPE_Q4_0:
+                    case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q2_K:
+                    case GGML_TYPE_Q3_K:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                        break;
+                    default:
+                        continue;
+                }
+                if (node->op != GGML_OP_MUL_MAT || it->first->type != GGML_TYPE_F32 || !ggml_is_matrix(it->first) ||
+                        !ggml_are_same_shape(it->first, src1) || it->first->ne[0] % QK8_1_MMQ != 0 ||
+                        ggml_nrows(it->first) > INT32_MAX || !ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(node, 1))) {
+                    continue;
+                }
+                const int format = 1 + mmq_get_q8_1_ds_layout(src0->type);
+                if (it->second.format != 0 && it->second.format != format) {
+                    continue;
+                }
+                it->second.format = format;
+            }
         }
     }
 
@@ -2837,11 +2867,15 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        // Keep the fixed capacity for MMVQ; MMQ needs all prefill rows.
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        const int64_t nrows = info.format ? ggml_nrows(producer) : MMVQ_MAX_BATCH_SIZE;
+        // MMQ tiles have at most 128 columns; allow a full tile plus load alignment.
+        const size_t padding = info.format ? 128*sizeof(block_q8_1_mmq) + 1024*sizeof(int) : 0;
+        const size_t nbytes = (size_t) nrows * ne0_padded/QK8_1 * sizeof(block_q8_1) + padding;
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FORMAT, info.format);
     }
 }
