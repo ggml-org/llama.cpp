@@ -4,6 +4,7 @@ import { nerdamerPlugin } from './scripts/vite-plugin-nerdamer.ts';
 import { pwaManifestPlugin } from './scripts/vite-plugin-pwa-manifest.ts';
 import { relativizeBasePlugin } from './scripts/vite-plugin-relativize-base.ts';
 import { splashScreenPlugin } from './scripts/vite-plugin-splash-screen.ts';
+import { diagram } from '@mdsvex/plugin-diagram';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
@@ -51,6 +52,8 @@ const browserBaseConfig: any = {
 // CMake sets LLAMA_UI_OUT_DIR to the staging dir under the build tree; manual
 // `npm run build` runs without the env var default to ./dist.
 const outDir = process.env.LLAMA_UI_OUT_DIR ?? './dist';
+// Pele lays out a .svx page's diagrams at build time, so it measures labels with the app's sans font
+const DIAGRAM_FONT_FAMILY = "'Llama Sans', sans-serif";
 
 export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, process.cwd(), 'VITE_PUBLIC_');
@@ -84,6 +87,11 @@ export default defineConfig(({ mode }) => {
 
 		plugins: [
 			llamaUiPlugin(),
+			// .svx pages (Storybook's prose) compile at build time, with Pele drawing their mermaid fences; chat messages render at runtime in MarkdownContent
+			mdsvex({
+				plugins: [diagram({ engine: 'pele', pele: { fontFamily: DIAGRAM_FONT_FAMILY } })],
+				smart_punctuation: true
+			}),
 			tailwindcss(),
 			sveltekit({
 				adapter: adapter({
@@ -98,11 +106,7 @@ export default defineConfig(({ mode }) => {
 				paths: { relative: true },
 				// Consult https://svelte.dev/docs/kit/integrations
 				// for more information about preprocessors
-				// mdsvex is for content pages we write ourselves (e.g. release notes reachable from the
-				// chat app): .svx files compiled to components at build time. No page uses it yet.
-				// It can't render chat input or messages, which are typed at runtime and go through
-				// the remark/rehype pipeline in MarkdownContent instead.
-				preprocess: [vitePreprocess(), mdsvex()],
+				preprocess: [vitePreprocess()],
 				router: { type: 'hash' },
 				// registered by usePwa() so the update prompt can drive it
 				serviceWorker: { register: false }
