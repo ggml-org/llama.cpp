@@ -243,6 +243,13 @@ namespace ui {
         console::log("%s\n", message.c_str());
     }
 
+    static void show_prompt(const std::string & prompt) {
+        console::set_display(DISPLAY_TYPE_PROMPT);
+        console::log("%s\n\n", prompt.c_str());
+        console::set_display(DISPLAY_TYPE_RESET);
+        console::flush();
+    }
+
     static void show_info(const std::string & message) {
         console::set_display(DISPLAY_TYPE_INFO);
         console::log("%s\n", message.c_str());
