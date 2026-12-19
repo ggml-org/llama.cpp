@@ -1348,8 +1348,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             throw std::runtime_error("Failed to build grammar: " + session.grammar());
         }
 
-        // In production, grammar triggers match against the full generated text
-        // including the generation prompt. All positions are in full_input coordinates.
+        // All positions are in full_input coordinates. Triggers only see the generated text: the generation prompt is not fed to a lazy grammar.
         const auto & gen_prompt = sampling.generation_prompt;
         std::string full_input = gen_prompt + tc.input;
 
@@ -1418,21 +1417,26 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         }
 
         if (!use_reasoning_budget_path) {
-            // Legacy path: find triggers without thinking-awareness
+            // Legacy path: find triggers without thinking-awareness, in the generated text only
+            const std::string & generated = tc.input;
             for (const auto & trigger : sampling.grammar_triggers) {
                 size_t      pos = std::string::npos;
                 std::smatch match;
-                switch (trigger.type) {
+                // a pattern in ^...$ must match the whole text generated so far, like PATTERN_FULL
+                bool anchored = trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL ||
+                                (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN && !trigger.value.empty() &&
+                                 trigger.value.front() == '^' && trigger.value.back() == '$');
+                switch (anchored ? COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL : trigger.type) {
                     case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
                         {
                             const auto & word = trigger.value;
-                            pos               = full_input.find(word);
+                            pos               = generated.find(word);
                             break;
                         }
                     case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
                         {
                             const auto & compiled = std::regex(trigger.value);
-                            if (std::regex_search(full_input, match, compiled)) {
+                            if (std::regex_search(generated, match, compiled)) {
                                 pos = match.position(compiled.mark_count());
                             }
                             break;
@@ -1441,10 +1445,10 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                         {
                             // In production, PATTERN_FULL triggers are checked against
                             // the text generated so far, growing token by token. Simulate
-                            // by trying every prefix of full_input.
+                            // by trying every prefix of the generated text.
                             const auto & compiled = std::regex(trigger.value);
-                            for (size_t end = gen_prompt.size(); end <= full_input.size(); ++end) {
-                                std::string prefix = full_input.substr(0, end);
+                            for (size_t end = 0; end <= generated.size(); ++end) {
+                                std::string prefix = generated.substr(0, end);
                                 if (std::regex_match(prefix, match, compiled)) {
                                     pos = std::string::npos;
                                     for (size_t gi = 1; gi < match.size(); ++gi) {
@@ -1465,6 +1469,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                         throw std::runtime_error("Unknown trigger type");
                 }
                 if (pos != std::string::npos) {
+                    pos += gen_prompt.size();
                     if (earliest_trigger_pos == std::string::npos || pos < earliest_trigger_pos) {
                         earliest_trigger_pos = pos;
                     }
@@ -7999,6 +8004,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
                                                        "{\"arg1\":1}"))
+            .run();
+
+        // A turn that opens with a tool call has no "<|start|>assistant" of its own
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(simple_assist_msg("", "", "special_function", "{\"arg1\":1}"))
             .run();
 
         // Reasoning still reaches the reasoning channel with commentary in the picture

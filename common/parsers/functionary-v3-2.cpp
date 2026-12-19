@@ -86,6 +86,8 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         // Grammar trigger for when the model starts outputting a tool call
         // (after the initial ">>>" in the generation prompt but recipient other than "all")
         data.grammar_triggers = {
+            // a lazy grammar does not see the ">>>" of the generation prompt
+            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL, "((?!all\n)[^\n>]+\n)" },
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, ">>>(?!all)" }
         };
     }

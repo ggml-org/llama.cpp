@@ -145,9 +145,12 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });
+        // any recipient except self, commentary and user is a tool
+        const std::string tool_header = "( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)";
         data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
-              "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
+            // a lazy grammar does not see the generation prompt, so the first message starts at the recipient
+            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL, tool_header },
+            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,      "<\\|start\\|>assistant" + tool_header },
         };
     }
 
