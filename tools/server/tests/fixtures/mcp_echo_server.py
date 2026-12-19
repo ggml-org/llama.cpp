@@ -70,6 +70,17 @@ def handle_tools_call(params, req_id):
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
 
+    # reject arguments the schema does not declare, like servers that validate strictly (e.g. FastMCP)
+    tool = next((t for t in TOOLS if t["name"] == tool_name), None)
+    if tool is not None:
+        unexpected = sorted(set(arguments) - set(tool["inputSchema"].get("properties", {})))
+        if unexpected:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Unexpected arguments: {', '.join(unexpected)}"}
+            }
+
     if tool_name == "echo":
         message = arguments.get("message", "")
         return {
