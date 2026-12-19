@@ -14,6 +14,12 @@ using namespace ggml_cuda_mma;
 #define MMF_ROWS_PER_BLOCK 32
 #define MMF_ROWS_PER_BLOCK_CDNA 64
 
+#define MMF_IDS_COLS_PER_BLOCK 16
+
+static constexpr __host__ __device__ int64_t ggml_cuda_mmf_get_cols_per_block(const bool has_ids, const int64_t ncols_dst) {
+    return has_ids ? MMF_IDS_COLS_PER_BLOCK : ncols_dst;
+}
+
 static __forceinline__ int64_t mmf_get_max_block_size(int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         return 512;
@@ -513,31 +519,35 @@ static inline void mul_mat_f_switch_ids(
         const int64_t sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared_total, cudaStream_t stream,
         const mmf_ids_data * ids_data) {
+    if constexpr (cols_per_block == MMF_IDS_COLS_PER_BLOCK) {
+        const bool has_ids_data = ids_data && ids_data->ids_src_compact;
 
-    const bool has_ids_data = ids_data && ids_data->ids_src_compact;
+        if (has_ids_data) {
+            if (ids_data->max_tiles == 0) {
+                return;
+            }
+            GGML_ASSERT(block_nums.z == 1);
+            dim3 block_nums_ids(block_nums.x, ids_data->max_tiles, 1);
 
-    if (has_ids_data) {
-        if (ids_data->max_tiles == 0) {
+            const uint3 sis1_fd = ids_data->sis1 > 0 ? init_fastdiv_values((uint32_t) ids_data->sis1) : make_uint3(0, 0, 1);
+            const uint3 nch_fd  = init_fastdiv_values((uint32_t) nchannels_dst);
+
+            mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->tile_spec_dev, dst,
+                ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                sis1_fd, nch_fd);
             return;
         }
-        GGML_ASSERT(block_nums.z == 1);
-        dim3 block_nums_ids(block_nums.x, ids_data->max_tiles, 1);
-
-        const uint3 sis1_fd = ids_data->sis1 > 0 ? init_fastdiv_values((uint32_t) ids_data->sis1) : make_uint3(0, 0, 1);
-        const uint3 nch_fd  = init_fastdiv_values((uint32_t) nchannels_dst);
-
-        mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
-            (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->tile_spec_dev, dst,
-            ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
-            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
-            sis1_fd, nch_fd);
     } else {
-        mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
-            (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
-             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+        GGML_ASSERT(!ids_data || !ids_data->ids_src_compact);
     }
+
+    mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
+        (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
+         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
 }
 
 template <typename T, int rows_per_block, int cols_per_block>
@@ -651,7 +661,7 @@ static void mul_mat_f_switch_cols_per_block(
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         cudaStream_t stream, const mmf_ids_data * ids_data) {
 
-    const int ncols_case = ids ? 16 : ncols_dst;
+    const int ncols_case = ggml_cuda_mmf_get_cols_per_block(ids != nullptr, ncols_dst);
 
     GGML_ASSERT(ids || ncols_dst <= 16);
 
