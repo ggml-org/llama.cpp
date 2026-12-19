@@ -65,6 +65,34 @@ def test_with_and_without_draft():
     assert res.body["tokens"] == tokens_no_draft
 
 
+@pytest.mark.parametrize("draft_sampling", ["greedy", "probabilistic"])
+def test_draft_backend_sampling_matches_cpu(draft_sampling: str):
+    global server
+    request = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.8,
+        "top_k": 10,
+        "seed": 4242,
+        "n_predict": 32,
+        "return_tokens": True,
+    }
+
+    results = {}
+    for backend_sampling in [False, True]:
+        server.spec_draft_backend_sampling = backend_sampling
+        server.spec_draft_logits_top_k = 10
+        server.spec_draft_sampling = draft_sampling
+        server.start()
+        res = server.make_request("POST", "/completion", data=request)
+        server.stop()
+
+        assert res.status_code == 200
+        assert res.body["timings"]["draft_n"] > 0
+        results[backend_sampling] = res.body["tokens"]
+
+    assert results[False] == results[True]
+
+
 def test_different_draft_min_draft_max():
     global server
     test_values = [
