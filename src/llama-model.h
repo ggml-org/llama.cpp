@@ -168,7 +168,7 @@ std::string llama_rope_section_order_name(llama_rope_section_order rope_section_
 
 // Map a GGUF activation-name string to llm_ffn_op_type. Returns `fallback` if
 // the string is empty or not recognized.
-llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback);
+llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback, bool force_gated = true);
 
 struct llama_layer_posnet {
     // resnet
