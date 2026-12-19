@@ -1243,6 +1243,26 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     }
     // profitability is per expert: the rows routed to this expert
     if (!ggml_tiled_min_batch(cne1)) {
+#ifdef GGML_TILED_IQ2_S_SMALL
+        const ggml_tensor * src0 = dst->src[0];
+        const ggml_tensor * src1 = dst->src[1];
+        if (src0->type == GGML_TYPE_IQ2_S && src1->type == GGML_TYPE_F32 && cne1 >= 2 && cne1 <= 4) {
+            const int64_t first = src0->ne[1] * params->ith / params->nth;
+            const int64_t last  = src0->ne[1] * (params->ith + 1) / params->nth;
+            const size_t stride = ggml_row_size(GGML_TYPE_Q8_K, src1->ne[0]);
+            const char * weights = (const char *) src0->data + cur_a * src0->nb[2] + first * src0->nb[1];
+            const block_q8_K * rows[4];
+            float * cols[4];
+            for (int64_t c = 0; c < cne1; ++c) {
+                const int64_t slot = expert_rows[2*c];
+                const int64_t row  = expert_rows[2*c + 1];
+                rows[c] = (const block_q8_K *) ((const char *) params->wdata + (slot % src1->ne[1] + row * src1->ne[1]) * stride);
+                cols[c] = (float *) ((char *) dst->data + slot * dst->nb[1] + row * dst->nb[2]) + first;
+            }
+            tiled_mmid_iq2_s_small(weights, src0->nb[1], src0->ne[0] / QK_K, last - first, cne1, rows, cols, iq2s_grid);
+            return true;
+        }
+#endif
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);

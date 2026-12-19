@@ -157,6 +157,12 @@ inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
 }
 #endif
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
+#define GGML_TILED_IQ2_S_SMALL
+void tiled_mmid_iq2_s_small(const char * weights, size_t stride, int64_t nb, int64_t nr, int64_t n,
+                            const block_q8_K * const * rows, float * const * cols, const uint64_t * grid);
+#endif
+
 // Accumulate one 16x16 microtile (src0 rows [i0, i0+16), src1 cols [j0, j0+16))
 // over one 256-K slab held in the tiles into a j-major float buffer
 // (row width buf_stride): buf[i*buf_stride + j] += partial.
