@@ -50,16 +50,17 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
     let wg_per_head = (params.seq_len_q + Q_TILE - 1u) / Q_TILE;
     let wg_per_batch = wg_per_head * params.n_heads;
+    let wg_idx = wg_id.y * wg_per_head + wg_id.x;
 
     let dst2_stride = HEAD_DIM_V * params.n_heads;
     let dst3_stride = dst2_stride * params.seq_len_q;
 
-    let batch_idx = wg_id.x / wg_per_batch;
+    let batch_idx = wg_idx / wg_per_batch;
     let q_batch_offset = params.offset_q + batch_idx * params.stride_q3;
     let k_batch_offset = params.offset_k + batch_idx * params.stride_k3;
     let v_batch_offset = params.offset_v + batch_idx * params.stride_v3;
     let dst_batch_offset = params.offset_dst + batch_idx * dst3_stride;
-    let wg_in_batch = wg_id.x % wg_per_batch;
+    let wg_in_batch = wg_idx % wg_per_batch;
 
     let head_idx = wg_in_batch / wg_per_head;
     let q_head_offset = q_batch_offset + head_idx * params.stride_q2;

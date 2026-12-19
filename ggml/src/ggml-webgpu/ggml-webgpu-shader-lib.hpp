@@ -764,32 +764,38 @@ inline bool ggml_webgpu_flash_attn_float_vec4_aligned(const ggml_tensor * K,
            ggml_webgpu_flash_attn_float_vec4_aligned(V, storage_offset_alignment);
 }
 
-inline bool ggml_webgpu_flash_attn_k_direct(const ggml_tensor * Q, const ggml_tensor * K, uint32_t kv_direct_align) {
-    return (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-           (Q->ne[0] % kv_direct_align == 0) && (K->ne[1] % GGML_WEBGPU_KV_SEQ_PAD == 0);
-}
-
-inline bool ggml_webgpu_flash_attn_v_direct(const ggml_tensor * Q, const ggml_tensor * V, uint32_t kv_direct_align) {
-    return ggml_webgpu_flash_attn_k_direct(Q, V, kv_direct_align);
-}
+enum class ggml_webgpu_flash_attn_path { REG_TILE, SG_MATRIX, VEC };
 
 inline ggml_webgpu_flash_attn_common_pipeline_key ggml_webgpu_flash_attn_make_common_pipeline_key(
-    const ggml_webgpu_shader_lib_context & context,
-    uint32_t                               kv_direct_align,
-    bool                                   kv_overlap) {
+    const ggml_tensor *         dst,
+    ggml_webgpu_flash_attn_path path,
+    bool                        kv_overlap = false) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    // The path checks already enforce head alignment.
+    const auto kv_direct_check = [path](const ggml_tensor * t) {
+        if (path == ggml_webgpu_flash_attn_path::REG_TILE || t->ne[1] % GGML_WEBGPU_KV_SEQ_PAD != 0) {
+            return false;
+        }
+        return t->type == GGML_TYPE_F16 ||
+               (path == ggml_webgpu_flash_attn_path::VEC && (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0));
+    };
+
     ggml_webgpu_flash_attn_common_pipeline_key key = {};
-    key.q_type                                     = context.src0->type;
-    key.k_type                                     = context.src1->type;
-    key.v_type                                     = context.src2->type;
-    key.dst_type                                   = context.dst->type;
-    key.head_dim_qk                                = (uint32_t) context.src0->ne[0];
-    key.head_dim_v                                 = (uint32_t) context.src2->ne[0];
-    key.k_direct           = ggml_webgpu_flash_attn_k_direct(context.src0, context.src1, kv_direct_align);
-    key.v_direct           = ggml_webgpu_flash_attn_v_direct(context.src0, context.src2, kv_direct_align);
-    key.kv_overlap         = kv_overlap;
-    key.has_mask           = context.src3 != nullptr;
-    key.has_sinks          = context.src4 != nullptr;
-    key.uses_logit_softcap = ggml_get_op_params_f32(context.dst, 2) != 0.0f;
+    key.q_type                                     = Q->type;
+    key.k_type                                     = K->type;
+    key.v_type                                     = V->type;
+    key.dst_type                                   = dst->type;
+    key.head_dim_qk                                = (uint32_t) Q->ne[0];
+    key.head_dim_v                                 = (uint32_t) V->ne[0];
+    key.k_direct                                   = kv_direct_check(K);
+    key.v_direct                                   = kv_direct_check(V);
+    key.kv_overlap                                 = kv_overlap;
+    key.has_mask                                   = dst->src[3] != nullptr;
+    key.has_sinks                                  = dst->src[4] != nullptr;
+    key.uses_logit_softcap                         = ggml_get_op_params_f32(dst, 2) != 0.0f;
     return key;
 }
 
@@ -944,75 +950,112 @@ struct ggml_webgpu_flash_attn_blk_pipeline_key_hash {
     }
 };
 
-// Note: this will slightly overestimate memory usage for vec path
-// since row_max and exp_sum shmem are not needed.
-inline size_t ggml_webgpu_flash_attn_wg_mem_bytes(uint32_t q_tile,
-                                                  uint32_t kv_tile,
-                                                  uint32_t head_dim_qk,
-                                                  uint32_t head_dim_v,
-                                                  bool     has_mask,
-                                                  bool     kv_direct) {
-    const uint32_t max_head_dim = std::max(head_dim_qk, head_dim_v);
-    size_t         f16_elems    = 0;
-    size_t         f32_elems    = 0;
+inline size_t ggml_webgpu_flash_attn_wg_mem_bytes(ggml_webgpu_flash_attn_path                        path,
+                                                  const ggml_webgpu_flash_attn_common_pipeline_key & key,
+                                                  size_t                                             q_tile,
+                                                  size_t                                             kv_tile) {
+    const size_t qk       = key.head_dim_qk;
+    const size_t v        = key.head_dim_v;
+    const size_t kv       = kv_tile * std::max(qk, v);
+    const bool   stage_kv = !key.k_direct || !key.v_direct;
 
-    f32_elems += q_tile * head_dim_qk;        // q_shmem
-    if (!kv_direct) {
-        f32_elems += kv_tile * max_head_dim;  // kv_shmem
+    uint32_t f16_elems = 0;
+    uint32_t f32_elems = 0;
+
+    switch (path) {
+        case ggml_webgpu_flash_attn_path::REG_TILE:
+            {
+                const size_t k_stride = qk + 2;  // K_ROW_STRIDE
+                f16_elems             = kv_tile * std::max(k_stride, v) + q_tile * kv_tile;
+                f32_elems             = q_tile * qk;
+                if (key.has_mask) {
+                    f32_elems += 2;  // `tile_visible_atomic` and `tile_visible`
+                }
+            }
+            break;
+        case ggml_webgpu_flash_attn_path::SG_MATRIX:
+            {
+                f16_elems = q_tile * qk + q_tile * v + q_tile * kv_tile;
+                f32_elems = 2 * q_tile;
+                if (stage_kv) {
+                    f16_elems += kv;
+                }
+                if (key.has_mask) {
+                    f16_elems += q_tile * kv_tile;
+                }
+            }
+            break;
+        case ggml_webgpu_flash_attn_path::VEC:
+            {
+                f32_elems = qk + v + kv_tile;
+                if (stage_kv) {
+                    f32_elems += kv;
+                }
+                if ((key.k_direct && ggml_is_quantized(key.k_type)) ||
+                    (key.v_direct && ggml_is_quantized(key.v_type))) {
+                    f32_elems += kv / 32;  // d_shmem
+                }
+                if (key.has_mask) {
+                    f32_elems += kv_tile;
+                }
+            }
+            break;
+        default:
+            GGML_ABORT("Unknown flash attention path");
     }
-    f32_elems += q_tile * head_dim_v;         // o_shmem
-    if (has_mask) {
-        f32_elems += q_tile * kv_tile;        // mask_shmem
-    }
-    f32_elems += q_tile * kv_tile;            // inter_shmem
-    f32_elems += q_tile;                      // row_max_shmem
-    f32_elems += q_tile;                      // exp_sum_shmem
-    return f16_elems * GGML_WEBGPU_F16_SIZE_BYTES + f32_elems * GGML_WEBGPU_F32_SIZE_BYTES;
+
+    return f32_elems * GGML_WEBGPU_F32_SIZE_BYTES + f16_elems * GGML_WEBGPU_F16_SIZE_BYTES;
 }
 
-inline uint32_t ggml_webgpu_flash_attn_max_kv_tile(size_t   limit_bytes,
-                                                   uint32_t q_tile,
-                                                   uint32_t kv_granularity,
-                                                   uint32_t head_dim_qk,
-                                                   uint32_t head_dim_v,
-                                                   bool     has_mask,
-                                                   bool     kv_direct) {
-    const size_t base_q_bytes =
-        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 0, head_dim_qk, head_dim_v, has_mask, kv_direct);
-    if (limit_bytes <= base_q_bytes) {
-        return 0;
+inline uint32_t ggml_webgpu_flash_attn_max_kv_tile(size_t                                             limit_bytes,
+                                                   ggml_webgpu_flash_attn_path                        path,
+                                                   const ggml_webgpu_flash_attn_common_pipeline_key & key,
+                                                   uint32_t                                           q_tile,
+                                                   uint32_t                                           kv_step = 1) {
+    uint32_t max_tile = GGML_WEBGPU_FLASH_ATTN_TILE_MAX_KV_TILE;
+
+    if (path == ggml_webgpu_flash_attn_path::SG_MATRIX) {
+        max_tile = kv_step * GGML_WEBGPU_FLASH_ATTN_PREFERRED_KV_SG_TILES;
+    } else if (path == ggml_webgpu_flash_attn_path::VEC) {
+        max_tile = GGML_WEBGPU_FLASH_ATTN_VEC_MAX_KV_TILE;
     }
-    const size_t one_kv_bytes =
-        ggml_webgpu_flash_attn_wg_mem_bytes(q_tile, 1, head_dim_qk, head_dim_v, has_mask, kv_direct);
-    const size_t bytes_per_kv = one_kv_bytes - base_q_bytes;
-    if (bytes_per_kv == 0) {
-        return 0;
+
+    for (uint32_t tile = max_tile; tile > 0; tile -= kv_step) {
+        // Direct reads have no bounds check, so the tile must divide the KV padding.
+        if ((key.k_direct || key.v_direct) && GGML_WEBGPU_KV_SEQ_PAD % tile != 0) {
+            continue;
+        }
+        if (ggml_webgpu_flash_attn_wg_mem_bytes(path, key, q_tile, tile) <= limit_bytes) {
+            return tile;
+        }
     }
-    const size_t max_kv_tile = (limit_bytes - base_q_bytes) / bytes_per_kv;
-    return (uint32_t) ((max_kv_tile / kv_granularity) * kv_granularity);
+    return 0;
 }
 
-inline uint32_t ggml_webgpu_flash_attn_get_vec_kv_tile(size_t   wg_mem_limit_bytes,
-                                                       uint32_t head_dim_qk,
-                                                       uint32_t head_dim_v,
-                                                       bool     has_mask,
-                                                       bool     k_direct,
-                                                       bool     v_direct) {
-    // kv_shmem is dropped only when both K and V are read directly
-    const uint32_t max_kv_tile = ggml_webgpu_flash_attn_max_kv_tile(wg_mem_limit_bytes, 1u, 1u, head_dim_qk, head_dim_v,
-                                                                    has_mask, k_direct && v_direct);
-    GGML_ASSERT(max_kv_tile > 0);
+inline uint32_t ggml_webgpu_flash_attn_preferred_kv_tile(const ggml_webgpu_flash_attn_pipeline_key & key,
+                                                         uint32_t                                    max_kv_tile,
+                                                         uint32_t                                    sg_mat_n) {
+    const auto &   k       = key.common;
+    const bool     direct  = k.k_direct || k.v_direct;
+    const uint32_t kv_step = key.use_sg_matrix ? sg_mat_n : 1u;
 
-    uint32_t kv_tile = std::min(GGML_WEBGPU_FLASH_ATTN_VEC_MAX_KV_TILE, max_kv_tile);
-    // a direct read has no bounds check, so the tile must divide the KV padding
-    if (k_direct || v_direct) {
-        kv_tile = std::min(kv_tile, GGML_WEBGPU_KV_SEQ_PAD);
-        while (GGML_WEBGPU_KV_SEQ_PAD % kv_tile != 0) {
-            kv_tile -= 1u;
+    // Larger staged tiles were slower for these head sizes on Apple M5 Max.
+    uint32_t limit = max_kv_tile;
+    if (!direct && k.head_dim_qk == k.head_dim_v && k.k_type == k.v_type) {
+        if (k.k_type == GGML_TYPE_F16 && k.head_dim_qk == 256) {
+            limit = std::min(limit, key.use_sg_matrix ? sg_mat_n : 24u);
+        } else if (k.k_type == GGML_TYPE_Q8_0 && k.head_dim_qk == 192) {
+            limit = std::min(limit, 24u);
         }
     }
 
-    return kv_tile;
+    constexpr uint32_t candidates[] = { 64, 32, 24, 16, 8 };
+    for (uint32_t tile : candidates) {
+        if (tile <= limit && tile % kv_step == 0 && (!direct || GGML_WEBGPU_KV_SEQ_PAD % tile == 0)) {
+            return tile;
+        }
+    }
+    return max_kv_tile;
 }
 
 inline bool ggml_webgpu_flash_attn_can_use_subgroup_matrix_path(bool                supports_subgroup_matrix,
@@ -3339,59 +3382,38 @@ class ggml_webgpu_shader_lib {
     }
 
     webgpu_pipeline get_flash_attn_pipeline(const ggml_webgpu_shader_lib_context & context, bool kv_overlap) {
-        const bool can_use_subgroup_matrix = ggml_webgpu_flash_attn_can_use_subgroup_matrix_path(
-            context.supports_subgroup_matrix, context.sg_mat_k, context.sg_mat_n, context.src0, context.src2);
-        ggml_webgpu_flash_attn_decisions decisions = {};
-        decisions.use_sg_matrix                    = can_use_subgroup_matrix;
-        decisions.q_tile = decisions.use_sg_matrix ? context.sg_mat_m : GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE;
+        using path = ggml_webgpu_flash_attn_path;
 
-        ggml_webgpu_flash_attn_pipeline_key key = {};
-        key.common                              = ggml_webgpu_flash_attn_make_common_pipeline_key(
-            context, decisions.use_sg_matrix ? context.sg_mat_k : 1u, kv_overlap);
-        key.common.k_direct &= decisions.use_sg_matrix && key.common.k_type == GGML_TYPE_F16;
-        key.common.v_direct &= decisions.use_sg_matrix && key.common.v_type == GGML_TYPE_F16;
-        key.use_sg_matrix = decisions.use_sg_matrix;
-
-        uint32_t max_kv_tile = ggml_webgpu_flash_attn_max_kv_tile(
-            context.wg_mem_limit_bytes, decisions.q_tile, decisions.use_sg_matrix ? context.sg_mat_n : 1u,
-            key.common.head_dim_qk, key.common.head_dim_v, key.common.has_mask,
-            key.common.k_direct && key.common.v_direct);
-
-        // WorkGroup storage size isn't enough for some params with subgroup matrices path (ref. https://github.com/ggml-org/llama.cpp/pull/26566)
-        if (max_kv_tile == 0) {
-            GGML_ASSERT(decisions.use_sg_matrix);
-            // switch to flash_attn_reg_tile path
-            decisions.use_sg_matrix = false;
-            decisions.q_tile        = GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE;
-            key.common.k_direct     = false;
-            key.common.v_direct     = false;
-            key.use_sg_matrix       = false;
-            max_kv_tile             = ggml_webgpu_flash_attn_max_kv_tile(
-                context.wg_mem_limit_bytes, decisions.q_tile, 1u, key.common.head_dim_qk, key.common.head_dim_v,
-                key.common.has_mask, key.common.k_direct && key.common.v_direct);
-            GGML_ASSERT(max_kv_tile > 0);
+        ggml_webgpu_flash_attn_decisions    decisions = {};
+        ggml_webgpu_flash_attn_pipeline_key key       = {};
+        if (ggml_webgpu_flash_attn_can_use_subgroup_matrix_path(context.supports_subgroup_matrix, context.sg_mat_k,
+                                                                context.sg_mat_n, context.src0, context.src2)) {
+            key.common = ggml_webgpu_flash_attn_make_common_pipeline_key(context.dst, path::SG_MATRIX, kv_overlap);
+            decisions.q_tile  = context.sg_mat_m;
+            decisions.kv_tile = ggml_webgpu_flash_attn_max_kv_tile(context.wg_mem_limit_bytes, path::SG_MATRIX,
+                                                                   key.common, decisions.q_tile, context.sg_mat_n);
+            decisions.use_sg_matrix = decisions.kv_tile != 0;
         }
-
-        decisions.kv_tile = decisions.use_sg_matrix ?
-                                std::min(max_kv_tile, context.sg_mat_n * GGML_WEBGPU_FLASH_ATTN_PREFERRED_KV_SG_TILES) :
-                                std::min(GGML_WEBGPU_FLASH_ATTN_TILE_MAX_KV_TILE, max_kv_tile);
+        if (!decisions.use_sg_matrix) {
+            key.common       = ggml_webgpu_flash_attn_make_common_pipeline_key(context.dst, path::REG_TILE, kv_overlap);
+            decisions.q_tile = GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE;
+            decisions.kv_tile = ggml_webgpu_flash_attn_max_kv_tile(context.wg_mem_limit_bytes, path::REG_TILE,
+                                                                   key.common, decisions.q_tile);
+            GGML_ASSERT(decisions.kv_tile > 0);
+        }
+        key.use_sg_matrix = decisions.use_sg_matrix;
         decisions.wg_size =
             decisions.use_sg_matrix ?
                 std::max(context.max_subgroup_size, GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE) :
                 std::min(context.max_wg_size, std::max(GGML_WEBGPU_FLASH_ATTN_PREFERRED_WG_SIZE,
                                                        GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE * context.max_subgroup_size));
 
-        if (key.common.k_direct || key.common.v_direct) {
-            decisions.kv_tile = std::min(decisions.kv_tile, GGML_WEBGPU_KV_SEQ_PAD);
-            while (GGML_WEBGPU_KV_SEQ_PAD % decisions.kv_tile != 0) {
-                decisions.kv_tile -= decisions.use_sg_matrix ? context.sg_mat_n : context.min_subgroup_size;
-            }
-        }
-
         auto it = flash_attn_pipelines.find(key);
         if (it != flash_attn_pipelines.end()) {
             return it->second;
         }
+
+        decisions.kv_tile = ggml_webgpu_flash_attn_preferred_kv_tile(key, decisions.kv_tile, context.sg_mat_n);
 
         std::string              variant = decisions.use_sg_matrix ? "flash_attn" : "flash_attn_tile";
         std::vector<std::string> defines = ggml_webgpu_flash_attn_common_defines(key.common, variant, decisions.q_tile,
@@ -3419,8 +3441,8 @@ class ggml_webgpu_shader_lib {
 
     webgpu_pipeline get_flash_attn_vec_pipeline(const ggml_webgpu_shader_lib_context & context, bool kv_overlap) {
         ggml_webgpu_flash_attn_vec_pipeline_key key = {};
-        key.common = ggml_webgpu_flash_attn_make_common_pipeline_key(context, GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH,
-                                                                     kv_overlap);
+        key.common =
+            ggml_webgpu_flash_attn_make_common_pipeline_key(context.dst, ggml_webgpu_flash_attn_path::VEC, kv_overlap);
 
         auto it = flash_attn_vec_pipelines.find(key);
         if (it != flash_attn_vec_pipelines.end()) {
@@ -3428,9 +3450,11 @@ class ggml_webgpu_shader_lib {
         }
 
         ggml_webgpu_flash_attn_vec_decisions decisions = {};
-        decisions.kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(context.wg_mem_limit_bytes, key.common.head_dim_qk,
-                                                                   key.common.head_dim_v, key.common.has_mask,
-                                                                   key.common.k_direct, key.common.v_direct);
+        decisions.kv_tile = ggml_webgpu_flash_attn_max_kv_tile(context.wg_mem_limit_bytes,
+                                                               ggml_webgpu_flash_attn_path::VEC, key.common, 1u);
+        if (decisions.kv_tile == 0) {
+            return {};
+        }
         decisions.wg_size = context.max_subgroup_size;
 
         std::string              variant = "flash_attn_vec";
