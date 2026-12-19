@@ -857,17 +857,63 @@ template <uint32_t D>
 class KernelGdnChunk {
     static_assert(D % R == 0 && 2 * C == R, "incomplete state or projection tile");
     static constexpr uint32_t CD = C * D;
+    static constexpr uint32_t lanes = D % 64 == 0 ? 64 : 32;
+    static constexpr uint8_t step = lanes / 8;
     GdnCube<D> cube;
     TBuf<TPosition::VECCALC> state, y, project, gram, values, coeff;
     GlobalTensor<float> q, k, v_in, gate, beta, output;
     gdn_chunk_params p;
+    bool recurrent = false; // A growing state can exceed FP16 range on all subsequent tiles.
+
+    __aicore__ inline void dot_rows(LocalTensor<float> out, LocalTensor<float> m, LocalTensor<float> x) {
+        auto tmp = project.Get<float>();
+        constexpr uint8_t stride = D / 8;
+        for (uint32_t j = 0; j < D; j += 64) {
+            Mul(tmp[j], m[j], x[j], uint64_t(D - j < 64 ? D - j : 64), R, {1, 1, 1, stride, stride, 0});
+        }
+        if constexpr (D > 64) {
+            Add(tmp, tmp, tmp[64], uint64_t(D - 64), R, {1, 1, 1, stride, stride, stride});
+        }
+        ReduceRepeat<ReduceType::SUM>(out, tmp, 64, R, 1, 1, stride);
+    }
+
+    // Reuse the projection and Gram buffers for FP32 recurrence when the state can grow across tiles.
+    __aicore__ inline void recur(uint64_t base, uint32_t valid) {
+        auto sums = gram.Get<float>();
+        auto delta = coeff.Get<float>();
+        auto v = values.Get<float>();
+        for (uint32_t t = 0; t < valid; ++t) {
+            auto kt = y.Get<float>()[t * D];
+            auto qt = y.Get<float>()[CD + t * D];
+            Duplicate(sums, gate.GetValue((base + t) * p.g_s2), 8);
+            Exp(sums, sums, 8);
+            fence<HardEvent::V_S>();
+            const float decay = sums.GetValue(0);
+            const float b = beta.GetValue((base + t) * p.b_s2);
+            for (uint32_t r = 0; r < D; r += R) {
+                auto m = state.Get<float>()[r * D];
+                auto out = v[t * D + r];
+                Muls(m, m, decay, R * D);
+                dot_rows(sums, m, kt);
+                Sub(sums, out, sums, R);
+                Muls(sums, sums, b, R);
+                Brcb(delta, sums, R / 8, BrcbRepeatParams(1, 8));
+                for (uint32_t j = 0; j < D; j += 64) {
+                    MulAddDst(m[j], kt[j], delta, uint64_t(D - j < 64 ? D - j : 64), R, {1, 1, 0, D / 8, 0, 1});
+                }
+                dot_rows(out, m, qt);
+                Muls(out, out, p.scale, R);
+            }
+        }
+    }
 
     // For d_i = exp(sum_{t<=i} g_t), solve
     // z_i = beta_i * (v_i - d_i S_in k_i - sum_{j<i} exp(log d_i - log d_j) (k_i . k_j) z_j).
     // The gate differences are evaluated directly in log space, avoiding division by small d_j.
-    __aicore__ inline void solve(uint64_t base, uint32_t valid) {
+    __aicore__ inline bool solve(uint64_t base, uint32_t valid) {
         auto decay = coeff.Get<float>();
         auto weights = decay[C];
+        auto rates = decay[C + CC];
         auto anchors = gram.Get<float>();
         auto attention = anchors[CC];
         auto z = project.Get<float>();
@@ -877,12 +923,25 @@ class KernelGdnChunk {
         Duplicate(weights, -1.0e30f, CC);
         fence<HardEvent::V_S>();
         float sum = 0.0f;
+        bool growing = false;
+#pragma unroll 4
         for (uint32_t i = 0; i < C; ++i) {
             if (i < valid) {
-                sum += gate.GetValue((base + i) * p.g_s2);
+                const float g = gate.GetValue((base + i) * p.g_s2);
+                const float b = beta.GetValue((base + i) * p.b_s2);
+                // The key direction has gain exp(g) * (1 - beta * dot(k, k)).
+                const float gain = b * anchors.GetValue(i * (C + 1));
+                growing |= !((g <= 0.0f) & (gain >= 0.0f) & (gain <= 2.0f));
+                rates.SetValue(i, b);
+                sum += g;
                 Duplicate(weights[i * C], sum, i + 1);
             }
             decay.SetValue(i, sum);
+        }
+        if (growing) {
+            // The input values and FP32 state are still intact.
+            PipeBarrier<PIPE_ALL>();
+            return false;
         }
         fence<HardEvent::S_V>();
         PipeBarrier<PIPE_V>();
@@ -896,20 +955,19 @@ class KernelGdnChunk {
         fence<HardEvent::V_S>();
 
         // Keep a single mask across the solve, including three 32-lane repeats for width 96.
-        constexpr uint32_t lanes = D % 64 == 0 ? 64 : 32;
-        constexpr uint8_t step = lanes / 8;
         SetMaskNorm();
         SetVectorMask<float>(lanes);
         const UnaryRepeatParams rp(1, 1, step, step);
         for (uint32_t i = 0; i < valid; ++i) {
             const uint32_t row = i * D;
             const float d = decay.GetValue(i);
-            const float b = beta.GetValue((base + i) * p.b_s2);
+            const float b = rates.GetValue(i);
             Muls<float, false>(z[row + CD], z[row + CD], d, (uint64_t) 0, D / lanes, rp);
             Axpy<float, float, false>(v[row], z[row], -d, (uint64_t) 0, D / lanes, rp);
             PipeBarrier<PIPE_V>();
             Muls<float, false>(z[row], v[row], b, (uint64_t) 0, D / lanes, rp);
             PipeBarrier<PIPE_V>();
+#pragma unroll 4
             for (uint32_t j = 0; j < i; ++j) {
                 const float a = anchors.GetValue(i * C + j);
                 Axpy<float, float, false>(z[row], z[j * D], -b * a, (uint64_t) 0, D / lanes, rp);
@@ -921,6 +979,7 @@ class KernelGdnChunk {
             Duplicate(z[valid * D], 0.0f, (C - valid) * D);
         }
         PipeBarrier<PIPE_V>();
+        return true;
     }
 
     __aicore__ inline void gather(LocalTensor<float> dst, GlobalTensor<float> src,
@@ -947,39 +1006,46 @@ class KernelGdnChunk {
         }
 
         // Project [K; Q] onto the block keys and the incoming state, laid out as [value, key].
-        cube.queries_and_keys(kq);
-        cube.keys(false);
-        cube.product(dots, R, C, D, C);
-        for (uint32_t row = 0; row < D; row += R) {
-            cube.right(m[row * D], D, R, true);
-            cube.product(pr[row], R, R, D, D);
+        if (!recurrent) {
+            cube.queries_and_keys(kq);
+            cube.keys(false);
+            cube.product(dots, R, C, D, C);
+            for (uint32_t row = 0; row < D; row += R) {
+                cube.right(m[row * D], D, R, true);
+                cube.product(pr[row], R, R, D, D);
+            }
+            recurrent = !solve(base, valid);
         }
-        solve(base, valid);
+        if (recurrent) {
+            recur(base, valid);
+        } else {
+            // y_i = scale * (d_i S_in q_i + sum_{j<=i} exp(log d_i - log d_j) (q_i . k_j) z_j).
+            cube.left(dots[CC], C, C, false);
+            cube.right(pr, C, D, false);
+            cube.template product<true>(pr[CD], C, D, C, D);
+            Muls(v, pr[CD], p.scale, valid * D);
 
-        // y_i = scale * (d_i S_in q_i + sum_{j<=i} exp(log d_i - log d_j) (q_i . k_j) z_j).
-        cube.left(dots[CC], C, C, false);
-        cube.right(pr, C, D, false);
-        cube.template product<true>(pr[CD], C, D, C, D);
-        Muls(v, pr[CD], p.scale, valid * D);
+            // Update the FP32 state once per block, using the decay at the last real token.
+            auto w = c[C + (valid - 1) * C];
+            const float end_decay = c.GetValue(valid - 1);
+            SetMaskNorm();
+            SetVectorMask<float>(lanes);
+#pragma unroll 4
+            for (uint32_t i = 0; i < valid; ++i) {
+                Muls<float, false>(pr[i * D], pr[i * D], w.GetValue(i), (uint64_t) 0, D / lanes, {1, 1, step, step});
+            }
+            ResetMask();
+            PipeBarrier<PIPE_V>();
+            cube.left(pr, D, C, true);
+            cube.keys(true);
+            Muls(m, m, end_decay, D * D);
+            PipeBarrier<PIPE_V>();
+            for (uint32_t row = 0; row < D; row += R) {
+                cube.template product<true>(m[row * D], R, D, C, D, row);
+            }
+        }
         fence<HardEvent::V_MTE3>();
         DataCopy(output[base * p.h * D], v, {valid, D / 8, 0, static_cast<uint16_t>((p.h - 1) * (D / 8))});
-        fence<HardEvent::MTE3_V>();
-
-        // Update the FP32 state once per block, using the decay at the last real token.
-        auto w = c[C + (valid - 1) * C];
-        const float end_decay = c.GetValue(valid - 1);
-        for (uint32_t i = 0; i < valid; ++i) {
-            const float weight = w.GetValue(i);
-            Muls(pr[i * D], pr[i * D], weight, D);
-        }
-        PipeBarrier<PIPE_V>();
-        cube.left(pr, D, C, true);
-        cube.keys(true);
-        Muls(m, m, end_decay, D * D);
-        PipeBarrier<PIPE_V>();
-        for (uint32_t row = 0; row < D; row += R) {
-            cube.template product<true>(m[row * D], R, D, C, D, row);
-        }
         PipeBarrier<PIPE_ALL>();
     }
 
@@ -1009,7 +1075,7 @@ public:
         pipe.InitBuffer(project, 2 * CD * sizeof(float));
         pipe.InitBuffer(gram, 2 * CC * sizeof(float));
         pipe.InitBuffer(values, CD * sizeof(float));
-        pipe.InitBuffer(coeff, (C + CC) * sizeof(float));
+        pipe.InitBuffer(coeff, (2 * C + CC) * sizeof(float));
 
         DataCopy(state.Get<float>(), src, D * D);
         fence<HardEvent::MTE2_V>();
