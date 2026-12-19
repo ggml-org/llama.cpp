@@ -20,9 +20,10 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         "</think>",
     };
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
-    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto has_response_format = !has_tools && inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_response_format = !include_grammar && inputs.json_schema.is_object() && !inputs.json_schema.empty();
 
     const std::string SECTION_BEGIN = "<|tool_calls_section_begin|>";
     const std::string SECTION_END   = "<|tool_calls_section_end|>";
@@ -62,7 +63,13 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         // Tool call markers
         auto end = p.end();
 
+        // Note: this model is CRAZY. It can diverge from its supposed tool calling pattern in so many ways it's not funny.
+        // For example, it can call tools at the end of reasoning without closing reasoning...
+        auto reasoning = extract_reasoning ? p.optional(THINK_START + p.reasoning(
+            p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" })) +
+            p.optional(p.literal(THINK_END))) : p.eps();
         auto generation_prompt = p.literal(GEN_PROMPT);
+
         if (has_response_format) {
             // Close the optional reasoning block before the required JSON answer.
             auto thinking = extract_reasoning ? p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END) : p.eps();
@@ -70,14 +77,8 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
             return generation_prompt + thinking + p.space() + answer + p.space() + end;
         }
 
-        // Note: this model is CRAZY. It can diverge from its supposed tool calling pattern in so many ways it's not funny.
-        // For example, it can call tools at the end of reasoning without closing reasoning...
-        auto reasoning = extract_reasoning ? p.optional(THINK_START + p.reasoning(
-            p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" })) +
-            p.optional(p.literal(THINK_END))) : p.eps();
-
         // Content only parser (no tools)
-        if (!has_tools) {
+        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
 
@@ -117,13 +118,13 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
 
-    if (has_tools || has_response_format) {
-        data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+    if (include_grammar || has_response_format) {
+        data.grammar_lazy = include_grammar && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
-        if (has_tools) {
+        if (include_grammar) {
             data.grammar_triggers = {
                 { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<|tool_call_begin|>" }
             };
