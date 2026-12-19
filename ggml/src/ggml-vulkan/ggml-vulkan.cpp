@@ -1411,6 +1411,16 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     return result;
 }
 
+// AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
+static bool ggml_vk_amd_proprietary_driver_older_than(const vk_device& device, uint32_t build) {
+    if (device->driver_id != vk::DriverId::eAmdProprietary) {
+        return false;
+    }
+    const uint32_t driver_major = device->properties.driverVersion >> 22;
+    const uint32_t driver_build = device->properties.driverVersion & 0x3fffff;
+    return driver_major < 2 || (driver_major == 2 && driver_build < build);
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip) {
 
     vk_fa_tuning_params result{};
@@ -1443,10 +1453,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     }
 
     // Br=32 spills registers, only prefill benefits
-    // AMD proprietary driver crashes compiling the loop-indexed Qreg array
+    // AMD proprietary drivers before 2.0.424 (Adrenalin 26.12.1) crash compiling coopmat constants reused across loops
     // Slower prefill on discrete RDNA3 except for small heads
+    const bool amd_coopmat_const_crash = ggml_vk_amd_proprietary_driver_older_than(device, 424);
     result.q_in_regs = result.block_rows == coopmat_block_rows && device->vendor_id == VK_VENDOR_ID_AMD && n_rows >= 64 &&
-                       device->driver_id != vk::DriverId::eAmdProprietary &&
+                       !amd_coopmat_const_crash &&
                        !(device->architecture == AMD_RDNA3 && !device->uma && hsk > 64);
 
     // Flipped ownership: each subgroup owns 16 Q rows.
@@ -1455,8 +1466,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     static const char * force_flip = getenv("GGML_VK_FORCE_FA_FLIP");
     const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA ||
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
-         // AMD proprietary driver crashes compiling the flip shader
-         device->driver_id != vk::DriverId::eAmdProprietary);
+         !amd_coopmat_const_crash);
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
         hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
@@ -2201,14 +2211,8 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
     if (!device->coopmat_support) {
         return false;
     }
-    if (device->driver_id != vk::DriverId::eAmdProprietary) {
-        return true;
-    }
     // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
-    // AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
-    const uint32_t major = device->properties.driverVersion >> 22;
-    const uint32_t build = device->properties.driverVersion & 0x3fffff;
-    return major > 2 || (major == 2 && build >= 416);
+    return !ggml_vk_amd_proprietary_driver_older_than(device, 416);
 }
 
 // Use KHR cooperative matrices on coopmat2 devices too. The coopmat2 shader measured slower overall.
