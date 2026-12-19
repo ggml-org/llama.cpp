@@ -816,6 +816,19 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // check Adreno large buffer support
     backend_ctx->adreno_has_large_buffer = strstr(ext_buffer.data(), "cl_qcom_large_buffer") != NULL;
 
+    // cl_qcom_recordable_queues: replay recorded decode graphs. Default on the Adreno 840 only, where
+    // decode is bound by the per-kernel host submit; elsewhere replay is slower.
+    // GGML_OPENCL_RECORDABLE_QUEUE=1 / =0 forces it. Not in a profiling build (the recordable queue
+    // cannot have profiling enabled).
+    backend_ctx->rec_supported = strstr(ext_buffer.data(), "cl_qcom_recordable_queues") != NULL;
+#ifndef GGML_OPENCL_PROFILING
+    {
+        const char * e = getenv("GGML_OPENCL_RECORDABLE_QUEUE");
+        const bool def_on = strstr(backend_ctx->device_name.c_str(), "840") != nullptr;
+        backend_ctx->rec_enabled = backend_ctx->rec_supported && (e ? e[0] == '1' : def_on);
+    }
+#endif
+
     // subgroup shuffle support (N_SPLIT>1 FA kernel)
     backend_ctx->has_qcom_subgroup_shuffle = strstr(ext_buffer.data(), "cl_qcom_subgroup_shuffle") != NULL;
     backend_ctx->has_khr_subgroup_shuffle = strstr(ext_buffer.data(), "cl_khr_subgroup_shuffle") != NULL;
@@ -930,6 +943,23 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
 #endif
     CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+
+    if (backend_ctx->rec_enabled) {
+        backend_ctx->clNewRecordingQCOM = (ggml_clNewRecordingQCOM_fn)
+            clGetExtensionFunctionAddressForPlatform(dev_ctx->platform, "clNewRecordingQCOM");
+        backend_ctx->clEndRecordingQCOM = (ggml_clEndRecordingQCOM_fn)
+            clGetExtensionFunctionAddressForPlatform(dev_ctx->platform, "clEndRecordingQCOM");
+        backend_ctx->clReleaseRecordingQCOM = (ggml_clReleaseRecordingQCOM_fn)
+            clGetExtensionFunctionAddressForPlatform(dev_ctx->platform, "clReleaseRecordingQCOM");
+        backend_ctx->clEnqueueRecordingQCOM = (ggml_clEnqueueRecordingQCOM_fn)
+            clGetExtensionFunctionAddressForPlatform(dev_ctx->platform, "clEnqueueRecordingQCOM");
+        clGetDeviceInfo(device, CL_DEVICE_RECORDABLE_QUEUE_MAX_SIZE_QCOM,
+                        sizeof(cl_uint), &backend_ctx->rec_max_size, NULL);
+        backend_ctx->rec_enabled = backend_ctx->clNewRecordingQCOM && backend_ctx->clEndRecordingQCOM &&
+                                   backend_ctx->clReleaseRecordingQCOM && backend_ctx->clEnqueueRecordingQCOM;
+        GGML_LOG_INFO("ggml_opencl: recordable queue %s (max %u commands)\n",
+                      backend_ctx->rec_enabled ? "ENABLED" : "unavailable", backend_ctx->rec_max_size);
+    }
 
     // delay kernel loading until the first buffer is created
     // load_cl_kernels(backend_ctx.get());
@@ -1435,7 +1465,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     return true;
 }
 
-static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+// Dispatch each node's kernels; while capturing, they are recorded instead (no host sync then,
+// the replay syncs once).
+static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     ggml_cl_pin_self pin;
@@ -1446,7 +1478,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         // NOTE: this may oversynchronize by synchronizing with
         //       backends/devices which don't compute 'cgraph's
         //       dependencies.
-        sync_with_other_backends(backend);
+        if (!backend_ctx->rec_active) {
+            sync_with_other_backends(backend);
+        }
 
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
@@ -1537,6 +1571,233 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+}
+
+static cl_mem ggml_cl_tensor_mem(const ggml_tensor * t);
+
+static bool ggml_cl_node_skipped(const ggml_tensor * node) {
+    return ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
+           node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE ||
+           (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+}
+
+static void ggml_cl_node_fp_fill(ggml_cl_node_fingerprint & fp, const ggml_tensor * node) {
+    memset(&fp, 0, sizeof(fp));
+    fp.op       = (int) node->op;
+    fp.dst_data = node->data;
+    fp.dst_mem  = ggml_cl_tensor_mem(node);
+    memcpy(fp.dst_ne,    node->ne,        sizeof(fp.dst_ne));
+    memcpy(fp.dst_nb,    node->nb,        sizeof(fp.dst_nb));
+    memcpy(fp.op_params, node->op_params, sizeof(fp.op_params));
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        const ggml_tensor * s = node->src[j];
+        if (s) {
+            fp.src_data[j] = s->data;
+            fp.src_mem[j]  = ggml_cl_tensor_mem(s);
+            memcpy(fp.src_ne[j], s->ne, sizeof(fp.src_ne[j]));
+            memcpy(fp.src_nb[j], s->nb, sizeof(fp.src_nb[j]));
+        }
+    }
+}
+
+static bool ggml_cl_graph_has_fa(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Only small-batch graphs (decode, speculative verify) are recorded; a prompt graph's kernels are
+// long and replaying them is slower.
+static constexpr int64_t GGML_CL_REC_MAX_TOKENS = 16;
+// Recordings kept: speculative decoding alternates draft and verify graphs of several widths.
+static constexpr size_t  GGML_CL_REC_CACHE_SIZE = 32;
+// Past this many deferred releases, drop the recordings so the releases can happen.
+static constexpr size_t  GGML_CL_REC_MAX_KEPT   = 1024;
+
+static bool ggml_cl_graph_recordable(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT && node->src[1] && node->src[1]->ne[1] > GGML_CL_REC_MAX_TOKENS) {
+            return false;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[1] && node->src[1]->ne[2] > GGML_CL_REC_MAX_TOKENS) {
+            return false;
+        }
+    }
+    // some FLASH_ATTN_EXT paths cannot be recorded; once a capture shows that, skip FA graphs
+    return !backend_ctx->rec_fa_blocked || !ggml_cl_graph_has_fa(cgraph);
+}
+
+// Find the recording for this graph. An unchanged non-zero cgraph->uid means the scheduler reused
+// the same graph, which skips the fingerprint compare. On a miss a new entry without a recording is
+// added (evicting the least recently used one) and null is returned: a graph is recorded only when
+// it comes back.
+static ggml_cl_rec_entry * ggml_cl_rec_cache_lookup(ggml_backend_opencl_context * backend_ctx, ggml_cgraph * cgraph) {
+    const void * key = (cgraph->n_nodes > 0) ? (const void *) cgraph->nodes[0] : nullptr;
+    auto & cache = backend_ctx->rec_cache;
+
+    if (cgraph->uid != 0) {
+        for (auto & e : cache) {
+            if (e.rec != nullptr && e.key == key && e.uid == cgraph->uid) {
+                return &e;
+            }
+        }
+    }
+
+    std::vector<ggml_cl_node_fingerprint> cur;
+    cur.reserve(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (!ggml_cl_node_skipped(cgraph->nodes[i])) {
+            cur.emplace_back();
+            ggml_cl_node_fp_fill(cur.back(), cgraph->nodes[i]);
+        }
+    }
+
+    for (auto & e : cache) {
+        if (e.key == key && e.fp.size() == cur.size() &&
+            memcmp(e.fp.data(), cur.data(), cur.size() * sizeof(ggml_cl_node_fingerprint)) == 0) {
+            e.uid = cgraph->uid;
+            return &e;
+        }
+    }
+
+    if (cache.size() >= GGML_CL_REC_CACHE_SIZE) {
+        size_t lru = 0;
+        for (size_t j = 1; j < cache.size(); j++) {
+            if (cache[j].last < cache[lru].last) {
+                lru = j;
+            }
+        }
+        backend_ctx->rec_release_entry(cache[lru]);
+        cache.erase(cache.begin() + lru);
+        ggml_cl_rec_flush_kept();
+    }
+    ggml_cl_rec_entry e;
+    e.key  = key;
+    e.uid  = cgraph->uid;
+    e.fp   = std::move(cur);
+    e.last = ++backend_ctx->rec_tick;
+    cache.push_back(std::move(e));
+    return nullptr;
+}
+
+// Capture the graph into a new recording; null if it cannot be recorded.
+static cl_recording_qcom ggml_cl_rec_capture(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+
+    cl_int err = CL_SUCCESS;
+    // created here, not at init: the context outlives its backends, and freeing one releases the queue
+    if (backend_ctx->rec_queue == nullptr) {
+        backend_ctx->rec_queue = clCreateCommandQueue(backend_ctx->context, backend_ctx->device,
+                                                      CL_QUEUE_RECORDABLE_QCOM, &err);
+        if (err != CL_SUCCESS) {
+            backend_ctx->rec_queue = nullptr;
+        }
+    }
+    cl_recording_qcom rec = backend_ctx->rec_queue ? backend_ctx->clNewRecordingQCOM(backend_ctx->rec_queue, &err) : nullptr;
+    if (rec == nullptr || err != CL_SUCCESS) {
+        GGML_LOG_WARN("ggml_opencl: recordable queue disabled: no recording (err %d)\n", err);
+        backend_ctx->rec_enabled = false;
+        backend_ctx->rec_clear();
+        return nullptr;
+    }
+
+    // dispatches go to rec_queue (see enqueue_ndrange_kernel); they run only when replayed
+    backend_ctx->rec_dispatch_count = 0;
+    backend_ctx->rec_active = true;
+    g_cl_rec_queue     = backend_ctx->rec_queue;
+    g_cl_rec_poison    = nullptr;
+    g_cl_rec_fresh.clear();   // anything that exists now may end up in the recording
+    g_cl_rec_cap_new.clear();
+    g_cl_rec_cap_kept.clear();
+    g_cl_rec_capturing = true;
+    ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
+    g_cl_rec_capturing = false;
+    backend_ctx->rec_active = false;
+    g_cl_rec_cap_new.clear();   // still alive after the capture: owned by whoever made them
+
+    if (g_cl_rec_poison == nullptr && backend_ctx->rec_dispatch_count > 0) {
+        err = backend_ctx->clEndRecordingQCOM(rec);
+        if (err == CL_SUCCESS) {
+            return rec;
+        }
+        GGML_LOG_WARN("ggml_opencl: recordable queue disabled: clEndRecordingQCOM failed (err %d)\n", err);
+        backend_ctx->rec_enabled = false;
+    } else {
+        backend_ctx->clEndRecordingQCOM(rec);
+        if (g_cl_rec_poison != nullptr) {
+            // the ops' live-queue work during the capture only touched their own scratch
+            if (ggml_cl_graph_has_fa(cgraph)) {
+                backend_ctx->rec_fa_blocked = true;
+                GGML_LOG_INFO("ggml_opencl: recordable queue: FLASH_ATTN_EXT graphs run normally (%s while capturing)\n", g_cl_rec_poison);
+            } else {
+                backend_ctx->rec_enabled = false;
+                GGML_LOG_WARN("ggml_opencl: recordable queue disabled: %s while capturing\n", g_cl_rec_poison);
+            }
+        }
+    }
+    backend_ctx->clReleaseRecordingQCOM(rec);
+    ggml_cl_rec_release_list(g_cl_rec_cap_kept);
+    if (g_cl_rec_poison != nullptr || !backend_ctx->rec_enabled) {
+        backend_ctx->rec_clear();
+    }
+    return nullptr;
+}
+
+static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    if (!backend_ctx->rec_enabled || !ggml_cl_graph_recordable(backend_ctx, cgraph)) {
+        // a prompt or other large graph ends the decode the recordings were made for
+        backend_ctx->rec_clear();
+        ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static int  s_record_count = 0;
+    static int  s_replay_count = 0;
+    static bool s_log = getenv("GGML_OPENCL_RECORDABLE_LOG") != nullptr;
+
+    if (g_cl_rec_kept.size() > GGML_CL_REC_MAX_KEPT) {
+        backend_ctx->rec_clear();
+    }
+
+    ggml_cl_rec_entry * entry = ggml_cl_rec_cache_lookup(backend_ctx, cgraph);
+    if (entry == nullptr) {
+        ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
+        return GGML_STATUS_SUCCESS;
+    }
+    entry->last = ++backend_ctx->rec_tick;
+
+    if (entry->rec == nullptr) {
+        // most nodes emit one dispatch; stay well under the driver's recording size limit
+        const bool too_big = backend_ctx->rec_max_size != 0 && entry->fp.size() * 2 > backend_ctx->rec_max_size;
+        cl_recording_qcom rec = (entry->fp.empty() || too_big) ? nullptr : ggml_cl_rec_capture(backend, cgraph);
+        if (rec == nullptr) {
+            ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
+            return GGML_STATUS_SUCCESS;
+        }
+        entry->rec  = rec;
+        entry->kept = std::move(g_cl_rec_cap_kept);
+        g_cl_rec_cap_kept.clear();
+        g_cl_rec_live++;
+        s_record_count++;
+    }
+
+    sync_with_other_backends(backend);
+
+    // replay on the live queue as recorded: a changed graph matches another entry instead
+    CL_CHECK(backend_ctx->clEnqueueRecordingQCOM(backend_ctx->queue, entry->rec,
+                                                 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, NULL));
+    s_replay_count++;
+
+    if (s_log && (s_replay_count % 64) == 0) {
+        fprintf(stderr, "ggml_opencl: recordable queue: %d records / %d replays (%.0f%% re-record), %zu cached\n",
+            s_record_count, s_replay_count, 100.0 * s_record_count / s_replay_count, backend_ctx->rec_cache.size());
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2191,6 +2452,17 @@ bool ggml_backend_is_opencl(ggml_backend_t backend) {
 static void ggml_backend_opencl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
     delete ctx;
+}
+
+// The cl_mem behind a tensor, or null when it is not in an OpenCL buffer.
+static cl_mem ggml_cl_tensor_mem(const ggml_tensor * t) {
+    const ggml_tensor * b = t->view_src ? t->view_src : t;
+    ggml_backend_buffer_t buf = b->buffer;
+    if (buf == nullptr || buf->iface.free_buffer != ggml_backend_opencl_buffer_free_buffer) {
+        return nullptr;
+    }
+    const ggml_backend_opencl_buffer_context * ctx = (const ggml_backend_opencl_buffer_context *) buf->context;
+    return ctx->buffer.empty() ? nullptr : ctx->buffer[0];
 }
 
 static void * ggml_backend_opencl_buffer_get_base(ggml_backend_buffer_t buffer) {

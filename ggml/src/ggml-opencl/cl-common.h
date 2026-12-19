@@ -67,6 +67,128 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
     } while (0)
 
 //------------------------------------------------------------------------------
+// cl_qcom_recordable_queues: record a sequence of NDRange dispatches once and replay it with one
+// call. Declared here so the build does not depend on the vendor header; see the Adreno OpenCL SDK
+// documentation on the Qualcomm Developer Network for the extension.
+//------------------------------------------------------------------------------
+#ifndef CL_QUEUE_RECORDABLE_QCOM
+#define CL_QUEUE_RECORDABLE_QCOM (1u << 30u)
+#define CL_DEVICE_RECORDABLE_QUEUE_MAX_SIZE_QCOM 0x41DE
+
+typedef struct _cl_recording_qcom * cl_recording_qcom;
+
+typedef struct _cl_array_arg_qcom {
+    cl_uint      dispatch_index;
+    cl_uint      arg_index;
+    size_t       arg_size;
+    const void * arg_value;
+} cl_array_arg_qcom;
+
+typedef struct _cl_workgroup_qcom {
+    cl_uint        dispatch_index;
+    const size_t * workgroup_size;
+} cl_workgroup_qcom;
+
+typedef struct _cl_offset_qcom {
+    cl_uint dispatch_index;
+    size_t  offsets[3];
+} cl_offset_qcom;
+#endif // CL_QUEUE_RECORDABLE_QCOM
+
+typedef cl_recording_qcom (CL_API_CALL * ggml_clNewRecordingQCOM_fn)(cl_command_queue, cl_int *);
+typedef cl_int (CL_API_CALL * ggml_clEndRecordingQCOM_fn)(cl_recording_qcom);
+typedef cl_int (CL_API_CALL * ggml_clReleaseRecordingQCOM_fn)(cl_recording_qcom);
+typedef cl_int (CL_API_CALL * ggml_clEnqueueRecordingQCOM_fn)(
+    cl_command_queue, cl_recording_qcom,
+    size_t, const cl_array_arg_qcom *,
+    size_t, const cl_offset_qcom *,
+    size_t, const cl_workgroup_qcom *,
+    size_t, const cl_workgroup_qcom *,
+    cl_uint, const cl_event *, cl_event *);
+
+// Recording guard. A recording holds only the NDRange kernels enqueued on the recordable queue;
+// any other call made while capturing (host read/write, fill, copy, wait, a kernel on the live
+// queue) would run at capture time, so the wrappers below note it and the capture is dropped.
+// Buffers released while recordings exist may still be used by one, so their release waits until
+// no recording is left, except buffers created since the last capture began (not in any recording).
+inline bool                       g_cl_rec_capturing = false;
+inline int                        g_cl_rec_live      = 0;         // recordings alive, all devices
+inline const char *               g_cl_rec_poison    = nullptr;   // first unrecordable call seen while capturing
+inline cl_command_queue           g_cl_rec_queue     = nullptr;
+inline std::vector<cl_mem>        g_cl_rec_kept;                  // released once no recording is left
+inline std::unordered_set<cl_mem> g_cl_rec_fresh;                 // created since the last capture
+inline std::unordered_set<cl_mem> g_cl_rec_cap_new;               // created during the current capture
+inline std::vector<cl_mem>        g_cl_rec_cap_kept;              // ... and released during it
+
+static inline void ggml_cl_rec_note(const char * what) {
+    if (g_cl_rec_capturing && g_cl_rec_poison == nullptr) {
+        g_cl_rec_poison = what;
+    }
+}
+
+static inline void ggml_cl_rec_note_q(cl_command_queue q, const char * what) {
+    if (g_cl_rec_capturing && q != g_cl_rec_queue) {
+        ggml_cl_rec_note(what);
+    }
+}
+
+static inline cl_mem ggml_cl_rec_created(cl_mem m) {
+    if (m != nullptr) {
+        if (g_cl_rec_capturing) {
+            g_cl_rec_cap_new.insert(m);
+        } else if (g_cl_rec_live > 0) {
+            g_cl_rec_fresh.insert(m);
+        }
+    }
+    return m;
+}
+
+static inline cl_int ggml_cl_rec_release_mem(cl_mem m) {
+    if (g_cl_rec_capturing) {
+        if (g_cl_rec_cap_new.erase(m) != 0) {
+            g_cl_rec_cap_kept.push_back(m);
+        } else {
+            g_cl_rec_kept.push_back(m);
+        }
+        return CL_SUCCESS;
+    }
+    if (g_cl_rec_live == 0 || g_cl_rec_fresh.erase(m) != 0) {
+        return (clReleaseMemObject)(m);
+    }
+    g_cl_rec_kept.push_back(m);
+    return CL_SUCCESS;
+}
+
+static inline void ggml_cl_rec_release_list(std::vector<cl_mem> & v) {
+    for (cl_mem m : v) {
+        (clReleaseMemObject)(m);
+    }
+    v.clear();
+}
+
+static inline void ggml_cl_rec_flush_kept() {
+    if (g_cl_rec_capturing || g_cl_rec_live > 0) {
+        return;
+    }
+    ggml_cl_rec_release_list(g_cl_rec_kept);
+    g_cl_rec_fresh.clear();
+}
+
+#define clReleaseMemObject(m)        ggml_cl_rec_release_mem(m)
+#define clCreateBuffer(...)          ggml_cl_rec_created((clCreateBuffer)(__VA_ARGS__))
+#define clCreateSubBuffer(...)       ggml_cl_rec_created((clCreateSubBuffer)(__VA_ARGS__))
+#define clCreateImage(...)           ggml_cl_rec_created((clCreateImage)(__VA_ARGS__))
+#define clEnqueueReadBuffer(...)     (ggml_cl_rec_note("clEnqueueReadBuffer"), (clEnqueueReadBuffer)(__VA_ARGS__))
+#define clEnqueueWriteBuffer(...)    (ggml_cl_rec_note("clEnqueueWriteBuffer"), (clEnqueueWriteBuffer)(__VA_ARGS__))
+#define clEnqueueFillBuffer(...)     (ggml_cl_rec_note("clEnqueueFillBuffer"), (clEnqueueFillBuffer)(__VA_ARGS__))
+#define clEnqueueCopyBuffer(...)     (ggml_cl_rec_note("clEnqueueCopyBuffer"), (clEnqueueCopyBuffer)(__VA_ARGS__))
+#define clEnqueueCopyBufferToImage(...) (ggml_cl_rec_note("clEnqueueCopyBufferToImage"), (clEnqueueCopyBufferToImage)(__VA_ARGS__))
+#define clFinish(...)                (ggml_cl_rec_note("clFinish"), (clFinish)(__VA_ARGS__))
+#define clWaitForEvents(...)         (ggml_cl_rec_note("clWaitForEvents"), (clWaitForEvents)(__VA_ARGS__))
+#define clEnqueueNDRangeKernel(q, ...) \
+    (ggml_cl_rec_note_q((q), "clEnqueueNDRangeKernel on the live queue"), (clEnqueueNDRangeKernel)((q), __VA_ARGS__))
+
+//------------------------------------------------------------------------------
 // OpenCL
 //------------------------------------------------------------------------------
 
@@ -480,6 +602,30 @@ struct ggml_cl_adreno_xmem_attn_state {
 #endif
 
 // backend context
+// What a recording depends on, per compute node; any change selects another recording.
+struct ggml_cl_node_fingerprint {
+    int     op;
+    void *  dst_data;
+    int64_t dst_ne[GGML_MAX_DIMS];
+    size_t  dst_nb[GGML_MAX_DIMS];
+    void *  src_data[GGML_MAX_SRC];
+    int64_t src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+    size_t  src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+    int32_t op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
+    // data is an offset into its buffer (all buffers share one base), so keep the cl_mem too
+    cl_mem  dst_mem;
+    cl_mem  src_mem[GGML_MAX_SRC];
+};
+
+struct ggml_cl_rec_entry {
+    const void *                          key  = nullptr;  // cgraph->nodes[0]
+    uint64_t                              uid  = 0;        // cgraph->uid when last matched
+    std::vector<ggml_cl_node_fingerprint> fp;
+    cl_recording_qcom                     rec  = nullptr;  // null until the graph is seen a second time
+    std::vector<cl_mem>                   kept;            // per-call objects the recording uses
+    uint64_t                              last = 0;        // last use, for eviction
+};
+
 struct ggml_backend_opencl_context {
     int ref_count;
 
@@ -581,6 +727,40 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_moe_qda_on_chip;
     // scratch copy of the router weights to avoid dst aliasing
     ggml_cl_buffer prealloc_moe_combine_w;
+
+    // cl_qcom_recordable_queues (see ggml_backend_opencl_graph_compute)
+    bool             rec_supported = false;
+    bool             rec_enabled   = false;
+    cl_command_queue rec_queue     = nullptr; // used only to capture; replay runs on queue
+    cl_uint          rec_max_size  = 0;
+    ggml_clNewRecordingQCOM_fn      clNewRecordingQCOM     = nullptr;
+    ggml_clEndRecordingQCOM_fn      clEndRecordingQCOM     = nullptr;
+    ggml_clReleaseRecordingQCOM_fn  clReleaseRecordingQCOM = nullptr;
+    ggml_clEnqueueRecordingQCOM_fn  clEnqueueRecordingQCOM = nullptr;
+    std::vector<ggml_cl_rec_entry>  rec_cache;
+    uint64_t                        rec_tick = 0;
+    bool                            rec_active = false; // capturing into rec_queue
+    bool                            rec_fa_blocked = false; // a FLASH_ATTN_EXT path could not be recorded
+    int                             rec_dispatch_count = 0;
+
+    void rec_release_entry(ggml_cl_rec_entry & e) {
+        if (e.rec) {
+            clReleaseRecordingQCOM(e.rec);
+            g_cl_rec_live--;
+        }
+        ggml_cl_rec_release_list(e.kept);
+    }
+
+    void rec_clear() {
+        if (rec_cache.empty()) {
+            return;
+        }
+        for (auto & e : rec_cache) {
+            rec_release_entry(e);
+        }
+        rec_cache.clear();
+        ggml_cl_rec_flush_kept();
+    }
     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
     cl_mem coopk_c8_qa_image = nullptr;
     cl_mem coopk_c8_qa_buffer = nullptr;
@@ -858,6 +1038,13 @@ struct ggml_backend_opencl_context {
                 return;
             }
         }
+        // capturing: record with a null event (the recordable queue has no profiling)
+        if (rec_active) {
+            GGML_UNUSED(tensor);
+            rec_dispatch_count++;
+            CL_CHECK(clEnqueueNDRangeKernel(rec_queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            return;
+        }
 #ifdef GGML_OPENCL_PROFILING
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -986,6 +1173,12 @@ struct ggml_backend_opencl_context {
                 if (kv.second.image) { CL_CHECK(clReleaseMemObject(kv.second.image)); }
             }
             dequant_f16_pool.clear();
+
+            rec_clear();
+            if (rec_queue) {
+                clReleaseCommandQueue(rec_queue);
+                rec_queue = nullptr;
+            }
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
 #endif
