@@ -302,6 +302,8 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 struct vk_pipeline_struct;
 
 typedef std::shared_ptr<struct vk_pipeline_struct> vk_pipeline;
+using vk_mat_vec_pipelines = std::array<vk_pipeline, 2>; // F32 and BF16 dst
+using vk_mat_vec_input_pipelines = std::array<vk_mat_vec_pipelines, 2>; // F32 and BF16 src1
 
 struct vk_pipeline_struct {
     std::string name;
@@ -347,10 +349,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    ggml_type type_d = GGML_TYPE_F32;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d);
     }
 };
 
@@ -915,6 +918,7 @@ struct vk_device_struct {
     bool dot2_f16 {};
     bool ocp_fp4 {};
     bool float8_native {};
+    bool bf16_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -959,9 +963,12 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
+    vk_pipeline pipeline_matmul_split_k_reduce_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -969,12 +976,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-
-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1029,9 +1035,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
     vk_pipeline pipeline_cpy_transpose_f32_f16;
     vk_pipeline pipeline_cpy_transpose_02_16, pipeline_cpy_transpose_02_32;
-    // [src0 0=fp32,1=fp16][dst]
-    vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // [src0 0=fp32,1=fp16,2=bf16][dst]
+    vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -1178,6 +1184,7 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_count_experts_bf16;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
