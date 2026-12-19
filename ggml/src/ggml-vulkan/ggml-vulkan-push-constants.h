@@ -724,6 +724,7 @@ struct vk_op_im2col_push_constants {
     int32_t p0; int32_t p1;
     int32_t d0; int32_t d1;
     uint32_t batch_IC;
+    uint32_t small_chw;
 };
 
 struct vk_op_im2col_3d_push_constants {
@@ -791,8 +792,10 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 };
 
 struct vk_op_pool1d_push_constants {

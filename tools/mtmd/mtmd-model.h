@@ -56,7 +56,8 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
 
-    RESIZE_ALGO_FLAG_TORCH = 1 << 8,
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
@@ -144,10 +145,14 @@ struct mtmd_hparams {
     int32_t downsample_query_side;
     int32_t downsample_window_side;
 
-    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
+    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
     // NOTE: these perhaps shouldn't have the architecture prefix
-    int32_t muse_glimmer_patch_temporal = 0;
-    int32_t muse_glimmer_sparse_factor  = 0;
+    int32_t muse_glimmer_patch_temporal          = 0;
+    int32_t muse_glimmer_sparse_factor           = 0;
+
+    int32_t video_pool_factor      = 1;
+    int32_t video_max_frame_tokens = 0;
+    int32_t video_max_frames       = 0;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor
@@ -312,6 +317,32 @@ struct mtmd_hparams {
         const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
         warmup_image_size = n_tok_per_side * patch_size * merge;
     }
+
+    // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
+    static constexpr int kimik25_side_limit = 512;
+
+    // the preprocessor floors the patch counts to get the scale, then aligns up: each side has up to n_merge + 1 patches more than the cap
+    // the worst case is a strip with the long side at the limit
+    void set_warmup_kimik25() {
+        const int    side      = kimik25_side_limit;
+        const int    merge     = std::max(1, n_merge);
+        const int    n_extra   = merge + 1;
+        const double n_patches = std::min(image_max_pixels / (patch_size * patch_size), side * side);
+        const double n_tokens  = (side + n_extra) * (n_patches / side + n_extra) / (merge * merge);
+        warmup_image_size = static_cast<int>(std::ceil(std::sqrt(n_tokens))) * patch_size * merge;
+    }
+
+    // llava-uhd: max pixels of a slice (or of the overview) with an area of slice_size^2 before its edges are rounded to align_size
+    // the worst case is a short edge of 1.5*align_size, rounded up to 2*align_size
+    static int uhd_max_pixels(int slice_size, int align_size) {
+        return slice_size * slice_size / 3 * 4 + align_size * align_size;
+    }
+
+    void set_warmup_uhd(int align_size) {
+        const double side = std::sqrt((double) uhd_max_pixels(image_size, align_size));
+        warmup_image_size = static_cast<int>(std::ceil(side / align_size)) * align_size;
+    }
+
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {
         return {  2,  5,  8, 11 };
@@ -1674,12 +1705,12 @@ struct mtmd_model {
     // this should be equal to the embedding dimension of the text model
     int n_mmproj_embd() const;
 
-    int n_output_tokens(const mtmd_image_f32 * img) const;
+    int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // for M-RoPE, this will be the number of token positions in X and Y directions
     // for other models, X will be the total number of tokens and Y will be 1
-    int n_output_tokens_x(const mtmd_image_f32 * img) const;
-    int n_output_tokens_y(const mtmd_image_f32 * img) const;
+    int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
+    int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // max number of output tokens per image, -1 if not dynamic size
     int image_max_tokens() const;
