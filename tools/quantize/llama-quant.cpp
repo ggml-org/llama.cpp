@@ -201,6 +201,8 @@ quant_model_attributes quant_attributes_from_model(const llama_model * model, co
     const llama_model_kv_override * o_expert = find_override(key_expert, LLAMA_KV_OVERRIDE_TYPE_INT);
     attr.n_expert = o_expert ? (uint32_t)o_expert->val_i64 : (uint32_t)std::strtoul(meta(key_expert).c_str(), nullptr, 10);
 
+    attr.model = model;
+
     return attr;
 }
 
@@ -357,37 +359,25 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 }
 
 // do we allow this tensor to be quantized?
-static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
+static bool tensor_allows_quantization(const llama_model_quantize_params * params, const quant_model_attributes & attr, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
     if (ggml_n_dims(tensor) < 2) { return false; }
 
     const std::string name = ggml_get_name(tensor);
+    const std::string & arch = attr.arch_name;
 
     // ends with 'weight'?
     bool quantize = name.rfind("weight") == name.size() - 6;
 
-    // do not quantize norm tensors
-    quantize &= name.find("_norm.weight") == std::string::npos;
+    // do not quantize tensors that break the model's graph
+    quantize &= llama_model_tensor_is_quantizable(attr.model, name.c_str());
 
     quantize &= params->quantize_output_tensor || name != "output.weight";
 
     // do not quantize expert gating tensors
     quantize &= name.find("ffn_gate_inp.weight") == std::string::npos;
-
-    // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
-    quantize &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
-
-    // Engram gate is an elementwise weight (ggml_mul), not a matmul operand
-    quantize &= name.find("engram_gate.weight") == std::string::npos;
-
-    // hy_v4_flash: these are ggml_add operands
-    if (arch == LLM_ARCH_HY_V4_FLASH) {
-        quantize &= name.find("engram_kv_b.weight")            == std::string::npos;
-        quantize &= name.find("engram_hc_scale.weight")        == std::string::npos;
-        quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
-    }
 
     // these are very small (e.g. 4x4)
     quantize &= name.find("altup")  == std::string::npos;
@@ -397,72 +387,56 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
 
     // limite: very small gates and dense connection mixers
-    if (arch == LLM_ARCH_LIMITE) {
+    if (arch == "limite") {
         quantize &= name.find("attn_gate.weight")    == std::string::npos;
         quantize &= name.find("attn_ve_gate.weight") == std::string::npos;
         quantize &= name.find("mudd_")               == std::string::npos;
     }
 
-    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
-    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        quantize &= name.find("_conv.weight")         == std::string::npos;
-        quantize &= name.find("_clip.weight")         == std::string::npos;
-        quantize &= name.find("_res_query.weight")    == std::string::npos;
-        quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
-        quantize &= name.find(".loop_")               == std::string::npos;
+    // inkling2: the loop tensors
+    if (arch == "inkling2" || arch == "inkling2_loop") {
+        quantize &= name.find(".loop_") == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
-    if (arch == LLM_ARCH_ZAYA1) {
+    if (arch == "zaya1") {
         quantize &= name.find("ffn_router_")  == std::string::npos;
         quantize &= name.find("cca_conv_grp") == std::string::npos;
     }
 
-    // do not quantize positional embeddings and token types (BERT)
-    quantize &= name != LLM_TN(arch)(LLM_TENSOR_POS_EMBD,    "weight");
-    quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
+    // do not quantize positional embeddings (BERT)
+    quantize &= name != LLM_TN(attr.arch)(LLM_TENSOR_POS_EMBD, "weight");
 
-    // do not quantize Mamba/Kimi's small conv1d weights
-    quantize &= name.find("ssm_conv1d") == std::string::npos;
-    quantize &= name.find("shortconv.conv.weight") == std::string::npos;
-
-    // do not quantize LFM3-VL's depthwise conv kernels, CONV_2D_DW takes F32 kernels
-    quantize &= name.find("conv2d_spatial.weight") == std::string::npos;
-
-    // do not quantize LFM3-Audio's encoder convs, depthwise convs and the codec FSQ
-    quantize &= name.rfind("a.conv1d.", 0) != 0;
-    quantize &= name.find("conv_dw") == std::string::npos;
+    // do not quantize LFM3-Audio's codec FSQ
     quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
 
     // do not quantize MiniMax's indexer projection weights, they are tiny
     quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
     quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
 
-    // metis16: small control tensors that steer every layer; the stream and hc_ tables (ne[0] = 4) would fall back to F16
-    if (arch == LLM_ARCH_METIS16) {
+    // metis16: small control tensors that steer every layer; the hc_ tables (ne[0] = 4) would fall back to F16
+    if (arch == "metis16") {
         quantize &= name.rfind("depth_mem_", 0) == std::string::npos;
         quantize &= name.rfind("cont_", 0)      == std::string::npos;
-        quantize &= name.find("stream_embd")    == std::string::npos;
         quantize &= name.find("attn_pass_lora") == std::string::npos;
         quantize &= name.find("ffn_exp_embd")   == std::string::npos;
         quantize &= name.find("hc_")            == std::string::npos;
     }
 
     // kimi-k31: the indexer picks the top-k cells, so keep its projections accurate
-    if (arch == LLM_ARCH_KIMI_K31) {
+    if (arch == "kimi-k31") {
         quantize &= name.find("indexer.attn_q_b") == std::string::npos;
         quantize &= name.find("indexer.attn_k")   == std::string::npos;
         quantize &= name.find("indexer.proj")     == std::string::npos;
     }
 
     // glm5-next
-    if (arch == LLM_ARCH_GLM5_NEXT) {
+    if (arch == "glm5-next") {
         quantize &= name.find("hc_")                     == std::string::npos;
         quantize &= name.find("indexer.attn_q_b")        == std::string::npos;
         quantize &= name.find("indexer.attn_k")          == std::string::npos;
         quantize &= name.find("indexer.proj")            == std::string::npos;
         quantize &= name.find("indexer_compressor_gate") == std::string::npos;
-        quantize &= name.find("indexer_compressor_ape")  == std::string::npos;
         quantize &= name.find("ssm_f_a.weight")          == std::string::npos;
         quantize &= name.find("ssm_f_b.weight")          == std::string::npos;
         quantize &= name.find("ssm_g_a.weight")          == std::string::npos;
@@ -475,12 +449,12 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
 
     // xing4_0: do not quantize the MHC hyper-connection gate matrices
     // (the 1D hc_*_base / hc_*_scale tensors are already excluded by the n_dims < 2 rule)
-    if (arch == LLM_ARCH_XING4_0) {
+    if (arch == "xing4_0") {
         quantize &= name.find("hc_") == std::string::npos;
     }
 
     // raon1_mini: mHC selectors and small RDA gate projections
-    if (arch == LLM_ARCH_RAON1_MINI) {
+    if (arch == "raon1") {
         quantize &= name.find("hc_")             == std::string::npos;
         quantize &= name.find("ssm_f_a.weight")  == std::string::npos;
         quantize &= name.find("ssm_f_b.weight")  == std::string::npos;
@@ -489,12 +463,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // the decision head of vllm-decision2 is small and computed in F32
-    if (arch == LLM_ARCH_VLLM_DECISION2) {
+    if (arch == "vllm-decision2") {
         quantize &= name.compare(0, 9, "decision.") != 0;
     }
 
     // do not quantize RWKV's small yet 2D weights
-    quantize &= name.find("time_mix_first.weight") == std::string::npos;
     quantize &= name.find("time_mix_w0.weight") == std::string::npos;
     quantize &= name.find("time_mix_w1.weight") == std::string::npos;
     quantize &= name.find("time_mix_w2.weight") == std::string::npos;
@@ -508,23 +481,15 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("time_mix_g2.weight") == std::string::npos;
     quantize &= name.find("time_mix_decay_w1.weight") == std::string::npos;
     quantize &= name.find("time_mix_decay_w2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_lerp_fused.weight") == std::string::npos;
 
     // do not quantize relative position bias (T5)
     quantize &= name.find("attn_rel_b.weight") == std::string::npos;
 
     // do not quantize specific multimodal tensors
-    quantize &= name.find(".position_embd") == std::string::npos;
-    quantize &= name.find("sam.pos_embd")   == std::string::npos;
-    quantize &= name.find("sam.neck.")      == std::string::npos;
-    quantize &= name.find("sam.net_")       == std::string::npos;
-    quantize &= name.find(".rel_pos")       == std::string::npos;
-    quantize &= name.find(".patch_embd")    == std::string::npos;
-    quantize &= name.find(".patch_merger")  == std::string::npos;
+    quantize &= name.find(".rel_pos") == std::string::npos;
 
     // audio codebook
-    quantize &= name.find("a.rvq.codebook")  == std::string::npos;
-    quantize &= name.find("mm.a.code_embd")  == std::string::npos;
+    quantize &= name.find("mm.a.code_embd") == std::string::npos;
 
     return quantize;
 }
@@ -876,7 +841,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.attr.arch, tensor)) { return tensor->type; }
+    if (!tensor_allows_quantization(params, qs.attr, tensor)) { return tensor->type; }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -1395,7 +1360,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     // Check if tensor can be quantized
     auto can_quantize = [&](const ggml_tensor * gt) -> bool {
         if (ggml_n_dims(gt) < 2 || ggml_n_dims(gt) > 3) { return false; } // skip 1D & 4D+ tensors
-        return tensor_allows_quantization(qs.params, qs.attr.arch, gt);
+        return tensor_allows_quantization(qs.params, qs.attr, gt);
     };
 
     // DJB2 hashing algorithm
@@ -3907,7 +3872,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, attr.arch, tensor);
+        metadata[i].allows_quantization = tensor_allows_quantization(params, attr, tensor);
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
@@ -4351,7 +4316,7 @@ llama_model * quant_model_from_metadata(const llama_quant_model_desc * desc) {
 }
 
 bool quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
-    return tensor_allows_quantization(qs->params, qs->attr.arch, tensor);
+    return tensor_allows_quantization(qs->params, qs->attr, tensor);
 }
 
 ggml_type quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type) {

@@ -39,6 +39,8 @@ struct quant_model_attributes {
     uint32_t    n_head        = 0; // of layer 0
     uint32_t    n_head_kv     = 0; // of layer 0
     uint32_t    n_expert      = 0;
+
+    const llama_model * model = nullptr; // for libllama calls that take a model; no attribute is read from it
 };
 
 // fill the attributes from a model with loaded hparams, through the public getters and the metadata

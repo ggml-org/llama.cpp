@@ -270,6 +270,18 @@ llama_test(
     ARGS --quantizable
 )
 
+# ToDo: remove once src/llama-quantize.cpp is deleted
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    target_link_libraries(test-llama-archs PRIVATE llama-quantize-impl)
+    target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_QUANTIZE_TOOL)
+    llama_test(
+        test-llama-archs
+        NAME test-tensor-quantizable-tool
+        LABEL "main behavior"
+        ARGS --quantizable-tool
+    )
+endif()
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
