@@ -276,8 +276,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     pruned_max.assign(n_seq_max, -1);
 
     // keep in step with the pruning of llm_build_deepseek41: the last layer that owns its KV, when the top-k
-    // source is at or before it and no per-layer-embedding layer follows
-    if (v41) {
+    // source is at or before it and no per-layer-embedding layer follows. disabled under swa_full so full rollback works
+    if (v41 && !swa_full) {
         const auto & hp = model.hparams;
         const int32_t n_layer = (int32_t) hp.n_layer();
         int32_t il_last = -1;
@@ -302,11 +302,12 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     dsv4_make_k_only(hparams_raw);
 
-    // the window cache also holds the side rows: it keeps a cell until no pool can still need it, the attention
-    // mask applies the model's window
+    // the window cache also holds the side rows: it keeps a cell until no pool can still need it, plus n_rs_seq
+    // extra positions so a speculative rollback never loses its window to SWA eviction (including when another
+    // sequence fills a unified window in the same batch); the attention mask applies the model's window
     {
         const uint32_t ratio_max = model.arch == LLM_ARCH_DEEPSEEK41 ? 2u : std::max(2*DSV4_CSA_RATIO, DSV4_HCA_RATIO);
-        hparams_raw.n_swa = std::max(hparams_raw.n_swa, ratio_max);
+        hparams_raw.n_swa = std::max(hparams_raw.n_swa, ratio_max) + n_rs_seq;
     }
 
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
@@ -452,7 +453,7 @@ llama_kv_cache_dsv4::comp_type llama_kv_cache_dsv4::get_type_hca() const {
 }
 
 uint32_t llama_kv_cache_dsv4::get_span() const {
-    uint32_t span = std::max<uint32_t>(1, hparams_raw.n_swa);
+    uint32_t span = std::max<uint32_t>(1, n_swa);
     for (const comp_type & t : { get_type_csa(), get_type_hca() }) {
         span = std::max(span, t.n_members());
     }
@@ -1074,12 +1075,17 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         kv_hca->state_read(io, seq_id, flags);
         kv_lid->state_read(io, seq_id, flags);
     } else {
-        // the window went back to the checkpoint: so do the pools
+        // the window went back to the checkpoint: trim the base cache and the pools to match
+        const auto trim = [&](llama_seq_id s) {
+            const llama_pos p_cut = kv_raw->seq_pos_max(s) + 1;
+            kv_raw->get_base()->seq_rm(s, p_cut, -1);
+            pools_rm(s, p_cut);
+        };
         if (seq_id >= 0) {
-            pools_rm(seq_id, kv_raw->seq_pos_max(seq_id) + 1);
+            trim(seq_id);
         } else {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
-                pools_rm(s, kv_raw->seq_pos_max(s) + 1);
+                trim(s);
             }
         }
     }
@@ -1450,15 +1456,13 @@ void llama_kv_cache_dsv4_context::build_reads() {
 
         ri.n_visible.assign(ubatch.n_tokens, 0);
         for (int64_t s = 0; s < n_slices; ++s) {
+            const auto beg = ri.pos.begin() + s*ri.n_kv;
+            const auto end = beg + std::min<int64_t>(lists[s].size(), ri.n_kv);
             for (int64_t t = 0; t < n_tps; ++t) {
                 const int64_t i = s*n_tps + t;
                 const llama_pos p = ubatch.pos[i];
-                int32_t nv = 0;
-                for (int64_t j = 0; j < ri.n_kv; ++j) {
-                    const llama_pos b = ri.pos[s*ri.n_kv + j];
-                    nv += b >= 0 && (b + 1)*(llama_pos) ratio <= p + 1;
-                }
-                ri.n_visible[i] = nv;
+                const llama_pos b_lim = p >= 0 ? (p + 1)/(llama_pos) ratio : 0;
+                ri.n_visible[i] = (int32_t) (std::lower_bound(beg, end, b_lim) - beg);
             }
         }
     };
