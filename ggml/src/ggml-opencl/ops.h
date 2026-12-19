@@ -4,6 +4,8 @@
 
 #include <CL/cl.h>
 
+#include <unordered_map>
+
 struct ggml_backend_opencl_context;
 
 struct ggml_opencl_add_kernels {
@@ -818,9 +820,13 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_act_vload4;
     cl_kernel kernel_pack_b_f16_coopmat;
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_coopmat;
+    cl_kernel kernel_gemm_noshuffle_q4_1_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q5_0_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q8_0_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat;
+    cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat_q16;
+    cl_kernel kernel_pack_b_f16_attn_coopmat;
+    cl_kernel kernel_mul_mm_f16_f32_attn_coopmat;
     cl_kernel kernel_gemm_noshuffle_q5_k_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q6_k_f32_coopmat;
     cl_kernel kernel_gemm_coopk_q4_0_q8_1_dp4a_c4;
@@ -905,6 +911,10 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_transpose_activation_q8;
     cl_kernel kernel_moe_reorder_b;
     cl_kernel kernel_moe_reorder_b_f16 = nullptr;
+    cl_kernel kernel_moe_reorder_b_f16_packed = nullptr;          // packed f16 B for the _rp coopmat MoE GEMMs
+    // the register-A / packed-B (-DMOE_RP) build of each coopmat MoE GEMM, keyed by the original
+    std::unordered_map<cl_kernel, cl_kernel> moe_coopmat_rp;
+    cl_kernel kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = nullptr;  // register-A / packed-B coopmat mxfp4 MoE GEMM
     cl_kernel kernel_gemm_moe_mxfp4_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q4_0_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q4_1_f32_ns_coopmat = nullptr;
@@ -913,6 +923,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_gemm_moe_q4_k_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q5_k_f32_ns_coopmat = nullptr;
     cl_kernel kernel_gemm_moe_q6_k_f32_ns_coopmat = nullptr;
+    cl_kernel kernel_gemm_moe_q8_0_f32_ns_coopmat = nullptr;
     cl_kernel kernel_moe_histogram;
     cl_kernel kernel_moe_zero_dst;
     cl_kernel kernel_moe_scan;

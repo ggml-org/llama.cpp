@@ -327,6 +327,23 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
+    // gemm_noshuffle_q4_1_f32_coopmat
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_noshuffle_q4_1_f32_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_noshuffle_q4_1_f32_coopmat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_1_f32_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+    }
+
     // gemm_noshuffle_q5_0_f32_coopmat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -376,6 +393,32 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel reading the 16-bit transposed quants of the plain Q4_K layout, so that loading
+        // coopmat does not move Q4_K weights to the binary layout (decode keeps its GEMV and fused GLU kernels)
+        cl_program prog16 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ4K_Q16", false);
+        if (prog16) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16 = clCreateKernel(prog16, "kernel_gemm_noshuffle_q4_k_f32_coopmat_q16", &err), err));
+            CL_CHECK(clReleaseProgram(prog16));
+            GGML_LOG_CONT(".");
+        }
+    }
+
+    // mul_mm_f16_f32_attn_coopmat (attention KQ / KQV)
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_f16_f32_attn_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_f16_f32_attn_coopmat.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_pack_b_f16_attn_coopmat = clCreateKernel(prog, "kernel_pack_b_f16_attn_coopmat", &err), err));
+            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f16_f32_attn_coopmat = clCreateKernel(prog, "kernel_mul_mm_f16_f32_attn_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_noshuffle_q5_k_f32_coopmat
@@ -412,10 +455,47 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
+    // MoE GEMM v2 (gemm_moe_f32_ns_coopmat2.cl): A from registers, f16 dequant, scales per super-block.
+    // A type whose v2 build fails falls back to its *_f32_ns_coopmat kernel below. GGML_OPENCL_MOE_COOPMAT_V2=0 turns v2 off.
+    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat  = nullptr;
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat  = nullptr;
+    static const char * moe_coopmat_v2_env = getenv("GGML_OPENCL_MOE_COOPMAT_V2");
+    if (moe_coopmat_v2_env == nullptr || atoi(moe_coopmat_v2_env) != 0) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_f32_ns_coopmat2.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_f32_ns_coopmat2.cl");
+#endif
+        struct { const char * def; const char * name; cl_kernel * k; } v2[] = {
+            { "T_Q4_0",  "kernel_gemm_moe_q4_0_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat  },
+            { "T_Q5_0",  "kernel_gemm_moe_q5_0_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat  },
+            { "T_Q4_K",  "kernel_gemm_moe_q4_k_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat  },
+            { "T_Q5_K",  "kernel_gemm_moe_q5_k_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat  },
+            { "T_Q6_K",  "kernel_gemm_moe_q6_k_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat  },
+            { "T_MXFP4", "kernel_gemm_moe_mxfp4_f32_ns_coopmat2", &backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat },
+            { "T_Q8_0",  "kernel_gemm_moe_q8_0_f32_ns_coopmat2",  &backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat  },
+        };
+        for (auto & e : v2) {
+            const std::string opts = std::string(" -cl-std=CL3.0 -qcom-ray-tracing-kernel -qcom-disable-promote-pointer-to-texture -D") + e.def;
+            cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+            if (prog) {
+                CL_CHECK((*e.k = clCreateKernel(prog, e.name, &err), err));
+                CL_CHECK(clReleaseProgram(prog));
+                GGML_LOG_CONT(".");
+            }
+        }
+    }
+
     // gemm_moe_mxfp4_f32_ns_coopmat
     // built only on A850 (see the check above), a failed build is not fatal.
-    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat = nullptr;
-    {
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_mxfp4_f32_ns_coopmat.cl.h"
@@ -436,9 +516,31 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             GGML_LOG_CONT(".");
         }
     }
-    // gemm_moe_q4_0_f32_ns_coopmat, same options as the mxfp4 one
-    backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat = nullptr;
+    // gemm_moe_mxfp4_f32_ns_coopmat_rp: the same GEMM with A dequantized into registers and a packed B,
+    // in its own program for the reason given in the kernel source
+    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = nullptr;
     {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_mxfp4_f32_ns_coopmat_rp.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_mxfp4_f32_ns_coopmat_rp.cl");
+#endif
+        std::string coopmat_opts =
+            " -cl-std=CL3.0 "
+            " -qcom-ray-tracing-kernel "
+            " -qcom-disable-promote-pointer-to-texture ";
+
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), coopmat_opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = clCreateKernel(prog, "kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+    }
+    // gemm_moe_q4_0_f32_ns_coopmat, same options as the mxfp4 one
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_q4_0_f32_ns_coopmat.cl.h"
@@ -455,6 +557,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q4_0_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_0_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_0_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
@@ -480,11 +591,19 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_1_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_1_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q5_0_f32_ns_coopmat, same options as the mxfp4 one
-    backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat = nullptr;
-    {
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_q5_0_f32_ns_coopmat.cl.h"
@@ -501,6 +620,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q5_0_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_0_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_0_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
@@ -526,11 +654,19 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_1_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_1_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q4_k_f32_ns_coopmat, same options as the mxfp4 one
-    backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat = nullptr;
-    {
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_q4_k_f32_ns_coopmat.cl.h"
@@ -549,11 +685,19 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q4_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q4_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q5_k_f32_ns_coopmat, same options as the mxfp4 one
-    backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat = nullptr;
-    {
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_q5_k_f32_ns_coopmat.cl.h"
@@ -572,11 +716,19 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q5_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q5_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_moe_q6_k_f32_ns_coopmat, same options as the mxfp4 one
-    backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat = nullptr;
-    {
+    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat == nullptr) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_moe_q6_k_f32_ns_coopmat.cl.h"
@@ -593,6 +745,15 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q6_k_f32_ns_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // the same kernel with A from registers and a packed B (MOE_RP in the source)
+        cl_program prog_rp = backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat ? build_program_from_source(backend_ctx, kernel_src.c_str(), q6_k_coopmat_opts + " -DMOE_RP", false) : nullptr;
+        if (prog_rp) {
+            cl_kernel k_rp = clCreateKernel(prog_rp, "kernel_gemm_moe_q6_k_f32_ns_coopmat", &err);
+            CL_CHECK(err);
+            backend_ctx->mul_mat_id.moe_coopmat_rp[backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat] = k_rp;
+            CL_CHECK(clReleaseProgram(prog_rp));
             GGML_LOG_CONT(".");
         }
     }
@@ -3209,6 +3370,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b = clCreateKernel(prog, "kernel_moe_reorder_b", &err), err));
         CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16 = clCreateKernel(prog, "kernel_moe_reorder_b_f16", &err), err));
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed = clCreateKernel(prog, "kernel_moe_reorder_b_f16_packed", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -3728,6 +3890,9 @@ void ggml_cl_mul_mat_f16_f32_adreno_xmem(
     backend_ctx->enqueue_ndrange_kernel(store_dst, 2, store_gws, store_lws, dst);
 }
 
+static bool ggml_cl_mul_mat_attn_coopmat(ggml_backend_opencl_context * backend_ctx,
+                                         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 bool ggml_cl_mul_mat_f16_f32_attn_adreno(
         ggml_backend_t backend,
         const ggml_tensor * src0,
@@ -3823,6 +3988,9 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
                 nb10 <= nb12 &&
                 nb12 <= nb11 &&
                 nb11 <= nb13) {
+                if (ggml_cl_mul_mat_attn_coopmat(backend_ctx, src0, src1, dst)) {
+                    return true;
+                }
                 ggml_cl_mul_mat_kq_kqv_adreno(backend, src0, src1, dst, /*is_kq =*/ true);
                 return true;
             }
@@ -3831,6 +3999,9 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
             // the arm above has already ruled on.
             if (!ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
                 ((nb02 * ne02 / 4)/4 <= backend_ctx->image_max_buffer_size)) {
+                if (ggml_cl_mul_mat_attn_coopmat(backend_ctx, src0, src1, dst)) {
+                    return true;
+                }
                 ggml_cl_mul_mat_kq_kqv_adreno(backend, src0, src1, dst, /*is_kq =*/ false);
                 return true;
             }
@@ -4700,6 +4871,76 @@ static bool ggml_cl_mul_mat_coopmat(ggml_backend_opencl_context * backend_ctx, c
     return true;
 }
 
+// Attention KQ / KQV (f16 cache x f32, batched over heads with GQA broadcast) on the coopmat GEMM.
+// src0 [K, M, ne02] f16 with k contiguous, src1 [K, N, ne12] f32 with k contiguous, dst [M, N, ne12] f32 contiguous.
+static bool ggml_cl_mul_mat_attn_coopmat(ggml_backend_opencl_context * backend_ctx,
+                                         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (backend_ctx->mul_mat.kernel_mul_mm_f16_f32_attn_coopmat == nullptr ||
+        src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int K    = src0->ne[0];
+    const int M    = src0->ne[1];
+    const int ne02 = src0->ne[2];
+    const int N    = src1->ne[1];
+    const int ne12 = src1->ne[2];
+    if (K % 16 != 0 || M % 64 != 0 || N < 2 || ne02 == 0 || ne12 % ne02 != 0 ||
+        src0->ne[3] != 1 || src1->ne[3] != 1 ||
+        src0->nb[0] != sizeof(ggml_fp16_t) || src1->nb[0] != sizeof(float) ||
+        (src0->nb[1] % 2) != 0 || (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0 ||
+        !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+    cl_ulong offset0 = extra0->offset + src0->view_offs;
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    cl_ulong offsetd = extrad->offset + dst->view_offs;
+    if ((offset1 % 16) != 0 || (offset0 % 2) != 0) {
+        return false;
+    }
+    cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2];
+    cl_ulong nb11 = src1->nb[1], nb12 = src1->nb[2];
+    const int r2 = ne12 / ne02;
+
+    const int n_tiles = CEIL_DIV(N, 64);
+    backend_ctx->prealloc_act_trans.allocate(backend_ctx->context, (size_t)ne12 * n_tiles * 64 * K * sizeof(cl_half));
+
+    cl_kernel pk = backend_ctx->mul_mat.kernel_pack_b_f16_attn_coopmat;
+    CL_CHECK(clSetKernelArg(pk, 0, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(pk, 1, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(pk, 2, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(pk, 3, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(pk, 4, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
+    CL_CHECK(clSetKernelArg(pk, 5, sizeof(int),      &K));
+    CL_CHECK(clSetKernelArg(pk, 6, sizeof(int),      &N));
+    size_t p_local[3]  = { 64, 4, 1 };
+    size_t p_global[3] = { (size_t)n_tiles * 64, (size_t)CEIL_DIV(K, 64) * 4, (size_t)ne12 };
+    backend_ctx->enqueue_ndrange_kernel(pk, 3, p_global, p_local, dst);
+
+    cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mm_f16_f32_attn_coopmat;
+    cl_uint ka = 0;
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_ulong), &offset0));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &K));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &M));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &N));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &ne12));
+    CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &r2));
+
+    const int n_z = n_tiles * ne12;
+    size_t c_local[3]  = { 64, 1, 4 };
+    size_t c_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(n_z, 4) * 4 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, c_global, c_local, dst);
+    return true;
+}
+
 static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -5398,6 +5639,11 @@ void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int M = ne01;
     int N = ne1;
     int K = ne00;
+
+    if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
+            { extra0_q4_1->q, extra0_q4_1->d, extra0_q4_1->m }, src1, dst, K, M, N)) {
+        return;
+    }
 
     // Multi-column (N=3) verify GEMV for q4_1
     static const bool q41_mc3 = (getenv("GGML_OPENCL_Q4_1_MC3") != nullptr);
@@ -7374,6 +7620,16 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     const bool use_bin = use_q4_k_bin_kernels(backend_ctx, src0);
 
     if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat,
+            { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
+        return;
+    }
+
+    // coopmat GEMM on the plain (16-bit transposed) layout, so decode keeps the plain GEMV
+    // and the fused GLU GEMV. Large-M weights (e.g. a tied Q4_K output) are stored tiled or flat
+    // instead, the same weights the bin path excludes.
+    if (!use_bin && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        !use_q4k_tiled(backend_ctx, src0) && !use_flat_gemv_for_large_m_q4_K(backend_ctx, src0) &&
+        ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
         return;
     }
