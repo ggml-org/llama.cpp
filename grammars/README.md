@@ -132,6 +132,15 @@ A common pattern is to allow repetitions of a pattern `x` up to N times.
 
 While semantically correct, the syntax `x? x? x?.... x?` (with N repetitions) may result in extremely slow sampling. Instead, you can write `x{0,N}` (or `(x (x (x ... (x)?...)?)?)?` w/ N-deep nesting in earlier llama.cpp versions).
 
+### Limits on ambiguous grammars
+
+Some grammars can match the same text in many different ways, for example rules that can be empty and are used twice, nested a few levels deep (`root ::= "" | r1 r1`, `r1 ::= "" | r2 r2`, ...). The number of parse stacks doubles with every such rule, so llama.cpp stops these grammars with an error instead of spending minutes on one token:
+
+- `LLAMA_GRAMMAR_MAX_STACKS` (4096) limits the number of parse stacks in one list. A grammar that goes over it when it is loaded fails with "unsupported grammar" (HTTP 400 in `llama-server`). A grammar that only goes over it later, during generation, fails that request (HTTP 500).
+- `LLAMA_GRAMMAR_MAX_WORK` (1,000,000) limits the number of parse stacks advanced or checked in one grammar step: loading the grammar, accepting a token, or checking the candidates for the next token. A grammar that goes over it during generation fails that request (HTTP 500 in `llama-server`).
+
+Normal grammars stay far below both limits. If you hit one, rewrite the grammar so that each piece of text can only be matched one way, for example `x{0,N}` instead of nested optional rules.
+
 ## Using GBNF grammars
 
 You can use GBNF grammars:
