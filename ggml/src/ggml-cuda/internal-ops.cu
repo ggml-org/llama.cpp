@@ -61,8 +61,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
 // the kernels read host memory at its host address and use warps of 32 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#define GGML_CUDA_INTERNAL_CACHE_OPS
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
@@ -970,7 +969,7 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // GGML_CUDA_INTERNAL_CACHE_OPS
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {

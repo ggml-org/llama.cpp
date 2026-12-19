@@ -284,6 +284,15 @@ static int ggml_cuda_parse_id(const char * devName) {
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
+#ifdef GGML_USE_MACUDA
+    // Without a TinyGPU socket, macuda exposes a test device that skips kernel launches.
+    const char * socket = getenv("TINYNV_SOCKET");
+    if (socket == nullptr || *socket == '\0') {
+        GGML_LOG_INFO("%s: set TINYNV_SOCKET to enable macuda\n", __func__);
+        return info;
+    }
+#endif
+
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
@@ -1034,7 +1043,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
             }
         }
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#ifdef GGML_CUDA_HAS_CUBLASLT
         if (cublaslt_handles[i] != nullptr) {
             CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
         }

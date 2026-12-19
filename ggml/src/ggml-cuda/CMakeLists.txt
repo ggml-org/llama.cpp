@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.18)  # for CMAKE_CUDA_ARCHITECTURES
 
+file(GLOB GGML_SOURCES_CUDA "*.cu" "template-instances/mmq*.cu" "template-instances/mmf*.cu")
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
+list(APPEND GGML_SOURCES_CUDA ${SRCS})
+
+if (GGML_MACUDA)
+    include(macuda.cmake)
+    return()
+endif()
+
 # ARM64EC uses the x64 ABI, so it needs the x64 import libraries. The arm64 ones
 # hold native ARM64 symbols and cannot satisfy EC references at link time.
 # FindCUDAToolkit picks the library dir from the host arch, not the target, so
@@ -114,15 +123,6 @@ if (CUDAToolkit_FOUND)
 
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
-
-    file(GLOB   GGML_SOURCES_CUDA "*.cu")
-    file(GLOB   SRCS "template-instances/mmq*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/mmf*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-
-    ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}

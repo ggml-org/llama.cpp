@@ -209,6 +209,31 @@ performance matters, try following the split build used in our release workflow
 is built with clang (`cmake/arm64-windows-llvm.cmake`) and the CUDA backend with MSVC
 (`cmake/arm64-windows-msvc-cuda.cmake`), and the artifacts are merged afterwards.
 
+### macuda on Apple Silicon (experimental)
+
+[macuda](https://github.com/Davinchy/macuda) lets llama.cpp use an NVIDIA eGPU alongside Metal.
+
+Requirements:
+
+- CMake 3.21 or newer
+- TinyGPU: https://docs.tinygrad.org/tinygpu/
+- macuda: https://github.com/Davinchy/macuda. Complete macuda's `deps` and `shim` steps for your GPU.
+
+macuda's loader requires uncompressed CUDA kernels. `GGML_CUDA_COMPRESSION_MODE` has no effect on macuda's `tinycc` compiler wrapper.
+In macuda's `cuda-shim/build/tinycc`, add `--compress-mode=none` after `--fatbin` in `NVCC_ARGS` if it is missing.
+
+```diff
+-NVCC_ARGS="--fatbin -gencode arch=compute_${ARCH#sm_},code=$ARCH --extended-lambda --expt-relaxed-constexpr"
++NVCC_ARGS="--fatbin --compress-mode=none -gencode arch=compute_${ARCH#sm_},code=$ARCH --extended-lambda --expt-relaxed-constexpr"
+```
+
+```bash
+cmake -B build -DGGML_MACUDA=ON -DMACUDA_ROOT=/path/to/macuda
+cmake --build build --config Release
+```
+
+At runtime, set `TINYNV_SOCKET` to the TinyGPU server's socket path.
+
 ### Non-Native Builds
 
 By default llama.cpp will be built for the hardware that is connected to the system at that time.

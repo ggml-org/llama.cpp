@@ -5,7 +5,7 @@
 #include "convert.cuh"
 #include "fp8.cuh"
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#ifdef GGML_CUDA_HAS_CUBLASLT
 
 template <typename src_t>
 struct fp8_abs_src {
