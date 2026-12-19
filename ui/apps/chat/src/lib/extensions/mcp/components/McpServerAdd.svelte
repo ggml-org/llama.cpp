@@ -385,10 +385,14 @@
 </script>
 
 <div class="flex flex-col gap-4 pb-4">
-	<McpServerBackButton onclick={cancel} />
+	<McpServerBackButton class="mb-4" onclick={cancel} />
 
 	<div class="flex flex-col">
 		<h3 class="text-title leading-none font-semibold select-none">{TITLE}</h3>
+
+		{#if showStdioHowTo}
+			<McpLlamaServerHowTo class="my-4" onDismiss={dismissStdioHowTo} />
+		{/if}
 
 		{#if recommendationsToShow.length > 0}
 			<div class="space-y-3 pt-2">
@@ -498,10 +502,6 @@
 						{/if}
 					{/snippet}
 				</McpServerForm>
-
-				{#if showStdioHowTo}
-					<McpLlamaServerHowTo onDismiss={dismissStdioHowTo} />
-				{/if}
 			</div>
 
 			<div class="flex justify-end gap-2">
