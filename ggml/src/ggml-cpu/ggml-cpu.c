@@ -1330,11 +1330,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
 #if defined(__k1om__)
     // KNC, Q5_K one row at a time (token generation, or the last column of an odd prompt): the 8 bit values
-    // of each column are first copied once into an aligned per-thread buffer, so the 1a kernel multiplies
+    // of each column are first copied once into an aligned per-thread buffer, so the 1b kernel multiplies
     // straight from memory, for every weight row of this chunk.
     if (type == GGML_TYPE_Q5_K && num_rows_per_vec_dot == 1 && ne12 == 1 && ne13 == 1 &&
         src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
-        void ggml_vec_dot_q5_K_q8_K_1a(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT yq);
+        void ggml_vec_dot_q5_K_q8_K_1b(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT yq);
         void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq);
         static __thread uint8_t * knc_yq1      = NULL;   // per thread, grown when needed, never freed
         static __thread size_t    knc_yq1_size = 0;
@@ -1354,7 +1354,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 float *      dst_col  = (float *) ((char *) dst->data + ir1*nb1);
                 ggml_knc_pack_q8_K_qs_1(src1_col, nbk, knc_yq1);
                 for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
-                    ggml_vec_dot_q5_K_q8_K_1a(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
+                    ggml_vec_dot_q5_K_q8_K_1b(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
                 }
             }
             return;

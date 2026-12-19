@@ -1236,6 +1236,152 @@ void ggml_vec_dot_q5_K_q8_K_1a(int n, float * restrict s, const void * restrict 
   *s = sumf;
 }
 
+// The 1b kernel: the 1a kernel for a whole row, so no C between the blocks: the scales are unpacked
+// with vector instructions (as in 2x4a), and the float sum of the row stays in a register (zmm31).
+// res: the row's float32x16_t sum, read and written; the 64 bytes after it are scratch.
+// Same integer sums and the same float steps per block as 1a, so the results are bit-identical to it.
+__attribute__((noinline))
+void GGML_Q5K_Q8K_ROW_1B (const block_q5_K * x, const block_q8_K * y, const uint8_t * yq, int nb, float32x16_t * res)
+{
+  static const uint8_t lowmask = 0x0F;
+  static const uint8_t bit5 = 0x10;
+  static const uint8_t m = 1;
+  static const uint8_t mask6 = 0x3F;
+  static const int32_t idxA[16] __attribute__((aligned(64))) = { 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7,  8, 9, 10, 11 };
+  static const int32_t idxB[16] __attribute__((aligned(64))) = { 0, 0, 0, 0,  0, 1, 2, 3,    0, 0, 0, 0,  4, 5, 6, 7 };
+
+  if (nb <= 0) return;
+  __asm__ __volatile__ (
+			"vmovaps\t(%[RES]),\t%%zmm31\n\t"                                       // the running float sum of the row
+			"lea\t64(%[RES]),\t%%r12\n\t"                                           // r12: scratch for the unpacked scales and mins of the current block
+			"mov\t%[X],\t%%r13\n\t"                                                 // r13: x, block by block
+			"mov\t%[Y],\t%%r15\n\t"                                                 // r15: y, block by block (d and bsums)
+			"mov\t%[YQ],\t%%r11\n\t"                                                // r11: the aligned copy of y->qs; 64 bytes per pass, so 256 per block
+			"mov\t%[NB],\t%%r14d\n\t"                                               // r14: blocks left
+			"vpbroadcastd\t%[MASK]%{uint8%},\t%%zmm0\n\t"                           // the low nibble mask
+			"vpbroadcastd\t%[BIT5]%{uint8%},\t%%zmm1\n\t"                           // the 5th bit
+			"vmovdqa32\t%[IDXA],\t%%zmm13\n\t"                                      // scale unpack: where the low bits of each output byte come from
+			"vmovdqa32\t%[IDXB],\t%%zmm14\n\t"                                      // and where its top two bits come from
+			"vpbroadcastd\t%[MASK]%{uint8%},\t%%zmm15\n\t"                          // 0x0F
+			"vpbroadcastd\t%[MASK6]%{uint8%},\t%%zmm16\n\t"                         // 0x3F
+			"mov\t$0xF000,\t%%ecx\n\t"                                              // lanes 12-15: mins 4-7
+			"kmov\t%%ecx,\t%%k3\n\t"
+			"mov\t$0xF0F0,\t%%ecx\n\t"                                              // lanes 4-7 and 12-15: built from two parts
+			"kmov\t%%ecx,\t%%k4\n\t"
+			"mov\t$0x5555,\t%%ecx\n\t"                                              // the even lanes, for the mins
+			"kmov\t%%ecx,\t%%k5\n\t"
+			"2:\n\t"                                                              // one block
+			"vprefetch0\t" Q5K_PF2_L1 "(%%r13)\n\t"
+			"vprefetch0\t" Q5K_PF2_L1 "+64(%%r13)\n\t"
+			"vprefetch0\t" Q5K_PF2_L1 "+128(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+64(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+128(%%r13)\n\t"
+			"vloadunpackld\t4(%%r13)%{uint8%},\t%%zmm8\n\t"                         // x->scales, one byte per lane
+			"vloadunpackhd\t68(%%r13)%{uint8%},\t%%zmm8\n\t"
+			"vpermd\t%%zmm8,\t%%zmm13,\t%%zmm9\n\t"
+			"vpermd\t%%zmm8,\t%%zmm14,\t%%zmm10\n\t"
+			"vpsrld\t$4,\t%%zmm9,\t%%zmm9%{%%k3%}\n\t"
+			"vpsrld\t$6,\t%%zmm10,\t%%zmm10\n\t"
+			"vpslld\t$4,\t%%zmm10,\t%%zmm10\n\t"
+			"vpandd\t%%zmm16,\t%%zmm9,\t%%zmm11\n\t"
+			"vpandd\t%%zmm15,\t%%zmm9,\t%%zmm11%{%%k4%}\n\t"
+			"vpord\t%%zmm10,\t%%zmm11,\t%%zmm11%{%%k4%}\n\t"
+			"vmovdqa32\t%%zmm11%{uint8%},\t(%%r12)\n\t"                           // scales in bytes 0-7, mins in 8-15: as GGML_PHI_Q5K_SCALES
+			"lea\t48(%%r13),\t%%r8\n\t"                                             // r8: x->qs
+			"mov\t%%r12,\t%%r9\n\t"                                                 // r9: the scales
+			"mov\t$0,\t%%ecx\n\t"
+			"vpbroadcastd\t%[M]%{uint8%},\t%%zmm2\n\t"                              // the qh bit to test for: start with bit 1
+			"vmovdqa32\t16(%%r13)%{uint8%},\t%%zmm3\n\t"                            // x->qh, bytes 0-15
+			"vmovdqa32\t32(%%r13)%{uint8%},\t%%zmm4\n\t"                            // x->qh, bytes 16-31
+			"vpxord\t%%zmm7,\t%%zmm7,\t%%zmm7\n\t"                                    // the integer sum of the block
+			"1:\n\t"                                                              // one pass: 64 values
+			"inc\t%%ecx\n\t"
+			"vptestmd\t%%zmm3,\t%%zmm2,\t%%k1\n\t"
+			"vptestmd\t%%zmm4,\t%%zmm2,\t%%k2\n\t"
+			"vmovdqa32\t(%%r8)%{uint8%},\t%%zmm5\n\t"
+			"vmovdqa32\t16(%%r8)%{uint8%},\t%%zmm6\n\t"
+			"vpslld\t$1,\t%%zmm2,\t%%zmm2\n\t"
+			"vpandd\t%%zmm0,\t%%zmm5,\t%%zmm8\n\t"
+			"vpandd\t%%zmm0,\t%%zmm6,\t%%zmm9\n\t"
+			"vpord\t%%zmm1,\t%%zmm8,\t%%zmm8%{%%k1%}\n\t"
+			"vpord\t%%zmm1,\t%%zmm9,\t%%zmm9%{%%k2%}\n\t"
+			"vptestmd\t%%zmm3,\t%%zmm2,\t%%k1\n\t"
+			"vptestmd\t%%zmm4,\t%%zmm2,\t%%k2\n\t"
+			"vpsrld\t$4,\t%%zmm5,\t%%zmm10\n\t"
+			"vpsrld\t$4,\t%%zmm6,\t%%zmm11\n\t"
+			"vpslld\t$1,\t%%zmm2,\t%%zmm2\n\t"
+			"vpord\t%%zmm1,\t%%zmm10,\t%%zmm10%{%%k1%}\n\t"
+			"vpord\t%%zmm1,\t%%zmm11,\t%%zmm11%{%%k2%}\n\t"
+			"vpmulld\t(%%r11)%{sint8%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpmadd231d\t16(%%r11)%{sint8%},\t%%zmm9,\t%%zmm8\n\t"
+			"vpmulld\t32(%%r11)%{sint8%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpmadd231d\t48(%%r11)%{sint8%},\t%%zmm11,\t%%zmm10\n\t"
+			"vpbroadcastd\t(%%r9)%{uint8%},\t%%zmm5\n\t"
+			"vpbroadcastd\t1(%%r9)%{uint8%},\t%%zmm6\n\t"
+			"add\t$2,\t%%r9\n\t"
+			"add\t$32,\t%%r8\n\t"
+			"add\t$64,\t%%r11\n\t"
+			"cmp\t$4,\t%%ecx\n\t"
+			"vpmadd231d\t%%zmm8,\t%%zmm5,\t%%zmm7\n\t"
+			"vpmadd231d\t%%zmm10,\t%%zmm6,\t%%zmm7\n\t"
+			"jl\t1b\n\t"
+			"vbroadcastss\t(%%r15),\t%%zmm3\n\t"                                    // y->d
+			"vbroadcastss\t(%%r13)%{float16%},\t%%zmm4\n\t"                         // x->d
+			"vmulps\t%%zmm3,\t%%zmm4,\t%%zmm5\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm7,\t%%zmm9\n\t"
+			"vfmadd231ps\t%%zmm5,\t%%zmm9,\t%%zmm31\n\t"
+			"vbroadcastss\t2(%%r13)%{float16%},\t%%zmm4\n\t"                        // x->dmin
+			"vmulps\t%%zmm3,\t%%zmm4,\t%%zmm5\n\t"
+			"vloadunpackld\t260(%%r15)%{sint16%},\t%%zmm10\n\t"                     // y->bsums, 16 x int16 as int32
+			"vloadunpackhd\t324(%%r15)%{sint16%},\t%%zmm10\n\t"
+			"vpaddd\t%%zmm10%{cdab%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpxord\t%%zmm11,\t%%zmm11,\t%%zmm11\n\t"
+			"vloadunpackld\t8(%%r12)%{uint8%},\t%%zmm11%{%%k5%}\n\t"                // mins[k] in lane 2k
+			"vloadunpackhd\t72(%%r12)%{uint8%},\t%%zmm11%{%%k5%}\n\t"
+			"vpmulld\t%%zmm11,\t%%zmm10,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm5,\t%%zmm12,\t%%zmm31\n\t"
+			"add\t$176,\t%%r13\n\t"                                                 // next block
+			"add\t$292,\t%%r15\n\t"
+			"dec\t%%r14d\n\t"
+			"jnz\t2b\n\t"
+			"vmovaps\t%%zmm31,\t(%[RES])\n\t"
+			:
+			: [X]     "r" (x),
+			  [Y]     "r" (y),
+			  [YQ]    "r" (yq),
+			  [NB]    "r" (nb),
+			  [RES]   "r" (res),
+			  [MASK]  "m" (lowmask),
+			  [BIT5]  "m" (bit5),
+			  [M]     "m" (m),
+			  [MASK6] "m" (mask6),
+			  [IDXA]  "m" (idxA),
+			  [IDXB]  "m" (idxB)
+			: "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12",
+			  "zmm13", "zmm14", "zmm15", "zmm16", "zmm31",
+			  "k1", "k2", "k3", "k4", "k5", "cc", "ecx", "r8", "r9", "r11", "r12", "r13", "r14", "r15", "memory");
+}
+
+// One row of Q5_K times one column of Q8_K, with the column's 8 bit values taken from yq
+// (packed by ggml_knc_pack_q8_K_qs_1), in one call of the 1b kernel. Bit-identical to ggml_vec_dot_q5_K_q8_K_1a.
+void ggml_vec_dot_q5_K_q8_K_1b(int n, float * restrict s, const void * restrict vx, const void * restrict vy, const void * restrict yq);
+void ggml_vec_dot_q5_K_q8_K_1b(int n, float * restrict s, const void * restrict vx, const void * restrict vy, const void * restrict yq)
+{
+  struct {
+    float32x16_t sum;
+    uint8_t      scratch[128];
+  } acc __attribute__((aligned(64)));
+
+  GGML_F32x16_VEC_ZERO(&acc.sum);
+  GGML_Q5K_Q8K_ROW_1B((const block_q5_K *) vx, (const block_q8_K *) vy, (const uint8_t *) yq, n / QK_K, &acc.sum);
+
+  float sumf = 0;
+  for (int l = 0; l < GGML_F32_EPR; ++l) sumf += ((float *) &acc.sum)[l];
+  *s = sumf;
+}
+
 // The nrc == 2 path of ggml_vec_dot_q5_K_q8_K(). Called from there.
 void ggml_vec_dot_q5_K_q8_K_2x2(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by)
 {
