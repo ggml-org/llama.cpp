@@ -54,6 +54,13 @@ static void test(void) {
         assert(!matches(except_two, "blk.46.ffn_up_exps.weight"));
         assert(!matches(except_two, "blk.47.ffn_up_exps.weight"));
 
+        assert( matches(except_mtp, "blk.400.ffn_down_exps.weight"));
+
+        const auto except_first = llm_ffn_exps_cpu_override_except(0, 1);
+        assert(!matches(except_first, "blk.0.ffn_up_exps.weight"));
+        assert( matches(except_first, "blk.10.ffn_up_exps.weight"));
+
+        assert(llm_ffn_exps_cpu_override_except(40, 1).pattern == except_mtp.pattern);
         assert(std::string(llm_ffn_exps_cpu_override_except(40, 0).pattern) == LLM_FFN_EXPS_REGEX);
     }
 

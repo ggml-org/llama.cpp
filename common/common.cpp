@@ -1236,15 +1236,6 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
-    const int64_t n_layer_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
-    if (n_layer_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), n_layer_id) == GGUF_TYPE_UINT32) {
-        info.n_layer = gguf_get_val_u32(gguf_ctx.get(), n_layer_id);
-    }
-    const int64_t nextn_id = gguf_find_key(gguf_ctx.get(), (arch + ".nextn_predict_layers").c_str());
-    if (nextn_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), nextn_id) == GGUF_TYPE_UINT32) {
-        info.n_layer_nextn = std::min(gguf_get_val_u32(gguf_ctx.get(), nextn_id), info.n_layer);
-    }
-
     return info;
 }
 
@@ -1275,6 +1266,8 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        uint32_t n_layer_all   = 0; // with the NextN layers, which are the last n_layer_nextn
+        uint32_t n_layer_nextn = 0;
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
     };
@@ -1293,12 +1286,13 @@ void common_moe_cache_fit(common_params & params) {
             if (n_ctx_auto) {
                 cparams.n_ctx = n_ctx_fit;
             }
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level, &m.n_layer_nextn);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level, &m.n_layer_nextn);
             }
+            m.n_layer_all = n_gpu_layers + n_skip;
             m.dft_own.assign(m.devs.size(), 0);
 
             // a draft model or an MTP context uses the same devices
@@ -1456,25 +1450,29 @@ void common_moe_cache_fit(common_params & params) {
         if (tbo.size() < llama_max_tensor_buft_overrides()) {
             tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
         }
-        // the MTP context has no MoE cache, so the experts of the NextN layers would run on the CPU
-        int32_t n_nextn_dev = 0;
-        if (spec_mtp) {
-            const common_gguf_info info = common_get_gguf_info(paths.front());
-            n_nextn_dev = (int32_t) info.n_layer_nextn;
-            tbo[0] = llm_ffn_exps_cpu_override_except((int32_t) (info.n_layer - info.n_layer_nextn), n_nextn_dev);
-        } else {
-            tbo[0] = llm_ffn_exps_cpu_override();
+        const uint32_t il_nextn = m.n_layer_all - m.n_layer_nextn;
+        auto place_experts = [&](uint32_t n_nextn_dev) {
+            tbo[0] = llm_ffn_exps_cpu_override_except(il_nextn, n_nextn_dev);
+            params.moe_cache_size = 0;
+            const bool ok = measure(m);
+            params.moe_cache_size = size_user;
+            return ok && (room(m) > 0 || size_user != 0);
+        };
+        // an MTP context on the main model has no MoE cache, so the experts of its NextN layers would run on the CPU
+        uint32_t n_nextn_dev = spec_mtp && !has_draft ? m.n_layer_nextn : 0;
+        bool placed = place_experts(n_nextn_dev);
+        if (!placed && n_nextn_dev > 0) {
+            LOG_WRN("%s: the experts of the MTP layers do not fit in the device memory, they run on the CPU, which makes MTP slow\n", __func__);
+            n_nextn_dev = 0;
+            placed = place_experts(n_nextn_dev);
         }
-        params.moe_cache_size = 0;
-        const bool ok = measure(m);
-        params.moe_cache_size = size_user;
-        if (!ok || (room(m) <= 0 && size_user == 0)) {
+        if (!placed) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
         }
-        line_placement = string_format("all%s, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)",
-            n_nextn_dev > 0 ? " but those of the MTP layers" : "", used_sum/MiB, free_sum/MiB);
+        line_placement = string_format("all%s (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)",
+            n_nextn_dev > 0 ? " but those of the MTP layers" : ", as -cmoe", used_sum/MiB, free_sum/MiB);
         placement_args = n_nextn_dev > 0 ? string_format("-ot '%s=CPU' ", tbo[0].pattern) : "-cmoe ";
     }
     const int64_t host_model   = host_weights(m);
