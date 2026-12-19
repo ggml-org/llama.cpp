@@ -116,6 +116,10 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_ORIN
 };
 
+// RDNA3.5: warps per block for matrices with few rows and a long K
+static constexpr int     MMVQ_RDNA3_5_WIDE_NWARPS   = 4;
+static constexpr int64_t MMVQ_RDNA3_5_WIDE_MAX_ROWS = 1024;
+
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
 #if defined(RDNA4)
     return MMVQ_PARAMETERS_RDNA4;
@@ -669,6 +673,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
+    }
+    // the host check sets halve_iters for RDNA3.5 only, see should_halve_iters
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && halve_iters) {
+        return MMVQ_RDNA3_5_WIDE_NWARPS;
     }
     return 1;
 }
@@ -1346,6 +1354,24 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// A generic code object (e.g. gfx11-generic) is built with another parameter table.
+// Use the wider block only if the compiled kernel allows it.
+template <ggml_type type>
+static bool mmvq_rdna3_5_wide_fits_kernel(const int device, const int warp_size) {
+#if defined(GGML_USE_HIP)
+    static int max_threads[GGML_CUDA_MAX_DEVICES] = { 0 };
+    if (max_threads[device] == 0) {
+        cudaFuncAttributes attr = {};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(&mul_mat_vec_q<type, 1, false, false, true>)));
+        max_threads[device] = attr.maxThreadsPerBlock;
+    }
+    return max_threads[device] == MMVQ_RDNA3_5_WIDE_NWARPS * warp_size;
+#else
+    GGML_UNUSED_VARS(device, warp_size);
+    return true;
+#endif // defined(GGML_USE_HIP)
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1416,6 +1442,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5 && GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+            // few rows launch too few warps to keep the memory busy
+            const int64_t nrows_total = (int64_t) nrows_x * nchannels_dst * nsamples_dst;
+            return !has_ids && nrows_total < MMVQ_RDNA3_5_WIDE_MAX_ROWS &&
+                blocks_per_row_x >= MMVQ_RDNA3_5_WIDE_NWARPS * blocks_per_iter_1warp * 2 &&
+                mmvq_rdna3_5_wide_fits_kernel<type>(device, warp_size);
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }
