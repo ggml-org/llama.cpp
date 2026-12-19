@@ -296,6 +296,12 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         /*.ctx      = */ &ctx_data,
     };
 
+    gguf_context * ctx = gguf_init_from_file(fname.c_str(), params);
+    if (!ctx) {
+        fprintf(stderr, "%s: failed to load '%s'\n", __func__, fname.c_str());
+        return HASH_EXIT_FAILURE;
+    }
+
     // xxh64 init
     XXH64_state_t* xxh64_model_hash_state = NULL;
     if (hash_params.xxh64) {
@@ -330,7 +336,6 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         SHA1Update( &sha1_for_uuid_ctx, (unsigned char const *)uuidv5_namespace, sizeof(uuidv5_namespace));
     }
 
-    struct gguf_context * ctx = gguf_init_from_file(fname.c_str(), params);
     const int n_tensors = gguf_get_n_tensors(ctx);
     bool tensor_layer_in_manifest = false;
     bool model_in_manifest = false;
@@ -584,7 +589,9 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         }
     }
 
-
+    if (xxh64_model_hash_state) {
+        XXH64_freeState(xxh64_model_hash_state);
+    }
     ggml_free(ctx_data);
     gguf_free(ctx);
 
