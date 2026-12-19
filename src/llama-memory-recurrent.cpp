@@ -107,7 +107,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         // rs_replay: r is the conv history [channels, d_conv - 1 + n_pend], the window then the pending columns,
         // and spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
         const int64_t n_pend     = n_rs_seq + 1;
-        const int64_t n_steps    = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
+        const int64_t n_steps    = hparams.ssm_householder_steps();
         const int64_t n_pend_gdn = n_pend*n_steps;
         const int64_t n_ch       = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
         const int64_t n_embd_r   = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();

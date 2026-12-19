@@ -222,7 +222,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
 
-    const int64_t n_steps  = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
+    const int64_t n_steps  = hparams.ssm_householder_steps();
     const int64_t n_tokens = v->ne[2];
     const int64_t n_pend   = (cparams.n_rs_seq + 1)*n_steps;
 
