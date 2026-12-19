@@ -1479,6 +1479,38 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SAMPLE_WINDOW_SIDE, hparams.downsample_window_side);
                         hparams.warmup_image_size = hparams.image_size;
                     } break;
+                case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                    {
+                        if (hparams.feature_layers.empty()) {
+                            throw std::runtime_error(mtmd_format("%s: granite-docling-v2 requires feature layer indices\n", __func__));
+                        }
+                        for (const int32_t il : hparams.feature_layers) {
+                            if (il < 0 || il >= hparams.n_layer) {
+                                throw std::runtime_error(mtmd_format(
+                                    "%s: granite-docling-v2 feature layer index %d is out of range (n_layer: %d)\n",
+                                    __func__, il, hparams.n_layer));
+                            }
+                        }
+
+                        // fixed-size tiles resized with bicubic (torchvision resample=3)
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.image_resize_pad  = PAD_NONE;
+                        // the reference resizes the whole page to grid_x*tile x grid_y*tile, stretching it to the canvas, so no aspect-preserving padding
+                        hparams.image_pad_rf      = PAD_NONE;
+                        hparams.image_pad_ov      = PAD_NONE;
+                        hparams.n_merge = 2; // coarse path pixel shuffle, 2B default
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+
+                        // crop_to_patches tiling budget, defaults mirror the HF image processor
+                        hparams.preproc_max_patches = 32;
+                        get_u32(KEY_PREPROC_MAX_PATCHES,        hparams.preproc_max_patches, false);
+                        get_u32(KEY_PREPROC_DENSE_MAX_PATCHES,  hparams.preproc_dense_max_patches, false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_SCALE,    hparams.preproc_dense_max_scale, false);
+                        get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,   hparams.preproc_dense_min_aspect, false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,   hparams.preproc_dense_max_aspect, false);
+
+                        hparams.warmup_image_size = hparams.image_size;
+                    } break;
                 default:
                     throw std::runtime_error(mtmd_format("%s: unknown vision projector type %s\n", __func__, proj_type.c_str()));
             }
@@ -1820,13 +1852,15 @@ struct mtmd_model_loader {
             // mimovl per-head attention sink bias
             layer.attn_sinks = get_tensor(mtmd_format(TN_ATTN_SINKS, prefix, il), false);
 
-            // qwen3vl deepstack layer
-            layer.deepstack_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "weight"), false);
-            layer.deepstack_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "bias"), false);
-            layer.deepstack_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "weight"), false);
-            layer.deepstack_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "bias"), false);
-            layer.deepstack_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "weight"), false);
-            layer.deepstack_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "bias"), false);
+            // qwen3vl and granite-docling-v2 deepstack layer
+            const bool deepstack_required = model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2
+                                         && hparams.is_feature_layer(il);
+            layer.deepstack_norm_w = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "weight"), deepstack_required);
+            layer.deepstack_norm_b = get_tensor(mtmd_format(TN_DEEPSTACK_NORM, il, "bias"),   deepstack_required);
+            layer.deepstack_fc1_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "weight"), deepstack_required);
+            layer.deepstack_fc1_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC1,  il, "bias"),   deepstack_required);
+            layer.deepstack_fc2_w  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "weight"), deepstack_required);
+            layer.deepstack_fc2_b  = get_tensor(mtmd_format(TN_DEEPSTACK_FC2,  il, "bias"),   deepstack_required);
             if (layer.has_deepstack()) {
                 model.n_deepstack_layers++;
             }
@@ -1868,6 +1902,13 @@ struct mtmd_model_loader {
                     LOG_WRN("%s: ffn up/down are swapped\n", __func__);
                 }
             }
+        }
+
+        if (model.proj_type == PROJECTOR_TYPE_GRANITE_DOCLING_V2 &&
+                static_cast<size_t>(model.n_deepstack_layers) != hparams.feature_layers.size()) {
+            throw std::runtime_error(mtmd_format(
+                "%s: granite-docling-v2 expected deepstack tensors for %zu feature layers, found %d\n",
+                __func__, hparams.feature_layers.size(), model.n_deepstack_layers));
         }
 
         // DAC-style residual unit: Snake, dilated conv, Snake, conv k = 1 (voxcpm2 AudioVAE)
@@ -4714,6 +4755,19 @@ struct mtmd_model_loader {
                     }
 
                 } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // coarse connector: ln_in -> pixel shuffle -> projection -> pos-embed
+                    model.mm_input_norm_w   = get_tensor(TN_MM_INP_NORM);
+                    model.mm_input_norm_b   = get_tensor(TN_MM_INP_NORM_B);
+                    model.mm_input_proj_w   = get_tensor(TN_MM_INP_PROJ);
+                    model.mm_pre_norm_w     = get_tensor(mtmd_format(TN_MM_PRE_NORM,      "weight"));
+                    model.mm_pre_norm_b     = get_tensor(mtmd_format(TN_MM_PRE_NORM,      "bias"));
+                    model.mm_ffn_down_w     = get_tensor(mtmd_format(TN_MM_DOWN,          "weight"));
+                    model.mm_post_fc_norm_w = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "weight"));
+                    model.mm_post_fc_norm_b = get_tensor(mtmd_format(TN_MM_POST_FC_NORM, "bias"));
+
+                } break;
             case PROJECTOR_TYPE_SENSENOVA_U1:
                 {
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -5023,6 +5077,8 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) con
             }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            return (img->nx() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
         case PROJECTOR_TYPE_STEP3VL:
@@ -5065,6 +5121,8 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) con
             }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_HY_V4_FLASH:
             return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_STEP3VL:
@@ -5204,6 +5262,12 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
                 // both X and Y are downscaled by the scale factor
                 int scale_factor = hparams.n_merge;
                 n_patches /= (scale_factor * scale_factor);
+            } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // fixed-size tiles; the connector pixel-shuffles by n_merge
+                GGML_ASSERT(params.n_merge > 0);
+                n_patches /= params.n_merge * params.n_merge;
             } break;
         case PROJECTOR_TYPE_GEMMA3NV:
             {
@@ -5627,6 +5691,9 @@ int mtmd_model::n_mmproj_embd() const {
             return qf_proj_blocks[0].qf_proj_linear_w->ne[1];
         case PROJECTOR_TYPE_GRANITE4_VISION:
             return qf_proj_blocks.size() * hparams.projection_dim;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            // main path + deepstack paths (one extra hidden size per tap)
+            return mm_pre_norm_w->ne[0] * (1 + n_deepstack_layers);
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
             return mm_ffn_down_w->ne[1];
