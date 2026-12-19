@@ -257,6 +257,11 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
 endif()
 
 if (LLAMA_BUILD_APP)
+    if (NOT LLAMA_BUILD_SERVER)
+        # the unified binary links llama-server-impl and llama-cli-impl, which only
+        # exist when the server and its cli are built
+        message(FATAL_ERROR "LLAMA_BUILD_APP requires LLAMA_BUILD_SERVER")
+    endif()
     add_subdirectory(app)
 endif()
 
