@@ -417,6 +417,27 @@ bool ggml_cl_iq3_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 #endif
 }
 
+// MoE expert stacks (3-D / 4-D) of the IQ types MUL_MAT_ID serves stay AoS blocks: the expert
+// GEMV and GEMM read ggml's block layout. 2-D weights keep the flat layout. A view resolves to
+// the tensor it views, so a slice of an expert stack is AoS too.
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor) {
+    if (tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    switch (tensor->type) {
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return tensor->ne[2] > 1 || tensor->ne[3] > 1;
+        default:
+            return false;
+    }
+}
+
 bool ggml_cl_iq4_xs_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor) {
 #if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
     if (const char * env = getenv("GGML_OPENCL_IQ4_XS_NOSHUFFLE")) {
