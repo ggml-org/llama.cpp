@@ -16,6 +16,7 @@ struct kv_block_t {
 
 layout (binding = 1) readonly buffer KV_QUANT_BLOCKS {kv_block_t kvBlocks[];};
 
+// reads 4 elements starting at flatElem; flatElem must be a multiple of 4
 vec4 dequant_kv_4(uint flatElem) {
     const uint ib  = flatElem / KV_BLOCK_SIZE;
     const uint iqs = flatElem % KV_BLOCK_SIZE;
