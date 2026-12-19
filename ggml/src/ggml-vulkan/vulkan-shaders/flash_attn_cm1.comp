@@ -121,6 +121,8 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
 
 #if defined(V_INTEL_LAYOUT)
 // build V B-matrices from dword loads and quad swaps, assumes the Mesa Intel register layout at subgroup size 32
+// reason is that ANV lowers row-major B coopMatLoad to one 16-bit load per element
+// TODO: revisit once ANV coopMatLoad is optimized
 #if defined(BFLOAT16)
 #define FLOAT_TYPEV2_FROM_BITS(x) uintBitsToBFloat16EXT(u16vec2(x & 0xFFFFu, x >> 16))
 #else
