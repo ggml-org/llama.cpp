@@ -108,8 +108,9 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
+        // bytes the model reads a row at a time: laid out like the other tensors, never held in memory
         size_t n_bytes() const {
-            size_t res = 0;
+            size_t res = pending;
             for (const auto & it : ranges) {
                 for (const auto & range : it.second) {
                     res += range.second - range.first;
@@ -122,6 +123,7 @@ struct llama_model_loader {
         static ggml_backend_buffer_type_t buft();
 
     private:
+        size_t pending = 0; // decided lazy without a weight to record, an allocation-free load
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
     } lazy;
