@@ -360,6 +360,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    int64_t restored_checkpoint = -1;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -479,6 +480,8 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+
+        restored_checkpoint = -1;
 
         id_slot_donor  = -1;
         id_task_donor  = -1;
@@ -2980,20 +2983,26 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int32_t keep_prefix) {
         const int id_task = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        // Keep the requested boundary and the checkpoint that worked if the hint missed.
+        const auto reserved = [&](int64_t n_tokens) {
+            return keep_prefix > 0 && (n_tokens == keep_prefix ||
+                    (params_base.n_ctx_checkpoints > 1 && n_tokens == slot.restored_checkpoint));
+        };
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
                 const auto & cur = **it;
 
                 const bool keep =
+                    reserved(cur.n_tokens) ||
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
@@ -3013,17 +3022,23 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            auto oldest = slot.prompt.checkpoints.begin();
+            while (oldest != slot.prompt.checkpoints.end() && reserved((*oldest)->n_tokens)) {
+                ++oldest;
+            }
+            if (oldest == slot.prompt.checkpoints.end()) {
+                return;
+            }
+            const auto & cur = **oldest;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(oldest);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -4601,6 +4616,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        slot.restored_checkpoint = cur.n_tokens;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4711,7 +4727,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.task->params.prefix_checkpoint >= 0;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4781,6 +4797,9 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const int32_t prefix = slot.task->params.prefix_checkpoint;
+                    const bool pin_prefix = do_checkpoint && !input_tokens.has_mtmd && slot.task->params.cache_prompt &&
+                            prefix > 0 && prefix < slot.task->n_tokens() && slot.task->n_tokens_shared == 0;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4827,6 +4846,9 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                        if (pin_prefix && slot.prompt.n_tokens() == prefix) {
+                            break;
+                        }
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
@@ -4865,8 +4887,14 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool at_prefix = pin_prefix && n_tokens_start == prefix;
+                    const bool is_user_start = at_prefix || spans.is_user_start(n_tokens_start);
+                    const bool is_last_user_message = at_prefix || n_tokens_start == last_user_pos;
+                    if (at_prefix) {
+                        do_checkpoint = slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.back()->n_tokens != prefix;
+                    } else if (pin_prefix && params_base.n_ctx_checkpoints == 1) {
+                        do_checkpoint = false;
+                    }
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4916,7 +4944,7 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, pin_prefix ? prefix : -1);
                     }
                 }
 
