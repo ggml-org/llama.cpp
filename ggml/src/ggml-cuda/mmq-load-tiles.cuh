@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common-float.cuh"
+#include "common-reduce.cuh"
 
 #include "mmq-config.cuh"
 #include "vecdotq.cuh"
@@ -595,7 +596,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
-    half2 * x_dm = (half2 *) (x_qs + 2*MMQ_TILE_NE_K);
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
 #else
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q2_K, I);
     int   * x_qs = (int   *)  x_tile;
@@ -617,21 +618,73 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
 
         const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
+        const int sc_m   = bxi->scales[kqsx];
 
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        // Re-quantize Q2_K to Q8_0 (32-element blocks) on load so the MMA path can use the faster Q8_0xQ8_1 dot products.
+        // Each of the 16 threads per row (kqsx = 0..15) owns one 16-element Q2_K sub-block; lanes (2*b, 2*b + 1) form Q8_0 block b.
+        const float2 dm     = __half22float2(bxi->dm);
+        const float  d_s    = dm.x * (sc_m & 0x0F);
+        const float  m_s    = dm.y * (sc_m >> 4);
+        // w(q) = d_s*q - m_s is linear in q in {0, 1, 2, 3}, so max |w| occurs at q = 0 or q = 3.
+        const float  amax_s = fmaxf(fabsf(m_s), fabsf(3.0f*d_s - m_s));
+        const float  amax_b = fmaxf(amax_s, ggml_cuda_shfl_xor(amax_s, 1, 16));
+
+        // Use a power-of-2 Q8_0 scale d_q8 = 2^(e - 6) derived from the IEEE-754 exponent e of amax_b * (128/127):
+        // since amax_b * (128/127) < 2^(e + 1), |w / d_q8| < 127, avoiding int8 overflow and eliminating float division.
+        // id_256 = 256 / d_q8 = 2^(14 - e) scales directly into Q8.8 fixed-point (biased exponent 127 + 14 - e = 268 - (e + 127)).
+        const uint32_t exp_bits = __float_as_uint(amax_b * (128.0f / 127.0f)) & 0x7F800000u;
+        const float    d_q8     = amax_b != 0.0f ? __uint_as_float(exp_bits - (6u << 23)) : 0.0f;
+        const float    id_256   = amax_b != 0.0f ? __uint_as_float((268u << 23) - exp_bits) : 0.0f;
+
+        if ((kqsx & 1) == 0) {
+            x_df[i*sram_stride + kqsx/2] = d_q8;
+        }
+
+        // Build a 4-byte LUT [q8(0), q8(1), q8(2), q8(3)] for this sub-block in Q8.8 fixed-point:
+        // adding 128 (+0.5 in Q8.8) puts the rounded signed int8 value directly in byte 1 of q0..q3.
+        const int q0 = __float2int_rn(-m_s * id_256) + 128;
+        const int dq = __float2int_rn( d_s * id_256);
+        const int q1 = q0 + dq;
+        const int q2 = q1 + dq;
+        const int q3 = q2 + dq;
+#ifdef GGML_USE_HIP
+        const uint32_t lut01 = ggml_hip_perm(q1, q0, 0x00000501u);
+        const uint32_t lut23 = ggml_hip_perm(q3, q2, 0x00000501u);
+        const uint32_t lut   = ggml_hip_perm(lut23, lut01, 0x05040100u);
+#else
+        const uint32_t lut01 = __byte_perm(q0, q1, 0x0051);
+        const uint32_t lut23 = __byte_perm(q2, q3, 0x0051);
+        const uint32_t lut   = __byte_perm(lut01, lut23, 0x5410);
+#endif // GGML_USE_HIP
+
+#pragma unroll
+        for (int l = 0; l < QR2_K; ++l) {
+            const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
+            const int s = k / 4; // Q2_K sub-block index (0..15) for elements 4*k .. 4*k + 3.
+
+            const uint32_t lut_l = ggml_cuda_shfl(lut, s, 16);
+
+            const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
+#ifdef GGML_USE_HIP
+            // Use v_perm_b32 directly (x_qs_k bytes are already 0..3 selectors); HIP __byte_perm with a runtime selector spills to scratch.
+            x_qs[i*sram_stride + k] = ggml_hip_perm(0, lut_l, x_qs_k);
+#else
+            // Pack the 4 byte-spaced 2-bit quants in x_qs_k into the 4 low nibbles expected by __byte_perm.
+            const int sel = __byte_perm(x_qs_k | (x_qs_k >> 4), 0, 0x0020);
+            x_qs[i*sram_stride + k] = __byte_perm(lut_l, 0, sel);
+#endif // GGML_USE_HIP
+        }
+#else
 #pragma unroll
         for (int l = 0; l < QR2_K; ++l) {
             const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
 
             const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride           + k] = x_qs_k;
-#else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + k] = x_qs_k;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
 
-        const int sc_m = bxi->scales[kqsx];
 #ifdef FAST_FP16_AVAILABLE
         const half2 x_dm_ik = __hmul2(bxi->dm, make_half2(sc_m & 0x0F, sc_m >> 4));
 #else
@@ -639,9 +692,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const half2 x_dm_ik = make_half2(bxi_dmf.x*(sc_m & 0x0F), bxi_dmf.y*(sc_m >> 4));
 #endif // FAST_FP16_AVAILABLE
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_dm[i*sram_stride         + kqsx] = x_dm_ik;
-#else
         x_dm[i*(MMQ_TILE_NE_K + 1) + kqsx] = x_dm_ik;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
