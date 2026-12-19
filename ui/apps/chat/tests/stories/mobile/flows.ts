@@ -14,9 +14,9 @@ export interface Flow {
 
 export const SETTINGS_FLOW: Flow = {
 	pages: [
-		{ note: 'Theme tiles, then a row per section', title: 'Settings' },
-		{ note: 'Switches, pickers and numbers in groups', title: 'A section' },
-		{ note: 'Under the MCP switch, in MCP', title: 'MCP' }
+		{ note: 'Theme tiles, the essential settings, then Advanced settings', title: 'Settings' },
+		{ note: 'A row per section, MCP among them', title: 'Advanced settings' },
+		{ note: 'Groups of fields; MCP has its switch, then the servers', title: 'A section' }
 	],
 	trigger: 'Settings key, bottom left of the sidebar'
 };

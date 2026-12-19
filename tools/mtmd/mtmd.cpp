@@ -5022,9 +5022,9 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
         const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
                                  ? preproc->get_video_max_frames() : 600;
         int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
-        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
+        n = std::min(n, std::min(max_frames, src_n_frames));
         n = std::max(2, (n / 2) * 2);
-        cfg.n_frames = n;
+        cfg.n_frames = std::min(n, src_n_frames);
         // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
         return cfg;
     }

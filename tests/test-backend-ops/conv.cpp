@@ -1152,6 +1152,16 @@ void add_perf_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // qwen4exp PLE depthwise conv at ubatch 2048: 4 dilated taps over 8192 channels
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2057, 1, 8192, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
 
+    // im2col with a small IC*KH*KW
+    // whisper conv1 over 80 mel bins
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {3000, 80, 1, 1}, {3, 80, 1024, 1}, 1, 0, 1, 0, 1, 0, false));
+    // first 3x3 conv on an RGB image
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {256, 256, 3, 1}, {3, 3, 3, 64}, 1, 1, 1, 1, 1, 1, true));
+    // ResNet-style 7x7 stride 2 stem on an RGB image
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {512, 512, 3, 1}, {7, 7, 3, 64}, 2, 2, 3, 3, 1, 1, true));
+    // DiT-style 2x2 patchify of 4-channel latents
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {128, 128, 4, 4}, {2, 2, 4, 64}, 2, 2, 0, 0, 1, 1, true));
+
     test_cases.emplace_back(new test_conv_2d_dw({512, 512, 256, 1}, {3, 3, 1, 256}, GGML_TYPE_F32, 1, 1, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({512, 512, 256, 1}, {3, 3, 1, 256}, GGML_TYPE_F32, 1, 1, 1, true));
     test_cases.emplace_back(new test_conv_2d_dw({112, 112, 32,  1}, {3, 3, 1, 32},  GGML_TYPE_F32, 1, 1, 1, false));
