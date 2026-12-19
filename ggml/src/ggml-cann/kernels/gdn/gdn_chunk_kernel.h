@@ -20,8 +20,7 @@
  * IN THE SOFTWARE.
  */
 
-// Parameters of the chunked GDN prefill kernel. The two SOC branches carry their own parameter block
-// and tiling budget; CANN_ARCH_* in cann_arch.h selects one.
+// Shared launch parameters and device-specific tile sizes for GDN prefill.
 
 #ifndef GGML_CANN_GDN_CHUNK_KERNEL_H
 #define GGML_CANN_GDN_CHUNK_KERNEL_H
@@ -68,7 +67,7 @@ struct gdn_chunk_rt {
 };
 
 // Upper bound of the per-block GM workspace, checked by the host planner.
-#define GDN_CHUNK_WS_END 671744u
+#define GDN_CHUNK_WS_END 614400u
 // Host tiling slots: one TCubeTiling per Matmul object.
 #define GDN_CHUNK_TILING_SLOT 1024u
 
@@ -76,6 +75,7 @@ struct gdn_chunk_rt {
 
 #define GDN_CHUNK_C 16u
 #define GDN_CHUNK_D_SMALL 64u
+#define GDN_CHUNK_D_MEDIUM 96u
 #define GDN_CHUNK_D_LARGE 128u
 #define GDN_CHUNK_PARAM_WORDS 11u
 

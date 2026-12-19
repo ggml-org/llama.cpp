@@ -49,48 +49,27 @@ static bool gdn_chunk_enabled() {
     return enabled;
 }
 
-template <typename Params>
-static void gdn_set_strides(Params & p, const ggml_tensor * dst) {
-    const ggml_tensor * q       = dst->src[0];
-    const ggml_tensor * k       = dst->src[1];
-    const ggml_tensor * v       = dst->src[2];
-    const ggml_tensor * g       = dst->src[3];
-    const ggml_tensor * beta    = dst->src[4];
-    const ggml_tensor * state   = dst->src[5];
-
-    p.q_s1 = ggml_cann_stride(q, 1, sizeof(float));
-    p.q_s2 = ggml_cann_stride(q, 2, sizeof(float));
-    p.q_s3 = ggml_cann_stride(q, 3, sizeof(float));
-    p.k_s1 = ggml_cann_stride(k, 1, sizeof(float));
-    p.k_s2 = ggml_cann_stride(k, 2, sizeof(float));
-    p.k_s3 = ggml_cann_stride(k, 3, sizeof(float));
-    p.v_s1 = ggml_cann_stride(v, 1, sizeof(float));
-    p.v_s2 = ggml_cann_stride(v, 2, sizeof(float));
-    p.v_s3 = ggml_cann_stride(v, 3, sizeof(float));
-    p.g_s1 = ggml_cann_stride(g, 1, sizeof(float));
-    p.g_s2 = ggml_cann_stride(g, 2, sizeof(float));
-    p.g_s3 = ggml_cann_stride(g, 3, sizeof(float));
-    p.b_s1 = ggml_cann_stride(beta, 1, sizeof(float));
-    p.b_s2 = ggml_cann_stride(beta, 2, sizeof(float));
-    p.b_s3 = ggml_cann_stride(beta, 3, sizeof(float));
-    p.s_s3 = ggml_cann_stride(state, 3, sizeof(float));
+static void gdn_strides(const ggml_tensor * t, uint32_t & s1, uint32_t & s2, uint32_t & s3) {
+    s1 = ggml_cann_stride(t, 1, sizeof(float));
+    s2 = ggml_cann_stride(t, 2, sizeof(float));
+    s3 = ggml_cann_stride(t, 3, sizeof(float));
 }
 
-static void gdn_set_pending_strides(gdn_kernel_params & p, const ggml_tensor * dst) {
-    const ggml_tensor * pend_k  = dst->src[6];
-    const ggml_tensor * pend_v  = dst->src[7];
-    const ggml_tensor * pend_gb = dst->src[8];
-    if (pend_k != nullptr) {
-        p.pk_s1 = ggml_cann_stride(pend_k, 1, sizeof(float));
-        p.pk_s2 = ggml_cann_stride(pend_k, 2, sizeof(float));
-        p.pk_s3 = ggml_cann_stride(pend_k, 3, sizeof(float));
-        p.pv_s1 = ggml_cann_stride(pend_v, 1, sizeof(float));
-        p.pv_s2 = ggml_cann_stride(pend_v, 2, sizeof(float));
-        p.pv_s3 = ggml_cann_stride(pend_v, 3, sizeof(float));
-        p.gb_s1 = ggml_cann_stride(pend_gb, 1, sizeof(float));
-        p.gb_s2 = ggml_cann_stride(pend_gb, 2, sizeof(float));
-        p.gb_s3 = ggml_cann_stride(pend_gb, 3, sizeof(float));
-    }
+template <typename Params>
+static void gdn_set_inputs(Params & p, const ggml_tensor * dst, int64_t logical_width) {
+    const ggml_tensor * v = dst->src[2];
+    p.s        = (uint32_t) v->ne[0];
+    p.h        = (uint32_t) v->ne[1];
+    p.hk       = (uint32_t) dst->src[0]->ne[1];
+    p.n_tokens = (uint32_t) v->ne[2];
+    p.n_seqs   = (uint32_t) v->ne[3];
+    p.scale    = 1.0f / sqrtf((float) logical_width);
+    gdn_strides(dst->src[0], p.q_s1, p.q_s2, p.q_s3);
+    gdn_strides(dst->src[1], p.k_s1, p.k_s2, p.k_s3);
+    gdn_strides(v,           p.v_s1, p.v_s2, p.v_s3);
+    gdn_strides(dst->src[3], p.g_s1, p.g_s2, p.g_s3);
+    gdn_strides(dst->src[4], p.b_s1, p.b_s2, p.b_s3);
+    p.s_s3 = ggml_cann_stride(dst->src[5], 3, sizeof(float));
 }
 
 // AscendC launch stub: block count, reserved slot, stream, then the kernel arguments. The parameter block is passed as scalars so gcc-built host code can call it.
@@ -132,18 +111,6 @@ uint64_t gdn_ub_bytes() {
         return ub;
     }();
     return bytes;
-}
-
-gdn_chunk_params gdn_chunk_make_params(const ggml_tensor * dst, int64_t logical_width) {
-    gdn_chunk_params p = {};
-    p.s        = (uint32_t) dst->src[2]->ne[0];
-    p.h        = (uint32_t) dst->src[2]->ne[1];
-    p.hk       = (uint32_t) dst->src[0]->ne[1];
-    p.n_tokens = (uint32_t) dst->src[2]->ne[2];
-    p.n_seqs   = (uint32_t) dst->src[2]->ne[3];
-    p.scale    = 1.0f / sqrtf((float) logical_width);
-    gdn_set_strides(p, dst);
-    return p;
 }
 
 #if CANN_ARCH_910B
@@ -262,34 +229,35 @@ bool gdn_chunk_gen_tiling(platform_ascendc::PlatformAscendC * plat, int32_t M, i
 }
 
 gdn_chunk_ws gdn_chunk_ws_make(uint32_t c, uint32_t dp) {
-    const uint32_t f32 = 4, bf16 = 2;
-    const uint32_t f32_cc  = c * c * f32;
-    const uint32_t f32_cd  = c * dp * f32;
-    const uint32_t f32_dd  = dp * dp * f32;
-    const uint32_t f32_c4d = (c / 4) * dp * f32;
-    const uint32_t bf_cc   = c * c * bf16;
-    const uint32_t bf_c3d  = c * 3 * dp * bf16;
-    const uint32_t bf_3cd  = 3 * c * dp * bf16;
-    const uint32_t bf_d3d  = dp * 3 * dp * bf16;
+    gdn_chunk_ws o = {};
+    auto reserve = [&](uint32_t bytes) {
+        const uint32_t offset = o.end;
+        o.end += bytes;
+        return offset;
+    };
 
-    gdn_chunk_ws o;
-    o.gkk   = 0;
-    o.gqk   = o.gkk + f32_cc;        // [C,C] f32
-    o.pk    = o.gqk + f32_cc;        // [C,D] f32
-    o.pq    = o.pk + f32_cd;         // two [C,D] f32 output tiles
-    o.u2    = o.pq + 2 * f32_cd;     // [D,D] f32
-    o.q     = o.u2 + f32_dd;         // [C,3D] bf16, A [hi|lo|hi]
-    o.k     = o.q + bf_c3d;          // [C,3D] bf16, A [hi|lo|hi]
-    o.kb    = o.k + bf_c3d;          // [C,3D] bf16, B [hi|hi|lo]
-    o.ks    = o.kb + bf_c3d;         // [3C,D] bf16, B [hi|hi|lo]
-    o.m     = o.ks + bf_3cd;         // [D,3D] bf16, B [hi|hi|lo]
-    o.intra = o.m + bf_d3d;          // [C,3C] bf16, [lo|hi|hi]
-    o.ds    = o.intra + 3 * bf_cc;  // [3C,D] bf16, [hi|lo|hi]
-    o.dall  = o.ds + bf_3cd;         // [C,D] f32, solved blocks of D
-    o.lf    = o.dall + f32_cd;       // [C,C] f32, full L
-    o.c1    = o.lf + f32_cc;         // [C/4,D] f32
-    o.qs    = o.c1 + f32_c4d;        // [C,3D] bf16, A [hi|lo|hi], q*kScaleQ*exp(c_t)
-    o.end   = o.qs + bf_c3d;
+    const uint32_t gram = c * c * sizeof(float);
+    const uint32_t tile = c * dp * sizeof(float);
+    const uint32_t operand = 3 * c * dp * sizeof(uint16_t);
+    o.gkk   = reserve(gram);
+    o.gqk   = reserve(gram);
+    o.pk    = reserve(tile);
+    o.pq    = reserve(2 * tile); // alternating output tiles
+    o.u2    = reserve(dp * dp * sizeof(float));
+    o.q     = reserve(operand);
+    o.k     = reserve(operand);
+    o.kb    = reserve(operand);
+    o.ks    = reserve(operand);
+    o.m     = reserve(3 * dp * dp * sizeof(uint16_t));
+    o.intra = reserve(3 * c * c * sizeof(uint16_t));
+    o.ds    = reserve(operand);
+    o.qs    = reserve(operand);
+
+    // After projection flag 13, the solve can reuse the Q, K and transposed K operands.
+    o.dall = o.q;
+    o.lf = o.dall + tile;
+    o.c1 = o.lf + gram;
+    GGML_ASSERT(o.c1 + tile / 4 <= o.ks);
     return o;
 }
 
@@ -329,7 +297,7 @@ const gdn_chunk_host_tiling * gdn_chunk_get_tiling(uint32_t dp) {
     rt.ub_q   = c * c / 2 * 4;
     rt.ub_hi  = c * hd * 2;
     rt.ub_lo  = rt.ub_hi;
-    rt.ub_s   = 4096;
+    rt.ub_s   = 12 * c * sizeof(float); // four scalar arrays and eight broadcast lanes
     rt.ub_decay = c * c * sizeof(float);
     const uint32_t ub = rt.ub_m + rt.ub_a + rt.ub_b + rt.ub_t + rt.ub_g + rt.ub_q +
                         rt.ub_hi + rt.ub_lo + rt.ub_s + rt.ub_decay;
@@ -381,12 +349,11 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
         return false;
     }
     if (s == 128) {
-        // On 910B4, fewer pairs let the vector kernel split more rows across cores.
-        // A short second tile costs an extra Cube pass unless the vector cores are already full.
-        const int64_t min_tokens = pairs < 12 ? 4 * GDN_CHUNK_C :
-                                   pairs < 32 ? GDN_CHUNK_C : pairs == 48 ? 48 : 56;
-        const bool short_tail = n_tokens > GDN_CHUNK_C && n_tokens < 80;
-        if (n_tokens < min_tokens || (short_tail && pairs != 48)) {
+        // A nearly empty tile pays for a full Cube pass. With fewer pairs, the vector kernel can split more rows.
+        const int64_t min_tokens = pairs < 12 ? 128 : pairs < 24 ? GDN_CHUNK_C : 48;
+        const bool short_tail = pairs < 12 ? (n_tokens > 128 && n_tokens < 144) :
+                                pairs < 24 && n_tokens > GDN_CHUNK_C && n_tokens < 68;
+        if (n_tokens < min_tokens || short_tail) {
             return false;
         }
     } else if (pairs < 16 || n_tokens < 2 * GDN_CHUNK_C ||
@@ -430,7 +397,8 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 
     const gdn_chunk_host_tiling & tiling = *tiling_p;
 
-    gdn_chunk_params p = gdn_chunk_make_params(dst, s);
+    gdn_chunk_params p = {};
+    gdn_set_inputs(p, dst, s);
     p.n_chunks = (p.n_tokens - 1) / GDN_CHUNK_C + 1;
     p.out_tok_stride = (uint32_t) (dst->nb[1] / sizeof(float));
 
@@ -481,7 +449,8 @@ void gdn_chunk_run(ggml_backend_cann_context & ctx, ggml_tensor * dst, int64_t l
     const ggml_tensor * g     = dst->src[3];
     const ggml_tensor * beta  = dst->src[4];
     const ggml_tensor * state = dst->src[5];
-    const gdn_chunk_params p = gdn_chunk_make_params(dst, logical_width);
+    gdn_chunk_params p = {};
+    gdn_set_inputs(p, dst, logical_width);
 
     uint64_t words[GDN_CHUNK_PARAM_WORDS] = {};
     memcpy(words, &p, sizeof(p));
@@ -565,13 +534,15 @@ bool gdn_chunk_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     const int64_t t = v->ne[2];
     const int64_t b = v->ne[3];
 
-    // At width 128 the direct Cube path pays off before the vector kernel starts splitting rows.
-    const int64_t min_tokens = d == GDN_CHUNK_D_LARGE ? 3 : (h == 1 && b == 1 ? 64 : 8);
+    // Wider native tiles pay off before the vector kernel starts splitting rows.
+    const bool wide = d == GDN_CHUNK_D_MEDIUM || d == GDN_CHUNK_D_LARGE;
+    const int64_t min_tokens = wide ? 3 : (h == 1 && b == 1 ? 64 : 8);
     if (d < 1 || d > GDN_CHUNK_D_LARGE || h < 1 || b < 1 ||
             b > UINT16_MAX / h || t < min_tokens) {
         return false;
     }
-    const int64_t p = d <= GDN_CHUNK_D_SMALL ? GDN_CHUNK_D_SMALL : GDN_CHUNK_D_LARGE;
+    const int64_t p = d <= GDN_CHUNK_D_SMALL ? GDN_CHUNK_D_SMALL :
+                      d <= GDN_CHUNK_D_MEDIUM ? GDN_CHUNK_D_MEDIUM : GDN_CHUNK_D_LARGE;
     const bool pad = d != p;
     // For aligned rows the vector kernel avoids the extra copies on short or narrow inputs.
     if (pad && d % 8 == 0 && (d <= GDN_CHUNK_D_SMALL || t < 32 || h * b < 4)) {
@@ -729,21 +700,17 @@ void ggml_cann_gated_delta_net(ggml_backend_cann_context & ctx, ggml_tensor * ds
     }
 
     gdn_kernel_params p = {};
-
-    p.s        = (uint32_t) v->ne[0];
-    p.h        = (uint32_t) v->ne[1];
-    p.hk       = (uint32_t) q->ne[1];
-    p.n_tokens = (uint32_t) v->ne[2];
-    p.n_seqs   = (uint32_t) v->ne[3];
+    gdn_set_inputs(p, dst, v->ne[0]);
     p.g0       = (uint32_t) g->ne[0];
     p.k_snap   = k_snap;
     const int32_t n_pend = pend_k != nullptr ? ggml_get_op_params_i32(dst, 1) : 0;
     p.n_pend   = n_pend > 0 ? (uint32_t) n_pend : 0;
     p.keep     = (pend_k != nullptr && ggml_get_op_params_i32(dst, 2) != 0) ? 1 : 0;
-    p.scale    = 1.0f / sqrtf((float) p.s);
-
-    gdn_set_strides(p, dst);
-    gdn_set_pending_strides(p, dst);
+    if (pend_k) {
+        gdn_strides(pend_k,  p.pk_s1, p.pk_s2, p.pk_s3);
+        gdn_strides(pend_v,  p.pv_s1, p.pv_s2, p.pv_s3);
+        gdn_strides(pend_gb, p.gb_s1, p.gb_s2, p.gb_s3);
+    }
 
     void * out_ptr = dst->data;
     const uint32_t pairs = p.h * p.n_seqs;

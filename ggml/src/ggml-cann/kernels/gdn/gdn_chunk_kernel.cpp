@@ -40,8 +40,8 @@
 //
 // Flags (cross-core, 0x2 mode): AIV->AIC is the AND of both AIVs, AIC->AIV is a broadcast.
 //   7 V0 done   8 grams done   9 D+Gqk written   10 state GEMM done   11 block solved
-//   12 correction ready   13 projections done   14 intra done (O tile final)
-// Flag 7 must be preceded by a PipeBarrier<PIPE_ALL>: a PIPE_MTE3 set does not order pending MTE3 writes on this part. Nothing may be set for chunk n+1 while chunk n's flag is in flight.
+//   12 correction ready   13 K projection done   14 intra done (O tile final)
+// Drain all pipes before flag 7. PIPE_MTE3 alone does not order pending writes.
 
 #define ASCENDC_CUBE_ONLY
 #include "lib/matmul_intf.h"
@@ -55,33 +55,23 @@ constexpr uint32_t C = GDN_CHUNK_C;
 constexpr uint32_t E_CC = C * C;
 constexpr uint32_t K3C = 3 * C;  // 192, GEMM K for intra/state
 
-// The head size is a runtime value here: dp = round_up(s, 32) is the padded width every tile works on, h_d = dp/2
-// is the value-column half of one AIV. The workspace offsets and the UB sizes are computed on the host
-// from the real shape and passed in gdn_chunk_rt; nothing below assumes a particular s.
+constexpr uint32_t TILING_SLOT = GDN_CHUNK_TILING_SLOT;
+constexpr uint32_t T_GP = 0, T_INTRA = 1, T_STATE = 2, T_CORR = 3, T_RT = 4;
 
-constexpr uint32_t TILING_SLOT = 1024;
-constexpr uint32_t T_GP = 0, T_INTRA = 1, T_STATE = 2, T_CORR = 3;
-constexpr uint32_t GDN_CHUNK_RT_SLOT = 4;   // gdn_chunk_rt, behind the four TCubeTilings
-
-// UB small-area layout (floats), 1024 floats total
-constexpr uint32_t SS_G = 0, SS_C = 64, SS_A = 128, SS_BETA = 192, SS_F = 256, SS_SCALE = 320;
-
-__aicore__ inline void CopyTiling(TCubeTiling* tiling, __gm__ uint8_t* tilingGM)
-{
-    uint32_t* ptr = reinterpret_cast<uint32_t*>(tiling);
-    auto tiling32 = reinterpret_cast<__gm__ uint32_t*>(tilingGM);
-    for (uint32_t i = 0; i < sizeof(TCubeTiling) / sizeof(uint32_t); i++, ptr++) {
-        *ptr = *(tiling32 + i);
+template <typename T>
+__aicore__ inline void LoadTiling(T & dst, GM_ADDR base, uint32_t slot) {
+    static_assert(sizeof(T) % sizeof(uint32_t) == 0);
+    auto * out = reinterpret_cast<uint32_t *>(&dst);
+    auto * src = reinterpret_cast<__gm__ uint32_t *>(base + slot * TILING_SLOT);
+    for (uint32_t i = 0; i < sizeof(T) / sizeof(uint32_t); ++i) {
+        out[i] = src[i];
     }
 }
 
-__aicore__ inline void CopyRt(gdn_chunk_rt* rt, __gm__ uint8_t* rtGM)
-{
-    uint32_t* ptr = reinterpret_cast<uint32_t*>(rt);
-    auto src32 = reinterpret_cast<__gm__ uint32_t*>(rtGM);
-    for (uint32_t i = 0; i < sizeof(gdn_chunk_rt) / sizeof(uint32_t); i++, ptr++) {
-        *ptr = *(src32 + i);
-    }
+template <HardEvent E>
+__aicore__ inline void Sync(int32_t id = 0) {
+    SetFlag<E>(id);
+    WaitFlag<E>(id);
 }
 
 // f32 -> bf16 hi/lo split (round-to-nearest-even)
@@ -94,9 +84,7 @@ __aicore__ inline void SplitHiLo(const LocalTensor<bfloat16_t>& hi, const LocalT
     Cast(lo, tmp, RoundMode::CAST_RINT, n);
 }
 
-// ---------------------------------------------------------------------------
 // Cube side: full-width operands written by both AIVs
-// ---------------------------------------------------------------------------
 using MmIn = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, bfloat16_t>;
 using MmOut = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, float>;
 using MmObj = Matmul<MmIn, MmIn, MmOut>;
@@ -115,19 +103,47 @@ __aicore__ inline void Gemm(MM & mm, int32_t m, int32_t n, int32_t k,
     mm.IterateAll(c, accumulate);
 }
 
+// Both sides of the MIX kernel use the same per-pair workspace.
+struct GdnWorkspace {
+    GlobalTensor<bfloat16_t> qOp, qsOp, kOp, kOpB, ksOp, mOp, dOpS, intra;
+    GlobalTensor<float> dAll, lf, gkk, gqk, pk, u2, c1, oScr;
+
+    __aicore__ inline void Bind(GM_ADDR wh, const gdn_chunk_rt & rt) {
+        const auto & ws = rt.ws;
+        const uint32_t dp = rt.dp, k3d = 3 * dp, e_cd = C * dp;
+        auto asBf = [](__gm__ uint8_t * p) { return reinterpret_cast<__gm__ bfloat16_t *>(p); };
+        qOp.SetGlobalBuffer(asBf(wh + ws.q), C * k3d);
+        qsOp.SetGlobalBuffer(asBf(wh + ws.qs), C * k3d);
+        kOp.SetGlobalBuffer(asBf(wh + ws.k), C * k3d);
+        kOpB.SetGlobalBuffer(asBf(wh + ws.kb), C * k3d);
+        ksOp.SetGlobalBuffer(asBf(wh + ws.ks), K3C * dp);
+        mOp.SetGlobalBuffer(asBf(wh + ws.m), dp * k3d);
+        intra.SetGlobalBuffer(asBf(wh + ws.intra), C * K3C);
+        dOpS.SetGlobalBuffer(asBf(wh + ws.ds), K3C * dp);
+        dAll.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.dall), e_cd);
+        lf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.lf), E_CC);
+        c1.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.c1), (C / 4) * dp);
+        gkk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.gkk), E_CC);
+        gqk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.gqk), E_CC);
+        pk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pk), e_cd);
+        u2.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.u2), dp * dp);
+        // O scratch, double buffered by chunk parity starting at ws.pq
+        oScr.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pq), 2 * e_cd);
+    }
+};
+
 __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uint32_t nChunks, uint32_t valid_last,
                                const gdn_chunk_rt& rt, AscendC::TPipe* pipe)
 {
     TCubeTiling tGP, tIntra, tState, tCorr;
-    CopyTiling(&tGP, tilingGm + T_GP * TILING_SLOT);
-    CopyTiling(&tIntra, tilingGm + T_INTRA * TILING_SLOT);
-    CopyTiling(&tState, tilingGm + T_STATE * TILING_SLOT);
-    CopyTiling(&tCorr, tilingGm + T_CORR * TILING_SLOT);
+    LoadTiling(tGP, tilingGm, T_GP);
+    LoadTiling(tIntra, tilingGm, T_INTRA);
+    LoadTiling(tState, tilingGm, T_STATE);
+    LoadTiling(tCorr, tilingGm, T_CORR);
 
     const uint32_t dp   = rt.dp;
     const uint32_t k3d  = 3 * dp;
     const uint32_t e_cd = C * dp;
-    const gdn_chunk_ws & ws = rt.ws;
 
     MmObj mmGP, mmIntra, mmState;
     MmObjF mmCorr;
@@ -138,56 +154,34 @@ __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uin
     mmState.SetOrgShape(dp, dp, K3C, K3C);
     mmCorr.SetOrgShape(C / 4, dp, C, C);
 
-    auto asBf = [](__gm__ uint8_t* p) { return reinterpret_cast<__gm__ bfloat16_t*>(p); };
-
-    GlobalTensor<bfloat16_t> qOp, qsOp, kOp, kOpB, ksOp, mOp, dOpS;
-    GlobalTensor<bfloat16_t> intra;
-    GlobalTensor<float> dAll, lf;
-    GlobalTensor<float> gkk, gqk, pk, u2, c1;
-    qOp.SetGlobalBuffer(asBf(wh + ws.q), C * k3d);
-    qsOp.SetGlobalBuffer(asBf(wh + ws.qs), C * k3d);
-    kOp.SetGlobalBuffer(asBf(wh + ws.k), C * k3d);
-    kOpB.SetGlobalBuffer(asBf(wh + ws.kb), C * k3d);
-    ksOp.SetGlobalBuffer(asBf(wh + ws.ks), K3C * dp);
-    mOp.SetGlobalBuffer(asBf(wh + ws.m), dp * k3d);
-    intra.SetGlobalBuffer(asBf(wh + ws.intra), C * K3C);
-    dOpS.SetGlobalBuffer(asBf(wh + ws.ds), K3C * dp);
-    dAll.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.dall), e_cd);
-    lf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.lf), E_CC);
-    c1.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.c1), (C / 4) * dp);
-    gkk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.gkk), E_CC);
-    gqk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.gqk), E_CC);
-    pk.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pk), e_cd);
-    u2.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.u2), dp * dp);
-    // O scratch, double buffered by chunk parity starting at ws.pq
-    GlobalTensor<float> oScr;
-    oScr.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws.pq), 2 * e_cd);
+    GdnWorkspace w;
+    w.Bind(wh, rt);
 
     for (uint32_t n = 0; n < nChunks; ++n) {
         CrossCoreWaitFlag<0x2>(7);   // V0 done on BOTH AIVs: operands ready
-        Gemm(mmGP, C, C, k3d, kOp, kOpB, gkk, true);
-        Gemm(mmGP, C, C, k3d, qOp, kOpB, gqk, true);
+        Gemm(mmGP, C, C, k3d, w.kOp, w.kOpB, w.gkk, true);
+        Gemm(mmGP, C, C, k3d, w.qOp, w.kOpB, w.gqk, true);
         CrossCoreSetFlag<0x2, PIPE_FIX>(8);   // grams done: L / Gqk masks can start
-        // the Q projection uses the exp(c_t)-scaled q layout and writes O's first term straight into the scratch tile (parity of the chunk), so O needs no vector work and no pq round trip
-        GlobalTensor<float> oT = oScr[(n & 1u) * e_cd];
-        Gemm(mmGP, C, dp, k3d, kOp, mOp, pk, true);
-        Gemm(mmGP, C, dp, k3d, qsOp, mOp, oT, true);
-        CrossCoreSetFlag<0x2, PIPE_FIX>(13);  // projections done: Delta can start
+        // The scaled Q projection initializes this output tile before the intra-chunk accumulation.
+        GlobalTensor<float> oT = w.oScr[(n & 1u) * e_cd];
+        Gemm(mmGP, C, dp, k3d, w.kOp, w.mOp, w.pk, true);
+        CrossCoreSetFlag<0x2, PIPE_FIX>(13);  // Start the solve while the Cube projects Q.
+        Gemm(mmGP, C, dp, k3d, w.qsOp, w.mOp, oT, true);
         const uint32_t rows = n + 1 == nChunks ? valid_last : C;
         for (uint32_t row = C / 4; row < rows; row += C / 4) {
             CrossCoreWaitFlag<0x2>(11);
-            Gemm(mmCorr, C / 4, dp, C, lf[row * C], dAll, c1, false);
+            Gemm(mmCorr, C / 4, dp, C, w.lf[row * C], w.dAll, w.c1, false);
             CrossCoreSetFlag<0x2, PIPE_FIX>(12);
         }
         CrossCoreWaitFlag<0x2>(9);   // V1 done on BOTH AIVs: masked Gqk + D ready
         // state GEMM FIRST so the M update (the chain) does not wait for the intra (pure output)
         mmState.SetOrgShape(dp, dp, K3C, K3C);
         mmState.SetTail(dp, dp, K3C);
-        mmState.SetTensorA(dOpS, true);
-        mmState.SetTensorB(ksOp, false);
-        mmState.IterateAll(u2, 0);
+        mmState.SetTensorA(w.dOpS, true);
+        mmState.SetTensorB(w.ksOp, false);
+        mmState.IterateAll(w.u2, 0);
         CrossCoreSetFlag<0x2, PIPE_FIX>(10);  // state done: M update can start
-        Gemm(mmIntra, C, dp, K3C, intra, dOpS, oT, false, 1);
+        Gemm(mmIntra, C, dp, K3C, w.intra, w.dOpS, oT, false, 1);
         CrossCoreSetFlag<0x2, PIPE_FIX>(14);  // intra done: O tile final in the scratch
     }
     // both AIVs of this block are done writing (state store included) before the AIC leaves
@@ -198,9 +192,7 @@ __aicore__ inline void RunCube(__gm__ uint8_t* wh, __gm__ uint8_t* tilingGm, uin
     mmCorr.End();
 }
 
-// ---------------------------------------------------------------------------
-// Vector side, value-dim split: this AIV owns value columns [sub*64, sub*64+64)
-// ---------------------------------------------------------------------------
+// Each AIV owns half of the padded value columns.
 class GdnVec {
 public:
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR m0,
@@ -212,29 +204,6 @@ public:
     __aicore__ inline void Finish();
 
 private:
-    __aicore__ inline void SyncVtoS(int32_t id) { SetFlag<HardEvent::V_S>(id); WaitFlag<HardEvent::V_S>(id); }
-    __aicore__ inline void SyncStoV(int32_t id) { SetFlag<HardEvent::S_V>(id); WaitFlag<HardEvent::S_V>(id); }
-    __aicore__ inline void SyncMte2toV(int32_t id)
-    {
-        SetFlag<HardEvent::MTE2_V>(id);
-        WaitFlag<HardEvent::MTE2_V>(id);
-    }
-    __aicore__ inline void SyncVtoMte3(int32_t id)
-    {
-        SetFlag<HardEvent::V_MTE3>(id);
-        WaitFlag<HardEvent::V_MTE3>(id);
-    }
-    __aicore__ inline void SyncVtoMte2(int32_t id)
-    {
-        SetFlag<HardEvent::V_MTE2>(id);
-        WaitFlag<HardEvent::V_MTE2>(id);
-    }
-    __aicore__ inline void SyncMte3toV(int32_t id)
-    {
-        SetFlag<HardEvent::MTE3_V>(id);
-        WaitFlag<HardEvent::MTE3_V>(id);
-    }
-
     // valid value columns of a tile that starts at column c0 of an op tensor (real head size s)
     __aicore__ inline uint32_t ColsAt(uint32_t c0) const
     {
@@ -247,7 +216,7 @@ private:
     // valid token rows of chunk n: the last chunk may be shorter than the C-row tile
     __aicore__ inline uint32_t RowsHere(uint32_t n) const
     {
-        return (n + 1u == nChunks_) ? valid_last_ : C;
+        return (n + 1u == params_.n_chunks) ? valid_last_ : C;
     }
 
     // strided [rows, s] op tensor -> [rows, h_d] UB, columns [c0, c0+h_d). The columns past s and the rows past
@@ -257,9 +226,9 @@ private:
     {
         const uint32_t vc = ColsAt(c0);
         if (vc < h_d_) {
-            SyncVtoMte2(0);
+            Sync<HardEvent::V_MTE2>();
             Duplicate(ub, 0.0f, C * h_d_);
-            SyncVtoMte2(0);
+            Sync<HardEvent::V_MTE2>();
         }
         if (vc > 0) {
             DataCopyParams p;
@@ -269,10 +238,10 @@ private:
             p.dstStride  = (uint16_t) ((h_d_ - vc) * 4 / 32);
             DataCopy(ub, gm[row_off + c0], p);
         }
-        if (rows < C) {
-            SyncMte2toV(0);
+        if (vc == h_d_ && rows < C) {
+            Sync<HardEvent::MTE2_V>();
             Duplicate(ub[rows * h_d_], 0.0f, (C - rows) * h_d_);
-            SyncVtoMte2(0);
+            Sync<HardEvent::V_MTE2>();
         }
     }
     // strided [rows, h_d] UB -> [rows, s] op tensor, columns [c0, c0+h_d)
@@ -319,11 +288,11 @@ private:
     // The caller guarantees chunk m's intra is done and that the Cube will not reuse the tile before the flush (the scratch is double buffered by chunk parity).
     __aicore__ inline void FlushO(uint32_t m)
     {
-        LoadColumns(T_, oScrG_, (m & 1u) * C, C);
-        SyncMte2toV(0);
-        SyncVtoMte3(0);
-        CopyOutColsF32S(oG_, T_, (uint64_t) m * C * out_tok_stride_, c0_, RowsHere(m), out_tok_stride_);
-        SyncMte3toV(0);   // T_ is reused by the vector unit later
+        LoadColumns(T_, w.oScr, (m & 1u) * C, C);
+        Sync<HardEvent::MTE2_V>();
+        Sync<HardEvent::V_MTE3>();
+        CopyOutColsF32S(oG_, T_, (uint64_t) m * C * params_.out_tok_stride, c0_, RowsHere(m), params_.out_tok_stride);
+        Sync<HardEvent::MTE3_V>();   // T_ is reused by the vector unit later
     }
     // Broadcast one 32-byte block per token and reuse it across the row.
     __aicore__ inline void ScaleRows(const LocalTensor<float> & dst, const LocalTensor<float> & src,
@@ -343,6 +312,7 @@ private:
         const UnaryRepeatParams rp(1, 1, 8, 8);
         for (uint32_t t = t0 + 1; t < t1; ++t) {
             auto row = A_[t * h_d_];
+#pragma unroll 4
             for (uint32_t j = t0; j < t; ++j) {
                 Axpy<float, float, false>(row, A_[j * h_d_], -G_.GetValue(t * C + j), (uint64_t) 0, 1, rp);
             }
@@ -350,22 +320,15 @@ private:
         ResetMask();
     }
 
-    uint32_t nChunks_, sub_, c0_;
-    uint32_t nHeads_, h_;
-    uint32_t q_s2_, k_s2_, v_s2_, g_s2_, b_s2_, out_tok_stride_;
-    uint32_t g_s1_, b_s1_;
+    gdn_chunk_params params_;
+    uint32_t sub_, c0_, h_;
     // runtime shape: real head size, padded head size, per-AIV value width and the derived tile sizes
     uint32_t s_, dp_, h_d_, k3d_, e_cd_, e_ch_, valid_last_;
-    float scale_;
-    gdn_chunk_ws ws_;
+    GdnWorkspace w;
     TBuf<TPosition::VECCALC> bufM_, bufA_, bufB_, bufT_, bufG_, bufQ_, bufHi_, bufLo_, bufS_, bufDecay_;
-    LocalTensor<float> Mf_, A_, B_, T_, G_, Q_, SG_, SC_, SA_, SBeta_, SF_, scales_, decay_;
+    LocalTensor<float> Mf_, A_, B_, T_, G_, Q_, SC_, SA_, SBeta_, SF_, scales_, decay_;
     LocalTensor<bfloat16_t> Hi_, Lo_;
-    GlobalTensor<float> qG_, kG_, vG_, gG_, betaG_, m0G_, oG_, m1G_, oScrG_;
-    GlobalTensor<float> gkkG_, gqkG_, pkG_, u2G_;
-    GlobalTensor<bfloat16_t> qOpG_, qsOpG_, kOpG_, kOpBG_, ksOpG_, mOpG_, dOpSG_;
-    GlobalTensor<bfloat16_t> intraG_;
-    GlobalTensor<float> dAllG_, lfG_, c1G_;
+    GlobalTensor<float> qG_, kG_, vG_, gG_, betaG_, m0G_, oG_, m1G_;
 };
 
 __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR m0,
@@ -380,20 +343,9 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
     e_cd_ = C * dp_;
     e_ch_ = C * h_d_;
     valid_last_ = p.n_tokens - (p.n_chunks - 1) * C;
-    scale_ = p.scale;
-    ws_ = rt.ws;
     c0_  = sub * h_d_;
-    nChunks_ = p.n_chunks;
-    nHeads_ = p.h;
+    params_ = p;
     h_ = h;
-    g_s1_ = p.g_s1;
-    b_s1_ = p.b_s1;
-    q_s2_ = p.q_s2;
-    k_s2_ = p.k_s2;
-    v_s2_ = p.v_s2;
-    g_s2_ = p.g_s2;
-    b_s2_ = p.b_s2;
-    out_tok_stride_ = p.out_tok_stride;
 
     qG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(q), (uint64_t) 1 << 31);
     kG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(k), (uint64_t) 1 << 31);
@@ -403,25 +355,7 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
     m0G_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m0), (uint64_t) s_ * s_);
     oG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(o), (uint64_t) 1 << 31);
     m1G_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(m1), (uint64_t) s_ * s_);
-    oScrG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wsBlock + ws_.pq), 2 * e_cd_);
-
-    __gm__ uint8_t* wh = wsBlock;
-    auto asBf = [](__gm__ uint8_t* q) { return reinterpret_cast<__gm__ bfloat16_t*>(q); };
-    gkkG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.gkk), E_CC);
-    gqkG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.gqk), E_CC);
-    pkG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.pk), e_cd_);
-    u2G_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.u2), dp_ * dp_);
-    qOpG_.SetGlobalBuffer(asBf(wh + ws_.q), C * k3d_);
-    qsOpG_.SetGlobalBuffer(asBf(wh + ws_.qs), C * k3d_);
-    kOpG_.SetGlobalBuffer(asBf(wh + ws_.k), C * k3d_);
-    kOpBG_.SetGlobalBuffer(asBf(wh + ws_.kb), C * k3d_);
-    ksOpG_.SetGlobalBuffer(asBf(wh + ws_.ks), K3C * dp_);
-    mOpG_.SetGlobalBuffer(asBf(wh + ws_.m), dp_ * k3d_);
-    intraG_.SetGlobalBuffer(asBf(wh + ws_.intra), C * K3C);
-    dAllG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.dall), e_cd_);
-    lfG_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.lf), E_CC);
-    c1G_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wh + ws_.c1), (C / 4) * dp_);
-    dOpSG_.SetGlobalBuffer(asBf(wh + ws_.ds), K3C * dp_);
+    w.Bind(wsBlock, rt);
 
     pipe->InitBuffer(bufM_, rt.ub_m);      // persistent state (its half)
     pipe->InitBuffer(bufA_, rt.ub_a);
@@ -442,12 +376,11 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
     Hi_ = bufHi_.Get<bfloat16_t>();
     Lo_ = bufLo_.Get<bfloat16_t>();
     LocalTensor<float> s = bufS_.Get<float>();
-    SG_ = s[SS_G];
-    SC_ = s[SS_C];
-    SA_ = s[SS_A];
-    SBeta_ = s[SS_BETA];
-    SF_ = s[SS_F];
-    scales_ = s[SS_SCALE];
+    SC_ = s;
+    SA_ = s[C];
+    SBeta_ = s[2 * C];
+    SF_ = s[3 * C];
+    scales_ = s[4 * C];
     decay_ = bufDecay_.Get<float>();
 
     // persistent state: this AIV's rows [c0_, c0_+h_d_) of M0 (value dim = M rows). M0 is a [s,s] row-major tile
@@ -457,7 +390,7 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
         DataCopy(Mf_, m0G_[(uint64_t) c0_ * s_], h_d_ * dp_);
     } else {
         Duplicate(Mf_, 0.0f, h_d_ * dp_);
-        SyncVtoMte2(0);
+        Sync<HardEvent::V_MTE2>();
         if (srows > 0) {
             DataCopyParams p;
             p.blockCount = (uint16_t) srows;
@@ -467,90 +400,94 @@ __aicore__ inline void GdnVec::Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, 
             DataCopy(Mf_, m0G_[(uint64_t) c0_ * s_], p);
         }
     }
-    SyncMte2toV(0);
+    Sync<HardEvent::MTE2_V>();
 }
 
 // V0: cumsum, decay factors, q/k/ks hi-lo and state hi-lo operand prep -> GM
 __aicore__ inline void GdnVec::Phase0(uint32_t n)
 {
     const uint32_t rows = RowsHere(n);
-    const uint32_t gate_count = rows * nHeads_;
+    const uint32_t gate_count = rows * params_.h;
     // Stage contiguous gate rows only when the transfer fits the aligned scratch buffers.
-    const bool gate_blk = g_s1_ == 1u && b_s1_ == 1u && g_s2_ == nHeads_ && b_s2_ == nHeads_ &&
+    const bool gate_blk = params_.g_s1 == 1u && params_.b_s1 == 1u && params_.g_s2 == params_.h && params_.b_s2 == params_.h &&
                           (gate_count & 7u) == 0 && gate_count <= e_ch_ && gate_count <= E_CC;
     if (gate_blk) {
-        DataCopy(T_, gG_[(uint64_t) n * C * g_s2_], gate_count);
-        DataCopy(G_, betaG_[(uint64_t) n * C * b_s2_], gate_count);
+        DataCopy(T_, gG_[(uint64_t) n * C * params_.g_s2], gate_count);
+        DataCopy(G_, betaG_[(uint64_t) n * C * params_.b_s2], gate_count);
     }
-    CopyInColsF32S(A_, qG_, (uint64_t) n * C * q_s2_, c0_, rows, q_s2_);
-    CopyInColsF32S(B_, kG_, (uint64_t) n * C * k_s2_, c0_, rows, k_s2_);
+    CopyInColsF32S(A_, qG_, (uint64_t) n * C * params_.q_s2, c0_, rows, params_.q_s2);
+    CopyInColsF32S(B_, kG_, (uint64_t) n * C * params_.k_s2, c0_, rows, params_.k_s2);
 
-    // scalar prefix sum (64 iterations), 8 values preloaded per step so the UB read latency is pipelined instead of exposed on the serial accumulator chain
-    SetFlag<HardEvent::MTE2_S>(0);
-    WaitFlag<HardEvent::MTE2_S>(0);
+    Sync<HardEvent::MTE2_S>();
     if (gate_blk) {
         for (uint32_t t = 0; t < rows; ++t) {
-            SG_.SetValue(t, T_.GetValue(t * nHeads_ + h_));
-            SBeta_.SetValue(t, G_.GetValue(t * nHeads_ + h_));
+            SC_.SetValue(t, T_.GetValue(t * params_.h + h_));
+            SBeta_.SetValue(t, G_.GetValue(t * params_.h + h_));
         }
     } else {
         for (uint32_t t = 0; t < rows; ++t) {
-            SG_.SetValue(t, gG_.GetValue((uint64_t) (n * C + t) * g_s2_ + (uint64_t) h_ * g_s1_));
-            SBeta_.SetValue(t, betaG_.GetValue((uint64_t) (n * C + t) * b_s2_ + (uint64_t) h_ * b_s1_));
+            const uint64_t token = (uint64_t) n * C + t;
+            SC_.SetValue(t, gG_.GetValue(token * params_.g_s2 + (uint64_t) h_ * params_.g_s1));
+            SBeta_.SetValue(t, betaG_.GetValue(token * params_.b_s2 + (uint64_t) h_ * params_.b_s1));
         }
     }
     for (uint32_t t = rows; t < C; ++t) {
-        SG_.SetValue(t, 0.0f);
+        SC_.SetValue(t, 0.0f);
         SBeta_.SetValue(t, 0.0f);
     }
     float acc = 0.0f;
+    // Read a group before the serial prefix sum to hide UB load latency.
     for (uint32_t t = 0; t < C; t += 8) {
-        float gv[8];
+        float gates[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) gv[j] = SG_.GetValue(t + (uint32_t) j);
+        for (uint32_t j = 0; j < 8; ++j) {
+            gates[j] = SC_.GetValue(t + j);
+        }
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { acc += gv[j]; SC_.SetValue(t + (uint32_t) j, acc); }
+        for (uint32_t j = 0; j < 8; ++j) {
+            acc += gates[j];
+            SC_.SetValue(t + j, acc);
+        }
     }
-    const float cC = acc;
-    SyncStoV(0);
-    Duplicate(SF_, cC, C);
+    Sync<HardEvent::S_V>();
+    Duplicate(SF_, acc, C);
     Sub(SF_, SF_, SC_, C);                      // c_C - c_t <= 0
     Exp(SA_, SC_, C);   // A_t = exp(c_t)
     Exp(SF_, SF_, C);   // exp(c_C - c_t)
 
     // k -> hi/lo first (k is in B_), using T_ as the f32 scratch so k survives for ks
-    SyncMte2toV(0);
-    SyncMte3toV(0);   // T_ was the O staging buffer (FlushO above)
+    Sync<HardEvent::MTE2_V>();
+    Sync<HardEvent::MTE3_V>();   // T_ was the O staging buffer (FlushO above)
     SplitHiLo(Hi_, Lo_, B_, T_, e_ch_);
-    SyncVtoMte3(0);
-    StoreOperand(kOpG_, k3d_, dp_, Lo_, Hi_);    // gram/proj A
-    StoreOperand(kOpBG_, k3d_, dp_, Hi_, Lo_);   // gram B
+    Sync<HardEvent::V_MTE3>();
+    StoreOperand(w.kOp, k3d_, dp_, Lo_, Hi_);    // gram/proj A
+    StoreOperand(w.kOpB, k3d_, dp_, Hi_, Lo_);   // gram B
     // q (pre-scaled) -> hi/lo, from A_
-    SyncMte3toV(0);
-    Muls(A_, A_, scale_, e_ch_);
+    Sync<HardEvent::MTE3_V>();
+    Muls(A_, A_, params_.scale, e_ch_);
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);
-    SyncVtoMte3(0);
-    StoreOperand(qOpG_, k3d_, dp_, Lo_, Hi_);
+    Sync<HardEvent::V_MTE3>();
+    StoreOperand(w.qOp, k3d_, dp_, Lo_, Hi_);
     // second q layout, row-scaled by exp(c_t): the projection GEMM reads this and emits exp(c_t)*Pq straight into the O scratch tile
-    SyncMte3toV(0);   // Hi_/Lo_ are still being read by the qOp copy-out above
+    Sync<HardEvent::MTE3_V>();   // Hi_/Lo_ are still being read by the qOp copy-out above
     ScaleRows(A_, A_, SA_, h_d_);
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);   // T_ is free here (k already split, A_ is the source)
-    SyncVtoMte3(0);
-    StoreOperand(qsOpG_, k3d_, dp_, Lo_, Hi_);
+    Sync<HardEvent::V_MTE3>();
+    StoreOperand(w.qsOp, k3d_, dp_, Lo_, Hi_);
     // ks = k * exp(c_C - c_t) -> hi/lo ; B_ still holds k
-    SyncMte3toV(0);
+    Sync<HardEvent::MTE3_V>();
     ScaleRows(T_, B_, SF_, h_d_);
     SplitHiLo(Hi_, Lo_, T_, A_, e_ch_);
-    SyncVtoMte3(0);
-    StoreOperand(ksOpG_, dp_, e_cd_, Hi_, Lo_);
+    Sync<HardEvent::V_MTE3>();
+    StoreOperand(w.ksOp, dp_, e_cd_, Hi_, Lo_);
 
     // state -> hi/lo. Mf_ is this AIV's [h_d_, dp_] tile, written row by row into the [dp_,3dp_] operand. The
     // staging pass is 32 rows (the largest tile that fits in Hi_/Lo_), so every h_d_ is covered.
-    SyncMte3toV(0);
+    Sync<HardEvent::MTE3_V>();
     for (uint32_t r0 = 0; r0 < h_d_; r0 += 32) {
         const uint32_t nr = (h_d_ - r0) < 32 ? (h_d_ - r0) : 32;
         SplitHiLo(Hi_, Lo_, Mf_[r0 * dp_], T_, nr * dp_);
-        SyncVtoMte3(0);
+        Sync<HardEvent::V_MTE3>();
         // rows are full k3d_-wide: [hi|hi|lo] per row, dp_ columns per segment
         DataCopyParams p;
         p.blockCount = (uint16_t) nr;
@@ -558,33 +495,32 @@ __aicore__ inline void GdnVec::Phase0(uint32_t n)
         p.srcStride  = 0;
         p.dstStride  = (uint16_t) ((k3d_ - dp_) * 2 / 32);
         const uint32_t base = (c0_ + r0) * k3d_;
-        DataCopy(mOpG_[base], Hi_, p);
-        DataCopy(mOpG_[base + dp_], Hi_, p);
-        DataCopy(mOpG_[base + 2 * dp_], Lo_, p);
-        SyncMte3toV(0);
+        DataCopy(w.mOp[base], Hi_, p);
+        DataCopy(w.mOp[base + dp_], Hi_, p);
+        DataCopy(w.mOp[base + 2 * dp_], Lo_, p);
+        Sync<HardEvent::MTE3_V>();
     }
-    SyncVtoMte3(0);
+    Sync<HardEvent::V_MTE3>();
 }
 
 // V1: masks, Delta, forward substitution D = (I+L)^-1 Delta, D & Gqk hi/lo -> GM
 __aicore__ inline void GdnVec::Phase1(uint32_t n)
 {
     const uint32_t rows = RowsHere(n);
-    CopyInColsF32S(A_, vG_, (uint64_t) n * C * v_s2_, c0_, rows, v_s2_);   // V columns (Cube-independent)
+    CopyInColsF32S(A_, vG_, (uint64_t) n * C * params_.v_s2, c0_, rows, params_.v_s2);   // V columns (Cube-independent)
     // Build the causal decay once while the Cube computes the Gram matrices.
     Duplicate(decay_, -1.0e30f, E_CC);
     for (uint32_t t = 0; t < rows; ++t) {
         Duplicate(decay_[t * C], SC_.GetValue(t), t + 1);
     }
     Sub(decay_, decay_, SC_, (uint64_t) C, (uint8_t) C, {1, 1, 1, 8, 8, 0});
-    Mins(decay_, decay_, 0.0f, E_CC);
     Exp(decay_, decay_, E_CC);
 
     const uint32_t r0 = sub_ * (C / 2);
     CrossCoreWaitFlag<0x2>(8);
-    DataCopy(G_, gkkG_, E_CC);
-    DataCopy(Q_, gqkG_[r0 * C], E_CC / 2);
-    SyncMte2toV(0);
+    DataCopy(G_, w.gkk, E_CC);
+    DataCopy(Q_, w.gqk[r0 * C], E_CC / 2);
+    Sync<HardEvent::MTE2_V>();
     Mul(Q_, Q_, decay_[r0 * C], E_CC / 2);
     ScaleRows(decay_, decay_, SBeta_, C);
     Mul(G_, G_, decay_, E_CC);
@@ -595,20 +531,20 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     const uint32_t nr = h_d_ < (C / 2) ? h_d_ : (C / 2);
     for (uint32_t rr = 0; rr < C / 2; rr += nr) {
         SplitHiLo(Hi_, Lo_, Q_[rr * C], T_, nr * C);
-        SyncVtoMte3(0);
+        Sync<HardEvent::V_MTE3>();
         // Pair [lo|hi|hi] with the state update's [hi|lo|hi] to accumulate all three products.
         const uint32_t base = (r0 + rr) * K3C;
         DataCopyParams p((uint16_t) nr, C / 16, 0, 2 * C / 16);
-        DataCopy(intraG_[base], Lo_, p);
-        DataCopy(intraG_[base + C], Hi_, p);
-        DataCopy(intraG_[base + 2 * C], Hi_, p);
-        SyncMte3toV(0);   // Hi_/Lo_ are rewritten by the next pass
+        DataCopy(w.intra[base], Lo_, p);
+        DataCopy(w.intra[base + C], Hi_, p);
+        DataCopy(w.intra[base + 2 * C], Hi_, p);
+        Sync<HardEvent::MTE3_V>();   // Hi_/Lo_ are rewritten by the next pass
     }
 
     // Delta = beta_t * (v_t - exp(c_t) Pk_t)  -> A_ ; B_ holds Pk (freed after)
-    CrossCoreWaitFlag<0x2>(13);                // projections done on the Cube
-    LoadColumns(B_, pkG_, 0, C);           // Pk columns
-    SyncMte2toV(0);
+    CrossCoreWaitFlag<0x2>(13);                // K projection done
+    LoadColumns(B_, w.pk, 0, C);           // Pk columns
+    Sync<HardEvent::MTE2_V>();
     ScaleRows(B_, B_, SA_, h_d_);
     Sub(A_, A_, B_, e_ch_);
     ScaleRows(A_, A_, SBeta_, h_d_);
@@ -616,25 +552,24 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     constexpr uint32_t solve_rows = C / 4;
     if (rows > solve_rows) {
         // The Cube reads the full D tile. Zero the rows awaiting their solve.
-        SyncMte3toV(0);
+        Sync<HardEvent::MTE3_V>();
         Duplicate(T_, 0.0f, (C - solve_rows) * h_d_);
-        SyncVtoMte3(0);
-        StoreColumns(dAllG_, T_, solve_rows, C - solve_rows);
-        if (sub_ == 1) DataCopy(lfG_, G_, E_CC);
+        Sync<HardEvent::V_MTE3>();
+        StoreColumns(w.dAll, T_, solve_rows, C - solve_rows);
+        if (sub_ == 1) DataCopy(w.lf, G_, E_CC);
     }
-    SyncVtoS(1);
+    Sync<HardEvent::V_S>(1);
     for (uint32_t row = 0; row < rows; row += solve_rows) {
         const uint32_t next = row + solve_rows;
         SolveRows(row, next < rows ? next : rows);
         if (next < rows) {
-            SyncVtoMte3(0);
-            StoreColumns(dAllG_, A_[row * h_d_], row, solve_rows);
+            Sync<HardEvent::V_MTE3>();
+            StoreColumns(w.dAll, A_[row * h_d_], row, solve_rows);
             CrossCoreSetFlag<0x2, PIPE_MTE3>(11);
             CrossCoreWaitFlag<0x2>(12);
-            LoadColumns(T_, c1G_, 0, solve_rows);
-            SyncMte2toV(0);
+            LoadColumns(T_, w.c1, 0, solve_rows);
+            Sync<HardEvent::MTE2_V>();
             Sub(A_[next * h_d_], A_[next * h_d_], T_, solve_rows * h_d_);
-            SyncVtoS(1);
         }
     }
     if (rows < C) {
@@ -642,44 +577,42 @@ __aicore__ inline void GdnVec::Phase1(uint32_t n)
     }
 
     // D -> bf16 hi/lo (T_ is free: it was the ks/K scratch)
-    SyncMte3toV(0);
+    Sync<HardEvent::MTE3_V>();
     SplitHiLo(Hi_, Lo_, A_, T_, e_ch_);
-    SyncVtoMte3(0);
-    StoreOperand(dOpSG_, dp_, e_cd_, Lo_, Hi_);          // state A: [hi|lo|hi]
-    SyncVtoMte3(0);
+    Sync<HardEvent::V_MTE3>();
+    StoreOperand(w.dOpS, dp_, e_cd_, Lo_, Hi_);          // state A: [hi|lo|hi]
+    Sync<HardEvent::V_MTE3>();
 
 }
 
-// V2: M <- exp(c_C) M + U2 in UB (this AIV's rows). O is produced entirely on the Cube, so this is the only vector work left in the chunk; it waits on the state GEMM flag, not on the intra.
+// Update the FP32 state and flush the previous output tile.
 __aicore__ inline void GdnVec::Phase2(uint32_t n)
 {
-    // Flush chunk n-1's O tile. The tile is final: phase 1 of this chunk waited for flag 8, which the Cube sets only after chunk n-1's intra. Its parity differs from chunk n's, and the next Cube write to that parity (chunk n+1) happens after flag 7 of n+1, which is behind this chunk's full-pipe barrier. Issued before the state-GEMM wait, so it costs nothing.
+    // Flag 14 released the previous tile in Phase1. Its parity keeps it separate from the current output.
     if (n >= 1) {
-        SyncVtoMte2(0);   // T_ was read by the vector unit in phase 1
+        Sync<HardEvent::V_MTE2>();   // T_ was read by the vector unit in phase 1
         FlushO(n - 1);
     }
-    CrossCoreWaitFlag<0x2>(10);   // state GEMM done
-    const float aC = SA_.GetValue(C - 1);
-    // U2 is the [dp_,dp_] state-GEMM tile ([value][key], the same convention as Mf_); this AIV adds its value rows
-    // [c0_, c0_+h_d_), all dp_ key columns, on top of the decayed state. Rows are contiguous in u2, and 32 rows of
-    // dp_ floats are exactly A_'s size (C/2 * dp_ = 32 * dp_ floats).
+    // Decay the previous state while the Cube computes its update.
+    Muls(Mf_, Mf_, SA_.GetValue(C - 1), h_d_ * dp_);
+    CrossCoreWaitFlag<0x2>(10);
+    // A_ holds 32 full rows of the state update.
     for (uint32_t r0 = 0; r0 < h_d_; r0 += 32) {
         const uint32_t nr = (h_d_ - r0) < 32 ? (h_d_ - r0) : 32;
-        DataCopy(A_, u2G_[(uint64_t) (c0_ + r0) * dp_], nr * dp_);
-        SyncMte2toV(0);
-        Muls(Mf_[r0 * dp_], Mf_[r0 * dp_], aC, nr * dp_);        // exp(c_C) * M
+        DataCopy(A_, w.u2[(uint64_t) (c0_ + r0) * dp_], nr * dp_);
+        Sync<HardEvent::MTE2_V>();
         Add(Mf_[r0 * dp_], Mf_[r0 * dp_], A_, nr * dp_);         // + D^T Ks
-        SyncVtoMte2(0);   // next pass reloads A_
+        Sync<HardEvent::V_MTE2>();   // next pass reloads A_
     }
 }
 
 __aicore__ inline void GdnVec::Finish()
 {
-    // The last chunk's O tile was not flushed by a successor. Flag 14 is pending for it (every earlier chunk's was consumed in phase 1), and it implies every earlier intra finished.
-    if (nChunks_ > 0) {
+    // Only the final output tile still has a pending flag 14.
+    if (params_.n_chunks > 0) {
         CrossCoreWaitFlag<0x2>(14);
-        SyncVtoMte2(0);   // T_ was read by the vector unit in phase 1/2
-        FlushO(nChunks_ - 1);
+        Sync<HardEvent::V_MTE2>();   // T_ was read by the vector unit in phase 1/2
+        FlushO(params_.n_chunks - 1);
     }
     PipeBarrier<PIPE_ALL>();
     // final state: this AIV's rows [c0_, c0_+h_d_) of the [s,s] tile, the padded columns past s are dropped
@@ -702,9 +635,7 @@ __aicore__ inline void GdnVec::Finish()
 
 } // namespace
 
-// ---------------------------------------------------------------------------
 // Fused MIX kernel: persistent over chunks, 1 AIC : 2 AIV, one block per (head, sequence)
-// ---------------------------------------------------------------------------
 extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
     GM_ADDR qGm, GM_ADDR kGm, GM_ADDR vGm, GM_ADDR gGm, GM_ADDR betaGm, GM_ADDR stateGm,
     GM_ADDR dstGm, GM_ADDR wsGm, GM_ADDR tilingGm,
@@ -718,7 +649,7 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
     gdn_chunk_params p;
     __builtin_memcpy(&p, words, sizeof(p));
     gdn_chunk_rt rt;
-    CopyRt(&rt, tilingGm + GDN_CHUNK_RT_SLOT * TILING_SLOT);
+    LoadTiling(rt, tilingGm, T_RT);
 
     uint32_t blk;
     if ASCEND_IS_AIC {
@@ -746,7 +677,7 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
         GM_ADDR qb = qGm + (uint64_t) (seq * p.q_s3 + qh * p.q_s1) * sizeof(float);
         GM_ADDR kb = kGm + (uint64_t) (seq * p.k_s3 + qh * p.k_s1) * sizeof(float);
         GM_ADDR vb = vGm + (uint64_t) (seq * p.v_s3 + h * p.v_s1) * sizeof(float);
-        // g/beta bases stay at the sequence start (no head offset): the [C, H] gate block is copied with a 1-D DataCopy, which needs a 32-byte aligned global address. The fallback scalar reads add the head offset themselves.
+        // Keep gates at the aligned sequence start. Phase0 selects the head after the block copy.
         GM_ADDR gb = gGm + (uint64_t) (seq * p.g_s3) * sizeof(float);
         GM_ADDR bb = betaGm + (uint64_t) (seq * p.b_s3) * sizeof(float);
         GM_ADDR mb = stateGm + (uint64_t) (seq * p.s_s3 + (uint64_t) h * ss * ss) * sizeof(float);
@@ -755,7 +686,6 @@ extern "C" __global__ __mix__(1, 2) void gdn_chunk_kernel(
         const uint64_t attn_elems = (uint64_t) ss * p.h * T * p.n_seqs;
         GM_ADDR sb = dstGm + (attn_elems + (uint64_t) (seq * p.h + h) * ss * ss) * sizeof(float);
 
-        AscendC::TPipe pipe;
         const uint32_t sub = (uint32_t) GetSubBlockIdx();
         GdnVec vec;
         vec.Init(qb, kb, vb, gb, bb, mb, ob, sb, wsBlock, sub, h, p, rt, &pipe);
@@ -801,7 +731,7 @@ template <uint32_t D>
 class GdnCube {
     static constexpr uint32_t F = 16;
     static constexpr uint32_t plane = R * D;
-    TBuf<TPosition::A1> a1;
+    TBuf<TPosition::A1> a1, kq1;
     TBuf<TPosition::B1> b1;
     TBuf<TPosition::A2> a2;
     TBuf<TPosition::B2> b2;
@@ -835,19 +765,14 @@ class GdnCube {
         fence<HardEvent::MTE3_MTE1>();
     }
 
-    // Each output row of fractals gathers a row or a column of the staged operand.
-    __aicore__ inline void load(LocalTensor<half> l0, LocalTensor<half> l1,
-                                uint32_t rows, uint32_t cols, bool swap, bool transpose) {
+    // A transposed input already has contiguous fractals in the required order.
+    __aicore__ inline void load(LocalTensor<half> l0, LocalTensor<half> l1, uint32_t groups,
+                               uint16_t repeats, uint16_t stride, bool transpose) {
         fence<HardEvent::M_MTE1>();
-        const uint32_t nr = rows / F;
-        const uint32_t nc = cols / F;
+        const LoadData2dParams spec(0, repeats, stride, 0, 0, transpose, 0);
         for (uint32_t s = 0; s < 2; ++s) {
-            LoadData2dParams spec(0, static_cast<uint16_t>(nc),
-                                  static_cast<uint16_t>(swap ? 1 : nr), 0, 0, transpose, 0);
-            for (uint32_t i = 0; i < nr; ++i) {
-                const uint32_t dst = s * plane + i * nc * (F * F);
-                const uint32_t src = s * plane + (swap ? i * nc : i) * (F * F);
-                LoadData(l0[dst], l1[src], spec);
+            for (uint32_t i = 0; i < groups; ++i) {
+                LoadData(l0[s * plane + i * repeats * F * F], l1[s * plane + i * F * F], spec);
             }
         }
         fence<HardEvent::MTE1_M>();
@@ -866,6 +791,7 @@ class GdnCube {
 public:
     __aicore__ inline void init(TPipe & pipe) {
         pipe.InitBuffer(a1, 2 * plane * sizeof(half));
+        pipe.InitBuffer(kq1, 2 * plane * sizeof(half));
         pipe.InitBuffer(b1, 2 * plane * sizeof(half));
         pipe.InitBuffer(a2, 2 * plane * sizeof(half));
         pipe.InitBuffer(b2, 2 * plane * sizeof(half));
@@ -876,14 +802,27 @@ public:
 
     __aicore__ inline void left(LocalTensor<float> x, uint32_t m, uint32_t k, bool transposed) {
         stage(x, a1.Get<half>(), transposed ? k : m, transposed ? m : k);
-        load(a2.Get<half>(), a1.Get<half>(), m, k, transposed, transposed);
+        const uint32_t groups = transposed ? 1 : m / F;
+        load(a2.Get<half>(), a1.Get<half>(), groups, m * k / (F * F * groups), groups, transposed);
     }
 
     __aicore__ inline void right(LocalTensor<float> x, uint32_t k, uint32_t n, bool transposed) {
         stage(x, b1.Get<half>(), transposed ? n : k, transposed ? k : n);
-        load(b2.Get<half>(), b1.Get<half>(), k, n, transposed, !transposed);
+        const uint32_t groups = transposed ? 1 : k / F;
+        load(b2.Get<half>(), b1.Get<half>(), groups, k * n / (F * F * groups), groups, !transposed);
     }
 
+    // The first fractal row of [K; Q] already holds K in both half planes.
+    __aicore__ inline void keys(bool transpose) {
+        load(b2.Get<half>(), kq1.Get<half>(), 1, D / F, R / F, transpose);
+    }
+
+    __aicore__ inline void queries_and_keys(LocalTensor<float> x) {
+        stage(x, kq1.Get<half>(), R, D);
+        load(a2.Get<half>(), kq1.Get<half>(), R / F, D / F, R / F, false);
+    }
+
+    template <bool accumulate = false>
     __aicore__ inline void product(LocalTensor<float> dst, uint16_t m, uint16_t n, uint16_t k,
                                    uint32_t stride, uint32_t first_row = 0) {
         const uint32_t aoff = first_row * k;
@@ -901,8 +840,14 @@ public:
         Mmad(c, a[aoff], b, accum);
         read_nz(nz, m, n);
         for (uint32_t j = 0; j < n / F; ++j) {
-            Muls(dst[j * F], nz[j * m * F], 1.0f, static_cast<uint64_t>(F),
-                 static_cast<uint8_t>(m), {1, 1, static_cast<uint8_t>(stride / 8), 2});
+            const uint8_t step = static_cast<uint8_t>(stride / 8);
+            auto out = dst[j * F];
+            auto src = nz[j * m * F];
+            if constexpr (accumulate) {
+                Add(out, out, src, static_cast<uint64_t>(F), static_cast<uint8_t>(m), {1, 1, 1, step, step, 2});
+            } else {
+                Muls(out, src, 1.0f, static_cast<uint64_t>(F), static_cast<uint8_t>(m), {1, 1, step, 2});
+            }
         }
         PipeBarrier<PIPE_V>();
     }
@@ -913,7 +858,7 @@ class KernelGdnChunk {
     static_assert(D % R == 0 && 2 * C == R, "incomplete state or projection tile");
     static constexpr uint32_t CD = C * D;
     GdnCube<D> cube;
-    TBuf<TPosition::VECCALC> state, y, project, gram, values, tile, coeff;
+    TBuf<TPosition::VECCALC> state, y, project, gram, values, coeff;
     GlobalTensor<float> q, k, v_in, gate, beta, output;
     gdn_chunk_params p;
 
@@ -950,25 +895,24 @@ class KernelGdnChunk {
         PipeBarrier<PIPE_V>();
         fence<HardEvent::V_S>();
 
-        // All rows cover whole 64-lane repeats. Keep the mask across the solve.
+        // Keep a single mask across the solve, including three 32-lane repeats for width 96.
+        constexpr uint32_t lanes = D % 64 == 0 ? 64 : 32;
+        constexpr uint8_t step = lanes / 8;
         SetMaskNorm();
-        SetVectorMask<float>(64);
-        const UnaryRepeatParams rp(1, 1, 8, 8);
-        const BinaryRepeatParams add_rp(1, 1, 1, 8, 8, 8);
+        SetVectorMask<float>(lanes);
+        const UnaryRepeatParams rp(1, 1, step, step);
         for (uint32_t i = 0; i < valid; ++i) {
             const uint32_t row = i * D;
             const float d = decay.GetValue(i);
             const float b = beta.GetValue((base + i) * p.b_s2);
-            Muls<float, false>(z[row + CD], z[row + CD], d, (uint64_t) 0, D / 64, rp);
-            Muls<float, false>(z[row], z[row], -d, (uint64_t) 0, D / 64, rp);
+            Muls<float, false>(z[row + CD], z[row + CD], d, (uint64_t) 0, D / lanes, rp);
+            Axpy<float, float, false>(v[row], z[row], -d, (uint64_t) 0, D / lanes, rp);
             PipeBarrier<PIPE_V>();
-            Add<float, false>(z[row], v[row], z[row], (uint64_t) 0, D / 64, add_rp);
-            PipeBarrier<PIPE_V>();
-            Muls<float, false>(z[row], z[row], b, (uint64_t) 0, D / 64, rp);
+            Muls<float, false>(z[row], v[row], b, (uint64_t) 0, D / lanes, rp);
             PipeBarrier<PIPE_V>();
             for (uint32_t j = 0; j < i; ++j) {
                 const float a = anchors.GetValue(i * C + j);
-                Axpy<float, float, false>(z[row], z[j * D], -b * a, (uint64_t) 0, D / 64, rp);
+                Axpy<float, float, false>(z[row], z[j * D], -b * a, (uint64_t) 0, D / lanes, rp);
                 PipeBarrier<PIPE_V>();
             }
         }
@@ -991,7 +935,6 @@ class KernelGdnChunk {
         auto dots = gram.Get<float>();
         auto v = values.Get<float>();
         auto c = coeff.Get<float>();
-        auto scratch = tile.Get<float>();
 
         gather(kq, k, base, p.k_s2, valid);
         gather(kq[CD], q, base, p.q_s2, valid);
@@ -1004,8 +947,8 @@ class KernelGdnChunk {
         }
 
         // Project [K; Q] onto the block keys and the incoming state, laid out as [value, key].
-        cube.left(kq, R, D, false);
-        cube.right(kq, D, C, true);
+        cube.queries_and_keys(kq);
+        cube.keys(false);
         cube.product(dots, R, C, D, C);
         for (uint32_t row = 0; row < D; row += R) {
             cube.right(m[row * D], D, R, true);
@@ -1016,10 +959,8 @@ class KernelGdnChunk {
         // y_i = scale * (d_i S_in q_i + sum_{j<=i} exp(log d_i - log d_j) (q_i . k_j) z_j).
         cube.left(dots[CC], C, C, false);
         cube.right(pr, C, D, false);
-        cube.product(v, C, D, C, D);
-        Add(v, v, pr[CD], valid * D);
-        PipeBarrier<PIPE_V>();
-        Muls(v, v, p.scale, valid * D);
+        cube.template product<true>(pr[CD], C, D, C, D);
+        Muls(v, pr[CD], p.scale, valid * D);
         fence<HardEvent::V_MTE3>();
         DataCopy(output[base * p.h * D], v, {valid, D / 8, 0, static_cast<uint16_t>((p.h - 1) * (D / 8))});
         fence<HardEvent::MTE3_V>();
@@ -1033,13 +974,11 @@ class KernelGdnChunk {
         }
         PipeBarrier<PIPE_V>();
         cube.left(pr, D, C, true);
-        cube.right(kq, C, D, false);
+        cube.keys(true);
+        Muls(m, m, end_decay, D * D);
+        PipeBarrier<PIPE_V>();
         for (uint32_t row = 0; row < D; row += R) {
-            Muls(m[row * D], m[row * D], end_decay, R * D);
-            PipeBarrier<PIPE_V>();
-            cube.product(scratch, R, D, C, D, row);
-            Add(m[row * D], m[row * D], scratch, R * D);
-            PipeBarrier<PIPE_V>();
+            cube.template product<true>(m[row * D], R, D, C, D, row);
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -1070,7 +1009,6 @@ public:
         pipe.InitBuffer(project, 2 * CD * sizeof(float));
         pipe.InitBuffer(gram, 2 * CC * sizeof(float));
         pipe.InitBuffer(values, CD * sizeof(float));
-        pipe.InitBuffer(tile, R * D * sizeof(float));
         pipe.InitBuffer(coeff, (C + CC) * sizeof(float));
 
         DataCopy(state.Get<float>(), src, D * D);
@@ -1101,6 +1039,9 @@ extern "C" __global__ __aicore__ void gdn_chunk_kernel(
     TPipe pipe;
     if (params.s == GDN_CHUNK_D_LARGE) {
         KernelGdnChunk<GDN_CHUNK_D_LARGE> op;
+        op.run(pipe, q, k, v, g, beta, state, dst, params);
+    } else if (params.s == GDN_CHUNK_D_MEDIUM) {
+        KernelGdnChunk<GDN_CHUNK_D_MEDIUM> op;
         op.run(pipe, q, k, v, g, beta, state, dst, params);
     } else {
         KernelGdnChunk<GDN_CHUNK_D_SMALL> op;
