@@ -35,7 +35,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
 
     add((new field_num("prefix_checkpoint", params.prefix_checkpoint))
         ->set_hard_limits(-1, INT32_MAX)
-        ->set_desc("Prefer a single checkpoint at this token boundary for repeated text prompts; zero uses automatic placement, -1 skips new checkpoints"));
+        ->set_desc("Request a checkpoint at this token boundary alongside automatic checkpoints when space permits; zero uses automatic placement, -1 skips new checkpoints"));
 
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
