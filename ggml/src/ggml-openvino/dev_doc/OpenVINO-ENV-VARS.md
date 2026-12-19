@@ -207,6 +207,7 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
+| `GGML_OPENVINO_NPU_DECODE_KV_ROWS` | NPU | Boolean | `0` | Decode graphs output only the new KV rows, and the host copies them into the KV cache. |
 | `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
 
@@ -223,6 +224,8 @@ Notes:
 - With `GGML_OPENVINO_GDN_NATIVE_STATE`, saved states and `GGML_OPENVINO_DEBUG_NODE` dumps hold the OpenVINO layout. `test-backend-ops` fails with it.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD`: an explicit `GGML_OPENVINO_NPUW_UNFOLD_IREQS` or `GGML_OPENVINO_NPU_CONFIG` value takes precedence.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
+- `GGML_OPENVINO_NPU_DECODE_KV_ROWS`: without it, the NPU copies the whole KV cache in every decode step to write one row, so decode slows down as the context grows.
+- `GGML_OPENVINO_NPU_DECODE_KV_ROWS` applies to K only with flash attention off, because V is stored transposed. It has no effect with `GGML_OPENVINO_KV_SCATTER_ELEMENTS=1` or `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`.
 - `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. The option is part of the key of the compiled model cache when set. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
