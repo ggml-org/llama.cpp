@@ -2726,12 +2726,12 @@ For systemd or launchd, use `llama service run` to keep the router in the foregr
 
 ### Service socket and endpoints
 
-`llama service` talks to the router over a UNIX socket. Run `llama service status` to see its path. By default, `service.sock` is in `~/.config/llama.cpp` on Linux and macOS or `%APPDATA%\llama.cpp` on Windows. The same directory contains `service.json` (PID, address and startup arguments) and `service.log` (background output).
+`llama service` talks to the router over a UNIX socket. Run `llama service status` to see its path. By default, `service.sock` is in `~/.llama` on Linux and macOS or `%LOCALAPPDATA%\llama` on Windows, or in `$LLAMA_HOME` when it is set. The same directory contains `service.json` (PID, address and startup arguments) and `service.log` (background output). A service started by an older build keeps its files in `~/.config/llama.cpp` (`%APPDATA%\llama.cpp` on Windows), where `llama service` finds it until it stops.
 
 **Anyone with access to the socket can use the entire router API without an API key**, even when `--api-key` is set on the HTTP listener. Keep the socket and its directory private.
 
 ```sh
-curl --unix-socket "$HOME/.config/llama.cpp/service.sock" http://localhost/service/status
+curl --unix-socket "$HOME/.llama/service.sock" http://localhost/service/status
 ```
 
 To expose the same API on a standalone router, run `llama-server --service-sock PATH` without a model. The path must end in `.sock`. Unlike `--host PATH.sock`, `--service-sock` adds these endpoints, available only on the service socket:

@@ -21,8 +21,22 @@
 #include <unistd.h>
 #endif
 
+static bool acquire_service_mutex(common_file_lock & mutex);
+
 std::filesystem::path server_service_dir() {
-    return fs_get_config_directory();
+    // a service of an older build keeps its files in the old config directory until it stops
+    static const std::filesystem::path dir = []() {
+        const auto legacy = fs_get_legacy_config_directory();
+        std::error_code ec;
+        if (std::filesystem::exists(legacy / "service.json", ec)) {
+            common_file_lock probe((legacy / "service.lock").string());
+            if (!acquire_service_mutex(probe)) {
+                return legacy;
+            }
+        }
+        return fs_get_data_directory();
+    }();
+    return dir;
 }
 
 std::filesystem::path server_service_lock_path() {
