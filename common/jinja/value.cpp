@@ -1592,15 +1592,23 @@ const func_builtins & value_object_t::get_builtins() const {
             //const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             const bool by_value = is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true : false;
-            auto result = mk_val<value_object>(val_input); // copy
-            std::sort(result->val_obj.begin(), result->val_obj.end(), [&](const auto & a, const auto & b) {
+            const auto & obj = val_input->as_ordered_object();
+            std::vector<value> arr;
+            arr.reserve(obj.size());
+            for (const auto & pair : obj) {
+                auto item = mk_val<value_tuple>(pair);
+                arr.push_back(std::move(item));
+            }
+            std::sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
+                const auto & tup_a = a->as_array();
+                const auto & tup_b = b->as_array();
                 if (by_value) {
-                    return value_compare(a.second, b.second, reverse ? value_compare_op::gt : value_compare_op::lt);
+                    return value_compare(tup_a[1], tup_b[1], reverse ? value_compare_op::gt : value_compare_op::lt);
                 } else {
-                    return value_compare(a.first, b.first, reverse ? value_compare_op::gt : value_compare_op::lt);
+                    return value_compare(tup_a[0], tup_b[0], reverse ? value_compare_op::gt : value_compare_op::lt);
                 }
             });
-            return result;
+            return mk_val<value_array>(std::move(arr));
         }},
         {"join", object_join_not_implemented},
     };

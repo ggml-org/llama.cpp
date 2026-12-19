@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cinttypes>
 #include <climits>
 #include <limits>
 #include <cmath>
@@ -216,6 +217,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
             size = {tile_size, tile_size * (1 + img.anyres.grid_x * img.anyres.grid_y)};
         }
         img.set_size(size, false, false);
+        if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+            batch.entries.push_back(img);
+        }
         LOG_INF("%s: warmup with image size = %d x %d\n", __func__, size.width, size.height);
     } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
         // TODO: improve this, move to per-model impl
@@ -243,25 +247,22 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
         // try to enable flash attention to see if it's supported
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
         info = reserve_compute_meta(batch);
-        if (!info.fattn && info.fattn_op) {
-            auto op = info.fattn_op;
+        if (!info.fattn && !info.fattn_op.empty()) {
             LOG_WRN("%s: *****************************************************************\n", __func__);
             LOG_WRN("%s: WARNING: flash attention not supported by %s, memory usage will increase\n", __func__, ggml_backend_name(backends.backend));
             LOG_WRN("%s: op params: \n", __func__);
-            static auto print_shape = [](const char * fn, const char * name, ggml_tensor * t) {
-                LOG_WRN("%s:   %s: type = %s, ne = [%d %d %d %d], nb = [%d %d %d %d]\n", fn,
-                        name, ggml_type_name(t->type),
-                        t->ne[0], t->ne[1], t->ne[2], t->ne[3],
-                        t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
-            };
-            print_shape(__func__, " dst", op);
-            print_shape(__func__, "src0", op->src[0]);
-            print_shape(__func__, "src1", op->src[1]);
-            print_shape(__func__, "src2", op->src[2]);
+            static const char * names[] = { " dst", "src0", "src1", "src2" };
+            for (size_t i = 0; i < info.fattn_op.size(); i++) {
+                const auto & t = info.fattn_op[i];
+                LOG_WRN("%s:   %s: type = %s, ne = [%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "], nb = [%zu %zu %zu %zu]\n", __func__,
+                        names[i], ggml_type_name(t.type),
+                        t.ne[0], t.ne[1], t.ne[2], t.ne[3],
+                        t.nb[0], t.nb[1], t.nb[2], t.nb[3]);
+            }
             LOG_WRN("%s: please report this on github as an issue\n", __func__);
             LOG_WRN("%s: *****************************************************************\n", __func__);
             flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
-            reserve_compute_meta(batch);
+            info = reserve_compute_meta(batch);
         }
     } else {
         info = reserve_compute_meta(batch);
@@ -291,10 +292,10 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s:          the performance will be suboptimal                      \n", __func__);
             LOG_WRN("%s:          list of unsupported ops (backend=%s):\n", __func__, ggml_backend_name(backends.backend));
             for (const auto & op : unsupported_ops) {
-                LOG_WRN("%s: %16s: type = %s, ne = [%d %d %d %d]\n", __func__,
-                        ggml_op_name(op.op->op),
-                        ggml_type_name(op.op->type),
-                        op.op->ne[0], op.op->ne[1], op.op->ne[2], op.op->ne[3]);
+                LOG_WRN("%s: %16s: type = %s, ne = [%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "]\n", __func__,
+                        ggml_op_name(op.op),
+                        ggml_type_name(op.type),
+                        op.ne[0], op.ne[1], op.ne[2], op.ne[3]);
             }
             LOG_WRN("%s: flash attention is %s\n", __func__,
                 (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
@@ -624,19 +625,22 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
 
     support_info_graph res {
         /*.fattn    = */ true,
-        /*.fattn_op = */ nullptr,
+        /*.fattn_op = */ {},
         /*.ops      = */ {},
     };
 
     // check op support
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         ggml_tensor * node = ggml_graph_node(gf, i);
-        res.ops.push_back({node, true});
+        res.ops.push_back({node->op, node->type, {node->ne[0], node->ne[1], node->ne[2], node->ne[3]}, true});
         if (!ggml_backend_supports_op(backends.backend, node)) {
             res.ops.back().is_accel = false;
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
-                res.fattn    = false;
-                res.fattn_op = node;
+                res.fattn = false;
+                res.fattn_op.clear();
+                for (const ggml_tensor * t : { node, node->src[0], node->src[1], node->src[2] }) {
+                    res.fattn_op.push_back({t->type, {t->ne[0], t->ne[1], t->ne[2], t->ne[3]}, {t->nb[0], t->nb[1], t->nb[2], t->nb[3]}});
+                }
             }
         }
     }
@@ -1449,6 +1453,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("pos_h", positions_h);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int grid_w = pos_w;            // image_size_width  / patch_size
                 const int grid_h = pos_h;            // image_size_height / patch_size
@@ -1503,13 +1508,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_attn_mask(sp_mask);
 
-                // pixel-shuffle gather (original order): f*f spatial neighbours grouped
-                std::vector<int32_t> dsp; dsp.reserve(n_tok);
-                for (int oy = 0; oy < grid_h / f; oy++)
-                    for (int ox = 0; ox < grid_w / f; ox++)
+                // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
+                const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
+                const int pooled_w = grid_w / pf;
+                const int pooled_h = grid_h / pf;
+                std::vector<int32_t> dsp; dsp.reserve((size_t) pooled_w * pooled_h);
+                for (int oy = 0; oy < pooled_h / f; oy++)
+                    for (int ox = 0; ox < pooled_w / f; ox++)
                         for (int ry = 0; ry < f; ry++)
                             for (int rx = 0; rx < f; rx++)
-                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
+                                dsp.push_back((oy * f + ry) * pooled_w + (ox * f + rx));
                 set_input_i32("muse_glimmer_ds_perm", dsp);
             } break;
         case PROJECTOR_TYPE_MINICPMV:
@@ -3209,7 +3217,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
+        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");

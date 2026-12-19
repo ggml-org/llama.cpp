@@ -1314,6 +1314,8 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> arange_pipelines;              // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> count_equal_pipelines;         // key is src_overlap
     std::unordered_map<int, webgpu_pipeline> timestep_embedding_pipelines;  // key is fixed, no variants yet
+
+    std::unordered_map<int, webgpu_pipeline> rwkv_wkv7_pipelines;           // key is head size/slots
     std::unordered_map<int, webgpu_pipeline> pool1d_pipelines;
     std::unordered_map<int, webgpu_pipeline> pool2d_pipelines;              // key is ggml_op_pool
     std::unordered_map<ggml_webgpu_row_norm_pipeline_key, webgpu_pipeline, ggml_webgpu_row_norm_pipeline_key_hash>
@@ -2059,6 +2061,37 @@ class ggml_webgpu_shader_lib {
         return ssm_scan_pipelines[key];
     }
 
+    webgpu_pipeline get_rwkv_wkv7_pipeline(const ggml_webgpu_shader_lib_context & context,
+                                           const uint32_t (&slots)[8],
+                                           uint32_t binding_count) {
+        const uint32_t head_size = context.src2->ne[0];
+        int            key       = head_size == 128;
+        for (uint32_t slot : slots) {
+            key = (key << 3) | (int) slot;
+        }
+        auto it = rwkv_wkv7_pipelines.find(key);
+        if (it != rwkv_wkv7_pipelines.end()) {
+            return it->second;
+        }
+
+        std::vector<std::string> defines = { "HEAD_SIZE=" + std::to_string(head_size),
+                                             "BINDING_COUNT=" + std::to_string(binding_count) };
+        const char * names[] = { "R_BUF", "W_BUF", "K_BUF", "V_BUF", "A_BUF", "B_BUF", "STATE_BUF", "DST_BUF" };
+        for (size_t idx = 0; idx < 8; ++idx) {
+            defines.push_back(std::string(names[idx]) + "=storage_" + std::to_string(slots[idx]));
+        }
+        std::string variant = "rwkv_wkv7_f32_h" + std::to_string(head_size);
+        if (binding_count < 8) {
+            variant += "_s";
+            for (uint32_t slot : slots) {
+                variant += std::to_string(slot);
+            }
+        }
+        auto processed           = preprocessor.preprocess(wgsl_rwkv_wkv7, defines);
+        rwkv_wkv7_pipelines[key] = ggml_webgpu_create_pipeline(device, processed, variant);
+        return rwkv_wkv7_pipelines[key];
+    }
+
     webgpu_pipeline get_gated_delta_net_pipeline(const ggml_webgpu_shader_lib_context & context) {
         ggml_webgpu_gated_delta_net_pipeline_key key = {};
         key.type                                     = context.dst->type;
@@ -2338,36 +2371,34 @@ class ggml_webgpu_shader_lib {
 
         // short rows leave most threads idle (K = 1024 = 4 Q4_K blocks of 16 threads)
         // use the smallest power-of-two workgroup that covers the row
-        key.wg_size = WEBGPU_MUL_MAT_VEC_WG_SIZE;
-        if (!key.use_mmvq) {
-            uint32_t threads_per_block = 0;
-            switch (key.src0_type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                    threads_per_block = 4;
-                    break;
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q3_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                    threads_per_block = 16;
-                    break;
-                default:
-                    break;
+        key.wg_size                = WEBGPU_MUL_MAT_VEC_WG_SIZE;
+        uint32_t threads_per_block = 0;
+        switch (key.src0_type) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0:
+                threads_per_block = 4;
+                break;
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                threads_per_block = 16;
+                break;
+            default:
+                break;
+        }
+        if (threads_per_block > 0) {
+            const uint64_t threads =
+                (uint64_t) (context.src0->ne[0] / ggml_blck_size(key.src0_type)) * threads_per_block;
+            uint32_t wg = 64;
+            while (wg < threads && wg < WEBGPU_MUL_MAT_VEC_WG_SIZE) {
+                wg <<= 1;
             }
-            if (threads_per_block > 0) {
-                const uint64_t threads =
-                    (uint64_t) (context.src0->ne[0] / ggml_blck_size(key.src0_type)) * threads_per_block;
-                uint32_t wg = 64;
-                while (wg < threads && wg < WEBGPU_MUL_MAT_VEC_WG_SIZE) {
-                    wg <<= 1;
-                }
-                key.wg_size = wg;
-            }
+            key.wg_size = wg;
         }
 
         auto it = mul_mat_vec_pipelines.find(key);
