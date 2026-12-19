@@ -989,7 +989,12 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// what the user edits: ${XDG_CONFIG_HOME:-~/.config}/llama (%APPDATA%\llama on windows)
 std::filesystem::path fs_get_config_directory();
+// the config directory of older builds, to migrate from: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp
+std::filesystem::path fs_get_legacy_config_directory();
+// what llama writes on its own: $LLAMA_HOME, else ~/.llama (%LOCALAPPDATA%\llama on windows)
+std::filesystem::path fs_get_data_directory();
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
 

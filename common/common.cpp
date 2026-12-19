@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -998,7 +999,7 @@ std::filesystem::path fs_get_cache_directory() {
     return cache_directory / "llama.cpp";
 }
 
-std::filesystem::path fs_get_config_directory() {
+static std::filesystem::path fs_get_config_root() {
     std::filesystem::path config_directory;
 #if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
@@ -1011,7 +1012,53 @@ std::filesystem::path fs_get_config_directory() {
         config_directory = get_home_directory() / ".config";
     }
 #endif
-    return config_directory / "llama.cpp";
+    return config_directory;
+}
+
+std::filesystem::path fs_get_legacy_config_directory() {
+    return fs_get_config_root() / "llama.cpp";
+}
+
+// one-time move of config.ini out of the old config directory
+// its service files stay: a service of an older build may still use them, a new one writes its own
+static void fs_migrate_legacy_config(const std::filesystem::path & config_directory) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path from = fs_get_legacy_config_directory() / "config.ini";
+    const fs::path to = config_directory / "config.ini";
+    if (!fs::exists(from, ec) || fs::exists(to, ec)) {
+        return;
+    }
+    common_create_directories(config_directory, ec);
+    fs::rename(from, to, ec);
+    if (ec) {
+        LOG_WRN("failed to move %s to %s: %s\n", from.string().c_str(), to.string().c_str(), ec.message().c_str());
+    } else {
+        LOG_INF("moved %s to %s\n", from.string().c_str(), to.string().c_str());
+    }
+}
+
+std::filesystem::path fs_get_config_directory() {
+    const std::filesystem::path config_directory = fs_get_config_root() / "llama";
+    static std::once_flag migrated;
+    std::call_once(migrated, [&]() { fs_migrate_legacy_config(config_directory); });
+    return config_directory;
+}
+
+std::filesystem::path fs_get_data_directory() {
+    std::filesystem::path data_directory = common_get_env("LLAMA_HOME");
+    if (!data_directory.empty()) {
+        return data_directory;
+    }
+#if defined(_WIN32)
+    data_directory = common_get_env("LOCALAPPDATA");
+    if (data_directory.empty()) {
+        throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
+    }
+    return data_directory / "llama";
+#else
+    return get_home_directory() / ".llama";
+#endif
 }
 
 std::filesystem::path fs_get_cache_file(const std::string & filename) {

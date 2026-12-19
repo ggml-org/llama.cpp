@@ -741,8 +741,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 //
 
 // apply config files (if present), a later file overrides an earlier one:
-// 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
-// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
+// 1. system-wide: /etc/llama/config.ini (%PROGRAMDATA%\llama\config.ini on windows), after the old llama.cpp folder
+// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows)
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
     std::vector<std::filesystem::path> paths;
 
@@ -750,9 +750,11 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     const std::filesystem::path program_data = common_get_env("PROGRAMDATA");
     if (!program_data.empty()) {
         paths.push_back(program_data / "llama.cpp" / "config.ini");
+        paths.push_back(program_data / "llama" / "config.ini");
     }
 #else
     paths.push_back("/etc/llama.cpp/config.ini");
+    paths.push_back("/etc/llama/config.ini");
 #endif
 
     try {
