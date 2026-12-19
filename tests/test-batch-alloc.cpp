@@ -715,11 +715,123 @@ static void test_split(testing & t) {
         t.assert_equal(3u, ub.n_seq_tokens);
         t.assert_equal(2u, ub.n_seqs);
         t.assert_equal(2u, ub.n_seqs_unq);
+        t.assert_equal(6u, ub.n_seq_tokens_total);
+        t.assert_true(ub.needs_batch_threads());
         t.assert_true(ub.equal_seqs());
         t.assert_equal(0, ub.seq_id_unq[0]);
         t.assert_equal(1, ub.seq_id_unq[1]);
         t.assert_true(ub.token != nullptr);
         t.assert_true(ub.embd == nullptr);
+    });
+
+    t.test("batch_threads_predicate", [&](testing & t) {
+        llama_vocab vocab;
+
+        auto split_simple = [&](batch_builder & bb, uint32_t n) {
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            return ba.split_simple(n);
+        };
+        auto split_equal = [&](batch_builder & bb, uint32_t n) {
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            return ba.split_equal(n, false, 0);
+        };
+
+        {
+            batch_builder bb;
+            bb.add(0, {0}, true);
+            const llama_ubatch ub = split_simple(bb, 1);
+            t.assert_equal(1u, ub.n_tokens);
+            t.assert_equal(1u, ub.n_seq_tokens_total);
+            t.assert_true("single-token decode uses the decode pool", !ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            for (int i = 0; i < 3; ++i) {
+                bb.add(i, {0}, i == 2);
+            }
+            const llama_ubatch ub = split_simple(bb, 3);
+            t.assert_equal(3u, ub.n_tokens);
+            t.assert_equal(3u, ub.n_seq_tokens_total);
+            t.assert_true("multi-token prefill uses the batch pool", ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            bb.add(0, {0}, false);
+            bb.add(0, {1}, true);
+            const llama_ubatch ub = split_simple(bb, 2);
+            t.assert_equal(2u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs_unq);
+            t.assert_equal(2u, ub.n_seq_tokens_total);
+            t.assert_true("two-sequence decode uses the decode pool", !ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            for (llama_seq_id s = 0; s < 4; ++s) {
+                bb.add(0, {s}, s == 3);
+            }
+            const llama_ubatch ub = split_simple(bb, 4);
+            t.assert_equal(4u, ub.n_tokens);
+            t.assert_equal(4u, ub.n_seqs_unq);
+            t.assert_equal(4u, ub.n_seq_tokens_total);
+            t.assert_true("four-sequence decode uses the decode pool", !ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            for (llama_seq_id s = 0; s < 2; ++s) {
+                bb.add(0, {s}, false);
+                bb.add(1, {s}, true);
+            }
+            const llama_ubatch ub = split_equal(bb, 4);
+            t.assert_equal(4u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs_unq);
+            t.assert_equal(4u, ub.n_seq_tokens_total);
+            t.assert_true("multi-sequence prefill uses the batch pool", ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            for (int i = 0; i < 3; ++i) {
+                bb.add(i, {0}, false);
+            }
+            bb.add(0, {1}, true);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            const llama_ubatch first = ba.split_equal(4, false, 0);
+            t.assert_equal("one token per sequence", 2u, first.n_tokens);
+            t.assert_equal(2u, first.n_seqs_unq);
+            t.assert_equal(2u, first.n_seq_tokens_total);
+            t.assert_true("prefill/decode remainder is one token per sequence",
+                          !first.needs_batch_threads());
+
+            const llama_ubatch second = ba.split_equal(4, false, 0);
+            t.assert_equal("remaining prefill tokens", 2u, second.n_tokens);
+            t.assert_equal(1u, second.n_seqs_unq);
+            t.assert_equal(2u, second.n_seq_tokens_total);
+            t.assert_true("prefill remainder uses the batch pool", second.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            bb.add(0, {0, 1}, false);
+            bb.add(1, {0, 1}, true);
+            const llama_ubatch ub = split_simple(bb, 2);
+            t.assert_equal(2u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs_unq);
+            t.assert_equal(4u, ub.n_seq_tokens_total);
+            t.assert_true("shared prefix uses the batch pool", ub.needs_batch_threads());
+        }
+        {
+            batch_builder bb;
+            bb.add(0, {0, 1}, false);
+            bb.add(1, {0}, true);
+            const llama_ubatch ub = split_simple(bb, 2);
+            t.assert_equal("one shared token plus one token", 2u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs_unq);
+            t.assert_equal(3u, ub.n_seq_tokens_total);
+            t.assert_true("sequence 0 has two tokens", ub.needs_batch_threads());
+        }
     });
 }
 
