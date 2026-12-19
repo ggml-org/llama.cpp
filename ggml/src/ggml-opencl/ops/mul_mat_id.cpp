@@ -2165,7 +2165,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : (backend_ctx->adreno_dp4a_moe());
+                                                        : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat));
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
