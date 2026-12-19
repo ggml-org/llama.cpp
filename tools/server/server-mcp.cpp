@@ -20,6 +20,7 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <poll.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 extern char ** environ;
 #endif
@@ -132,6 +133,239 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
 }
 
 //
+// server_mcp_url_servers
+//
+
+// the user-level folder of Llama Chat's config files, beside the one that holds config.ini (llama.cpp)
+static const char * const MCP_USER_CONFIG_FOLDER = "llama";
+
+std::filesystem::path server_mcp_user_config_path() {
+    return fs_get_config_directory().parent_path() / MCP_USER_CONFIG_FOLDER / "mcp.json";
+}
+
+// the file's JSON with an "mcpServers" object; a missing file reads as an empty one
+static json mcp_config_read(const std::string & path) {
+    json j = json::object();
+    std::ifstream f(path, std::ios::in);
+    if (f) {
+        std::stringstream ss;
+        ss << f.rdbuf();
+        j = json::parse(ss.str());
+    }
+    if (!j.is_object()) {
+        throw std::runtime_error("MCP config is not a JSON object: " + path);
+    }
+    if (!j.contains("mcpServers") || !j.at("mcpServers").is_object()) {
+        j["mcpServers"] = json::object();
+    }
+    return j;
+}
+
+static bool server_mcp_config_has_commands(const std::filesystem::path & path) {
+    const json config = mcp_config_read(path.string());
+    return !server_mcp_server_config::parse_cursor_format(config).empty();
+}
+
+void server_mcp_apply_user_config(common_params & params) {
+    if (!params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
+        return;
+    }
+
+    std::filesystem::path path;
+    try {
+        path = server_mcp_user_config_path();
+    } catch (const std::exception & e) {
+        SRV_DBG("cannot read the user-level MCP config, skipping: %s\n", e.what());
+        return;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return;
+    }
+
+    // a file of URL servers alone, as Llama Chat saves them, has nothing to run: it is only listed
+    // (see server_mcp::start), and the server stays as open as without it
+    try {
+        if (!server_mcp_config_has_commands(path)) {
+            return;
+        }
+    } catch (const std::exception & e) {
+        SRV_WRN("not using %s: %s\n", path.string().c_str(), e.what());
+        return;
+    }
+
+    // a file found on disk must not stop a server that runs without one: skip it where tools need an API key
+    if (!server_listens_on_loopback_only(params.hostnames) && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_WRN("not using %s: MCP servers on a non-loopback address need --api-key or --allow-unauthenticated-tools\n", path.string().c_str());
+        return;
+    }
+
+    SRV_INF("using MCP servers config: %s\n", path.string().c_str());
+    params.mcp_servers_config = path.string();
+    if (!params.cors_origins_explicit) {
+        params.cors_origins = "localhost";
+    }
+}
+
+// creates the file readable by its owner alone before anything is written to it: it may hold tokens
+static void mcp_write_private(const std::filesystem::path & path, const std::string & data) {
+#if defined(_WIN32)
+    // a new file takes the folder's access list, which under %APPDATA% is the user's own
+    std::ofstream f(path, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!f || !(f << data).flush()) {
+        throw std::runtime_error("failed to write MCP config: " + path.string());
+    }
+#else
+    std::error_code ec;
+    std::filesystem::remove(path, ec); // one left behind may be readable by others
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        throw std::runtime_error("failed to write MCP config: " + path.string());
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+        const ssize_t n = write(fd, data.data() + written, data.size() - written);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            close(fd);
+            std::filesystem::remove(path, ec);
+            throw std::runtime_error("failed to write MCP config: " + path.string());
+        }
+        written += (size_t) n;
+    }
+    close(fd);
+#endif
+}
+
+// written to a temporary file then renamed over, so a reader never sees half of it
+static void mcp_config_write(const std::string & path, const json & j) {
+    std::filesystem::path target(path);
+    std::error_code ec;
+    // write through a symlink, so a config linked from elsewhere stays a link
+    if (std::filesystem::is_symlink(target, ec)) {
+        const std::filesystem::path resolved = std::filesystem::canonical(target, ec);
+        if (!ec) {
+            target = resolved;
+        }
+    }
+    const std::filesystem::path tmp = target.string() + ".tmp";
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path());
+    }
+    mcp_write_private(tmp, j.dump(2) + "\n");
+    // private when new, else as the user left it
+    const auto status = std::filesystem::status(target, ec);
+    if (!ec && std::filesystem::exists(status)) {
+        std::filesystem::permissions(tmp, status.permissions(), ec);
+    }
+    std::filesystem::rename(tmp, target);
+}
+
+static bool mcp_is_url_entry(const json & entry) {
+    return entry.is_object() && entry.contains("url") && entry.at("url").is_string() && !entry.contains("command");
+}
+
+json server_mcp_url_servers::to_json() {
+    json servers = json::array();
+    if (!path.empty()) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const json config = mcp_config_read(path);
+        for (const auto & [name, entry] : config.at("mcpServers").items()) {
+            if (!mcp_is_url_entry(entry)) {
+                continue;
+            }
+            json server = {{"name", name}, {"url", entry.at("url")}};
+            if (writable && entry.contains("headers")) {
+                server["headers"] = entry.at("headers");
+            }
+            servers.push_back(server);
+        }
+    }
+    json result = {{"writable", writable}, {"servers", servers}};
+    if (writable) {
+        result["path"] = path;
+    }
+    return result;
+}
+
+void server_mcp_url_servers::put(const std::string & name, const json & entry) {
+    if (name.empty()) {
+        throw std::invalid_argument("\"name\" is required");
+    }
+    if (!entry.contains("url") || !entry.at("url").is_string() || entry.at("url").get<std::string>().empty()) {
+        throw std::invalid_argument("\"url\" is required");
+    }
+    if (entry.contains("command")) {
+        throw std::invalid_argument("a server that runs a command can only be added to the file itself");
+    }
+    if (entry.contains("headers") && !entry.at("headers").is_object()) {
+        throw std::invalid_argument("\"headers\" must be an object");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    json j = mcp_config_read(path);
+    json & servers = j.at("mcpServers");
+    json saved = servers.contains(name) ? servers.at(name) : json::object();
+    if (!saved.is_object() || saved.contains("command")) {
+        throw std::invalid_argument("'" + name + "' runs a command, edit it in " + path);
+    }
+    // keep whatever else the entry says, e.g. a "type"
+    saved["url"] = entry.at("url");
+    if (entry.contains("headers") && !entry.at("headers").empty()) {
+        saved["headers"] = entry.at("headers");
+    } else {
+        saved.erase("headers");
+    }
+    servers[name] = saved;
+    mcp_config_write(path, j);
+}
+
+void server_mcp_url_servers::remove(const std::string & name) {
+    std::lock_guard<std::mutex> lock(mutex);
+    json j = mcp_config_read(path);
+    json & servers = j.at("mcpServers");
+    if (!servers.contains(name)) {
+        return;
+    }
+    if (!mcp_is_url_entry(servers.at(name))) {
+        throw std::invalid_argument("'" + name + "' runs a command, edit it in " + path);
+    }
+    servers.erase(name);
+    mcp_config_write(path, j);
+}
+
+server_mcp_url_servers::server_mcp_url_servers() {
+    handle_get = [this](const server_http_req &) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->data = safe_json_to_str(to_json());
+        return res;
+    };
+    // an edit is refused where the file can't be written; a bad entry throws, which ex_wrapper turns into a 400
+    auto edit = [this](const std::function<void()> & change) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        if (!writable) {
+            res->status = 403;
+            res->data = safe_json_to_str({{"error", format_error_response("the MCP config can't be edited here", ERROR_TYPE_PERMISSION)}});
+            return res;
+        }
+        change();
+        res->data = safe_json_to_str(to_json());
+        return res;
+    };
+    handle_post = [this, edit](const server_http_req & req) -> server_http_res_ptr {
+        const json body = json::parse(req.body);
+        return edit([&]() { put(body.value("name", std::string()), body); });
+    };
+    handle_delete = [this, edit](const server_http_req & req) -> server_http_res_ptr {
+        const std::string name = req.get_param("name");
+        return edit([&]() { remove(name); });
+    };
+}
+
+//
 // server_mcp_server_config
 //
 
@@ -165,7 +399,11 @@ std::vector<server_mcp_server_config> server_mcp_server_config::parse_cursor_for
         }
 
         if (sc.command.empty()) {
-            SRV_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
+            if (cfg.contains("url")) {
+                SRV_DBG("MCP server '%s' has a URL, Llama Chat connects to it\n", name.c_str());
+            } else {
+                SRV_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
+            }
             continue;
         }
         result.push_back(std::move(sc));
@@ -727,6 +965,22 @@ void server_mcp::start(const common_params & params) {
             throw std::runtime_error(std::string("failed to parse MCP config JSON: ") + e.what());
         }
     };
+    url_servers.path = params.mcp_servers_config;
+    if (url_servers.path.empty() && params.mcp_servers_json.empty()) {
+        try {
+            url_servers.path = server_mcp_user_config_path().string();
+        } catch (const std::exception & e) {
+            SRV_DBG("no user-level MCP config file: %s\n", e.what());
+        }
+    }
+    // the file is written only behind the CSRF guard (CORS not "*") and where tools may run, so a page elsewhere can't add servers to it
+    const bool tools_may_run = server_listens_on_loopback_only(params.hostnames) || !params.api_keys.empty() || params.server_tools_allow_unauth;
+    if (!tools_may_run && params.mcp_servers_config.empty()) {
+        // the user-level file was skipped (see server_mcp_apply_user_config), so it isn't listed either
+        url_servers.path.clear();
+    }
+    url_servers.writable = !url_servers.path.empty() && params.cors_origins != "*" && tools_may_run;
+
     if (!params.mcp_servers_config.empty()) {
         std::ifstream f(params.mcp_servers_config, std::ios::in);
         if (!f) {

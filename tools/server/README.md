@@ -212,7 +212,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--tools TOOL1,TOOL2,...` | experimental: whether to enable built-in tools for AI agents - do not enable in untrusted environments (default: no tools)<br/>specify "all" to enable all tools<br/>available tools: read_file, file_glob_search, grep_search, exec_shell_command, write_file, edit_file, get_info<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_TOOLS) |
 | `--tools-runtime OPTION` | experimental: run tools in a separate runtime environment (default: none, use host environment)<br/>available options:<br/>  'docker:<image>', 'podman:<image>': spin up a new container and reuse it for all invocations, clean up on server exit<br/>  'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit<br/>  'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required<br/><br/>(env: LLAMA_ARG_TOOLS_RUNTIME) |
 | `--allow-unauthenticated-tools` | allow server tools, MCP servers or MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)<br/>(env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS) |
-| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
+| `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: ~/.config/llama/mcp.json, if there is one)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
 | `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
 | `-ag, --agent, -no-ag, --no-agent` | whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_AGENT) |
 | `--ui-agent` | deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server<br/>(env: LLAMA_ARG_UI_AGENT) |
@@ -416,6 +416,8 @@ Servers are declared in a Cursor-compatible JSON file:
 llama-server -m model.gguf --mcp-servers-config mcp.json
 ```
 
+Without `--mcp-servers-config` or `--mcp-servers-json`, the server runs the servers of `${XDG_CONFIG_HOME:-~/.config}/llama/mcp.json` (`%APPDATA%\llama\mcp.json` on Windows), if it has any entry with a `command`. A file that holds only `url` entries, as Llama Chat saves them, starts nothing and leaves `--cors-origins` at its default: its servers are only listed by `GET /mcp/servers`. On a non-loopback address without `--api-key` or `--allow-unauthenticated-tools` that file is skipped with a warning.
+
 The same JSON can be passed inline with `--mcp-servers-json`. Each entry under `mcpServers` accepts:
 
 | Key | Explanation |
@@ -430,9 +432,35 @@ Every server is spawned once at startup to list its tools, then stopped, and res
 
 The child process runs with the same privileges as the server, so only declare commands you trust. As with `--tools`, `--cors-origins` then defaults to `localhost`.
 
+The same file can list MCP servers Llama Chat connects to from the browser, by `url` (and optional `headers`) instead of `command`. The server doesn't run them, it keeps them for Llama Chat, which shows them with the others and saves the ones added in it there:
+
+```json
+{
+  "mcpServers": {
+    "example": { "command": "/path/to/server", "args": [] },
+    "hugging-face": { "url": "https://huggingface.co/mcp", "headers": { "Authorization": "Bearer hf_..." } }
+  }
+}
+```
+
+- `GET /mcp/servers`: `{"writable", "path", "servers": [{"name", "url", "headers"}]}`, the URL servers of the file; `path` and `headers` only where the file is writable.
+- `POST /mcp/servers` with `{"name", "url", "headers"}`: adds or replaces a URL server.
+- `DELETE /mcp/servers?name=<name>`: removes one.
+
+Only `url` and `headers` are ever written, and an entry that runs a command can't be changed this way, so no command can be added from the API. The file is writable only with `--cors-origins` other than `*` (which MCP servers, `--tools` and `--agent` default to `localhost`) and where tools may run: on a loopback address, with `--api-key`, or with `--allow-unauthenticated-tools`. With no MCP config yet, the first server added creates `~/.config/llama/mcp.json`. Servers given inline with `--mcp-servers-json` are read-only.
+
 Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP servers that do not send CORS headers. By default it refuses local and private addresses (loopback, LAN, link-local); either connect to those from Llama Chat directly (the MCP server must send CORS headers), or add `--ui-mcp-proxy-allow-private-urls`.
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
+
+### Llama Chat's settings in ui.json
+
+Llama Chat keeps its settings in `${XDG_CONFIG_HOME:-~/.config}/llama/ui.json` (`%APPDATA%\llama\ui.json` on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape `--ui-config-file` takes, and never holds the API key or the MCP servers.
+
+- `GET /storage/settings`: `{"writable", "path", "settings"}`, with `settings` null until the file exists.
+- `POST /storage/settings` with the settings object: replaces the file.
+
+The file is read and written only with `--cors-origins` other than `*` and on a loopback address or with `--api-key`. Elsewhere `GET` answers `{"writable": false}` and the settings stay in each browser.
 
 ### CORS
 

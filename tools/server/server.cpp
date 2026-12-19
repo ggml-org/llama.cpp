@@ -4,6 +4,7 @@
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
+#include "server-storage.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -267,6 +268,7 @@ static bool server_setup_features(
         const common_params & params,
         server_mcp & mcp_mgr,
         server_tools & tools,
+        server_ui_settings & ui_settings,
         server_role_type role_type) {
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
@@ -296,9 +298,7 @@ static bool server_setup_features(
 
     // tools can run shell commands: do not expose them to the network without auth
     const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
-    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
-    });
+    const bool loopback_only = server_listens_on_loopback_only(params.hostnames);
     if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
         SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
         SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
@@ -332,6 +332,16 @@ static bool server_setup_features(
         SRV_ERR("MCP starting failed: %s\n", e.what());
         return false;
     }
+
+    // Llama Chat's settings in ~/.config/llama/ui.json
+    ui_settings.setup(params, loopback_only || !params.api_keys.empty());
+    ctx_http.get ("/storage/settings", ex_wrapper(ui_settings.handle_get));
+    ctx_http.post("/storage/settings", ex_wrapper(ui_settings.handle_post));
+
+    // the MCP config's URL servers, which Llama Chat lists and saves
+    ctx_http.get ("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_get));
+    ctx_http.post("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_post));
+    ctx_http.del ("/mcp/servers", ex_wrapper(mcp_mgr.url_servers.handle_delete));
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {
@@ -578,6 +588,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
+    server_ui_settings ui_settings;
 
     // the router loads no model, its context stays empty; the routes it does not proxy still need one
     server_context ctx_server;
@@ -648,7 +659,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     };
     register_router_routes(ctx_http);
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_ROUTER)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, ui_settings, SERVER_ROLE_ROUTER)) {
         return 1;
     }
 
@@ -771,6 +782,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
+    server_ui_settings ui_settings;
 
     // struct that contains llama context and inference
     server_context ctx_server;
@@ -794,7 +806,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, ui_settings, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 
@@ -977,6 +989,11 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
+
+    // a router's child doesn't run MCP servers: the router does
+    if (!role.is_managed_by_router()) {
+        server_mcp_apply_user_config(params);
+    }
 
     if (!server_prepare_params(params, role_type)) {
         return 1;
