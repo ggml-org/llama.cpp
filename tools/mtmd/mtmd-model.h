@@ -1283,6 +1283,7 @@ struct mtmd_model {
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
 
     // weights
+    std::shared_ptr<uint8_t> mapping; // must outlive buf
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
@@ -1727,6 +1728,7 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool use_mmap = false;
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

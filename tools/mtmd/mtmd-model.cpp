@@ -1,6 +1,7 @@
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
 #include "models/models.h"
+#include "../src/llama-ext.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -1584,14 +1585,27 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool use_mmap) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
 
-        auto fin = open_ifstream_binary(fname);
-        if (!fin) {
-            throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
+        std::shared_ptr<uint8_t> mapping;
+        size_t mapping_size = 0;
+        if (use_mmap && !no_alloc && llama_supports_mmap()) {
+            try {
+                mapping = llama_mmap_file(fname.c_str(), mapping_size);
+            } catch (const std::runtime_error & e) {
+                LOG_WRN("%s: %s; falling back to reading weights\n", __func__, e.what());
+            }
+        }
+
+        std::ifstream fin;
+        if (!mapping) {
+            fin = open_ifstream_binary(fname);
+            if (!fin) {
+                throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
+            }
         }
 
         // TODO @ngxson : support both audio and video in the future
@@ -1600,10 +1614,38 @@ struct mtmd_model_loader {
                              : "v";
 
         // get offsets
+        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
         for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
             const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
-            tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
+            const size_t offset = gguf_get_tensor_offset(ctx_gguf.get(), i);
+            if (offset > SIZE_MAX - data_offset) {
+                throw std::runtime_error(mtmd_format("invalid offset for tensor %s", name));
+            }
+            tensor_offset[name] = data_offset + offset;
         }
+
+        // Without a destination, return mapped bytes or a scratch buffer reused on the next read.
+        std::vector<uint8_t> read_buf;
+        auto read_tensor = [&](const std::string & name, size_t size, void * dst = nullptr) -> void * {
+            const size_t offset = tensor_offset.at(name);
+            if (mapping) {
+                if (offset > mapping_size || size > mapping_size - offset) {
+                    throw std::runtime_error(mtmd_format("tensor %s exceeds the mapped file", name.c_str()));
+                }
+                void * src = mapping.get() + offset;
+                return dst ? memcpy(dst, src, size) : src;
+            }
+
+            if (!dst) {
+                read_buf.resize(size);
+                dst = read_buf.data();
+            }
+            fin.seekg(offset, std::ios::beg);
+            if (!fin.read(static_cast<char *>(dst), size)) {
+                throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
+            }
+            return dst;
+        };
 
         // create data context
         struct ggml_init_params params = {
@@ -1711,8 +1753,7 @@ struct mtmd_model_loader {
 
             const size_t n_elems = n_bytes / sizeof(float);
             result.resize(n_elems);
-            fin.seekg(it->second, std::ios::beg);
-            fin.read(reinterpret_cast<char*>(result.data()), n_bytes);
+            read_tensor(name, n_bytes, result.data());
             return result;
         };
 
@@ -2950,10 +2991,7 @@ struct mtmd_model_loader {
                         }
                         auto & embd = model.gen_voices[name + 6].rows;
                         embd.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(embd.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name));
-                        }
+                        read_tensor(name, ggml_nbytes(t), embd.data());
                     }
                     if (!model.gen_voices.empty()) {
                         LOG_INF("%s: %zu predefined voices\n", __func__, model.gen_voices.size());
@@ -3134,10 +3172,7 @@ struct mtmd_model_loader {
                         }
                         auto & embd = model.gen_voices[name + 6].rows;
                         embd.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(embd.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name));
-                        }
+                        read_tensor(name, ggml_nbytes(t), embd.data());
                     }
                     LOG_INF("%s: %zu predefined voices\n", __func__, model.gen_voices.size());
 
@@ -3209,10 +3244,7 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: invalid or missing tensor %s\n", __func__, name.c_str()));
                         }
                         dst.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(dst.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
-                        }
+                        read_tensor(name, ggml_nbytes(t), dst.data());
                         return t;
                     };
                     const ggml_tensor * mixer = read_host(p + ".mixer.weight", z.mixer);
@@ -3243,10 +3275,7 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: invalid or missing tensor %s\n", __func__, name.c_str()));
                         }
                         dst.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(dst.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
-                        }
+                        read_tensor(name, ggml_nbytes(t), dst.data());
                     };
                     const int64_t n_embd = hparams.n_embd;
                     read_host("a.gen.nar.time.0.weight", y.time0_w, mtmd_graph_yue2_gen::n_freq, n_embd);
@@ -3410,10 +3439,7 @@ struct mtmd_model_loader {
                         }
                         auto & rows = model.gen_voices[name.substr(6)].rows;
                         rows.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(rows.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
-                        }
+                        read_tensor(name, ggml_nbytes(t), rows.data());
                     }
                     for (const auto & [voice, v] : model.gen_voices) {
                         if (!model.cbx_tensors.count("voice." + voice + ".text") || !model.cbx_tensors.count("voice." + voice + ".speech")) {
@@ -3854,10 +3880,7 @@ struct mtmd_model_loader {
                         if (!ok) {
                             throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
                         }
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(dst), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
-                        }
+                        read_tensor(name, ggml_nbytes(t), dst);
                         if (!ids.empty()) {
                             model.gen_voices[voice].ref.tokens.assign(ids.begin(), ids.end());
                         }
@@ -3991,10 +4014,7 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: invalid or missing tensor %s\n", __func__, name.c_str()));
                         }
                         dst.resize(ggml_nelements(t));
-                        fin.seekg(tensor_offset.at(name), std::ios::beg);
-                        if (!fin.read(reinterpret_cast<char *>(dst.data()), ggml_nbytes(t))) {
-                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
-                        }
+                        read_tensor(name, ggml_nbytes(t), dst.data());
                     };
                     const int64_t n_embd = hparams.n_embd;
                     const ggml_tensor * tok = ggml_get_tensor(ctx_meta.get(), "a.gen.tok_embd.weight");
@@ -4725,8 +4745,6 @@ struct mtmd_model_loader {
 
         // load data
         {
-            std::vector<uint8_t> read_buf;
-
             // start loading event
             if (progress_callback){
                 progress_callback(0.0, progress_callback_user_data);
@@ -4739,7 +4757,12 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (mapping && buft == ggml_backend_cpu_buffer_type() && gguf_get_alignment(ctx_gguf.get()) >= GGML_MEM_ALIGN) {
+                model.mapping = mapping;
+                model.buf.reset(ggml_backend_cpu_buffer_from_ptr(mapping.get(), mapping_size));
+            } else {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
@@ -4747,22 +4770,16 @@ struct mtmd_model_loader {
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
-                    auto it_off = tensor_offset.find(t->name);
-                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                    const size_t offset = it_off->second;
-                    fin.seekg(offset, std::ios::beg);
-                    if (!fin) {
-                        throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
-                    }
-                    size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
-                        // for the CPU and Metal backend, we can read directly into the tensor
-                        fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+                    const size_t num_bytes = ggml_nbytes(cur);
+                    if (model.mapping) {
+                        void * data = read_tensor(t->name, num_bytes);
+                        if (ggml_backend_tensor_alloc(model.buf.get(), cur, data) != GGML_STATUS_SUCCESS) {
+                            throw std::runtime_error(mtmd_format("failed to map tensor %s", t->name));
+                        }
+                    } else if (ggml_backend_buft_is_host(buft)) {
+                        read_tensor(t->name, num_bytes, cur->data);
                     } else {
-                        // read into a temporary buffer first, then copy to device memory
-                        read_buf.resize(num_bytes);
-                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                        ggml_backend_tensor_set(cur, read_tensor(t->name, num_bytes), 0, num_bytes);
                     }
                     data_loaded += num_bytes;
                     if (progress_callback && total_data_size > 0) {
@@ -4946,7 +4963,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.use_mmap);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

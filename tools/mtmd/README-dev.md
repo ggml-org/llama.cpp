@@ -71,6 +71,7 @@ For each projector, the test:
 - fails if a step grows the compute buffer reserved by the warmup (`REALLOC`), if an output is not finite, or if a GPU output differs from the CPU output (NMSE > 1e-4)
 
 Run it with `test-mtmd-model -p <projector regex> -v` (`-v -v` also prints the mtmd logs).
+Add `-m` to also run each selected projector with memory-mapped CPU weights. The test checks that the mapping is in use and compares the outputs with the regular CPU run.
 
 Adding a case:
 1. Write the table from the loader (`load_hparams()` and `load_tensors()` in `mtmd-model.cpp`: a key or tensor without `false` is required) and from the graph in `models/`. Keep the model tiny (n_embd 64, 2 heads, 1-2 layers) but keep the real structure: patch size, merge factors, and at least one layer of each type
