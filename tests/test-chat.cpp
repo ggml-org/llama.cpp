@@ -2257,21 +2257,40 @@ static void test_convert_transcriptions_to_chatcmpl() {
 
     assert_equals((size_t)1, out_files.size());
 
-    // a supplied language must not be appended back into the user turn
-    {
-        json input_lang = json::parse(R"({
-            "model": "qwen3-asr",
-            "prompt": "previous segment transcript",
-            "language": "ja"
-        })");
+    // a supplied language must not be appended back into the user turn, a known one starts the assistant turn
+    auto convert_lang = [&](const std::string & language, bool force_pure_content = false) {
+        json input_lang = {
+            { "model", "qwen3-asr" },
+            { "prompt", "previous segment transcript" },
+            { "language", language },
+            { "add_generation_prompt", "true" },
+            { "reasoning_format", "none" },
+        };
         std::vector<raw_buffer> out_files_lang;
-        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
-        const auto & messages_lang = result_lang.at("messages");
-        assert_equals((size_t)2, messages_lang.size());
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang, force_pure_content);
+        const json & messages_lang = result_lang.at("messages");
         assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
         const auto user_lang = content_text(messages_lang[1].at("content"));
         assert_not_contains(user_lang, "previous segment transcript");
         assert_not_contains(user_lang, "language");
+        return result_lang;
+    };
+    for (const auto & [language, name] : std::vector<std::pair<std::string, std::string>>{
+             { "ja", "Japanese" }, { "en-US", "English" }, { "Cantonese", "Cantonese" } }) {
+        const json result_lang = convert_lang(language);
+        const json & messages_lang = result_lang.at("messages");
+        assert_equals((size_t)3, messages_lang.size());
+        assert_equals(std::string("assistant"), messages_lang[2].at("role").get<std::string>());
+        assert_equals("language " + name + "<asr_text>", messages_lang[2].at("content").get<std::string>());
+        // the prefix is continued, whatever the client sends
+        assert_equals(true, result_lang.at("continue_final_message").get<bool>());
+        assert_equals(false, result_lang.at("add_generation_prompt").get<bool>());
+        assert_equals(std::string("auto"), result_lang.at("reasoning_format").get<std::string>());
+    }
+    // an unsupported language, or the pure content parser, is left to detection
+    for (const auto & result_lang : { convert_lang("xx"), convert_lang("en", true) }) {
+        assert_equals((size_t)2, result_lang.at("messages").size());
+        assert_equals(false, result_lang.contains("continue_final_message"));
     }
 
     // no prompt means no system message and an audio-only user turn
@@ -7692,6 +7711,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test("language English<asr_text>Hello")
             .reasoning_format(COMMON_REASONING_FORMAT_NONE)
             .expect_content("language English<asr_text>Hello")
+            .run();
+
+        // a forced language is a prefill of the assistant turn, as /v1/audio/transcriptions sends it
+        const common_chat_msg forced_language = simple_assist_msg("language English<asr_text>");
+        tst.test("Hello")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, forced_language })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect(simple_assist_msg("Hello", "language English"))
             .run();
     }
 
