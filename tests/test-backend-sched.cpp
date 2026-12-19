@@ -352,6 +352,92 @@ static test_result test_inplace_placement(ggml_backend_t gpu, ggml_backend_t cpu
     return TEST_OK;
 }
 
+// a graph allocation is planned for the graph at hand, so a re-reservation after the backend assignment changed would only fit
+// that graph and every larger one would need another one, as at each ubatch of a prompt after a decode step with --n-cpu-moe
+// the allocations of ggml_backend_sched_reserve are kept for each backend assignment, so that the graphs up to the reserved size fit
+static test_result test_reserved_plan_after_backend_switch(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
+    const int64_t n_max      = 1024;
+    const size_t  graph_size = 16;
+    auto sched = create_test_scheduler({ gpu, cpu }, graph_size, use_device_host_buft);
+
+    // reallocations that are not explained by a change of the backend assignment
+    int n_realloc = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool, void * user_data) {
+            if (!backend_ids_changed) {
+                (*(int *) user_data)++;
+            }
+        }, &n_realloc);
+
+    struct test_graph {
+        ggml_context_ptr ctx;
+        ggml_cgraph * gf;
+        ggml_tensor * x;
+        ggml_tensor * y;
+    };
+    // y = 2*(x + x), the input on the CPU and the ops on dev
+    auto build = [&](int64_t n, ggml_backend_t dev) {
+        test_graph g;
+        g.ctx.reset(ggml_init({ ggml_graph_overhead_custom(graph_size, false) + graph_size*ggml_tensor_overhead(), nullptr, true }));
+        g.gf = ggml_new_graph_custom(g.ctx.get(), graph_size, false);
+        g.x = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
+        ggml_set_input(g.x);
+        ggml_tensor * sum = ggml_add(g.ctx.get(), g.x, g.x);
+        g.y = ggml_scale(g.ctx.get(), sum, 2.0f);
+        ggml_set_output(g.y);
+        ggml_build_forward_expand(g.gf, g.y);
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), g.x,   cpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), sum,   dev);
+        ggml_backend_sched_set_tensor_backend(sched.get(), g.y,   dev);
+        return g;
+    };
+
+    {
+        test_graph g = build(n_max, gpu);
+        if (!backend_supports_op(gpu, g.y) || !backend_supports_op(gpu, g.y->src[0])) {
+            return skip("device does not support ADD or SCALE");
+        }
+    }
+
+    // the largest graph of each assignment, in the order of llama_context::sched_reserve
+    for (ggml_backend_t dev : { gpu, cpu, gpu }) {
+        test_graph g = build(n_max, dev);
+        if (!ggml_backend_sched_reserve(sched.get(), g.gf)) {
+            return fail("failed to reserve the graph");
+        }
+    }
+
+    struct step {
+        int64_t        n;
+        ggml_backend_t dev;
+    };
+    const step steps[] = { { 2, cpu }, { 64, gpu }, { 256, gpu }, { n_max, gpu }, { 2, cpu }, { 512, cpu }, { n_max, cpu }, { 128, gpu } };
+    for (const step & st : steps) {
+        test_graph g = build(st.n, st.dev);
+        if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf)) {
+            return fail("failed to allocate the graph");
+        }
+        std::vector<float> data(st.n, 1.0f);
+        ggml_backend_tensor_set(g.x, data.data(), 0, ggml_nbytes(g.x));
+        if (ggml_backend_sched_graph_compute(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the graph");
+        }
+        ggml_backend_tensor_get(g.y, data.data(), 0, ggml_nbytes(g.y));
+        for (int64_t i = 0; i < st.n; i++) {
+            if (data[i] != 4.0f) {
+                return fail("n = %" PRId64 " on %s: y[%" PRId64 "] = %f, expected 4", st.n, ggml_backend_name(st.dev), i, data[i]);
+            }
+        }
+    }
+
+    if (n_realloc != 0) {
+        return fail("%d graph reallocations, the reserved allocations fit every graph", n_realloc);
+    }
+    return TEST_OK;
+}
+
 // stress test: a tensor is incremented and sent back and forth between the backends in a ping-pong pattern.
 // One pass pairs every backend a with every other backend b via nested loops.
 // The counter is brought to a, then bounced to b and back for every partner in turn.
@@ -1489,6 +1575,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            case_begin("test_reserved_plan_after_backend_switch %-8s", name_backend);
+            case_end(test_reserved_plan_after_backend_switch(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

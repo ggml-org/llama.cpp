@@ -861,6 +861,14 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// a copy of the tensor assignments of the last reservation of galloc
+struct ggml_gallocr_plan;
+
+struct ggml_gallocr_plan * ggml_gallocr_plan_save(struct ggml_gallocr * galloc);
+void ggml_gallocr_plan_free(struct ggml_gallocr_plan * plan);
+// makes plan the current assignments of galloc if its buffers are still large enough for it
+bool ggml_gallocr_plan_restore(struct ggml_gallocr * galloc, const struct ggml_gallocr_plan * plan);
+
 #ifdef __cplusplus
 }
 #endif
