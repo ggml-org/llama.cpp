@@ -719,6 +719,7 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 tm.vision = true;
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 // the pos embd grid side (8) is also the sparse window size; layer 0 sparse, layer 1 global
                 const uint32_t patch_size = 16;

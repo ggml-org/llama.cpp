@@ -16,6 +16,10 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
+#ifdef USE_NATIVE_BF16
+#extension GL_EXT_bfloat16 : require
+#endif
+
 #if defined(DATA_A_F8_E4M3)
 #extension GL_EXT_shader_8bit_storage : require
 #endif
@@ -52,6 +56,16 @@
 #define QUANT_K 1
 #define QUANT_R 1
 
+#ifdef USE_NATIVE_BF16
+#if LOAD_VEC_A == 4
+#define A_TYPE bf16vec4
+#elif LOAD_VEC_A == 8
+#error unsupported
+#else
+#define A_TYPE bfloat16_t
+#endif
+#define A_TYPEV4 bf16vec4
+#else
 #if LOAD_VEC_A == 4
 #define A_TYPE u16vec4
 #elif LOAD_VEC_A == 8
@@ -60,6 +74,7 @@
 #define A_TYPE uint16_t
 #endif
 #define A_TYPEV4 u16vec4
+#endif
 #endif
 
 #if defined(DATA_A_F8_E4M3)
@@ -1052,7 +1067,11 @@ vec4 bf16_to_fp32(uvec4 u)
 #define C_TO_FLOAT(x) float(x)
 #endif
 #if defined(DATA_D_BF16)
+#ifdef USE_NATIVE_BF16
+#define FLOAT_TO_D(x) D_TYPE(x)
+#else
 #define FLOAT_TO_D(x) D_TYPE(fp32_to_bf16(x))
+#endif
 #else
 #define FLOAT_TO_D(x) D_TYPE(x)
 #endif

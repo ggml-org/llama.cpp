@@ -1,5 +1,4 @@
 import { DEFAULT_AGENTIC_CONFIG } from './agentic.constants';
-import { AGENT_ENABLED } from './app.constants';
 import { CLI_FLAGS } from './cli-flags.constants';
 import { COMPACTION } from './compaction.constants';
 import { DEFAULT_MCP_CONFIG } from './mcp.constants';
@@ -120,7 +119,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			{
 				defaultValue: false,
 				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
-				isEssential: true,
 				key: SETTINGS_KEYS.ENABLE_MCP,
 				label: 'Enable MCP and browser tools',
 				type: SettingsFieldType.CHECKBOX
@@ -286,14 +284,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				dependsOn: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				help: 'Keep the generation statistics under every message in view. When off, they show under the latest exchange and appear on earlier messages when you point at them. Message actions always work that way.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS,
-				label: 'Always show message statistics',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Expand the thought process and the tool calls of a reply while it generates, and fold them again once it is done. Sections you expand or collapse by hand keep your choice.',
 				key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
 				label: 'Show work in progress',
@@ -306,27 +296,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				label: 'Tool call argument to show',
 				placeholder: 'None',
 				type: SettingsFieldType.INPUT
-			},
-			{
-				defaultValue: true,
-				help: 'Render user messages using markdown formatting in the chat. Turn this off to keep a message exactly as typed; @-mention badges show either way.',
-				key: SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-				label: 'Render user content as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Render the reasoning/thinking block content as formatted Markdown instead of plain text.',
-				key: SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-				label: 'Render thinking as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display tool call blocks, reasoning and code blocks at their full natural height. Off, they keep a maximum height while generating and once done, scrolling inside it.',
-				key: SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
-				label: 'Full height for tool calls, reasoning and code blocks',
-				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
@@ -872,68 +841,25 @@ function toSettingsSection(section: SettingsSectionEntry): SettingsSection {
 /** Sidebar sections in custom display order (the registry array order). */
 export const SETTINGS_CHAT_SECTIONS: SettingsSection[] = SETTINGS_REGISTRY.map(toSettingsSection);
 
-/**
- * Sections that show without Advanced settings: General, which then lists the essential
- * settings of every section, and the MCP servers, which the Enable MCP switch beside them turns on.
- */
-const ESSENTIAL_SECTION_SLUGS: readonly string[] = [
-	SETTINGS_SECTION_SLUGS.GENERAL,
-	SETTINGS_SECTION_SLUGS.EXTENSIONS
-];
 /** General lists the essential settings by kind: the choices, the switches, then the texts. */
 const ESSENTIAL_TYPE_ORDER: readonly SettingsFieldType[] = [
 	SettingsFieldType.SELECT,
 	SettingsFieldType.CHECKBOX,
 	SettingsFieldType.TEXTAREA
 ];
-/** The switches that turn a whole feature of the app on, kept within easy reach. */
-const FEATURE_KEYS: readonly string[] = [SETTINGS_KEYS.ENABLE_MCP];
 const FIRST_LEVEL_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
 	(section) => section.fields ?? []
 ).filter((field) => field.isEssential);
 
-/** The feature switches, as General lists them under the essential settings. */
-export const SETTINGS_FEATURE_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter((field) =>
-	FEATURE_KEYS.includes(field.key)
-);
-
-/** The switch that lists the advanced sections in the menu, among the feature switches in General. */
+/** The switch that lists the advanced sections in the menu, at the bottom of General. */
 export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
 	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
 );
 
 /** The few settings most people change, from every section, as General lists them. */
 export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
-	(field) =>
-		!FEATURE_KEYS.includes(field.key) &&
-		!SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
+	(field) => !SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
-
-/**
- * The sections to show. Tools lists what the model can call, the tools that run in the browser
- * at least, so only a chat-only build is without it. Agentic sets up what llama-server offers
- * (MCP, the loop's limits), so it waits for a server that offers it. MCP is the MCP servers'
- * page, there while Enable MCP is on and the build has them.
- */
-export function settingsChatSections(
-	serverOffersTools: boolean,
-	mcpServersEnabled = true,
-	showAdvanced = true
-): SettingsSection[] {
-	return SETTINGS_CHAT_SECTIONS.filter((section) => {
-		if (!showAdvanced && !ESSENTIAL_SECTION_SLUGS.includes(section.slug)) return false;
-
-		if (section.slug === SETTINGS_SECTION_SLUGS.TOOLS) return AGENT_ENABLED;
-
-		if (section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
-			return AGENT_ENABLED && mcpServersEnabled;
-		}
-
-		if (section.slug === SETTINGS_SECTION_SLUGS.AGENTIC) return AGENT_ENABLED && serverOffersTools;
-
-		return true;
-	});
-}
 
 /** INPUT-type settings whose value is a number. */
 export const NUMERIC_FIELDS = getAllSettings()
