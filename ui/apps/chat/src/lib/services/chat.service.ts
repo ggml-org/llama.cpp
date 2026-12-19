@@ -1188,6 +1188,7 @@ export class ChatService {
 			thinkingBudgetTokens,
 			timings_per_token,
 			// Tools for function calling
+			toolChoice,
 			tools,
 			top_k,
 			top_p,
@@ -1247,6 +1248,7 @@ export class ChatService {
 			return_progress: stream ? true : undefined,
 			sse_ping_interval: stream ? 1 : undefined,
 			stream,
+			tool_choice: tools && tools.length > 0 ? toolChoice : undefined,
 			tools: tools && tools.length > 0 ? tools : undefined
 		};
 

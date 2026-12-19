@@ -191,7 +191,8 @@ export class ModelPropsManager {
 	}
 
 	getModelContextSize(modelId: string): number | null {
-		const props = this.getModelProps(modelId);
+		const props =
+			this.getModelProps(modelId) ?? (!serverStore.isRouterMode ? serverStore.props : null);
 		const nCtx = props?.default_generation_settings?.n_ctx;
 
 		return typeof nCtx === 'number' ? nCtx : null;

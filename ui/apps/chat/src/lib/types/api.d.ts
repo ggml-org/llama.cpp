@@ -6,7 +6,8 @@ import type {
 	ServerModelSource,
 	ServerModelsSseEventType,
 	ServerModelStatus,
-	ServerRole
+	ServerRole,
+	ToolChoice
 } from '#lib/enums/index.ts';
 
 export type AudioInputFormat = FileTypeAudio.WAV | FileTypeAudio.MP3;
@@ -320,9 +321,12 @@ export interface ApiChatCompletionRequest {
 	return_progress?: boolean;
 	sse_ping_interval?: number;
 	tools?: ApiChatCompletionTool[];
+	tool_choice?: ToolChoice;
 	// Reasoning parameters
 	reasoning_format?: string;
 	reasoning_effort?: string;
+	thinking_budget_tokens?: number;
+	reasoning_control?: boolean;
 	// Generation parameters
 	temperature?: number;
 	max_tokens?: number;
