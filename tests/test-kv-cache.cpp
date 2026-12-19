@@ -271,6 +271,188 @@ int main() {
         }
     }
 
+    // Test CoW cell splitting in unified KV cache when seq_add / seq_div
+    // is called on cells shared via seq_cp (regression test for #34885).
+    for (bool v_trans : { false, true }) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.rope_type = LLAMA_ROPE_TYPE_NONE;
+
+        const uint32_t kv_size = 32;
+        const uint32_t n_embd  = 4;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
+                v_trans, false, true, kv_size, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos pos) {
+            llama_token  token    = 0;
+            int32_t      n_seq_id = 1;
+            llama_seq_id seq_ids[1] = { seq_id };
+            llama_seq_id * seq_id_ptr = seq_ids;
+            int32_t      seq_idx[LLAMA_MAX_SEQ];
+            int8_t       output   = 1;
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[seq_id] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = seq_ids;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = &output;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            const uint32_t cell = sinfo.idxs[0][0];
+            kv.apply_ubatch(sinfo, ubatch);
+            return cell;
+        };
+
+        ggml_context_ptr gctx(ggml_init({ 16384, nullptr, true }));
+        llama_kv_cache::slot_info full_sinfo;
+        full_sinfo.s0 = 0;
+        full_sinfo.s1 = 0;
+        full_sinfo.strm = { 0 };
+        ggml_tensor * k = kv.get_k(gctx.get(), 0, kv_size, full_sinfo);
+        ggml_tensor * v = kv.get_v(gctx.get(), 0, kv_size, full_sinfo);
+
+        // Populate seq 0 at positions [0..7] with unique K and V float patterns.
+        std::vector<uint32_t> orig_cells;
+        for (llama_pos pos = 0; pos < 8; ++pos) {
+            const uint32_t c = add(0, pos);
+            orig_cells.push_back(c);
+
+            float k_row[n_embd];
+            float v_row[n_embd];
+            for (uint32_t d = 0; d < n_embd; ++d) {
+                k_row[d] = 100.0f * (float)(pos + 1) + (float)d;
+                v_row[d] = 200.0f * (float)(pos + 1) + (float)d;
+            }
+
+            ggml_backend_tensor_set(k, k_row, c * n_embd * sizeof(float), sizeof(k_row));
+            if (!v_trans) {
+                ggml_backend_tensor_set(v, v_row, c * n_embd * sizeof(float), sizeof(v_row));
+            } else {
+                for (uint32_t d = 0; d < n_embd; ++d) {
+                    ggml_backend_tensor_set(v, &v_row[d], (c + d * kv_size) * sizeof(float), sizeof(float));
+                }
+            }
+        }
+
+        // Case 1: seq_cp(0 -> 1) then seq_add(1, 0, 5, +3) must NOT shift seq 0.
+        kv.seq_cp(0, 1, -1, -1);
+        GGML_ASSERT(kv.seq_add(1, 0, 5, +3));
+
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(1) == 3 && kv.seq_pos_max(1) == 7);
+
+        // Chained copy + shift before update(): seq 1 -> seq 2, then shift seq 2 [3..6) by +10.
+        kv.seq_cp(1, 2, -1, -1);
+        kv.seq_add(2, 3, 6, +10);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0  && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(1) == 3  && kv.seq_pos_max(1) == 7);
+        GGML_ASSERT(kv.seq_pos_min(2) == 6  && kv.seq_pos_max(2) == 15);
+
+        // Apply pending cell copies via update().
+        auto mctx = kv.init_update(nullptr, false);
+        GGML_ASSERT(mctx->apply());
+
+        // Verify K and V bytes were copied into the newly split cells (cells 8..12 for seq 1).
+        for (uint32_t idx = 0; idx < 5; ++idx) {
+            const uint32_t dst = 8 + idx;
+            float k_got[n_embd] = {};
+            float v_got[n_embd] = {};
+            ggml_backend_tensor_get(k, k_got, dst * n_embd * sizeof(float), sizeof(k_got));
+            if (!v_trans) {
+                ggml_backend_tensor_get(v, v_got, dst * n_embd * sizeof(float), sizeof(v_got));
+            } else {
+                for (uint32_t d = 0; d < n_embd; ++d) {
+                    ggml_backend_tensor_get(v, &v_got[d], (dst + d * kv_size) * sizeof(float), sizeof(float));
+                }
+            }
+            for (uint32_t d = 0; d < n_embd; ++d) {
+                GGML_ASSERT(k_got[d] == 100.0f * (float)(idx + 1) + (float)d);
+                GGML_ASSERT(v_got[d] == 200.0f * (float)(idx + 1) + (float)d);
+            }
+        }
+
+        // Case 2: negative shift dropping cells below 0 detaches seq 3 without touching seq 0.
+        kv.seq_cp(0, 3, -1, -1);
+        kv.seq_add(3, 0, 4, -2);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(3) == 0 && kv.seq_pos_max(3) == 7);
+
+        // Case 3: seq_div on shared cells splits without mutating seq 0.
+        kv.seq_div(3, 4, 8, 2);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(3) == 0 && kv.seq_pos_max(3) == 3);
+
+        auto mctx2 = kv.init_update(nullptr, false);
+        GGML_ASSERT(mctx2->apply());
+    }
+
+    // Case 4: insufficient free cells for CoW split leaves seq 0 intact and logs error.
+    {
+        std::string errors;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &errors);
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 4, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        for (llama_pos pos = 0; pos < 4; ++pos) {
+            llama_token  token    = 0;
+            int32_t      n_seq_id = 1;
+            llama_seq_id seq_ids[1] = { 0 };
+            llama_seq_id * seq_id_ptr = seq_ids;
+            int32_t      seq_idx[LLAMA_MAX_SEQ];
+            int8_t       output   = 1;
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[0] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = seq_ids;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = &output;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+        }
+
+        kv.seq_cp(0, 1, -1, -1);
+        GGML_ASSERT(!kv.seq_add(1, 0, 4, +2));
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 3);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 3);
+        GGML_ASSERT(errors.find("failed to split") != std::string::npos);
+
+        llama_log_set(nullptr, nullptr);
+    }
+
     llama_backend_free();
     return 0;
 }
