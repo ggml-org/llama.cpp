@@ -25,6 +25,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
+#include "ggml-cann/kernels/gdn/gdn.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 
@@ -2011,6 +2012,11 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cann_gated_linear_attn(ctx, dst);
             break;
+#ifdef GGML_CANN_CUSTOM_KERNELS
+        case GGML_OP_GATED_DELTA_NET:
+            ggml_cann_gated_delta_net(ctx, dst);
+            break;
+#endif
         case GGML_OP_SSM_CONV:
             ggml_cann_ssm_conv(ctx, dst);
             break;
@@ -2278,6 +2284,10 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     if (!use_cann_graph || cann_graph_capture_required) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
+            // GDN fusion (the state-cache cpy and the pending-row stores) is not wired here. The
+            // GPU backend keeps it in a dedicated fusion implementation; this will follow the
+            // same structure. Until then the op runs on its own and the cpy nodes stay in the
+            // graph.
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
                     ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
@@ -2665,6 +2675,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_GATED_LINEAR_ATTN:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+#ifdef GGML_CANN_CUSTOM_KERNELS
+            return ggml_cann_gdn_supported(op);
+#else
+            return false;
+#endif
         case GGML_OP_OUT_PROD:
             {
 #ifdef ASCEND_310P
