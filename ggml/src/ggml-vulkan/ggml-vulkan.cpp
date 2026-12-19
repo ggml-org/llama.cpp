@@ -1378,7 +1378,23 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
 #endif
 
-    if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+    // On AMD RDNA scalar path (HSK=HSV in {64, 128}, large batch), Wave32 with row_split=2 and Q in registers is ~2x faster than Wave64 + dummy shmem limiter.
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
+        device->subgroup_size_control && device->subgroup_min_size <= 32 &&
+        n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
+        ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
+         (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+        result.subgroup_size = 32;
+        result.row_split = 2;
+        result.workgroup_size = 64;
+        result.block_rows = 16;
+        result.block_cols = 32;
+        result.d_split = hsk / 16;
+        result.shmem_staging = 0;
+        result.q_in_regs = true;
+    }
+
+    if ((!reduce_block_rows || result.q_in_regs) && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }
 
@@ -1396,7 +1412,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
     if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
-        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128) {
+        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128 && !result.q_in_regs) {
             // 30kb target for hsk > 64, 26kb for <= 64 due to smaller workgroup size
             // Values are guessed, tested on RDNA2
             result.limit_occupancy_shmem = (hsk <= 64 ? 26 : 30) * 1024 / 4 / 4;
