@@ -6170,6 +6170,52 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Kimi-K2 structured output without tools
+    {
+        const std::string schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+        const std::string answer = R"({"n":42})";
+        for (const char * path : { "models/templates/Kimi-K2-Instruct.jinja",
+                                   "models/templates/Kimi-K2-Thinking.jinja",
+                                   "models/templates/moonshotai-Kimi-K2.jinja" }) {
+            auto tst = peg_tester(path, detailed_debug);
+            tst.test(answer).json_schema(schema).expect_content(answer).run();
+        }
+
+        auto tst = peg_tester("models/templates/Kimi-K2-Thinking.jinja", detailed_debug);
+        tst.specials({ "<think>", "</think>" });
+        tst.test("<think>Count.</think>\n" + answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .expect_reasoning("Count.")
+            .expect_content(answer)
+            .run();
+        tst.test(answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(schema)
+            .expect_content(answer)
+            .run();
+
+        auto tmpls = read_templates(tst.template_path());
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.json_schema = schema;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        inputs.add_generation_prompt = true;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(true, params.grammar_triggers.empty());
+        auto accepts = [&](const std::string & output) {
+            auto grammar = build_grammar(params.grammar);
+            return match_string_detailed(fake_tokenize({}, params.generation_prompt + output), grammar.get()).success;
+        };
+        assert_equals(true,  accepts(answer));
+        assert_equals(false, accepts("The sea is blue."));
+        assert_equals(false, accepts(R"({"n":"42"})"));
+        assert_equals(false, accepts("{}"));
+        assert_equals(false, accepts(R"({"n":42,"extra":1})"));
+        assert_equals(false, accepts("<think>Count.</think>Not JSON"));
+        assert_equals(false, accepts("<think>Count." + answer));
+    }
+
     // Kimi-K2-Thinking tests - custom parser
     // Unique feature: tool call ID embeds function name as functions.<name>:<counter>
     {
