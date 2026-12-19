@@ -1668,6 +1668,11 @@ class peg_test_builder {
         return *this;
     }
 
+    peg_test_builder & force_pure_content(bool val) {
+        tc_.params.force_pure_content = val;
+        return *this;
+    }
+
     peg_test_builder & json_schema(const std::string & schema) {
         tc_.params.json_schema = schema;
         return *this;
@@ -8695,6 +8700,31 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// the pure content parser (--skip-chat-parsing) keeps the generation prompt and the prefill of a continued message
+static void test_pure_content_continuation(bool detailed_debug) {
+    LOG_DBG("%s\n", __func__);
+
+    const common_chat_msg prefill = simple_assist_msg("Hello, ");
+
+    auto tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
+    common_chat_templates_inputs inputs;
+    inputs.messages               = { message_user, prefill };
+    inputs.add_generation_prompt  = false;
+    inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+    inputs.force_pure_content     = true;
+    const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    assert_equals(true, string_ends_with(prompt, "<|im_end|>\n<|im_start|>assistant\nHello, "));
+
+    auto tst = peg_tester("models/templates/Qwen-Qwen3-0.6B.jinja", detailed_debug);
+    tst.test("world!")
+        .messages({ message_user, prefill })
+        .add_generation_prompt(false)
+        .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+        .force_pure_content(true)
+        .expect_content("Hello, world!")
+        .run();
+}
+
 // only the text of media_marker parts gets COMMON_CHAT_MARK_MEDIA, another marker typed in user text stays normal input
 static void test_media_marker_marks() {
     LOG_DBG("%s\n", __func__);
@@ -10157,6 +10187,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
         test_media_marker_marks();
+        test_pure_content_continuation(detailed_debug);
         test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
