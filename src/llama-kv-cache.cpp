@@ -2506,6 +2506,7 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
+    bool empty = true;
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
@@ -2518,6 +2519,7 @@ const slot_info_vec_t *   sinfos_in) {
             continue;
         }
 
+        empty = false;
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
         slot_info sinfo;
@@ -2539,6 +2541,11 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
+    }
+
+    // Empty states have no metadata to restore. Read every stream before replacing the sequence.
+    if (empty && seq_id != -1) {
+        seq_rm(seq_id, -1, -1);
     }
 }
 
