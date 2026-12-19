@@ -1009,10 +1009,8 @@ inline static void ggml_vec_gelu_bf16(const int n, ggml_bf16_t * y, const ggml_b
     }
 }
 
-// 1.0f + erff(x) cancels for negative x: below about -5.54 the sum is exactly 1
-// in f32 and the result collapses to 0, while the true value stays representable
-// down to about -38.6. erfcf(-x) is the same quantity without the subtraction,
-// but it costs more, so it is only taken in that tail.
+// 1.0f + erff(x) cancels below about -5.54 and the result collapses to 0.
+// erfcf(-x) has no subtraction but costs more, so it is only taken there.
 inline static float ggml_gelu_erf_f32(float x) {
     if (x < -5.5f) {
         return 0.5f*x*erfcf(-x*SQRT_2_INV);
