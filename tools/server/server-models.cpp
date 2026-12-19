@@ -314,7 +314,7 @@ static bool same_path(const common_params & a, const common_params & b) {
         return true;
     }
     std::error_code ec;
-    return std::filesystem::equivalent(std::filesystem::u8path(a.*field), std::filesystem::u8path(b.*field), ec);
+    return std::filesystem::equivalent(a.*field, b.*field, ec);
 }
 
 struct router_option {
@@ -387,7 +387,7 @@ static void check_router_options(const common_preset & preset, const common_para
         for (auto * source : { &auth, &router }) {
             for (auto & [opt, value] : source->options) {
                 if (!opts.cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
-                    value = (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(value)).string();
+                    value = (std::filesystem::path(opts.cwd) / value).string();
                 }
             }
             source->apply_to_params(wanted);
@@ -1588,8 +1588,8 @@ std::string server_models::spawn(const spawn_options & opts) {
     if (!opts.cwd.empty()) {
         for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MMPROJ", "LLAMA_ARG_SPEC_DRAFT_MODEL" }) {
             std::string val;
-            if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
-                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+            if (preset.get_option(key, val) && !val.empty() && std::filesystem::path(val).is_relative()) {
+                preset.set_option(ctx_preset, key, (std::filesystem::path(opts.cwd) / val).string());
             }
         }
     }
@@ -1618,7 +1618,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         }
         name = p.model.get_name();
         if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
-            name = std::filesystem::u8path(p.model.path).stem().string();
+            name = std::filesystem::path(p.model.path).stem().string();
         }
         if (name.empty()) {
             throw std::invalid_argument("no model specified, use -m or -hf");
