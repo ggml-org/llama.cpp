@@ -217,10 +217,11 @@ struct ggml_webgpu_set_rows_shader_decisions {
 
 struct ggml_webgpu_set_pipeline_key {
     ggml_type type;
+    ggml_op   op;
     bool      inplace;
 
     bool operator==(const ggml_webgpu_set_pipeline_key & other) const {
-        return type == other.type && inplace == other.inplace;
+        return type == other.type && op == other.op && inplace == other.inplace;
     }
 };
 
@@ -228,6 +229,7 @@ struct ggml_webgpu_set_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_set_pipeline_key & key) const {
         size_t seed = 0;
         ggml_webgpu_hash_combine(seed, key.type);
+        ggml_webgpu_hash_combine(seed, key.op);
         ggml_webgpu_hash_combine(seed, key.inplace);
         return seed;
     }
@@ -1634,6 +1636,7 @@ class ggml_webgpu_shader_lib {
     webgpu_pipeline get_set_pipeline(const ggml_webgpu_shader_lib_context & context) {
         ggml_webgpu_set_pipeline_key key = {};
         key.type                         = context.dst->type;
+        key.op                           = context.dst->op;
         key.inplace                      = ggml_webgpu_tensor_equal(context.src0, context.dst);
 
         auto it = set_pipelines.find(key);
@@ -1643,6 +1646,11 @@ class ggml_webgpu_shader_lib {
 
         std::vector<std::string> defines;
         std::string              variant = "set";
+
+        if (key.op == GGML_OP_ACC) {
+            defines.push_back("ACC");
+            variant += "_acc";
+        }
 
         switch (key.type) {
             case GGML_TYPE_F32:
