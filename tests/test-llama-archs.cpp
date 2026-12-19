@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -22,10 +23,12 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -201,6 +204,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
     LOG("  --quantizable-tool       Check that llama-quantize's quantizability equals libllama's\n");
 #endif
+    LOG("  --quant-arch-names <dir> Check that the arch-name strings in the sources in <dir> name architectures\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2521,6 +2525,137 @@ static int test_quantizable_tool(const std::string & arch_filter, const int verb
 }
 #endif // LLAMA_TEST_QUANTIZE_TOOL
 
+struct source_token {
+    std::string text;
+    bool        is_str;
+    int         line;
+};
+
+// split source into tokens without comments and char literals
+static std::vector<source_token> tokenize_source(const std::string & src) {
+    std::vector<source_token> tokens;
+    int line = 1;
+    size_t i = 0;
+
+    auto advance = [&](size_t end) {
+        end = std::min(end, src.size());
+        line += (int) std::count(src.begin() + i, src.begin() + end, '\n');
+        i = end;
+    };
+    auto is_word = [](char c) { return std::isalnum((unsigned char) c) || c == '_'; };
+
+    while (i < src.size()) {
+        const char c = src[i];
+        if (src.compare(i, 2, "//") == 0) {
+            advance(src.find('\n', i));
+        } else if (src.compare(i, 2, "/*") == 0) {
+            const size_t end = src.find("*/", i + 2);
+            advance(end == std::string::npos ? end : end + 2);
+        } else if (c == '"' || c == '\'') {
+            size_t j = i + 1;
+            while (j < src.size() && src[j] != c) { j += src[j] == '\\' ? 2 : 1; }
+            if (c == '"') { tokens.push_back({ src.substr(i + 1, j - i - 1), true, line }); }
+            advance(j + 1);
+        } else if (is_word(c)) {
+            size_t j = i;
+            // digit separators and decimal points stay in numbers
+            while (j < src.size() && (is_word(src[j]) || (std::isdigit((unsigned char) c) && (src[j] == '\'' || src[j] == '.')))) { j++; }
+            const std::string word = src.substr(i, j - i);
+            const bool raw = j < src.size() && src[j] == '"' && (word == "R" || word == "LR" || word == "uR" || word == "UR" || word == "u8R");
+            if (raw) {
+                // R"delim(...)delim"
+                const size_t open = src.find('(', j);
+                const std::string close = ")" + src.substr(j + 1, open - j - 1) + "\"";
+                const size_t end = src.find(close, open);
+                tokens.push_back({ src.substr(open + 1, end - open - 1), true, line });
+                advance(end == std::string::npos ? end : end + close.size());
+            } else {
+                tokens.push_back({ word, false, line });
+                i = j;
+            }
+        } else if (std::isspace((unsigned char) c)) {
+            advance(i + 1);
+        } else {
+            const size_t n = src.compare(i, 2, "==") == 0 || src.compare(i, 2, "!=") == 0 || src.compare(i, 2, "->") == 0 ? 2 : 1;
+            tokens.push_back({ src.substr(i, n), false, line });
+            i += n;
+        }
+    }
+
+    return tokens;
+}
+
+// every string that the C++ sources in dir compare with a variable named arch or arch_name must name an architecture
+static int test_quant_arch_names(const std::string & dir) {
+    std::vector<std::filesystem::path> paths;
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(dir)) {
+        const std::string ext = entry.path().extension().string();
+        if (entry.is_regular_file() && (ext == ".c" || ext == ".cpp" || ext == ".h" || ext == ".hpp")) {
+            paths.push_back(entry.path());
+        }
+    }
+
+    std::sort(paths.begin(), paths.end());
+
+    const char * func = __func__;
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    std::set<std::string> names;
+
+    auto is_arch = [](const source_token & t) { return !t.is_str && (t.text == "arch" || t.text == "arch_name"); };
+    auto is_op   = [](const source_token & t, const char * op) { return !t.is_str && t.text == op; };
+
+    for (const auto & path : paths) {
+        std::ifstream file(path, std::ios::binary);
+        std::stringstream ss;
+        ss << file.rdbuf();
+        const std::vector<source_token> tokens = tokenize_source(ss.str());
+
+        auto check = [&](const source_token & t) {
+            n_tests++;
+            if (!t.is_str) {
+                n_failed++;
+                LOG_ERR("%s: %s:%d: an arch name is compared with '%s', which this test cannot check\n", func, path.string().c_str(), t.line, t.text.c_str());
+            } else if (llama_arch_from_string(t.text) == LLM_ARCH_UNKNOWN) {
+                n_failed++;
+                LOG_ERR("%s: %s:%d: \"%s\" names no architecture\n", func, path.string().c_str(), t.line, t.text.c_str());
+            } else {
+                names.insert(t.text);
+            }
+        };
+
+        for (size_t k = 1; k + 1 < tokens.size(); k++) {
+            if (is_op(tokens[k], "==") || is_op(tokens[k], "!=")) {
+                // arch == x, or x == arch when arch ends the operand
+                const bool rhs_ends = k + 2 == tokens.size() ||
+                                               !(is_op(tokens[k + 2], ".") ||
+                                               is_op(tokens[k + 2], "->") ||
+                                               is_op(tokens[k + 2], "(") ||
+                                               is_op(tokens[k + 2], "["));
+
+                if (is_arch(tokens[k - 1])) { check(tokens[k + 1]); }
+                else if (is_arch(tokens[k + 1]) && rhs_ends) { check(tokens[k - 1]);
+                }
+            } else if ((is_op(tokens[k], ".") || is_op(tokens[k], "->")) &&
+                is_arch(tokens[k - 1]) && k + 3 < tokens.size() && is_op(tokens[k + 2], "(") && tokens[k + 3].is_str) {
+                check(tokens[k + 3]);
+            }
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG_ERR("%s: no arch name comparison found in the %zu sources in %s\n", __func__, paths.size(), dir.c_str());
+        return 1;
+    }
+
+    std::string list;
+    for (const std::string & name : names) { list += " " + name; }
+    LOG("%s: %zu sources, %zu distinct names:%s\n", __func__, paths.size(), names.size(), list.c_str());
+    LOG("%s: %zu/%zu tests passed\n", __func__, n_tests - n_failed, n_tests);
+
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2564,6 +2699,7 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
     bool quantizable_tool = false;
 #endif
+    std::string quant_arch_names_dir;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2649,6 +2785,13 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "--quantizable-tool") == 0) {
             quantizable_tool = true;
 #endif
+        } else if (strcmp(argv[i], "--quant-arch-names") == 0) {
+            if (i + 1 < argc) {
+                quant_arch_names_dir = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2676,6 +2819,9 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
         if (quantizable_tool) { return test_quantizable_tool(arch_filter, verbosity); }
 #endif
+        if (!quant_arch_names_dir.empty()) {
+            return test_quant_arch_names(quant_arch_names_dir);
+        }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);

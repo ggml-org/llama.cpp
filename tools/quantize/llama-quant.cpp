@@ -14,23 +14,6 @@ struct quant_no_init {
     quant_no_init() = default;
 };
 
-LOG_ATTRIBUTE_FORMAT(1, 2)
-static std::string format(const char * fmt, ...) {
-    va_list ap;
-    va_list ap2;
-    va_start(ap, fmt);
-    va_copy(ap2, ap);
-    const int size = vsnprintf(NULL, 0, fmt, ap);
-    GGML_ASSERT(size >= 0 && size < INT_MAX); // NOLINT
-    std::vector<char> buf(size + 1);
-    const int size2 = vsnprintf(buf.data(), size + 1, fmt, ap2);
-    GGML_ASSERT(size2 == size);
-    va_end(ap2);
-    va_end(ap);
-
-    return std::string(buf.data(), size);
-}
-
 static std::string format_tensor_shape(const ggml_tensor * t) {
     char buf[256];
     snprintf(buf, sizeof(buf), "%6" PRId64, t->ne[0]);
@@ -188,7 +171,6 @@ quant_model_attributes quant_attributes_from_model(const llama_model * model, co
     quant_model_attributes attr;
     const llama_model_kv_override * o_arch = find_override("general.architecture", LLAMA_KV_OVERRIDE_TYPE_STR);
     attr.arch_name     = o_arch ? std::string(o_arch->val_str) : meta("general.architecture");
-    attr.arch          = llm_arch_from_string(attr.arch_name);
     attr.n_layer       = llama_model_n_layer(model);
     attr.n_layer_nextn = llama_model_n_layer_nextn(model);
     // the head getters abort on a model without layers
@@ -212,20 +194,11 @@ static uint32_t attr_n_gqa(const quant_model_attributes & attr) {
 
 // check for the models that libllama classes as 70B in load_arch_hparams
 static bool attr_is_70b(const quant_model_attributes & attr) {
-    switch (attr.arch) {
-        case LLM_ARCH_LLAMA:
-        case LLM_ARCH_LLAMA_EMBED:
-            return attr.n_expert != 8 && attr.n_layer == 80 && attr.n_head != attr.n_head_kv;
-        case LLM_ARCH_DECI:
-        case LLM_ARCH_QWEN2:
-        case LLM_ARCH_OLMO:
-        case LLM_ARCH_APERTUS:
-            return attr.n_layer == 80;
-        case LLM_ARCH_JAIS2:
-            return attr.n_layer == 68;
-        default:
-            return false;
-    }
+    const std::string & arch = attr.arch_name;
+    if (arch == "llama" || arch == "llama-embed") { return attr.n_expert != 8 && attr.n_layer == 80 && attr.n_head != attr.n_head_kv; }
+    if (arch == "deci" || arch == "qwen2" || arch == "olmo" || arch == "apertus") { return attr.n_layer == 80; }
+    if (arch == "jais2") { return attr.n_layer == 68; }
+    return false;
 }
 
 // quantization state
@@ -311,10 +284,10 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     const ggml_type_traits * qtype = ggml_get_type_traits(type);
     if (ggml_is_quantized(type) || ggml_needs_scale(type)) {
         if (qtype->to_float == nullptr) {
-            throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
+            throw std::runtime_error(string_format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
         }
     } else if (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
-        throw std::runtime_error(format("cannot dequantize/convert tensor type %s", ggml_type_name(type)));
+        throw std::runtime_error(string_format("cannot dequantize/convert tensor type %s", ggml_type_name(type)));
     }
 
     if (nthread < 2) {
@@ -405,7 +378,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // do not quantize positional embeddings (BERT)
-    quantize &= name != LLM_TN(attr.arch)(LLM_TENSOR_POS_EMBD, "weight");
+    quantize &= name != "position_embd.weight";
 
     // do not quantize LFM3-Audio's codec FSQ
     quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
@@ -517,7 +490,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
-            throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
+            throw std::runtime_error(string_format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
     }
 }
 
@@ -568,7 +541,7 @@ static double bits_per_weight(ggml_type t) {
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
 
-    const llm_arch arch = qs.attr.arch;
+    const std::string & arch = qs.attr.arch_name;
     auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
         return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
     };
@@ -583,16 +556,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                 if (sscanf(tname, "dec.blk.%d.", &i_layer) == 1) {
                     return std::make_pair(i_layer, n_layer);
                 }
-                throw std::runtime_error(format("Failed to determine layer for tensor %s", tname));
+                throw std::runtime_error(string_format("Failed to determine layer for tensor %s", tname));
             }
-            if (i_layer < 0 || i_layer >= n_layer) { throw std::runtime_error(format("Bad layer %d for tensor %s. Must be in [0, %d)", i_layer, tname, n_layer)); }
+            if (i_layer < 0 || i_layer >= n_layer) { throw std::runtime_error(string_format("Bad layer %d for tensor %s. Must be in [0, %d)", i_layer, tname, n_layer)); }
         }
 
         return std::make_pair(i_layer, n_layer);
     };
 
     // by default, for glm5-next, don't let these tensors be quantized below Q8_0
-    if (arch == LLM_ARCH_GLM5_NEXT && (
+    if (arch == "glm5-next" && (
         name.find("attn_q_a")      != std::string::npos ||
         name.find("attn_q_b")      != std::string::npos ||
         name.find("nextn.eh_proj") != std::string::npos))
@@ -609,7 +582,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
     // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
     // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
-    if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
+    if (arch == "raon1" && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
         name.find("attn_kv_a_mqa.weight") != std::string::npos ||
         name.find("attn_k_b.weight")      != std::string::npos ||
         name.find("attn_v_b.weight")      != std::string::npos)) {
@@ -619,7 +592,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     // bumping to q8_0 is preferred since these tensors are not really big
     // TODO: nemotron 3 super shares ffn_latent and afmoe, bailingmoe3, dots3note, hy-v4, kimi-k3 and laguna share attn_gate.
     //       Widening the guard is likely a win there too, but it changes their files, so it wants a perplexity comparison per architecture first.
-    if (arch == LLM_ARCH_MUSE_SPARK && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
+    if (arch == "muse-spark" && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
         if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) { new_type = GGML_TYPE_Q8_0; }
     }
 
@@ -634,7 +607,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
                 new_type = GGML_TYPE_Q8_0;
             }
-            else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0) {
+            else if (arch == "falcon" || nx % qk_k != 0) {
                 new_type = GGML_TYPE_Q8_0;
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
@@ -741,15 +714,15 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS && !qs.has_imatrix) { new_type = i_layer < n_layer / 8 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) {
             new_type = i_layer < n_layer/16 ? GGML_TYPE_Q5_K
-                     : arch != LLM_ARCH_FALCON || use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q4_K
+                     : arch != "falcon" || use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q4_K
                      : GGML_TYPE_Q3_K;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M && (i_layer < n_layer / 8 || (qs.attr.n_expert == 8 && use_more_bits(i_layer, n_layer)))) {
             new_type = GGML_TYPE_Q4_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = arch == LLM_ARCH_FALCON ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = arch == "falcon" ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K; }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M) {
-            if (arch == LLM_ARCH_FALCON) {
+            if (arch == "falcon") {
                 new_type = i_layer < n_layer / 16 ? GGML_TYPE_Q6_K : use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
             } else if (use_more_bits(i_layer, n_layer)) { new_type = GGML_TYPE_Q6_K; }
         }
@@ -757,7 +730,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             new_type = GGML_TYPE_Q5_K;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M && use_more_bits(i_layer, n_layer)) { new_type = GGML_TYPE_Q6_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S && arch != LLM_ARCH_FALCON && i_layer < n_layer/8) { new_type = GGML_TYPE_Q5_K; }
+        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S && arch != "falcon" && i_layer < n_layer/8) { new_type = GGML_TYPE_Q5_K; }
         else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_0 || ftype == LLAMA_FTYPE_MOSTLY_Q5_0) && qs.has_imatrix && i_layer < n_layer / 8) {
             // Safeguard against instability in the initial ffn_down layers, which can occur with Q4_0/Q5_0 quantization even when an imatrix is used.
             // The rationale is two-fold: first, to guarantee that the resulting quantization remains consistent with the pre-imatrix state,
@@ -767,7 +740,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
         ++qs.i_ffn_down;
     } else if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
-        if (arch != LLM_ARCH_FALCON) {
+        if (arch != "falcon") {
             if (qs.attr.n_expert == 8) {
                 if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL  ||
@@ -804,7 +777,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
     // raon1_mini: the dense attention projections and the shared expert carry most of the low-bit loss, attn_output and attn_gate most of all
     // only raise to a floor, after the counters above are updated, so the rest of the mixture does not change
-    if (arch == LLM_ARCH_RAON1_MINI && ggml_is_quantized(new_type)) {
+    if (arch == "raon1" && ggml_is_quantized(new_type)) {
         const bool k_4_5 = ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M ||
                            ftype == LLAMA_FTYPE_MOSTLY_Q5_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M;
         // IQ4_XS/NL and the 1-3 bit K and IQ mixtures (not Q2_0, TQ1_0, TQ2_0 or Q1_0)
@@ -1002,6 +975,7 @@ static bool source_get_key(const quant_source & src, const std::string & key, T 
         if (o->tag == (is_str ? LLAMA_KV_OVERRIDE_TYPE_STR : LLAMA_KV_OVERRIDE_TYPE_INT)) {
             if constexpr (is_str) { result = o->val_str; }
             else { result = (T) o->val_i64; }
+
             return true;
         }
 
@@ -1016,7 +990,7 @@ static bool source_get_key(const quant_source & src, const std::string & key, T 
         std::is_same_v<T, uint16_t> ? GGUF_TYPE_UINT16 :
         std::is_same_v<T, uint32_t> ? GGUF_TYPE_UINT32 : GGUF_TYPE_INT32;
     if (gguf_get_kv_type(meta, kid) != expected) {
-        throw std::runtime_error(format("key %s has wrong type %s but expected type %s",
+        throw std::runtime_error(string_format("key %s has wrong type %s but expected type %s",
             key.c_str(), gguf_type_name(gguf_get_kv_type(meta, kid)), gguf_type_name(expected)));
     }
 
@@ -1030,26 +1004,26 @@ static bool source_get_key(const quant_source & src, const std::string & key, T 
 
 static void source_add_split(quant_source & src, const std::string & path, gguf_context_ptr gguf, ggml_context_ptr ctx) {
     quant_file_ptr file(ggml_fopen(path.c_str(), "rb"));
-    if (!file) { throw std::runtime_error(format("failed to open %s: %s", path.c_str(), std::strerror(errno))); }
+    if (!file) { throw std::runtime_error(string_format("failed to open %s: %s", path.c_str(), std::strerror(errno))); }
 
     int64_t file_size = -1;
     if (quant_fseek(file.get(), 0, SEEK_END) == 0) { file_size = quant_ftell(file.get()); }
-    if (file_size < 0) { throw std::runtime_error(format("failed to get the size of %s", path.c_str())); }
+    if (file_size < 0) { throw std::runtime_error(string_format("failed to get the size of %s", path.c_str())); }
 
     const uint16_t idx = (uint16_t) src.files.size();
     for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
         if (src.weights.count(cur->name)) {
-            throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+            throw std::runtime_error(string_format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
         }
 
         const int64_t tensor_idx = gguf_find_tensor(gguf.get(), ggml_get_name(cur));
         if (tensor_idx < 0) {
-            throw std::runtime_error(format("tensor '%s' not found in the model", ggml_get_name(cur)));
+            throw std::runtime_error(string_format("tensor '%s' not found in the model", ggml_get_name(cur)));
         }
 
         const size_t offs = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), tensor_idx);
         if (offs + ggml_nbytes(cur) < offs || offs + ggml_nbytes(cur) > (size_t) file_size) {
-            throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(cur)));
+            throw std::runtime_error(string_format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(cur)));
         }
 
         src.n_elements += ggml_nelements(cur);
@@ -1062,7 +1036,7 @@ static void source_add_split(quant_source & src, const std::string & path, gguf_
 }
 
 // open the model file and, for a split model, the other splits
-static void source_open(quant_source & src, const std::string & fname, const LLM_KV & kv) {
+static void source_open(quant_source & src, const std::string & fname) {
     auto init = [](const std::string & path, ggml_context_ptr & ctx) {
         ggml_context * ctx_raw = nullptr;
         const gguf_init_params params = {
@@ -1078,64 +1052,64 @@ static void source_open(quant_source & src, const std::string & fname, const LLM
 
     ggml_context_ptr ctx;
     gguf_context_ptr gguf = init(fname, ctx);
-    if (!gguf) { throw std::runtime_error(format("failed to load model from %s", fname.c_str())); }
+    if (!gguf) { throw std::runtime_error(string_format("failed to load model from %s", fname.c_str())); }
     source_add_split(src, fname, std::move(gguf), std::move(ctx));
 
     uint16_t n_split = 0;
-    source_get_key(src, kv(LLM_KV_SPLIT_COUNT), n_split);
+    source_get_key(src, LLM_KV_SPLIT_COUNT, n_split);
     if (n_split <= 1) { return; }
 
-    const std::string kv_split_no = kv(LLM_KV_SPLIT_NO);
+    const std::string kv_split_no = LLM_KV_SPLIT_NO;
     uint16_t split_no = 0;
     if (!source_get_key(src, kv_split_no, split_no)) {
-        throw std::runtime_error(format("key not found in model: %s", kv_split_no.c_str()));
+        throw std::runtime_error(string_format("key not found in model: %s", kv_split_no.c_str()));
     }
 
     if (split_no != 0) {
-        throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", split_no, fname.c_str()));
+        throw std::runtime_error(string_format("illegal split file idx: %d (file: %s), model must be loaded with the first split", split_no, fname.c_str()));
     }
 
     std::vector<char> buf(fname.size() + 1, 0);
     const int prefix_len = llama_split_prefix(buf.data(), buf.size(), fname.c_str(), 0, n_split);
-    if (prefix_len == 0) { throw std::runtime_error(format("invalid split file name: %s", fname.c_str())); }
+    if (prefix_len == 0) { throw std::runtime_error(string_format("invalid split file name: %s", fname.c_str())); }
     const std::string prefix(buf.data(), prefix_len);
 
     for (uint16_t i = 1; i < n_split; ++i) {
         const std::string path(buf.data(), llama_split_path(buf.data(), buf.size(), prefix.c_str(), i, n_split));
         gguf = init(path, ctx);
-        if (!gguf) { throw std::runtime_error(format("failed to load GGUF split from %s", path.c_str())); }
+        if (!gguf) { throw std::runtime_error(string_format("failed to load GGUF split from %s", path.c_str())); }
 
         const int64_t kid = gguf_find_key(gguf.get(), kv_split_no.c_str());
         if (kid < 0) {
-            throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
+            throw std::runtime_error(string_format("missing key %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
         }
 
         if (gguf_get_kv_type(gguf.get(), kid) != GGUF_TYPE_UINT16) {
-            throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
+            throw std::runtime_error(string_format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
         }
 
         if (gguf_get_val_u16(gguf.get(), kid) != i) {
-            throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %d", gguf_get_val_u16(gguf.get(), kid), path.c_str(), i));
+            throw std::runtime_error(string_format("invalid split file idx: %d (file: %s), expected %d", gguf_get_val_u16(gguf.get(), kid), path.c_str(), i));
         }
 
         source_add_split(src, path, std::move(gguf), std::move(ctx));
     }
 
-    const std::string kv_n_tensors = kv(LLM_KV_SPLIT_TENSORS_COUNT);
+    const std::string kv_n_tensors = LLM_KV_SPLIT_TENSORS_COUNT;
     int32_t n_declared = 0;
     if (!source_get_key(src, kv_n_tensors, n_declared)) {
-        throw std::runtime_error(format("key not found in model: %s", kv_n_tensors.c_str()));
+        throw std::runtime_error(string_format("key not found in model: %s", kv_n_tensors.c_str()));
     }
 
     if (n_declared != (int32_t) src.weights.size()) {
-        throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", n_declared, src.weights.size()));
+        throw std::runtime_error(string_format("corrupted model: %d tensors expected but %zu found", n_declared, src.weights.size()));
     }
 }
 
 // general.file_type else the most common tensor type marked as guessed
-static llama_ftype source_ftype(const quant_source & src, const LLM_KV & kv) {
+static llama_ftype source_ftype(const quant_source & src) {
     uint32_t ftype_val = 0;
-    if (source_get_key(src, kv(LLM_KV_GENERAL_FILE_TYPE), ftype_val)) { return (llama_ftype) ftype_val; }
+    if (source_get_key(src, "general.file_type", ftype_val)) { return (llama_ftype) ftype_val; }
 
     std::map<ggml_type, uint32_t> n_type;
     uint32_t n_type_max = 0;
@@ -1197,11 +1171,11 @@ static const void * source_read(quant_source & src, const quant_tensor_weight & 
 
     FILE * file = src.files.at(w.idx).get();
     if (quant_fseek(file, (int64_t) (w.offs + offs), SEEK_SET) != 0 || std::fread(buf, 1, size, file) != size) {
-        throw std::runtime_error(format("failed to read %zu bytes at offset %zu for tensor '%s'", size, w.offs + offs, ggml_get_name(w.tensor)));
+        throw std::runtime_error(string_format("failed to read %zu bytes at offset %zu for tensor '%s'", size, w.offs + offs, ggml_get_name(w.tensor)));
     }
 
     if (!ggml_validate_row_data(w.tensor->type, buf, size)) {
-        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
+        throw std::runtime_error(string_format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
     }
 
     return buf;
@@ -1298,19 +1272,19 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             if (!qs.ignored_types[t]) { all_ignored = false; break; }
         }
 
-        if (all_ignored) { throw std::runtime_error(format("%s: --target-exclude excludes every quant type in the selection pool\n", func)); }
+        if (all_ignored) { throw std::runtime_error(string_format("%s: --target-exclude excludes every quant type in the selection pool\n", func)); }
     }
 
     // Degrade-one delta-KL rows by tensor and probe type
     std::map<std::pair<std::string, ggml_type>, double> probe_rows;
     for (const auto * p = qs.params->dkl_probes; p && p->name != nullptr; p++) {
         if (p->type < 0 || p->type >= GGML_TYPE_COUNT) {
-            throw std::runtime_error(format("%s: probe row for %s has an invalid type %d\n",
+            throw std::runtime_error(string_format("%s: probe row for %s has an invalid type %d\n",
                 func, p->name, (int)p->type));
         }
 
         if (!probe_rows.emplace(std::make_pair(std::string(p->name), p->type), p->dkl).second) {
-            throw std::runtime_error(format("%s: dKL probes repeat %s at %s\n",
+            throw std::runtime_error(string_format("%s: dKL probes repeat %s at %s\n",
                 func, p->name, ggml_type_name(p->type)));
         }
     }
@@ -1435,7 +1409,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         char hex[17];
         std::string name;
         std::snprintf(hex, sizeof(hex), "%016" PRIx64, (uint64_t)model_id);
-        source_get_key(src, LLM_KV(qs.attr.arch)(LLM_KV_GENERAL_NAME), name);
+        source_get_key(src, "general.name", name);
         name.erase(0, name.find_last_of('/') + 1);
         std::replace(name.begin(), name.end(), ' ', '_');
         name.empty() ? checkpoint_file = qs.attr.arch_name : checkpoint_file = name;
@@ -1447,14 +1421,14 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             FILE * f = std::fopen(fname, "rb");
             if (!f && errno == ENOENT) {
                 f = std::fopen(fname, "wbx");
-                if (!f) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(errno))); }
+                if (!f) { throw std::runtime_error(string_format("%s: failed to open %s: %s\n", func, fname, std::strerror(errno))); }
                 std::fclose(f);
                 if (std::remove(fname) != 0) { LOG_WRN("%s: failed to remove %s: %s\n", func, fname, std::strerror(errno)); }
             } else {
                 const bool readable = f && (std::fgetc(f) != EOF || !std::ferror(f));
                 const int err = errno;
                 if (f) { std::fclose(f); }
-                if (!readable) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(err))); }
+                if (!readable) { throw std::runtime_error(string_format("%s: failed to open %s: %s\n", func, fname, std::strerror(err))); }
             }
         }
     }
@@ -2472,7 +2446,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     // locked tensors are exempt
                     const bool is_locked = locked_tensors && locked_tensors->find(name) != locked_tensors->end();
                     if (!is_locked) {
-                        throw std::runtime_error(format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), tc.candidates.size()));
+                        throw std::runtime_error(string_format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), tc.candidates.size()));
                     }
 
                     type_scores fb;
@@ -2570,7 +2544,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     else if (src_type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t*)src, dst, (int)n_per_row); }
                     else if (src_type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t*)src, dst, (int)n_per_row); }
                     else if (traits && traits->to_float) { traits->to_float(src, dst, (int)n_per_row); }
-                    else { throw std::runtime_error(format("unsupported source type %s for sampling", ggml_type_name(src_type))); }
+                    else { throw std::runtime_error(string_format("unsupported source type %s for sampling", ggml_type_name(src_type))); }
 
                     ++count;
                 }
@@ -2807,7 +2781,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         if (ch.candidates.empty()) {
             const bool is_locked = locked_tensors && locked_tensors->find(name) != locked_tensors->end();
             if (qs.has_ignored_types && !is_locked) {
-                throw std::runtime_error(format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), ch.candidates.size()));
+                throw std::runtime_error(string_format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), ch.candidates.size()));
             }
 
             type_scores fb;
@@ -2944,11 +2918,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     continue;
                 }
 
-                throw std::runtime_error(format("%s: %s has no %s candidate to scale\n", func, name.c_str(), ggml_type_name(pt)));
+                throw std::runtime_error(string_format("%s: %s has no %s candidate to scale\n", func, name.c_str(), ggml_type_name(pt)));
             }
 
             if (!std::isfinite(ev->error) || ev->error <= 0.0) {
-                throw std::runtime_error(format("%s: error %g of %s at %s is not finite and positive\n", func, ev->error, name.c_str(), ggml_type_name(pt)));
+                throw std::runtime_error(string_format("%s: error %g of %s at %s is not finite and positive\n", func, ev->error, name.c_str(), ggml_type_name(pt)));
             }
 
             probe_scale[name] = row->second / ev->error;
@@ -2966,7 +2940,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             func, probe_scale.size(), unprobed.size(), n_stray);
 
         if (probe_scale.empty()) {
-            throw std::runtime_error(format("%s: no tensor has a measured score; of the %zu dKL probes, %zu with no matching tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
+            throw std::runtime_error(string_format("%s: no tensor has a measured score; of the %zu dKL probes, %zu with no matching tensor, %zu are at an excluded probe type, %zu have a dKL that is not finite and positive, %zu name a scored tensor at another type than its probe type\n",
                 func, probe_rows.size(), n_stray, n_excluded, n_bad_dkl, n_other_type));
         } else {
             if (!unprobed.empty()) {
@@ -3084,10 +3058,10 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     const bool clamped = total_budget_bytes < min_bytes;
 
     auto size_str = [&](const size_t bytes) {
-        return qs.params->target_size != -1 ? format("%zu bytes", bytes) : format("%.4f bpw", (double)bytes * 8.0 / n_elements);
+        return qs.params->target_size != -1 ? string_format("%zu bytes", bytes) : string_format("%.4f bpw", (double)bytes * 8.0 / n_elements);
     };
 
-    const std::string requested = qs.params->target_size != -1 ? format("file size %zu", total_budget_bytes) : format("bpw %.4f", qs.params->target_bpw);
+    const std::string requested = qs.params->target_size != -1 ? string_format("file size %zu", total_budget_bytes) : string_format("bpw %.4f", qs.params->target_bpw);
     size_t budget_bytes = 0;
     if (!clamped) {
         budget_bytes = total_budget_bytes - total_fixed_bytes;
@@ -3097,11 +3071,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
     } else {
         if (total_budget_bytes >= unpinned_min_bytes) {
-            throw std::runtime_error(format("%s: target %s is not reachable with the pinned tensors (minimum ~%s)",
+            throw std::runtime_error(string_format("%s: target %s is not reachable with the pinned tensors (minimum ~%s)",
                 func, requested.c_str(), size_str(min_bytes).c_str()));
         }
 
-        const std::string pinned_min = pinned_tensors.empty() ? "" : format(" (~%s with the pinned tensors)", size_str(min_bytes).c_str());
+        const std::string pinned_min = pinned_tensors.empty() ? "" : string_format(" (~%s with the pinned tensors)", size_str(min_bytes).c_str());
         LOG_WRN("\t%s: requested %s is smaller than minimum possible model size (~%s); clamping to minimum%s\n",
             func, requested.c_str(), size_str(unpinned_min_bytes).c_str(), pinned_min.c_str());
 
@@ -3118,7 +3092,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         const size_t other_fixed_bytes = total_fixed_bytes - pinned_bytes;
         const double shared_bpw = std::max(0.0, 8.0 * ((double)total_budget_bytes - (double)other_fixed_bytes) / (double)(pinned_elements + rest_elements));
         const double rest_bpw = 8.0 * (double)std::min(budget_bytes, max_total_bytes) / (double)rest_elements;
-        const std::string n_unprobed = unprobed_pins.empty() ? "" : format(" (%zu unprobed)", unprobed_pins.size());
+        const std::string n_unprobed = unprobed_pins.empty() ? "" : string_format(" (%zu unprobed)", unprobed_pins.size());
         LOG_INF("\t%s: pinning %zu tensors%s (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
             func, pinned_tensors.size(), n_unprobed.c_str(), 100.0 * pinned_elements / (pinned_elements + rest_elements), rest_bpw);
 
@@ -3685,7 +3659,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
 
     const ggml_type default_type = ftype_get_default_type(ftype);
-    if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(format("invalid output file type %d\n", ftype)); }
+    if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(string_format("invalid output file type %d\n", ftype)); }
 
     const llama_model_kv_override * kv_overrides = params->kv_overrides;
 
@@ -3694,18 +3668,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     mparams.hparams_only = true;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(fname_inp.c_str(), mparams), llama_model_free);
     if (!model) {
-        throw std::runtime_error(format("failed to load the hyperparameters of %s", fname_inp.c_str()));
+        throw std::runtime_error(string_format("failed to load the hyperparameters of %s", fname_inp.c_str()));
     }
 
     const quant_model_attributes attr = quant_attributes_from_model(model.get(), kv_overrides);
     quantize_state_impl qs(attr, params);
 
-    const LLM_KV kv(attr.arch);
     quant_source src;
     src.kv_overrides = kv_overrides;
-    source_open(src, fname_inp, kv);
+    source_open(src, fname_inp);
 
-    if (params->only_copy) { ftype = source_ftype(src, kv); }
+    if (params->only_copy) { ftype = source_ftype(src); }
     const std::unordered_map<std::string, std::vector<float>> * values_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * activations_data = nullptr;
     const std::unordered_map<std::string, std::vector<float>> * statistics_data = nullptr;
@@ -3726,7 +3699,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             // check imatrix for nans or infs
             for (const auto & kv : * values_data) {
                 for (float f : kv.second) {
-                    if (!std::isfinite(f)) { throw std::runtime_error(format("imatrix contains non-finite value %f\n", f)); }
+                    if (!std::isfinite(f)) { throw std::runtime_error(string_format("imatrix contains non-finite value %f\n", f)); }
                 }
             }
         }
@@ -3744,7 +3717,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             // check activations for nans or infs
             for (const auto & kv : * activations_data) {
                 for (float f : kv.second) {
-                    if (!std::isfinite(f)) { throw std::runtime_error(format("activations contain non-finite value %f\n", f)); }
+                    if (!std::isfinite(f)) { throw std::runtime_error(string_format("activations contain non-finite value %f\n", f)); }
                 }
             }
         }
@@ -3775,13 +3748,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     // copy the KV pairs from the input file
     gguf_set_kv     (ctx_out.get(), src.ggufs[0].get());
-    gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
-    gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
+    gguf_set_val_u32(ctx_out.get(), "general.quantization_version", GGML_QNT_VERSION);
+    gguf_set_val_u32(ctx_out.get(), "general.file_type", ftype);
 
     // Remove split metadata
-    gguf_remove_key(ctx_out.get(), kv(LLM_KV_SPLIT_NO).c_str());
-    gguf_remove_key(ctx_out.get(), kv(LLM_KV_SPLIT_COUNT).c_str());
-    gguf_remove_key(ctx_out.get(), kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
+    gguf_remove_key(ctx_out.get(), LLM_KV_SPLIT_NO);
+    gguf_remove_key(ctx_out.get(), LLM_KV_SPLIT_COUNT);
+    gguf_remove_key(ctx_out.get(), LLM_KV_SPLIT_TENSORS_COUNT);
 
     if (params->kv_overrides) {
         for (const llama_model_kv_override * kvo = params->kv_overrides; kvo->key[0] != 0; ++kvo) {
@@ -3800,13 +3773,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    const std::string key_block_count = attr.arch_name + ".block_count";
+
     // first layer without its own kv cache
     int n_unused_kv_from = -1;
     {
         uint32_t n_block = 0;
         uint32_t n_shared = 0;
-        source_get_key(src, kv(LLM_KV_BLOCK_COUNT), n_block);
-        source_get_key(src, kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS), n_shared);
+        source_get_key(src, key_block_count, n_block);
+        source_get_key(src, attr.arch_name + ".attention.shared_kv_layers", n_shared);
         if (n_shared > 0 && n_shared <= n_block) { n_unused_kv_from = (int)(n_block - n_shared); }
     }
 
@@ -3832,7 +3807,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         tensors.push_back(&it.second);
     }
 
-    if (!prune_list.empty()) { gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_BLOCK_COUNT).c_str(), blk_id); }
+    if (!prune_list.empty()) { gguf_set_val_u32(ctx_out.get(), key_block_count.c_str(), blk_id); }
 
     // keep_split requires that the weights are sorted by split index
     if (params->keep_split) {
@@ -3884,7 +3859,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
 
         if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
-            throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
+            throw std::runtime_error(string_format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
                 metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
         }
 
@@ -3924,9 +3899,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // Set split info if needed
     if (n_split > 1) {
         for (size_t i = 0; i < ctx_outs.size(); ++i) {
-            gguf_set_val_u16(ctx_outs[i].get(), kv(LLM_KV_SPLIT_NO).c_str(), i);
-            gguf_set_val_u16(ctx_outs[i].get(), kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
-            gguf_set_val_i32(ctx_outs[i].get(), kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), (int32_t)tensors.size());
+            gguf_set_val_u16(ctx_outs[i].get(), LLM_KV_SPLIT_NO, i);
+            gguf_set_val_u16(ctx_outs[i].get(), LLM_KV_SPLIT_COUNT, n_split);
+            gguf_set_val_i32(ctx_outs[i].get(), LLM_KV_SPLIT_TENSORS_COUNT, (int32_t)tensors.size());
         }
     }
 
@@ -4003,7 +3978,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
 
                 if (locked != GGML_TYPE_COUNT && locked != tensors[i]->tensor->type && ggml_needs_scale(locked)) {
-                    throw std::runtime_error(format("can't quantize %s to %s: this type needs a weight scale that llama-quantize can't compute",
+                    throw std::runtime_error(string_format("can't quantize %s to %s: this type needs a weight scale that llama-quantize can't compute",
                         name, ggml_type_name(locked)));
                 }
 
@@ -4029,7 +4004,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
             }
         } else {
-            throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
+            throw std::runtime_error(string_format("--target-bpw/--target-size require an imatrix but none was provided\n"));
         }
     }
 
@@ -4140,7 +4115,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                             // since many people will miss the error and not realize that most of the model is being quantized without an imatrix
                             // tok_embd should be ignored in this case, since it always causes this warning
                             if (!tensor_name_match_token_embd(tensor->name)) {
-                                throw std::runtime_error(format("imatrix size %d is different from tensor size %d for %s",
+                                throw std::runtime_error(string_format("imatrix size %d is different from tensor size %d for %s",
                                     (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name));
                             }
                         }
@@ -4151,11 +4126,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     LOG_ERR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
                     LOG_ERR("The result will be garbage, so bailing out\n");
                     LOG_ERR("============================================================\n\n");
-                    throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
+                    throw std::runtime_error(string_format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
                 }
 
                 if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
-                    throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
+                    throw std::runtime_error(string_format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
                 }
 
                 LOG_INF("converting to %7s ", ggml_type_name(new_type));
@@ -4281,38 +4256,13 @@ uint32_t model_quantize(const char * fname_inp, const char * fname_out, const ll
     return res;
 }
 
-// Helper functions for external tools exposed in llama-ext.h
+// Helper functions for external tools exposed in llama-quant.h
 quantize_state_impl * quant_init(const quant_model_attributes * attr, const llama_model_quantize_params * params) {
     return new quantize_state_impl(*attr, params);
 }
 
 void quant_free(const quantize_state_impl * qs) {
     delete qs;
-}
-
-llama_model * quant_model_from_metadata(const llama_quant_model_desc * desc) {
-    struct llama_model_params mparams = llama_model_default_params();
-    const auto arch = llm_arch_from_string(desc->architecture);
-    auto * model = llama_model_create(arch, mparams);
-    model->arch = arch;
-
-    // infer llm_type: only LLM_TYPE_70B matters for quantization logic
-    if (model->arch == LLM_ARCH_LLAMA && desc->n_layer == 80 && desc->n_head != desc->n_head_kv) { model->type = LLM_TYPE_70B; }
-
-    model->hparams.n_embd = desc->n_embd;
-    model->hparams.n_embd_head_k_full = desc->n_embd_head_k;
-    model->hparams.n_embd_head_v_full = desc->n_embd_head_v;
-    model->hparams.n_layer_all        = desc->n_layer;
-    GGML_ASSERT(desc->n_layer > 0 && desc->n_layer <= LLAMA_MAX_LAYERS);
-    model->hparams.n_expert           = desc->n_expert;
-
-    for (uint32_t i = 0; i < desc->n_layer; i++) {
-        model->hparams.n_head_arr[i] = desc->n_head;
-        model->hparams.n_head_kv_arr[i] = desc->n_head_kv;
-        model->hparams.n_ff_arr[i] = desc->n_ff;
-    }
-
-    return model;
 }
 
 bool quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
