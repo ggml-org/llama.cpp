@@ -77,6 +77,7 @@ class OlmoeModel(TextModel):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self.gguf_writer.add_layer_norm_rms_eps(1e-5)
+        self.gguf_writer.add_expert_weights_norm(self.hparams.get("norm_topk_prob", False))
 
     _experts: list[dict[str, Tensor]] | None = None
 
