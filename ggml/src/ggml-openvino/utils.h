@@ -238,6 +238,8 @@ struct ov_runtime_context {
     mutable std::mutex ctx_mutex;
     std::string device;
     bool stateful;
+    // Static prefill chunk of this backend, set from its first graph, so all graphs of one model use the same size
+    int prefill_chunk_size = 0;
     std::unordered_map<graph_key, std::shared_ptr<decoder_runtime_ctx>, graph_key_hash> decoder_cache;
     std::unordered_map<graph_key, std::shared_ptr<ov::InferRequest>, graph_key_hash> infer_request_cache;
     std::unordered_map<graph_key, std::vector<std::string>, graph_key_hash> ov_input_names_cache;

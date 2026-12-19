@@ -213,7 +213,6 @@ Most of these options are off by default. They are not validated for general use
 | `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK` | NPU | Integer | `16` | Tokens in one chunk when `GGML_OPENVINO_GDN_DECOMPOSE` is on. See the notes. |
 | `GGML_OPENVINO_GDN_NATIVE_STATE` | NPU | Boolean | `0` | Keep the `GATED_DELTA_NET` state in the layout of the OpenVINO op instead of the GGML layout. |
 | `GGML_OPENVINO_NPU_DECODE_UNFOLD` | NPU | Boolean | `0` | Set `NPUW_UNFOLD_IREQS=YES` on the decode graph only. |
-| `GGML_OPENVINO_PREFILL_CHUNK_SIZE` | NPU | Integer | `256`; `512` for a model with `GATED_DELTA_NET` (Qwen3.5, Qwen3.6) | Tokens per chunk of the static prefill graph. A longer prompt runs as several chunks, and the last chunk is padded. On Qwen3.5 (0.8B to 9B), 512 gave 24-40% faster prefill than 256 at 1K; 768 and 1024 were slower. |
 | `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` | NPU | Boolean | `0` | MoE models: the single-token decode graph selects the routed experts on the device. See the notes. |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND` | NPU | Boolean | `0` | Keep the ggml KV buffer non-resident and bind per-layer storage that grows with the rows in use. |
 

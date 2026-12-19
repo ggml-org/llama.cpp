@@ -378,7 +378,7 @@ The defaults fit most models. The variables below trade one property for another
 
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
-| `GGML_OPENVINO_PREFILL_CHUNK_SIZE` | NPU | Integer | `256` | Tokens in one NPU prefill step. Zero or less means the default. |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE` | NPU | Integer | `256`; `512` for a model with `GATED_DELTA_NET` (Qwen3.5, Qwen3.6) | Tokens in one NPU prefill step. Zero or less means the default. |
 | `GGML_OPENVINO_KV_ONLY_PREFILL` | NPU | Boolean | `1` | KV-only prefill for Gemma 3n, Gemma 4 E2B and Gemma 4 E4B. `0` turns it off. |
 | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c` | Layout of a `Q6_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
