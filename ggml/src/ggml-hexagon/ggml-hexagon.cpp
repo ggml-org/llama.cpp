@@ -2757,8 +2757,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
     // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
-    for (const auto & node : sess->cached_nodes) {
-        sess->enqueue_op(node);
+    try {
+        for (const auto & node : sess->cached_nodes) {
+            sess->enqueue_op(node);
+        }
+        // Map the buffers here: synchronize() cannot return a mapping error
+        sess->mmap_buffers();
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: %s graph-compute failed: %s\n", sess->c_name(), exc.what());
+        // Drop the ops not yet queued and wait for the queued ones; a later graph retries the mapping
+        sess->op_batch->reset();
+        sess->flush_pending();
+        return GGML_STATUS_FAILED;
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
