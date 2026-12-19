@@ -459,6 +459,75 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
     }
 };
 
+// FP4 native W4A4 path with a static input scale (scale_b), as the input_scale of an NVFP4 checkpoint:
+// the activations are quantized with it instead of the amax of each column
+struct test_mul_mat_w4a4_input_scale : public test_case {
+    const bool    id; // MUL_MAT_ID with 4 experts, 2 used
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool    q4; // request the Q4 src1 precision (the few-row MMQ takes FP4 activations only then)
+
+    std::string vars() override {
+        return VARS_TO_STR5(id, m, n, k, q4);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return backend_has_feature(backend, "BLACKWELL_NATIVE_FP4") ? 2e-2 : max_nmse_err();
+    }
+
+    test_mul_mat_w4a4_input_scale(bool id = false, int64_t m = 32, int64_t n = 32, int64_t k = 256, bool q4 = false)
+        : id(id), m(m), n(n), k(k), q4(q4) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(input_scale, "input_scale");
+
+        ggml_tensor * out;
+        if (id) {
+            const int n_mats = 4;
+            ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, k, m, n_mats);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n);
+            ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 2, n);
+            ggml_tensor * s   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+            out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, input_scale);
+        } else {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, k, m);
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            out = ggml_mul_mat_ext(ctx, a, b, s, input_scale);
+        }
+        if (q4) {
+            ggml_prec_set_src(out, GGML_PREC_Q4, 1);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "input_scale") == 0) {
+                const float v = 1.0f / (6.0f * 448.0f); // amax/(6*448) of the activations in [-1, 1]
+                ggml_backend_tensor_set(t, &v, 0, sizeof(v));
+            } else if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        if (id) {
+            init_mul_mat_id_ids(ctx, 4, false);
+        }
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return id ? "MUL_MAT_ID_W4A4_INPUT_SCALE" : "MUL_MAT_W4A4_INPUT_SCALE";
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -1053,6 +1122,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, true,  64, 16, 256));
     // stream-k fixup with a partial column tile
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 4, false, 32, 17, 1024));
+    for (int64_t n : {1, 8, 32, 300}) {
+        test_cases.emplace_back(new test_mul_mat_w4a4_input_scale(false, 64, n, 512));
+    }
+    test_cases.emplace_back(new test_mul_mat_w4a4_input_scale(false, 64, 16, 512, true));
+    test_cases.emplace_back(new test_mul_mat_w4a4_input_scale(true, 64, 32, 512));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 64, 16, 512));
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));

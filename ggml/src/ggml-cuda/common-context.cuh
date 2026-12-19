@@ -161,21 +161,40 @@ struct ggml_cuda_stream_context;
 struct ggml_cuda_internal_async;
 
 // [TAG_CONVERT_SCRATCH]
-// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+// A producer node can also write its output converted to another type, for the matmuls that read it:
+// - q8_1 rows of a fused RMS_NORM -> MUL for MMVQ
+// - the MMQ src1 (block_q8_1_mmq) of a down projection, written by the GLU of a fused gate/up MMQ
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
 // The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
 enum ggml_cuda_convert_param {
-    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
-    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_NROWS  = 0, // rows written in the current graph_compute call, 0: none
+    GGML_CUDA_CONVERT_PARAM_FORMAT = 1, // ggml_type of the rows, or GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1 + mmq_q8_1_ds_layout
+    GGML_CUDA_CONVERT_PARAM_MMQ    = 2, // set by graph_optimize for a GLU producer: 1 + the format of the reader - GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1, kept by the clear
+    GGML_CUDA_CONVERT_PARAM_INPUT_SCALE = 4, // set by graph_optimize for a GLU producer with NVFP4 readers: a pointer to their scale_b tensor (2 slots), kept by the clear
 };
 
-// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+static inline void ggml_cuda_convert_set_input_scale(ggml_tensor * scratch, const ggml_tensor * input_scale) {
+    static_assert(GGML_CUDA_CONVERT_PARAM_INPUT_SCALE*sizeof(int32_t) + sizeof(input_scale) <= GGML_MAX_OP_PARAMS, "op_params too small");
+    memcpy(scratch->op_params + GGML_CUDA_CONVERT_PARAM_INPUT_SCALE, &input_scale, sizeof(input_scale));
+}
+
+static inline const ggml_tensor * ggml_cuda_convert_get_input_scale(const ggml_tensor * scratch) {
+    const ggml_tensor * input_scale;
+    memcpy(&input_scale, scratch->op_params + GGML_CUDA_CONVERT_PARAM_INPUT_SCALE, sizeof(input_scale));
+    return input_scale;
+}
+
+// formats of the MMQ src1 of a quantized matmul, above all ggml types: q8_1 offset by its mmq_q8_1_ds_layout, or NVFP4 (W4A4)
+static constexpr int32_t GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1  = 1 << 16;
+static constexpr int32_t GGML_CUDA_CONVERT_FORMAT_MMQ_NVFP4 = GGML_CUDA_CONVERT_FORMAT_MMQ_Q8_1 + 16;
+
+// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL and the GLU of a fused gate/up MMQ have one
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_GLU) || producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL or GLU must be its convert scratch");
     return scratch;
 }
 
@@ -197,20 +216,28 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
-    // at the producer: nrows rows of type were written to the scratch
-    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+    // [TAG_CONVERT_SCRATCH] a fused gate/up/GLU MMQ may leave its F32 dst unwritten when the down projection is its only reader:
+    // convert_glu_skip_for is the down projection while graph_compute runs the producer (see ggml_cuda_convert_glu_skip_target),
+    // convert_glu_pending is that down after the producer skipped the write, until it read the scratch
+    const ggml_tensor * convert_glu_skip_for = nullptr;
+    const ggml_tensor * convert_glu_pending  = nullptr;
+
+    // at the producer: nrows rows of a format (see GGML_CUDA_CONVERT_PARAM_FORMAT) were written to the scratch
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const int32_t format) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
-        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS,  (int32_t) nrows);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FORMAT, format);
         convert_written.push_back(scratch);
     }
 
     // at the end of graph_compute: the rows are not valid outside the call that wrote them
     void convert_scratch_clear() {
         for (ggml_tensor * scratch : convert_written) {
-            memset(scratch->op_params, 0, sizeof(scratch->op_params));
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS,  0);
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FORMAT, 0);
         }
         convert_written.clear();
+        GGML_ASSERT(convert_glu_pending == nullptr && "the down projection of a GLU with an unwritten dst did not read the convert scratch");
     }
 
 #ifdef USE_CUDA_GRAPH
