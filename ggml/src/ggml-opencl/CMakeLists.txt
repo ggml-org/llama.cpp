@@ -271,6 +271,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
     mul_mv_f16_f32_l4
+    mul_mv_f16_f32_pl
     mul_mv_f16_f32
     mul_mv_f16_f32_mrow
     mul_mv_f32_f32
