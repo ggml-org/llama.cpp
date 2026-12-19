@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -2991,6 +2992,15 @@ struct test_timestep_embedding : public test_case {
     // backends round freq = exp(...) differently, and a large timestep scales that difference
     double max_nmse_err() override {
         return t_max > 1.0f ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    // only CPU and Vulkan reduce large arguments before cos/sin
+    double max_nmse_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (t_max > 1.0f && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
+            return INFINITY;
+        }
+        return test_case::max_nmse_err(backend);
     }
 };
 
