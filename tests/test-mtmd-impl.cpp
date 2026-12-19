@@ -711,6 +711,17 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 // mtmd_helper image
 //
 
+static std::vector<unsigned char> make_valid_2x1_png() {
+    return {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
+        0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x93,
+        0x93, 0x93, 0x03, 0x00, 0x01, 0xda, 0x00, 0x98, 0xd4, 0x83, 0x6e, 0xe9,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+}
+
 MAKE_TEST(test_helper_image_formats) {
     struct image_case {
         std::string name;
@@ -723,14 +734,7 @@ MAKE_TEST(test_helper_image_formats) {
     const std::vector<image_case> cases = {
         {
             "png",
-            {
-                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
-                0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
-                0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x93,
-                0x93, 0x93, 0x03, 0x00, 0x01, 0xda, 0x00, 0x98, 0xd4, 0x83, 0x6e, 0xe9,
-                0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-            },
+            make_valid_2x1_png(),
             2,
             1,
         },
@@ -828,10 +832,14 @@ MAKE_TEST(test_helper_image_formats) {
     }
 }
 
-MAKE_TEST(test_helper_image_jpeg) {
+static std::string test_jpeg_fixture_path() {
     std::string path = __FILE__;
     const size_t pos = path.find_last_of("/\\");
-    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../tools/mtmd/test-1.jpeg";
+    return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../tools/mtmd/test-1.jpeg";
+}
+
+MAKE_TEST(test_helper_image_jpeg) {
+    const std::string path = test_jpeg_fixture_path();
     std::ifstream fs(path, std::ios_base::binary);
     if (!t.assert_true("JPEG fixture is readable: " + path, fs.is_open())) {
         return;
@@ -857,42 +865,565 @@ MAKE_TEST(test_helper_image_jpeg) {
     mtmd_bitmap_free(result.bitmap);
 }
 
-static void * reject_video_open(void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info *) {
-    return nullptr;
+struct mock_video_decoder_state {
+    int open_calls       = 0;
+    int start_calls      = 0;
+    int read_frame_calls = 0;
+    int read_audio_calls = 0;
+    int close_calls      = 0;
+
+    bool open_succeeds   = false;
+    bool start_succeeds  = true;
+    int  max_frames      = 1;
+    mtmd_helper_video_stream_info info = { 64, 48, 4.0f, 2, 0.5f, 0, 0 };
+
+    static void * on_open(void * user_data, const char *, const unsigned char *, size_t,
+                          mtmd_helper_video_stream_info * out_info) {
+        auto * st = static_cast<mock_video_decoder_state *>(user_data);
+        st->open_calls++;
+        if (!st->open_succeeds) {
+            return nullptr;
+        }
+        *out_info = st->info;
+        return st;
+    }
+
+    static bool on_start(void * state, uint32_t, uint32_t, float, bool * fps_picked) {
+        auto * st = static_cast<mock_video_decoder_state *>(state);
+        st->start_calls++;
+        *fps_picked = false;
+        return st->start_succeeds;
+    }
+
+    static bool on_read_frame(void * state, unsigned char * rgb, uint32_t width, uint32_t height) {
+        auto * st = static_cast<mock_video_decoder_state *>(state);
+        if (st->read_frame_calls >= st->max_frames) {
+            return false;
+        }
+        st->read_frame_calls++;
+        if (rgb) {
+            const size_t n = (size_t) width * height * 3;
+            for (size_t i = 0; i < n; i++) {
+                rgb[i] = static_cast<uint8_t>((i + st->read_frame_calls) & 0xff);
+            }
+        }
+        return true;
+    }
+
+    static const float * on_read_audio(void * state, int, size_t * n_samples) {
+        auto * st = static_cast<mock_video_decoder_state *>(state);
+        st->read_audio_calls++;
+        *n_samples = 0;
+        return nullptr;
+    }
+
+    static void on_close(void * state) {
+        auto * st = static_cast<mock_video_decoder_state *>(state);
+        st->close_calls++;
+    }
+
+    mtmd_helper_video_decoder make_decoder() {
+        return {
+            on_open,
+            on_start,
+            on_read_frame,
+            on_read_audio,
+            on_close,
+            this,
+        };
+    }
+};
+
+static uint32_t png_crc32(const unsigned char * data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+        }
+    }
+    return crc ^ 0xffffffffu;
 }
 
-static bool reject_video_read_frame(void *, unsigned char *, uint32_t, uint32_t) {
-    return false;
+static void append_be32(std::vector<unsigned char> & out, uint32_t v) {
+    out.push_back(static_cast<unsigned char>((v >> 24) & 0xff));
+    out.push_back(static_cast<unsigned char>((v >> 16) & 0xff));
+    out.push_back(static_cast<unsigned char>((v >> 8) & 0xff));
+    out.push_back(static_cast<unsigned char>(v & 0xff));
 }
 
-static void reject_video_close(void *) {
+static void append_png_chunk(std::vector<unsigned char> & out, const char type[4],
+                             const std::vector<unsigned char> & payload) {
+    append_be32(out, static_cast<uint32_t>(payload.size()));
+    const size_t type_pos = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    const uint32_t crc = png_crc32(out.data() + type_pos, 4 + payload.size());
+    append_be32(out, crc);
+}
+
+static std::vector<unsigned char> make_test_png(uint32_t width, uint32_t height, bool with_idat,
+                                                bool truncated_idat = false) {
+    std::vector<unsigned char> png = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
+    std::vector<unsigned char> ihdr;
+    append_be32(ihdr, width);
+    append_be32(ihdr, height);
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(2); // RGB
+    ihdr.push_back(0); // compression
+    ihdr.push_back(0); // filter
+    ihdr.push_back(0); // interlace
+    append_png_chunk(png, "IHDR", ihdr);
+    if (with_idat) {
+        if (truncated_idat) {
+            append_png_chunk(png, "IDAT", { 0x78, 0x9c, 0x00 });
+        } else {
+            append_png_chunk(png, "IDAT", { 0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01 });
+            append_png_chunk(png, "IEND", {});
+        }
+    }
+    return png;
+}
+
+static std::vector<unsigned char> make_bytes(const char * s) {
+    return std::vector<unsigned char>(s, s + strlen(s));
 }
 
 MAKE_TEST(test_helper_image_malformed) {
-    const std::array<unsigned char, 24> truncated_png = {
+    const std::vector<unsigned char> truncated_png_pre_ihdr = {
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
         0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
     };
-
-    // video_open requires the full decoder interface before open() rejects the fallback
-    static const mtmd_helper_video_decoder reject_video_decoder = {
-        reject_video_open,
-        nullptr,
-        reject_video_read_frame,
-        nullptr,
-        reject_video_close,
-        nullptr,
+    const std::vector<unsigned char> truncated_png_idat = make_test_png(2, 1, true, true);
+    const std::vector<unsigned char> truncated_jpeg_header = {
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00,
     };
-    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-    opt.video_params.decoder = &reject_video_decoder;
-    mtmd_helper_media_meta meta = {};
-    t.assert_equal("truncated PNG metadata status", 1,
-        mtmd_helper_get_media_meta(truncated_png.data(), truncated_png.size(), opt, &meta));
+    const std::vector<unsigned char> truncated_gif = { 'G', 'I', 'F', '8', '9', 'a', 0x02, 0x00 };
+    const std::vector<unsigned char> truncated_bmp = { 'B', 'M', 0x3e, 0x00 };
 
-    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, truncated_png.data(), truncated_png.size(), false, opt);
-    t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
-    mtmd_helper_video_free(result.video_ctx);
-    mtmd_bitmap_free(result.bitmap);
+    struct malformed_case {
+        std::string name;
+        std::vector<unsigned char> data;
+        int expected_meta_rc;
+    };
+    std::vector<malformed_case> cases = {
+        { "truncated PNG pre-IHDR",     truncated_png_pre_ihdr,                    1 },
+        { "truncated PNG IDAT",         truncated_png_idat,                        0 },
+        { "truncated JPEG header",      truncated_jpeg_header,                     1 },
+        { "truncated GIF",              truncated_gif,                             1 },
+        { "truncated BMP",              truncated_bmp,                             1 },
+        { "unsupported PNM P3",         make_bytes("P3\n100 100\n255\n"),         1 },
+        { "unsupported PNM maxval 100", make_bytes("P6\n100 100\n100\n"),         1 },
+        { "unsupported PNM P1 space",   make_bytes("P1 10 10\n"),                 1 },
+        { "unsupported PNM P7 tab",     make_bytes("P7\t10 10\n"),                1 },
+        { "unsupported PNM P4 cr",      make_bytes("P4\r10 10\n"),                1 },
+    };
+
+    std::ifstream fs(test_jpeg_fixture_path(), std::ios_base::binary);
+    if (t.assert_true("JPEG fixture readable for truncation test", fs.is_open())) {
+        std::vector<unsigned char> jpeg_data((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+        jpeg_data.resize(jpeg_data.size() / 2);
+        cases.push_back({ "truncated JPEG scan", std::move(jpeg_data), 0 });
+    }
+
+    for (const auto & c : cases) {
+        mock_video_decoder_state spy;
+        spy.open_succeeds = true;
+        mtmd_helper_video_decoder dec = spy.make_decoder();
+        mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+        opt.video_params.decoder = &dec;
+
+        mtmd_helper_media_meta meta = {};
+        t.assert_equal(c.name + " metadata status", c.expected_meta_rc,
+            mtmd_helper_get_media_meta(c.data.data(), c.data.size(), opt, &meta));
+        t.assert_equal(c.name + " meta open_calls", 0, spy.open_calls);
+
+        auto result = mtmd_helper_bitmap_init_from_buf(nullptr, c.data.data(), c.data.size(), false, opt);
+        t.assert_true(c.name + " rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+        t.assert_equal(c.name + " init open_calls", 0, spy.open_calls);
+        mtmd_helper_video_free(result.video_ctx);
+        mtmd_bitmap_free(result.bitmap);
+
+        if (c.expected_meta_rc == 1) {
+            auto ph = mtmd_helper_bitmap_init_from_buf(nullptr, c.data.data(), c.data.size(), true, opt);
+            t.assert_true(c.name + " placeholder rejected", ph.bitmap == nullptr && ph.video_ctx == nullptr);
+            t.assert_equal(c.name + " placeholder open_calls", 0, spy.open_calls);
+            mtmd_helper_video_free(ph.video_ctx);
+            mtmd_bitmap_free(ph.bitmap);
+        }
+    }
+}
+
+MAKE_TEST(test_helper_image_pixel_limits) {
+    const mtmd_helper_init_opt default_opt = mtmd_helper_init_opt_default();
+    t.assert_equal("default image_max_pixels", (uint64_t) (64ULL * 1024 * 1024), default_opt.image_max_pixels);
+
+    // 20000x16000 PNG with IDAT: metadata succeeds regardless of image_max_pixels,
+    // decode and placeholder fail without video fallback
+    {
+        const std::vector<unsigned char> big_png = make_test_png(20000, 16000, true);
+        mock_video_decoder_state spy;
+        mtmd_helper_video_decoder dec = spy.make_decoder();
+        mtmd_helper_init_opt opt = default_opt;
+        opt.video_params.decoder = &dec;
+
+        mtmd_helper_media_meta meta = {};
+        t.assert_equal("20000x16000 meta rc", 0,
+            mtmd_helper_get_media_meta(big_png.data(), big_png.size(), opt, &meta));
+        t.assert_equal("20000x16000 meta width", (uint32_t) 20000, meta.width);
+        t.assert_equal("20000x16000 meta height", (uint32_t) 16000, meta.height);
+
+        mtmd_helper_init_opt small_opt = opt;
+        small_opt.image_max_pixels = 16;
+        mtmd_helper_media_meta meta_small = {};
+        t.assert_equal("20000x16000 meta unaffected by image_max_pixels", 0,
+            mtmd_helper_get_media_meta(big_png.data(), big_png.size(), small_opt, &meta_small));
+        t.assert_equal("20000x16000 meta width small_opt", (uint32_t) 20000, meta_small.width);
+
+        for (bool placeholder : { false, true }) {
+            const std::string tag = placeholder ? "20000x16000 placeholder" : "20000x16000 decode";
+            auto res = mtmd_helper_bitmap_init_from_buf(nullptr, big_png.data(), big_png.size(), placeholder, opt);
+            t.assert_true(tag + " rejected", res.bitmap == nullptr && res.video_ctx == nullptr);
+            mtmd_helper_video_free(res.video_ctx);
+            mtmd_bitmap_free(res.bitmap);
+
+            mtmd_helper_init_opt zero_opt = opt;
+            zero_opt.image_max_pixels = 0; // 0 = default (64M), must still reject 320M
+            auto res_zero = mtmd_helper_bitmap_init_from_buf(
+                nullptr, big_png.data(), big_png.size(), placeholder, zero_opt);
+            t.assert_true(tag + " zero_opt rejected", res_zero.bitmap == nullptr && res_zero.video_ctx == nullptr);
+            mtmd_helper_video_free(res_zero.video_ctx);
+            mtmd_bitmap_free(res_zero.bitmap);
+        }
+        t.assert_equal("20000x16000 spy open_calls", 0, spy.open_calls);
+    }
+
+    // PNG/PNM > 0xFFFFFF per-axis limit, pre-IDAT oversized PNG, and overflow/zero dimensions
+    {
+        struct reject_case {
+            std::string name;
+            std::vector<unsigned char> data;
+            int expected_meta_rc;
+        };
+        const std::vector<reject_case> cases = {
+            { "20000000x1 PNG (>0xFFFFFF)",  make_test_png(20000000, 1, true),     1 },
+            { "20000000x1 PNM (>0xFFFFFF)",  make_bytes("P6\n20000000 1\n255\n"),  1 },
+            { "pre-IDAT 20000x16000 PNG",    make_test_png(20000, 16000, false),    1 },
+            { "65536x65536 PNG (u32 wrap)",  make_test_png(65536, 65536, true),    0 },
+            { "65536x32768 PNG (i32 wrap)",  make_test_png(65536, 32768, true),    0 },
+            { "46341x46341 PNG (i32 ovf)",   make_test_png(46341, 46341, true),    0 },
+            { "0x10 PNG",                    make_test_png(0, 10, true),           1 },
+            { "0x10 PNM",                    make_bytes("P6\n0 10\n255\n"),        1 },
+        };
+        for (const auto & c : cases) {
+            mock_video_decoder_state spy;
+            spy.open_succeeds = true;
+            mtmd_helper_video_decoder dec = spy.make_decoder();
+            mtmd_helper_init_opt opt = default_opt;
+            opt.video_params.decoder = &dec;
+
+            mtmd_helper_media_meta meta = {};
+            t.assert_equal(c.name + " meta rc", c.expected_meta_rc,
+                mtmd_helper_get_media_meta(c.data.data(), c.data.size(), opt, &meta));
+            t.assert_equal(c.name + " meta open_calls", 0, spy.open_calls);
+            for (bool placeholder : { false, true }) {
+                const std::string tag = c.name + (placeholder ? " placeholder" : " decode");
+                auto res = mtmd_helper_bitmap_init_from_buf(nullptr, c.data.data(), c.data.size(), placeholder, opt);
+                t.assert_true(tag + " rejected", res.bitmap == nullptr && res.video_ctx == nullptr);
+                mtmd_helper_video_free(res.video_ctx);
+                mtmd_bitmap_free(res.bitmap);
+            }
+            t.assert_equal(c.name + " spy open_calls", 0, spy.open_calls);
+        }
+    }
+
+    // Exact vs -1 vs 0=default limit, placeholder, and id preservation on 2x1 PNG
+    {
+        const std::vector<unsigned char> png = make_valid_2x1_png();
+        mock_video_decoder_state spy;
+        mtmd_helper_video_decoder dec = spy.make_decoder();
+
+        auto check_limit = [&](uint64_t limit, bool expect_ok, bool placeholder, const std::string & tag) {
+            mtmd_helper_init_opt opt = default_opt;
+            opt.video_params.decoder = &dec;
+            opt.image_max_pixels = limit;
+            auto res = mtmd_helper_bitmap_init_from_buf(nullptr, png.data(), png.size(), placeholder, opt);
+            if (!expect_ok) {
+                t.assert_true(tag + " rejected", res.bitmap == nullptr && res.video_ctx == nullptr);
+            } else if (t.assert_true(tag + " accepted", res.bitmap != nullptr && res.video_ctx == nullptr)) {
+                t.assert_equal(tag + " nx", (uint32_t) 2, mtmd_bitmap_get_nx(res.bitmap));
+                t.assert_equal(tag + " ny", (uint32_t) 1, mtmd_bitmap_get_ny(res.bitmap));
+                const char * id = mtmd_bitmap_get_id(res.bitmap);
+                if (placeholder) {
+                    t.assert_true(tag + " placeholder data null", mtmd_bitmap_get_data(res.bitmap) == nullptr);
+                    t.assert_equal(tag + " placeholder bytes", (size_t) 0, mtmd_bitmap_get_n_bytes(res.bitmap));
+                    t.assert_true(tag + " placeholder empty id", id != nullptr && id[0] == '\0');
+                } else {
+                    t.assert_equal(tag + " decoded bytes", (size_t) 6, mtmd_bitmap_get_n_bytes(res.bitmap));
+                    t.assert_true(tag + " sha256 id", id != nullptr && strlen(id) == 64);
+                }
+            }
+            mtmd_helper_video_free(res.video_ctx);
+            mtmd_bitmap_free(res.bitmap);
+        };
+
+        check_limit(2, true,  false, "2x1 PNG exact=2 decode");
+        check_limit(2, true,  true,  "2x1 PNG exact=2 placeholder");
+        check_limit(1, false, false, "2x1 PNG exact-1=1 decode");
+        check_limit(1, false, true,  "2x1 PNG exact-1=1 placeholder");
+        check_limit(0, true,  false, "2x1 PNG zero=default decode");
+        check_limit(0, true,  true,  "2x1 PNG zero=default placeholder");
+        t.assert_equal("2x1 PNG spy open_calls", 0, spy.open_calls);
+    }
+
+    // Real JPEG (test-1.jpeg, 640x488 = 312320 pixels): buffer limits and mtmd_helper_bitmap_init_from_file
+    {
+        const std::string jpeg_path = test_jpeg_fixture_path();
+        std::ifstream fs(jpeg_path, std::ios_base::binary);
+        if (t.assert_true("JPEG fixture readable for file test", fs.is_open())) {
+            const std::vector<unsigned char> jpeg_data(
+                (std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+            const uint64_t exact_pixels = 640ULL * 488ULL;
+
+            mock_video_decoder_state spy;
+            mtmd_helper_video_decoder dec = spy.make_decoder();
+            mtmd_helper_init_opt opt = default_opt;
+            opt.video_params.decoder = &dec;
+
+            opt.image_max_pixels = exact_pixels;
+            auto res_exact = mtmd_helper_bitmap_init_from_buf(nullptr, jpeg_data.data(), jpeg_data.size(), false, opt);
+            if (t.assert_true("JPEG buf exact limit", res_exact.bitmap != nullptr && res_exact.video_ctx == nullptr)) {
+                t.assert_equal("JPEG buf exact nx", (uint32_t) 640, mtmd_bitmap_get_nx(res_exact.bitmap));
+                t.assert_equal("JPEG buf exact ny", (uint32_t) 488, mtmd_bitmap_get_ny(res_exact.bitmap));
+            }
+            const std::string expected_id = res_exact.bitmap ? mtmd_bitmap_get_id(res_exact.bitmap) : "";
+            mtmd_bitmap_free(res_exact.bitmap);
+
+            opt.image_max_pixels = exact_pixels - 1;
+            auto res_under = mtmd_helper_bitmap_init_from_buf(nullptr, jpeg_data.data(), jpeg_data.size(), false, opt);
+            t.assert_true("JPEG buf exact-1 rejected", res_under.bitmap == nullptr && res_under.video_ctx == nullptr);
+            mtmd_bitmap_free(res_under.bitmap);
+
+            auto res_under_ph = mtmd_helper_bitmap_init_from_buf(
+                nullptr, jpeg_data.data(), jpeg_data.size(), true, opt);
+            t.assert_true("JPEG buf exact-1 placeholder rejected",
+                res_under_ph.bitmap == nullptr && res_under_ph.video_ctx == nullptr);
+            mtmd_bitmap_free(res_under_ph.bitmap);
+            t.assert_equal("JPEG buf spy open_calls", 0, spy.open_calls);
+
+            // mtmd_helper_bitmap_init_from_file on test-1.jpeg
+            auto file_default = mtmd_helper_bitmap_init_from_file(nullptr, jpeg_path.c_str(), false, default_opt);
+            if (t.assert_true("JPEG file default",
+                    file_default.bitmap != nullptr && file_default.video_ctx == nullptr)) {
+                t.assert_equal("JPEG file nx", (uint32_t) 640, mtmd_bitmap_get_nx(file_default.bitmap));
+                t.assert_equal("JPEG file ny", (uint32_t) 488, mtmd_bitmap_get_ny(file_default.bitmap));
+                t.assert_equal("JPEG file bytes", (size_t) (exact_pixels * 3),
+                    mtmd_bitmap_get_n_bytes(file_default.bitmap));
+                t.assert_equal("JPEG file id matches buf", expected_id,
+                    std::string(mtmd_bitmap_get_id(file_default.bitmap)));
+            }
+            mtmd_bitmap_free(file_default.bitmap);
+
+            mtmd_helper_init_opt file_ph_opt = default_opt;
+            file_ph_opt.image_max_pixels = 0; // 0 = default
+            auto file_ph = mtmd_helper_bitmap_init_from_file(nullptr, jpeg_path.c_str(), true, file_ph_opt);
+            if (t.assert_true("JPEG file placeholder", file_ph.bitmap != nullptr && file_ph.video_ctx == nullptr)) {
+                t.assert_equal("JPEG file placeholder nx", (uint32_t) 640, mtmd_bitmap_get_nx(file_ph.bitmap));
+                t.assert_equal("JPEG file placeholder ny", (uint32_t) 488, mtmd_bitmap_get_ny(file_ph.bitmap));
+                t.assert_true("JPEG file placeholder data null", mtmd_bitmap_get_data(file_ph.bitmap) == nullptr);
+            }
+            mtmd_bitmap_free(file_ph.bitmap);
+
+            mtmd_helper_init_opt file_over_opt = default_opt;
+            file_over_opt.image_max_pixels = exact_pixels - 1;
+            auto file_over = mtmd_helper_bitmap_init_from_file(nullptr, jpeg_path.c_str(), false, file_over_opt);
+            t.assert_true("JPEG file exact-1 rejected", file_over.bitmap == nullptr && file_over.video_ctx == nullptr);
+            mtmd_bitmap_free(file_over.bitmap);
+
+            auto file_missing = mtmd_helper_bitmap_init_from_file(
+                nullptr, "/nonexistent/mtmd/test-1.jpeg", false, default_opt);
+            t.assert_true("missing file rejected", file_missing.bitmap == nullptr && file_missing.video_ctx == nullptr);
+            mtmd_bitmap_free(file_missing.bitmap);
+        }
+    }
+}
+
+MAKE_TEST(test_helper_still_image_and_video_limits) {
+    const std::vector<unsigned char> webp_dummy = { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P' };
+    const std::vector<unsigned char> video_dummy = { 'M', 'O', 'C', 'K', 'V', 'I', 'D', 'E', 'O' };
+
+    // WebP mock via mtmd_helper_decode_still_image: valid, placeholder, exact vs -1 vs 0=default
+    {
+        auto run_still = [&](uint32_t w, uint32_t h, uint64_t limit, bool placeholder, bool expect_ok,
+                             const std::string & tag) {
+            mock_video_decoder_state st;
+            st.open_succeeds = true;
+            st.info = { w, h, 1.0f, 1, 1.0f, 0, 0 };
+            mtmd_helper_video_decoder dec = st.make_decoder();
+            mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+            opt.video_params.decoder = &dec;
+            opt.image_max_pixels = limit;
+
+            mtmd::bitmap_ptr bmp(
+                mtmd_helper_decode_still_image(webp_dummy.data(), webp_dummy.size(), placeholder, opt));
+            t.assert_equal(tag + " open_calls", 1, st.open_calls);
+            t.assert_equal(tag + " close_calls", 1, st.close_calls);
+            if (!expect_ok) {
+                t.assert_true(tag + " rejected", bmp.get() == nullptr);
+                t.assert_equal(tag + " start_calls", 0, st.start_calls);
+                t.assert_equal(tag + " read_frame_calls", 0, st.read_frame_calls);
+                return;
+            }
+            if (t.assert_true(tag + " accepted", bmp.get() != nullptr)) {
+                t.assert_equal(tag + " nx", w, mtmd_bitmap_get_nx(bmp.get()));
+                t.assert_equal(tag + " ny", h, mtmd_bitmap_get_ny(bmp.get()));
+                if (placeholder) {
+                    t.assert_true(tag + " placeholder data null", mtmd_bitmap_get_data(bmp.get()) == nullptr);
+                    t.assert_equal(tag + " start_calls", 0, st.start_calls);
+                    t.assert_equal(tag + " read_frame_calls", 0, st.read_frame_calls);
+                } else {
+                    t.assert_equal(tag + " bytes", (size_t) w * h * 3, mtmd_bitmap_get_n_bytes(bmp.get()));
+                    t.assert_equal(tag + " start_calls", 1, st.start_calls);
+                    t.assert_equal(tag + " read_frame_calls", 1, st.read_frame_calls);
+                }
+            }
+        };
+
+        run_still(16, 8, 128, false, true,  "WebP 16x8 exact=128 decode");
+        run_still(16, 8, 128, true,  true,  "WebP 16x8 exact=128 placeholder");
+        run_still(16, 8, 127, false, false, "WebP 16x8 exact-1=127 decode");
+        run_still(16, 8, 127, true,  false, "WebP 16x8 exact-1=127 placeholder");
+        run_still(16, 8, 0,   false, true,  "WebP 16x8 zero=default decode");
+        run_still(20000, 16000, 0, false, false, "WebP 20000x16000 default decode");
+        run_still(20000, 16000, 0, true,  false, "WebP 20000x16000 default placeholder");
+        run_still(65536, 65536, 0, false, false, "WebP 65536x65536 overflow");
+        run_still(65536, 32768, 0, false, false, "WebP 65536x32768 overflow");
+        run_still(46341, 46341, 0, false, false, "WebP 46341x46341 overflow");
+        run_still((uint32_t) INT32_MAX + 1u, 1, 0, false, false, "WebP >INT32_MAX width");
+        run_still((uint32_t) INT32_MAX + 1u, 1, UINT64_MAX, true, false,
+            "WebP >INT32_MAX width UINT64_MAX placeholder");
+        run_still(1, (uint32_t) INT32_MAX + 1u, UINT64_MAX, true, false,
+            "WebP >INT32_MAX height UINT64_MAX placeholder");
+    }
+
+    // video_init mock including mctx == nullptr and dimension limit rejection
+    {
+        mock_video_decoder_state st;
+        st.open_succeeds = true;
+        st.max_frames    = 2;
+        st.info          = { 64, 48, 4.0f, 2, 0.5f, 0, 0 };
+        mtmd_helper_video_decoder dec = st.make_decoder();
+
+        mtmd_helper_video_init_params params = mtmd_helper_video_init_params_default();
+        params.decoder = &dec;
+        params.no_soundtrack = false; // verifies mctx == nullptr safely skips load_soundtrack
+
+        {
+            mtmd_helper::video_ptr vctx(mtmd_helper_video_init_from_buf(
+                nullptr, video_dummy.data(), video_dummy.size(), params));
+            if (t.assert_true("video_init with mctx == nullptr succeeds", vctx != nullptr)) {
+                const mtmd_helper_video_info info = mtmd_helper_video_get_info(vctx.get());
+                t.assert_equal("video_init width", (uint32_t) 64, info.width);
+                t.assert_equal("video_init height", (uint32_t) 48, info.height);
+                t.assert_equal("video_init skipped audio when mctx == nullptr", 0, st.read_audio_calls);
+                t.assert_equal("video_init start_calls", 1, st.start_calls);
+
+                int n_frames = 0;
+                std::vector<std::string> texts;
+                mtmd_bitmap * bmp = nullptr;
+                char * text       = nullptr;
+                int32_t ret       = 0;
+                while ((ret = mtmd_helper_video_read_next(vctx.get(), &bmp, &text)) == 0) {
+                    if (text) {
+                        texts.emplace_back(text);
+                        free(text);
+                    }
+                    if (bmp) {
+                        n_frames++;
+                        t.assert_equal("video frame width", (uint32_t) 64, mtmd_bitmap_get_nx(bmp));
+                        t.assert_equal("video frame height", (uint32_t) 48, mtmd_bitmap_get_ny(bmp));
+                        mtmd_bitmap_free(bmp);
+                    }
+                }
+                t.assert_equal("video_init EOF", -1, ret);
+                t.assert_true("video_init text markers",
+                    texts == std::vector<std::string>({ "Video:", "[0m0.00s]" }));
+                t.assert_equal("video_init frames", 2, n_frames);
+            }
+        }
+        t.assert_equal("video_init close_calls", 1, st.close_calls);
+
+        // Fallthrough through mtmd_helper_bitmap_init_from_buf with mctx == nullptr
+        mock_video_decoder_state st_buf;
+        st_buf.open_succeeds = true;
+        st_buf.max_frames    = 1;
+        st_buf.info          = { 32, 24, 4.0f, 1, 0.25f, 0, 0 };
+        mtmd_helper_video_decoder dec_buf = st_buf.make_decoder();
+        mtmd_helper_init_opt opt_buf = mtmd_helper_init_opt_default();
+        opt_buf.video_params.decoder = &dec_buf;
+        {
+            auto res = mtmd_helper_bitmap_init_from_buf(
+                nullptr, video_dummy.data(), video_dummy.size(), false, opt_buf);
+            t.assert_true("bitmap_init video fallback with mctx == nullptr",
+                res.bitmap != nullptr && res.video_ctx != nullptr);
+            if (res.bitmap) {
+                const char * id = mtmd_bitmap_get_id(res.bitmap);
+                t.assert_true("bitmap_init video fallback id", id != nullptr && strlen(id) == 64);
+            }
+            mtmd_bitmap_free(res.bitmap);
+            mtmd_helper_video_free(res.video_ctx);
+        }
+        t.assert_equal("bitmap_init video fallback close_calls", 1, st_buf.close_calls);
+
+        // Non-Netpbm 'P...' prefixes must still be allowed to reach the video decoder
+        for (const char * prefix : { "P0\n10 10\n255\n", "P8\n10 10\n255\n", "P6X10 10\n255\n", "P6" }) {
+            mock_video_decoder_state non_pnm_st;
+            non_pnm_st.open_succeeds = true;
+            non_pnm_st.max_frames    = 1;
+            non_pnm_st.info          = { 16, 12, 4.0f, 1, 0.25f, 0, 0 };
+            mtmd_helper_video_decoder non_pnm_dec = non_pnm_st.make_decoder();
+            mtmd_helper_init_opt non_pnm_opt = mtmd_helper_init_opt_default();
+            non_pnm_opt.video_params.decoder = &non_pnm_dec;
+
+            const std::vector<unsigned char> buf = make_bytes(prefix);
+            mtmd_helper_media_meta meta = {};
+            t.assert_equal(std::string("non-PNM meta ") + prefix, 0,
+                mtmd_helper_get_media_meta(buf.data(), buf.size(), non_pnm_opt, &meta));
+            t.assert_equal(std::string("non-PNM meta open_calls ") + prefix, 1, non_pnm_st.open_calls);
+
+            auto res = mtmd_helper_bitmap_init_from_buf(nullptr, buf.data(), buf.size(), false, non_pnm_opt);
+            t.assert_true(std::string("non-PNM video fallback ") + prefix,
+                res.bitmap != nullptr && res.video_ctx != nullptr);
+            t.assert_equal(std::string("non-PNM init open_calls ") + prefix, 2, non_pnm_st.open_calls);
+            mtmd_bitmap_free(res.bitmap);
+            mtmd_helper_video_free(res.video_ctx);
+        }
+
+        // Oversized and overflow video dimensions must be rejected before configure/start
+        const std::vector<std::tuple<std::string, uint32_t, uint32_t>> bad_videos = {
+            { "video 20000x16000",   20000u, 16000u },
+            { "video 65536x65536",   65536u, 65536u },
+            { "video 65536x32768",   65536u, 32768u },
+            { "video 46341x46341",   46341u, 46341u },
+            { "video >INT32_MAX w",  (uint32_t) INT32_MAX + 1u, 1u },
+        };
+        for (const auto & [name, w, h] : bad_videos) {
+            mock_video_decoder_state bad_st;
+            bad_st.open_succeeds = true;
+            bad_st.info = { w, h, 4.0f, 1, 0.25f, 0, 0 };
+            mtmd_helper_video_decoder bad_dec = bad_st.make_decoder();
+            mtmd_helper_video_init_params bad_params = mtmd_helper_video_init_params_default();
+            bad_params.decoder = &bad_dec;
+
+            mtmd_helper::video_ptr vctx(mtmd_helper_video_init_from_buf(
+                nullptr, video_dummy.data(), video_dummy.size(), bad_params));
+            t.assert_true(name + " rejected", vctx == nullptr);
+            t.assert_equal(name + " open_calls", 1, bad_st.open_calls);
+            t.assert_equal(name + " start_calls", 0, bad_st.start_calls);
+            t.assert_equal(name + " read_frame_calls", 0, bad_st.read_frame_calls);
+            t.assert_equal(name + " close_calls", 1, bad_st.close_calls);
+        }
+    }
 }
 
 //
