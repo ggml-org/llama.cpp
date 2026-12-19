@@ -737,6 +737,72 @@ static void test_top_p(const test_params & params) {
     printf("top-p sampling test PASSED\n");
 }
 
+static void test_min_keep(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+
+    struct min_keep_case {
+        const char * name;
+        llama_sampler * (*init)(float, size_t);
+        float  p;
+        size_t min_keep;
+    };
+
+    const min_keep_case cases[] = {
+        { "top-p", llama_sampler_init_top_p, 0.05f, 16 }, // min_keep keeps more than top-p
+        { "min-p", llama_sampler_init_min_p, 0.90f, 16 }, // min_keep keeps more than min-p
+        { "min-p", llama_sampler_init_min_p, 1.00f,  0 }, // only the top token is kept
+    };
+
+    // the logits without backend samplers are the input of the CPU reference
+    std::vector<llama_sampler_seq_config> reference_configs;
+    test_context reference_ctx(params, reference_configs, 1);
+    GGML_ASSERT(reference_ctx.decode({{seq_id, "Hello"}}));
+    const float * reference_logits = llama_get_logits_ith(reference_ctx.ctx.get(), reference_ctx.idx_for_seq(seq_id));
+    GGML_ASSERT(reference_logits != nullptr);
+
+    for (const auto & tc : cases) {
+        llama_sampler_ptr backend_chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(backend_chain.get(), tc.init(tc.p, tc.min_keep));
+        std::vector<llama_sampler_seq_config> configs = {{ seq_id, backend_chain.get() }};
+
+        test_context test_ctx(params, configs);
+        GGML_ASSERT(test_ctx.decode({{seq_id, "Hello"}}));
+        const int32_t idx = test_ctx.idx_for_seq(seq_id);
+
+        const float       * logits     = llama_get_sampled_logits_ith(test_ctx.ctx.get(), idx);
+        const llama_token * candidates = llama_get_sampled_candidates_ith(test_ctx.ctx.get(), idx);
+        const uint32_t      n_logits   = llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), idx);
+        GGML_ASSERT(logits != nullptr);
+
+        std::unordered_set<llama_token> backend_kept;
+        for (uint32_t i = 0; i < n_logits; ++i) {
+            if (std::isfinite(logits[i])) {
+                backend_kept.insert(candidates ? candidates[i] : (llama_token) i);
+            }
+        }
+
+        std::vector<llama_token_data> data(test_ctx.n_vocab);
+        for (llama_token token = 0; token < test_ctx.n_vocab; ++token) {
+            data[token] = { token, reference_logits[token], 0.0f };
+        }
+        llama_token_data_array cur_p = { data.data(), data.size(), LLAMA_TOKEN_NULL, false };
+        llama_sampler_ptr reference(tc.init(tc.p, tc.min_keep));
+        llama_sampler_apply(reference.get(), &cur_p);
+
+        std::unordered_set<llama_token> cpu_kept;
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            cpu_kept.insert(cur_p.data[i].id);
+        }
+
+        printf("%s p=%.2f min_keep=%zu: cpu kept %zu, backend kept %zu\n",
+               tc.name, tc.p, tc.min_keep, cpu_kept.size(), backend_kept.size());
+        GGML_ASSERT(!backend_kept.empty());
+        GGML_ASSERT(backend_kept == cpu_kept);
+    }
+
+    printf("backend min_keep test PASSED\n");
+}
+
 static void test_multi_sequence(const test_params & params) {
     struct llama_sampler_chain_params chain_params_0 = llama_sampler_chain_default_params();
     llama_sampler_ptr sampler_chain_0(llama_sampler_chain_init(chain_params_0));
@@ -2077,6 +2143,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_top_k",                  test_top_k,                  true },
     { "test_top_p",                  test_top_p,                  true },
     { "test_min_p",                  test_min_p,                  true },
+    { "test_min_keep",               test_min_keep,               true },
     { "test_logit_bias",             test_logit_bias,             true },
     { "test_penalties",              test_penalties,              true },
     // multiple sequences
@@ -2182,6 +2249,7 @@ static std::vector<const backend_test_case *> collect_tests_to_run(const std::st
                 test.name == "test_set_sampler"                 ||
                 test.name == "test_mixed"                       ||
                 test.name == "test_top_p"                       ||
+                test.name == "test_min_keep"                    ||
                 test.name == "test_multi_output_sampling_chain" ||
                 test.name == "test_multi_output_cpu_suffix") {
                 fprintf(stderr, "Skipping test '%s' on HIP backend (no backend TOP_K support)\n", test.name.c_str());
