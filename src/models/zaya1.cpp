@@ -334,6 +334,9 @@ llama_model_zaya1::graph::graph(const llama_model & model, const llm_graph_param
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+
+        // add this layer to the graph before the next layer adds its recurrent state ops, so the scheduler keeps the tail ops on this layer's device
+        ggml_build_forward_expand(gf, cur);
     }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
