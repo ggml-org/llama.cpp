@@ -19,7 +19,8 @@ target_include_directories(ggml-hrx PUBLIC
 target_compile_features(ggml-hrx PUBLIC cxx_std_17)
 
 # The build host runs the inventory generator, which links directly to the HRX backend.
-if (NOT GGML_BACKEND_DL AND NOT CMAKE_CROSSCOMPILING)
+# The tool uses internal functions that a Windows DLL does not export.
+if (NOT GGML_BACKEND_DL AND NOT CMAKE_CROSSCOMPILING AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(ggml-hrx-kernel-doc dev_doc/kernel-inventory.cpp)
     target_link_libraries(ggml-hrx-kernel-doc PRIVATE ggml-hrx ggml-base)
 
