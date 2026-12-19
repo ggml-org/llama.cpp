@@ -260,6 +260,8 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_E8G2    = 44, // 2.0625 bpw 8D spherical VQ + RHT-256 (66 B / 256)
+        GGML_TYPE_F32_WHT = 45, // internal RHT-256 quantized activation buffer for E8G2
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -318,6 +320,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_E8G2    = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 

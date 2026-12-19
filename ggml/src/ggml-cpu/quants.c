@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "vec.h"
 #include "ggml-quants.h"
+#include "ggml-e8g2-cb.h"
 #include "quants.h"
 
 #include "arch-fallback.h"
@@ -34,6 +35,131 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_ptq1_0_ref(x, y, k);
 }
+
+void quantize_row_e8g2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_e8g2_ref(x, (block_e8g2 *) y, k);
+}
+
+void quantize_row_f32_wht(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8G2 == 0);
+    const int64_t nb = k / QK_E8G2;
+    block_f32_wht * out = (block_f32_wht *) y;
+    float tmp[QK_E8G2];
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        memcpy(tmp, x + ib * QK_E8G2, QK_E8G2 * sizeof(float));
+        ggml_e8g2_rht256_fwd(tmp);
+
+        float amax = 0.0f;
+        for (int i = 0; i < QK_E8G2; ++i) {
+            const float av = fabsf(tmp[i]);
+            if (av > amax) amax = av;
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        out[ib].d = d;
+        for (int i = 0; i < QK_E8G2; ++i) {
+            int q = (int) roundf(tmp[i] * id);
+            if (q >  127) q =  127;
+            if (q < -127) q = -127;
+            out[ib].qs[i] = (int8_t) q;
+        }
+    }
+}
+
+void ggml_vec_dot_e8g2_f32_wht(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_E8G2 == 0);
+
+    const int nb = n / QK_E8G2;
+    const block_e8g2    * GGML_RESTRICT x = (const block_e8g2    *) vx;
+    const block_f32_wht * GGML_RESTRICT y = (const block_f32_wht *) vy;
+
+    float sumf = 0.0f;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__)
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d) * y[ib].d * ggml_e8g2_cb_i8_scale;
+        const uint16_t * qs = x[ib].qs;
+        const int8_t * yp = y[ib].qs;
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        for (int b = 0; b < 32; b += 4) {
+            const uint16_t c0 = qs[b + 0];
+            const uint16_t c1 = qs[b + 1];
+            const uint16_t c2 = qs[b + 2];
+            const uint16_t c3 = qs[b + 3];
+            const int8x8_t w0 = vmul_s8(vld1_s8(ggml_e8g2_cb_i8[c0 & 0xFFu]), vld1_s8(ggml_e8g2_sgn_i8[c0 >> 8]));
+            const int8x8_t w1 = vmul_s8(vld1_s8(ggml_e8g2_cb_i8[c1 & 0xFFu]), vld1_s8(ggml_e8g2_sgn_i8[c1 >> 8]));
+            const int8x8_t w2 = vmul_s8(vld1_s8(ggml_e8g2_cb_i8[c2 & 0xFFu]), vld1_s8(ggml_e8g2_sgn_i8[c2 >> 8]));
+            const int8x8_t w3 = vmul_s8(vld1_s8(ggml_e8g2_cb_i8[c3 & 0xFFu]), vld1_s8(ggml_e8g2_sgn_i8[c3 >> 8]));
+            acc0 = vdotq_s32(acc0, vcombine_s8(w0, w1), vld1q_s8(yp + b * 8 +  0));
+            acc1 = vdotq_s32(acc1, vcombine_s8(w2, w3), vld1q_s8(yp + b * 8 + 16));
+        }
+        sumf += d * (float) vaddvq_s32(vaddq_s32(acc0, acc1));
+    }
+#elif defined(__AVX2__)
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d) * y[ib].d * ggml_e8g2_cb_i8_scale;
+        const uint16_t * qs = x[ib].qs;
+        const int8_t * yp = y[ib].qs;
+        __m256i acc = _mm256_setzero_si256();
+        for (int b = 0; b < 32; b += 4) {
+            const uint16_t c0 = qs[b + 0];
+            const uint16_t c1 = qs[b + 1];
+            const uint16_t c2 = qs[b + 2];
+            const uint16_t c3 = qs[b + 3];
+            // Load 4x8 unsigned-positive cb_i8 into 32 bytes, apply sign to y instead (cb_i8 >= 0)
+            int64_t cb_w[4], sg_w[4];
+            memcpy(&cb_w[0], ggml_e8g2_cb_i8[c0 & 0xFFu], 8);
+            memcpy(&cb_w[1], ggml_e8g2_cb_i8[c1 & 0xFFu], 8);
+            memcpy(&cb_w[2], ggml_e8g2_cb_i8[c2 & 0xFFu], 8);
+            memcpy(&cb_w[3], ggml_e8g2_cb_i8[c3 & 0xFFu], 8);
+            memcpy(&sg_w[0], ggml_e8g2_sgn_i8[c0 >> 8],   8);
+            memcpy(&sg_w[1], ggml_e8g2_sgn_i8[c1 >> 8],   8);
+            memcpy(&sg_w[2], ggml_e8g2_sgn_i8[c2 >> 8],   8);
+            memcpy(&sg_w[3], ggml_e8g2_sgn_i8[c3 >> 8],   8);
+            const __m128i cb01 = _mm_set_epi64x(cb_w[1], cb_w[0]);
+            const __m128i cb23 = _mm_set_epi64x(cb_w[3], cb_w[2]);
+            const __m128i sg01 = _mm_set_epi64x(sg_w[1], sg_w[0]);
+            const __m128i sg23 = _mm_set_epi64x(sg_w[3], sg_w[2]);
+            const __m256i cb32 = _mm256_inserti128_si256(_mm256_castsi128_si256(cb01), cb23, 1);
+            const __m256i sg32 = _mm256_inserti128_si256(_mm256_castsi128_si256(sg01), sg23, 1);
+            const __m256i y32  = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) (yp + b * 8)), sg32);
+            const __m256i p16  = _mm256_maddubs_epi16(cb32, y32);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p16, ones));
+        }
+        __m128i hi = _mm256_extracti128_si256(acc, 1);
+        __m128i lo = _mm256_castsi256_si128(acc);
+        __m128i s4 = _mm_add_epi32(lo, hi);
+        __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+        __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        sumf += d * (float) _mm_cvtsi128_si32(s1);
+    }
+#else
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d) * y[ib].d * ggml_e8g2_cb_i8_scale;
+        const uint16_t * qs = x[ib].qs;
+        const int8_t * yp = y[ib].qs;
+        int32_t bsum = 0;
+        for (int b = 0; b < 32; ++b) {
+            const uint16_t code = qs[b];
+            const int8_t * cb = ggml_e8g2_cb_i8[code & 0xFFu];
+            const int8_t * sg = ggml_e8g2_sgn_i8[code >> 8];
+            const int8_t * y8 = yp + b * 8;
+            for (int j = 0; j < 8; ++j) {
+                bsum += (int32_t) (cb[j] * sg[j]) * (int32_t) y8[j];
+            }
+        }
+        sumf += d * (float) bsum;
+    }
+#endif
+    *s = sumf;
+}
+
 
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);

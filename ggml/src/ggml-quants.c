@@ -2,6 +2,12 @@
 #include "ggml-common.h"
 
 #include "ggml-quants.h"
+#include "ggml-e8g2-cb.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -2584,6 +2590,403 @@ void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RE
             }
         }
     }
+}
+
+
+// ============================ E8G2 (2.0625 bpw RHT-256 + 8D spherical VQ)
+
+static inline void ggml_e8g2_xor_rht_signs(float * GGML_RESTRICT v) {
+#if defined(__ARM_NEON)
+    for (int i = 0; i < 256; i += 4) {
+        uint32x4_t u = vreinterpretq_u32_f32(vld1q_f32(v + i));
+        u = veorq_u32(u, vld1q_u32(ggml_e8g2_rht_xor + i));
+        vst1q_f32(v + i, vreinterpretq_f32_u32(u));
+    }
+#elif defined(__AVX2__)
+    for (int i = 0; i < 256; i += 8) {
+        __m256 x = _mm256_loadu_ps(v + i);
+        __m256 m = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *) (ggml_e8g2_rht_xor + i)));
+        _mm256_storeu_ps(v + i, _mm256_xor_ps(x, m));
+    }
+#else
+    for (int i = 0; i < 256; ++i) {
+        uint32_t bits;
+        memcpy(&bits, &v[i], sizeof(bits));
+        bits ^= ggml_e8g2_rht_xor[i];
+        memcpy(&v[i], &bits, sizeof(bits));
+    }
+#endif
+}
+
+static void ggml_e8g2_fwht256_f32(float * GGML_RESTRICT v) {
+    // Stage h = 1
+    for (int i = 0; i < 256; i += 2) {
+        const float a = v[i];
+        const float b = v[i + 1];
+        v[i]     = a + b;
+        v[i + 1] = a - b;
+    }
+    // Stage h = 2
+    for (int i = 0; i < 256; i += 4) {
+        const float a0 = v[i + 0], b0 = v[i + 2];
+        const float a1 = v[i + 1], b1 = v[i + 3];
+        v[i + 0] = a0 + b0; v[i + 2] = a0 - b0;
+        v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+    }
+    // Stages h = 4, 8, 16, 32, 64, 128
+#if defined(__ARM_NEON)
+    for (int h = 4; h < 256; h <<= 1) {
+        for (int i = 0; i < 256; i += (h << 1)) {
+            for (int j = i; j < i + h; j += 4) {
+                float32x4_t a = vld1q_f32(v + j);
+                float32x4_t b = vld1q_f32(v + j + h);
+                vst1q_f32(v + j,     vaddq_f32(a, b));
+                vst1q_f32(v + j + h, vsubq_f32(a, b));
+            }
+        }
+    }
+    const float32x4_t vscale = vdupq_n_f32(0.0625f);
+    for (int i = 0; i < 256; i += 4) {
+        vst1q_f32(v + i, vmulq_f32(vld1q_f32(v + i), vscale));
+    }
+#elif defined(__AVX2__)
+    // Stage h = 4
+    for (int i = 0; i < 256; i += 8) {
+        __m128 a = _mm_loadu_ps(v + i);
+        __m128 b = _mm_loadu_ps(v + i + 4);
+        _mm_storeu_ps(v + i,     _mm_add_ps(a, b));
+        _mm_storeu_ps(v + i + 4, _mm_sub_ps(a, b));
+    }
+    for (int h = 8; h < 256; h <<= 1) {
+        for (int i = 0; i < 256; i += (h << 1)) {
+            for (int j = i; j < i + h; j += 8) {
+                __m256 a = _mm256_loadu_ps(v + j);
+                __m256 b = _mm256_loadu_ps(v + j + h);
+                _mm256_storeu_ps(v + j,     _mm256_add_ps(a, b));
+                _mm256_storeu_ps(v + j + h, _mm256_sub_ps(a, b));
+            }
+        }
+    }
+    const __m256 vscale = _mm256_set1_ps(0.0625f);
+    for (int i = 0; i < 256; i += 8) {
+        _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vscale));
+    }
+#else
+    for (int h = 4; h < 256; h <<= 1) {
+        for (int i = 0; i < 256; i += (h << 1)) {
+            for (int j = i; j < i + h; ++j) {
+                const float a = v[j];
+                const float b = v[j + h];
+                v[j]     = a + b;
+                v[j + h] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 256; ++i) {
+        v[i] *= 0.0625f;
+    }
+#endif
+}
+
+void ggml_e8g2_rht256_fwd(float * GGML_RESTRICT v) {
+    ggml_e8g2_xor_rht_signs(v);
+    ggml_e8g2_fwht256_f32(v);
+}
+
+void ggml_e8g2_rht256_inv(float * GGML_RESTRICT v) {
+    ggml_e8g2_fwht256_f32(v);
+    ggml_e8g2_xor_rht_signs(v);
+}
+
+static inline uint8_t ggml_e8g2_find_best_codeword(const float az[8]) {
+    float best_score = -FLT_MAX;
+    int   best_c     = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t z0 = vld1q_f32(az + 0);
+    const float32x4_t z1 = vld1q_f32(az + 4);
+    for (int c = 0; c < 256; ++c) {
+        const float * cb = ggml_e8g2_cb_f32[c];
+        float32x4_t p = vmulq_f32(z0, vld1q_f32(cb + 0));
+        p = vfmaq_f32(p, z1, vld1q_f32(cb + 4));
+        const float score = vaddvq_f32(p) - ggml_e8g2_cb_half_norm2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_c = c;
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256 zv = _mm256_loadu_ps(az);
+    for (int c = 0; c < 256; ++c) {
+        __m256 p = _mm256_mul_ps(zv, _mm256_loadu_ps(ggml_e8g2_cb_f32[c]));
+        __m128 hi = _mm256_extractf128_ps(p, 1);
+        __m128 lo = _mm256_castps256_ps128(p);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        const float score = _mm_cvtss_f32(s1) - ggml_e8g2_cb_half_norm2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_c = c;
+        }
+    }
+#else
+    for (int c = 0; c < 256; ++c) {
+        const float * cb = ggml_e8g2_cb_f32[c];
+        const float dot =
+            az[0]*cb[0] + az[1]*cb[1] + az[2]*cb[2] + az[3]*cb[3] +
+            az[4]*cb[4] + az[5]*cb[5] + az[6]*cb[6] + az[7]*cb[7];
+        const float score = dot - ggml_e8g2_cb_half_norm2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_c = c;
+        }
+    }
+#endif
+    return (uint8_t) best_c;
+}
+
+void quantize_row_e8g2_ref(const float * GGML_RESTRICT x, block_e8g2 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8G2 == 0);
+    const int64_t nb = k / QK_E8G2;
+    float wr[QK_E8G2];
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        memcpy(wr, x + ib * QK_E8G2, QK_E8G2 * sizeof(float));
+        ggml_e8g2_rht256_fwd(wr);
+
+        float sum_w2 = 0.0f;
+        for (int i = 0; i < QK_E8G2; ++i) {
+            sum_w2 += wr[i] * wr[i];
+        }
+        if (sum_w2 <= 1e-24f) {
+            y[ib].d = GGML_FP32_TO_FP16(0.0f);
+            memset(y[ib].qs, 0, sizeof(y[ib].qs));
+            continue;
+        }
+
+        const float inv_rms = 1.0f / sqrtf(sum_w2 * (1.0f / (float) QK_E8G2));
+        float sum_q2 = 0.0f;
+
+        for (int b = 0; b < 32; ++b) {
+            float az[8];
+            uint8_t sgn = 0;
+            const float * sub = wr + b * 8;
+            for (int j = 0; j < 8; ++j) {
+                const float v = sub[j] * inv_rms;
+                if (v < 0.0f) {
+                    sgn |= (uint8_t) (1u << j);
+                    az[j] = -v;
+                } else {
+                    az[j] = v;
+                }
+            }
+            const uint8_t best_c = ggml_e8g2_find_best_codeword(az);
+            y[ib].qs[b] = (uint16_t) (((uint16_t) sgn << 8) | (uint16_t) best_c);
+            sum_q2 += 2.0f * ggml_e8g2_cb_half_norm2[best_c];
+        }
+
+        // Variance-preserving unshrunk scale for zero-imatrix path (beats MMSE by -0.56 PPL on MoE)
+        const float d = sqrtf(sum_w2 / (sum_q2 > 1e-24f ? sum_q2 : 1e-24f));
+        y[ib].d = GGML_FP32_TO_FP16(d);
+    }
+}
+
+void dequantize_row_e8g2(const block_e8g2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8G2 == 0);
+    const int64_t nb = k / QK_E8G2;
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d);
+        float * out = y + ib * QK_E8G2;
+        for (int b = 0; b < 32; ++b) {
+            const uint16_t code = x[ib].qs[b];
+            const float * cb = ggml_e8g2_cb_f32[code & 0xFFu];
+            const uint8_t sgn = (uint8_t) (code >> 8);
+            float * dst8 = out + b * 8;
+            for (int j = 0; j < 8; ++j) {
+                dst8[j] = ((sgn & (1u << j)) ? -cb[j] : cb[j]) * d;
+            }
+        }
+        ggml_e8g2_rht256_inv(out);
+    }
+}
+
+static void ggml_e8g2_project_u(const float u[QK_E8G2], uint16_t qs[32], float q_rot[QK_E8G2]) {
+    float sum_u2 = 0.0f;
+    for (int i = 0; i < QK_E8G2; ++i) {
+        sum_u2 += u[i] * u[i];
+    }
+    const float inv_scale = (sum_u2 > 1e-24f) ? (1.0f / sqrtf(sum_u2 * (1.0f / (float) QK_E8G2))) : 0.0f;
+    for (int b = 0; b < 32; ++b) {
+        float az[8];
+        uint8_t sgn = 0;
+        const float * sub = u + b * 8;
+        for (int j = 0; j < 8; ++j) {
+            const float v = sub[j] * inv_scale;
+            if (v < 0.0f) {
+                sgn |= (uint8_t) (1u << j);
+                az[j] = -v;
+            } else {
+                az[j] = v;
+            }
+        }
+        const uint8_t best_c = ggml_e8g2_find_best_codeword(az);
+        qs[b] = (uint16_t) (((uint16_t) sgn << 8) | (uint16_t) best_c);
+        const float * cb = ggml_e8g2_cb_f32[best_c];
+        float * qr = q_rot + b * 8;
+        for (int j = 0; j < 8; ++j) {
+            qr[j] = (sgn & (1u << j)) ? -cb[j] : cb[j];
+        }
+    }
+}
+
+static void quantize_block_e8g2_hessian(const float * GGML_RESTRICT w, const float * GGML_RESTRICT h, block_e8g2 * GGML_RESTRICT out) {
+    float sum_w2 = 0.0f;
+    float h_max = 0.0f;
+    for (int i = 0; i < QK_E8G2; ++i) {
+        sum_w2 += w[i] * w[i];
+        if (h[i] > h_max) {
+            h_max = h[i];
+        }
+    }
+    if (sum_w2 <= 1e-24f) {
+        out->d = GGML_FP32_TO_FP16(0.0f);
+        memset(out->qs, 0, sizeof(out->qs));
+        return;
+    }
+    if (h_max <= 1e-24f) {
+        quantize_row_e8g2_ref(w, out, QK_E8G2);
+        return;
+    }
+
+    // Normalize importance weights to [1e-4, 1.0] for numerical stability
+    float hw[QK_E8G2];
+    const float inv_hmax = 1.0f / h_max;
+    for (int i = 0; i < QK_E8G2; ++i) {
+        float hi = h[i] * inv_hmax;
+        hw[i] = hi > 1e-4f ? hi : 1e-4f;
+    }
+
+    // Initial unweighted RHT-256 projection
+    float u[QK_E8G2];
+    memcpy(u, w, QK_E8G2 * sizeof(float));
+    ggml_e8g2_rht256_fwd(u);
+
+    uint16_t best_qs[32];
+    float best_qrot[QK_E8G2];
+    float q_unit[QK_E8G2];
+    ggml_e8g2_project_u(u, best_qs, best_qrot);
+    memcpy(q_unit, best_qrot, QK_E8G2 * sizeof(float));
+    ggml_e8g2_rht256_inv(q_unit);
+
+    // Exact Hessian-weighted optimal scale d
+    float num = 0.0f, den = 0.0f;
+    for (int i = 0; i < QK_E8G2; ++i) {
+        num += hw[i] * w[i] * q_unit[i];
+        den += hw[i] * q_unit[i] * q_unit[i];
+    }
+    ggml_half best_d16 = GGML_FP32_TO_FP16(den > 1e-24f ? (num / den) : 0.0f);
+    float best_d = GGML_FP16_TO_FP32(best_d16);
+    float best_loss = 0.0f;
+    for (int i = 0; i < QK_E8G2; ++i) {
+        const float err = w[i] - best_d * q_unit[i];
+        best_loss += hw[i] * err * err;
+    }
+
+    // Hessian-weighted Projected Gradient Descent (PGD-E8G2) in orthogonal RHT-256 space
+    float cur_unit[QK_E8G2];
+    memcpy(cur_unit, q_unit, QK_E8G2 * sizeof(float));
+    float cur_qrot[QK_E8G2];
+    memcpy(cur_qrot, best_qrot, QK_E8G2 * sizeof(float));
+    float cur_d = best_d;
+
+    const float step_scales[2] = { 1.0f, 0.5f };
+    for (int iter = 0; iter < 8; ++iter) {
+        float g[QK_E8G2];
+        float g_num = 0.0f, g_den = 0.0f;
+        for (int i = 0; i < QK_E8G2; ++i) {
+            const float err = w[i] - cur_d * cur_unit[i];
+            const float gi  = hw[i] * err;
+            g[i] = gi;
+            g_num += hw[i] * err * gi;
+            g_den += hw[i] * gi * gi;
+        }
+        if (g_den <= 1e-24f) {
+            break;
+        }
+        const float alpha_star = g_num / g_den;
+        ggml_e8g2_rht256_fwd(g);
+
+        bool improved = false;
+        for (int s = 0; s < 2; ++s) {
+            const float step = alpha_star * step_scales[s];
+            float u_cand[QK_E8G2];
+            for (int i = 0; i < QK_E8G2; ++i) {
+                u_cand[i] = cur_d * cur_qrot[i] + step * g[i];
+            }
+            uint16_t qs_cand[32];
+            float qrot_cand[QK_E8G2];
+            ggml_e8g2_project_u(u_cand, qs_cand, qrot_cand);
+
+            float unit_cand[QK_E8G2];
+            memcpy(unit_cand, qrot_cand, QK_E8G2 * sizeof(float));
+            ggml_e8g2_rht256_inv(unit_cand);
+
+            float c_num = 0.0f, c_den = 0.0f;
+            for (int i = 0; i < QK_E8G2; ++i) {
+                c_num += hw[i] * w[i] * unit_cand[i];
+                c_den += hw[i] * unit_cand[i] * unit_cand[i];
+            }
+            ggml_half d16_cand = GGML_FP32_TO_FP16(c_den > 1e-24f ? (c_num / c_den) : 0.0f);
+            float d_cand = GGML_FP16_TO_FP32(d16_cand);
+            float loss_cand = 0.0f;
+            for (int i = 0; i < QK_E8G2; ++i) {
+                const float err = w[i] - d_cand * unit_cand[i];
+                loss_cand += hw[i] * err * err;
+            }
+            if (loss_cand < best_loss * (1.0f - 1e-5f)) {
+                best_loss = loss_cand;
+                best_d16  = d16_cand;
+                best_d    = d_cand;
+                memcpy(best_qs, qs_cand, sizeof(best_qs));
+                memcpy(cur_qrot, qrot_cand, sizeof(cur_qrot));
+                memcpy(cur_unit, unit_cand, sizeof(cur_unit));
+                cur_d     = d_cand;
+                improved  = true;
+                break;
+            }
+        }
+        if (!improved) {
+            break;
+        }
+    }
+
+    out->d = best_d16;
+    memcpy(out->qs, best_qs, sizeof(best_qs));
+}
+
+size_t quantize_e8g2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    assert(n_per_row % QK_E8G2 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_E8G2, n_per_row);
+    const int64_t nb = n_per_row / QK_E8G2;
+    char * qrow = (char *) dst;
+    if (quant_weights != NULL) {
+        for (int64_t row = 0; row < nrow; ++row) {
+            block_e8g2 * blocks = (block_e8g2 *) qrow;
+            for (int64_t ib = 0; ib < nb; ++ib) {
+                quantize_block_e8g2_hessian(src + ib * QK_E8G2, quant_weights + ib * QK_E8G2, blocks + ib);
+            }
+            src  += n_per_row;
+            qrow += row_size;
+        }
+    } else {
+        for (int64_t row = 0; row < nrow; ++row) {
+            quantize_row_e8g2_ref(src, (block_e8g2 *) qrow, n_per_row);
+            src  += n_per_row;
+            qrow += row_size;
+        }
+    }
+    return nrow * row_size;
 }
 
 size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5811,6 +6214,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_E8G2:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_e8g2, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

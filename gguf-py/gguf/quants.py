@@ -101,6 +101,8 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
+    GGMLQuantizationType.E8G2:    tuple((2 * i, np.uint16) for i in range(33)),       # d + qs[32]
+    GGMLQuantizationType.F32_WHT: ((0, np.uint32),),                                  # d
     GGMLQuantizationType.I8:      (),                                                 # noop
 }
 

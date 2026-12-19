@@ -319,6 +319,21 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// 2.0625 bpw E8G2: 1-sided FWHT-256 + 32 x (8 sign bits + 8-bit universal 8D abs-codebook index)
+#define QK_E8G2 256
+typedef struct {
+    ggml_half d;
+    uint16_t  qs[QK_E8G2 / 8];
+} block_e8g2;
+static_assert(sizeof(block_e8g2) == sizeof(ggml_half) + (QK_E8G2 / 8) * sizeof(uint16_t), "wrong e8g2 block size/padding");
+
+// Internal RHT-256 rotated int8 activation block used by CPU E8G2 SDOT/AVX2 vec_dot
+typedef struct {
+    float  d;
+    int8_t qs[QK_E8G2];
+} block_f32_wht;
+static_assert(sizeof(block_f32_wht) == sizeof(float) + QK_E8G2 * sizeof(int8_t), "wrong f32_wht block size/padding");
+
 //
 // Super-block quantization structures
 //

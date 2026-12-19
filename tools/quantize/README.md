@@ -106,6 +106,24 @@ Check the per-tensor types and warnings instead of assuming every tensor in the 
 The existing `TQ1_0` CLI option and tensor ID 34 retain their original meaning.
 Support for the tensor encoding alone does not add any model-specific graph operations or transforms required by a checkpoint.
 
+## 2.0625 bpw 8D vector quantization (E8G2)
+
+`E8G2` is a fixed-width 2.0625 bpw vector quantization format using a single universal 4 KB FP16 8D spherical magnitude codebook combined with a deterministic 1-sided Randomized Hadamard Transform (`RHT-256`).
+
+| Format | Weights per block | Bytes per block | Bits per weight |
+| --- | --- | --- | --- |
+| `E8G2` | 256 | 66 | 2.0625 |
+
+Each 66-byte block stores one fp16 RMS scale `d` (2 bytes) followed by 32 `uint16_t` codes (64 bytes). Each `uint16_t` packs 8 sign bits in the high byte and an 8-bit codebook index in the low byte. During dot products, activations are rotated online by `RHT-256` (`GGML_TYPE_F32_WHT`, internal activation buffer) so weights remain fixed-width with zero entropy coding. When an importance matrix (`--imatrix`) is provided, `llama-quantize` runs projected gradient descent (`PGD-E8G2`) in RHT-256 space while keeping the exact 66-byte block layout.
+
+To create an `E8G2` GGUF, run:
+
+```bash
+./build/bin/llama-quantize --imatrix model.imatrix input-model-f16.gguf output-model-E8G2.gguf E8G2 8
+```
+
+A tensor row must contain a multiple of 256 values to use `E8G2`; tensors with incompatible shapes fall back to standard quantizer types.
+
 ## (Optional) Convert the multimodal components
 
 llama.cpp will convert the LLM portion of the source model, which is enough for conversational applications. If the model accepts multimodal inputs and you wish to take advantage of them, you need to create a separate GGUF file. This file is generically known as `mmproj`, for "multimedia projector"; however, it may contain various components such as vision or audio encoders in addition to projections.
