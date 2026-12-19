@@ -3498,6 +3498,24 @@ static void test_string_parts(testing & t) {
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
     });
 
+    t.test("string iteration and index keep the mark", [](testing & t) {
+        static constexpr uint32_t MARK_A = 1u << 1;
+        static auto render_marked = [](const std::string & tmpl) -> jinja::string {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, json{{"a", "xy"}}, MARK_A);
+            jinja::runtime runtime(ctx);
+            return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+        };
+
+        jinja::string res = render_marked("{% for c in a %}{{ c }}{% endfor %}");
+        t.assert_true("for loop over string", res.parts.size() == 1 && res.parts[0].val == "xy" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+
+        res = render_marked("{{ a[0] }}{{ a[-1] }}");
+        t.assert_true("string index", res.parts.size() == 1 && res.parts[0].val == "xy" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+    });
+
     t.test("value_mark_input", [](testing & t) {
         const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
         jinja::lexer lexer;
