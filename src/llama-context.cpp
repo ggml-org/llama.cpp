@@ -2719,6 +2719,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        if (moe_cache) {
+            moe_cache->count_tokens(ubatch.n_tokens);
+        }
+
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");

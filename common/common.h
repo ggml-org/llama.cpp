@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <cinttypes>
 #include <list>
 #include <set>
 #include <sstream>
@@ -1337,6 +1338,21 @@ inline std::string llm_ffn_block_regex(int idx, const char * ffn_regex) {
 
 inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
     return { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() };
+}
+
+// as llm_ffn_exps_cpu_override, except for the experts of the blocks [il_first, il_first + n)
+inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override_except(uint32_t il_first, uint32_t n) {
+    if (n == 0) {
+        return llm_ffn_exps_cpu_override();
+    }
+    // keep strings alive and avoid leaking memory by storing them in a static set
+    static std::set<std::string> buft_override_strings;
+    std::string blocks;
+    for (uint32_t i = 0; i < n; ++i) {
+        blocks += string_format("%s%" PRIu32, i > 0 ? "|" : "", il_first + i);
+    }
+    const auto it = buft_override_strings.insert(string_format("blk\\.(?!(?:%s)\\.)[0-9]+%s", blocks.c_str(), LLM_FFN_EXPS_REGEX)).first;
+    return { it->c_str(), ggml_backend_cpu_buffer_type() };
 }
 
 inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
