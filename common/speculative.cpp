@@ -3256,6 +3256,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.moe_cache_size = 0;
     result.moe_cache_fit  = false;
 
+    // result still carries speculative.draft.mparams, so enable load_mtp explicitly for the draft model
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    if (spec_mtp) {
+        result.load_mtp = true;
+    }
+
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
