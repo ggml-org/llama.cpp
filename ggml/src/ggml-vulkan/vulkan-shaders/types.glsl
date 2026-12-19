@@ -1167,6 +1167,7 @@ vec4 e4m3_to_fp32(u8vec4 input_bits) {
 
 #if defined(FLOAT16) && !defined(USE_NATIVE_FP8)
 // one e4m3 byte in the low byte of each 16-bit half
+// shift exp/mantissa into f16 position and rebias exp by 8; subnormals via (0x2400 | m) - 2^-6; 480.0 is the 0x7F NaN
 f16vec2 e4m3x2_to_f16(uint p) {
     const uint h = (p & 0x007F007Fu) << 7;
     const f16vec2 normal = unpackFloat2x16(h + 0x20002000u);

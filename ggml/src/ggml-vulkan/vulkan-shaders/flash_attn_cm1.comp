@@ -10,7 +10,7 @@
 #extension GL_EXT_bfloat16 : enable
 #endif
 
-#if defined(FA_FP8_QK) || defined(FA_FP8_PV)
+#if defined(FA_FP8)
 #extension GL_EXT_float_e4m3 : require
 #extension GL_EXT_shader_8bit_storage : require
 #endif
@@ -62,14 +62,8 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
 shared float tmpsh[row_split];
 
-#if defined(FA_FP8_PV)
-// exp(S - M) <= exp(-FATTN_KQ_MAX_OFFSET) = 0.125, so P * 2048 stays below the e4m3 maximum of 448
-const float PV_P_SCALE  = 2048.0f;
-const float PV_P_RSCALE = 1.0f / 2048.0f;
-#endif
-
-#if defined(FA_FP8_QK)
-// e4m3 Q with a per-row scale (amax / 448) in qs_sh
+#if defined(FA_FP8)
+// e4m3 Q with a per-row scale (amax / E4M3_MAX) in qs_sh
 // +4 u8vec4 padding keeps every coopMatLoad base 16-byte aligned
 const uint32_t qstride8 = HSK_pad / 4 + 4;
 shared u8vec4 Qf8[Br * qstride8];
@@ -79,12 +73,11 @@ const uint32_t qstride = HSK_pad / 4 + 2;
 shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 1 : (Br * qstride)];
 #endif
 
-#if defined(FA_FP8_PV)
+#if defined(FA_FP8)
 // +4 u8vec4 padding keeps every coopMatLoad base 16-byte aligned
 const uint psh_stride = Br / 4 + 4;
 const uint32_t psh_size = Bc * psh_stride;
-shared u8vec4 Psh8[psh_size];
-#define Psh Psh8
+shared u8vec4 Psh[psh_size];
 #else
 const uint psh_stride = Br / 4 + 2;
 const uint32_t qchunk_dtiles = 4;
@@ -228,34 +221,25 @@ void main() {
 
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> Qreg[Q_IN_REGS ? (d_tiles * q_tiles) : 1];
 
-#if defined(FA_FP8_QK)
+#if defined(FA_FP8)
     // one thread per Q row, two passes keep the register count independent of the head size
     if (tid < Br) {
         const uint32_t r = tid;
         const bool row_ok = GQA_TOK > 1 ? row_valid(r) : (i * Br + r < N);
+        const uint32_t q_row = GQA_TOK > 1 ? (row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 : q_offset / 4 + (i * Br + r) * q_stride / 4;
         float amax = 0.0f;
         if (row_ok) {
             [[unroll]] for (uint32_t d = 0; d < HSK / 4; ++d) {
-                vec4 qv;
-                if (GQA_TOK > 1) {
-                    qv = data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d];
-                } else {
-                    qv = data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d];
-                }
+                vec4 qv = data_qv4[q_row + d];
                 qv *= p.scale;
                 amax = max(amax, max(max(abs(qv.x), abs(qv.y)), max(abs(qv.z), abs(qv.w))));
             }
         }
-        const float inv = amax > 0.0f ? 448.0f / amax : 0.0f;
-        qs_sh[r] = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+        const float inv = amax > 0.0f ? E4M3_MAX / amax : 0.0f;
+        qs_sh[r] = amax > 0.0f ? amax * (1.0f / E4M3_MAX) : 1.0f;
         if (row_ok) {
             [[unroll]] for (uint32_t d = 0; d < HSK / 4; ++d) {
-                vec4 qv;
-                if (GQA_TOK > 1) {
-                    qv = data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d];
-                } else {
-                    qv = data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d];
-                }
+                vec4 qv = data_qv4[q_row + d];
                 qv *= p.scale * inv;
                 fe4m3vec4 q8;
                 saturatedConvertEXT(q8, qv);
@@ -570,7 +554,7 @@ void main() {
             }
         }
 
-#if defined(FA_FP8_QK)
+#if defined(FA_FP8)
         // the host guarantees an aligned dense cache, so K needs no staging
         coopmat<floate4m3_t, gl_ScopeSubgroup, MatBc, FP8_K, gl_MatrixUseA> KMat8;
         coopmat<floate4m3_t, gl_ScopeSubgroup, FP8_K, MatBr, gl_MatrixUseB> QMat8;
@@ -691,7 +675,7 @@ void main() {
         }
         barrier();
 
-#if defined(FA_FP8_QK)
+#if defined(FA_FP8)
         // restore the per-row Q scale before softcap / masking / softmax
         [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
             const uint32_t c = (idx + tid) / (Br / 4);
@@ -769,7 +753,7 @@ void main() {
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             const uint col = c * cols_per_iter + col_tid;
 
-#if !defined(FA_FP8_PV)
+#if !defined(FA_FP8)
             if (rows_per_thread < 4) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     const uint row = tile_row(r);
@@ -787,14 +771,14 @@ void main() {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
                 const uint row = tile_row(r);
                 if (KV_bounds_check && j * Bc + col >= KV) {
-#if defined(FA_FP8_PV)
+#if defined(FA_FP8)
                     Psh[col * psh_stride + row / 4] = u8vec4(0);
                 } else {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
                     // L keeps the unquantized denominator; the staged P carries the prescale
-                    const vec4 pvec = exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec) * PV_P_SCALE;
+                    const vec4 pvec = exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec) * FA_FP8_P_SCALE;
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
-                        Lf[r + vec_idx] += pvec[vec_idx] * PV_P_RSCALE;
+                        Lf[r + vec_idx] += pvec[vec_idx] * FA_FP8_P_RSCALE;
                     }
                     fe4m3vec4 p8;
                     saturatedConvertEXT(p8, pvec);
@@ -858,7 +842,7 @@ void main() {
 
             coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat0 = coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
             coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat1 = coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
-#if defined(FA_FP8_PV)
+#if defined(FA_FP8)
             coopmat<floate4m3_t, gl_ScopeSubgroup, MatBc, FP8_K, gl_MatrixUseA> PMat8;
             coopmat<floate4m3_t, gl_ScopeSubgroup, FP8_K, MatBr, gl_MatrixUseB> VMat8;
 #endif
@@ -872,7 +856,7 @@ void main() {
             // If not, V is loaded directly from global memory if aligned, otherwise
             // staged through a Bc * MatBr size staging buffer.
             // If V is a quant type, then it is always staged for dequantization.
-#if !defined(FA_FP8_PV)
+#if !defined(FA_FP8)
             if (SHMEM_STAGING == 0) {
             // For quants we always preload via kvsh. For f16/bf16 we only preload when
             // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
@@ -915,7 +899,7 @@ void main() {
             const uint o_offset = sg_col * MatBr / 4;
 
             if (hsv_offset < HSV_pad) {
-#if defined(FA_FP8_PV)
+#if defined(FA_FP8)
                 // the PV MMA shares its K dimension with the QK MMA
                 [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / FP8_K; ++bc_chunk) {
                     const uint v_tile_row = j * Bc + bc_chunk * FP8_K;
@@ -1010,11 +994,11 @@ void main() {
         barrier();
     }
 
-#if defined(FA_FP8_PV)
+#if defined(FA_FP8)
     // undo the P prescale; L stays unquantized so the online softmax is untouched
     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
         [[unroll]] for (uint32_t d = 0; d < d_per_thread; ++d) {
-            Of[r][d] *= O_TYPE(PV_P_RSCALE);
+            Of[r][d] *= O_TYPE(FA_FP8_P_RSCALE);
         }
     }
 #endif
