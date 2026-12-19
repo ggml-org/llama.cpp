@@ -716,6 +716,7 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                    size_t                size) {
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
+    sess->flush_sync();
     const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
 
     HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
@@ -786,6 +787,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
                                                       size_t                stride_data) {
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
+    sess->flush_sync();
     const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
 
     HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
@@ -851,6 +853,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
 static void ggml_backend_hexagon_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
+    sess->flush_sync();
     HEX_VERBOSE("ggml-hex: %s clear-buff base %p size %zu\n", sess->c_name(), (void *) sbuf->base(), sbuf->size());
     memset(sbuf->base(), value, sbuf->size());
 }
@@ -897,12 +900,14 @@ static void ggml_backend_hexagon_host_buffer_get_tensor(ggml_backend_buffer_t bu
                                                         void *                data,
                                                         size_t                offset,
                                                         size_t                size) {
+    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+    sbuf->sess->flush_sync();
+
     if (htp_tensor_is_stored_f16(tensor)) {
         htp_unpack_tensor_lowered_f16(data, tensor, offset, size);
         return;
     }
     memcpy(data, (const char *) tensor->data + offset, size);
-    GGML_UNUSED(buffer);
 }
 
 static void ggml_backend_hexagon_host_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
@@ -1264,6 +1269,10 @@ static ggml_backend_buffer_type_i ggml_backend_hexagon_host_buffer_type_interfac
     /* .get_alloc_size_n    = */ ggml_backend_hexagon_buffer_type_get_alloc_size_n,
     /* .is_host             = */ ggml_backend_hexagon_host_buffer_type_is_host,
 };
+
+bool htp_buft_is_hexagon(ggml_backend_buffer_type_t buft) {
+    return buft && buft->iface.get_name == ggml_backend_hexagon_buffer_type_name;
+}
 
 ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id, const ggml_hexagon_device_config & config, ggml_backend_dev_t dev)
     : dev_id(dev_id), config(config), dev(dev) {
@@ -3764,9 +3773,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             opt_arch = 73;
         } else {
             opt_arch = hw_arch;
-            if (opt_arch < 73) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
-                opt_arch = 73;
+            if (opt_arch < 69) {
+                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v69\n", opt_arch);
+                opt_arch = 69;
             } else if (opt_arch > 85) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
                 opt_arch = 85;
@@ -3838,6 +3847,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             if (!comma) break;
             p = comma + 1;
         }
+    } else if (opt_arch < 73) {
+        // Hexagon v69 FastRPC drivers fail mmap on large single chunks, cap the buffers at 256 MiB
+        opt_mbuf_dyn    = 256ul * 1024 * 1024;
+        opt_mbuf_static = 256ul * 1024 * 1024;
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
     opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
@@ -4044,6 +4057,30 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
         opt_fa_select = 2;
         GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
+    }
+    if (opt_arch < 73) {
+        if (opt_mm_select > 2) {
+            if (str_mm_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_MM_SELECT from %d to 2\n", opt_arch, opt_mm_select);
+            }
+            opt_mm_select = 2;
+        }
+        if (opt_fa_select > 2) {
+            if (str_fa_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_FA_SELECT from %d to 2\n", opt_arch, opt_fa_select);
+            }
+            opt_fa_select = 2;
+        }
+        // v69 HMX ignores per-column output scales (HMX_SET_BIAS is a no-op) and the
+        // lightning indexer HMX kernel folds |w| into them, so use the HVX kernel instead.
+        if (opt_li_select > 1) {
+            if (str_li_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_LI_SELECT from %d to 1\n", opt_arch, opt_li_select);
+            }
+            opt_li_select = 1;
+        }
+        GGML_LOG_INFO("ggml-hex: v%d uses FP16 HMX matmul/GDN/FA (capping MM_SELECT=%d, FA_SELECT=%d, LI_SELECT=%d)\n",
+                      opt_arch, opt_mm_select, opt_fa_select, opt_li_select);
     }
 
     if (str_profile) {
