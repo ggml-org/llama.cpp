@@ -3799,8 +3799,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t force_subgroup_size16 = use_subgroups16 ? subgroup_size16 : 0;
 
     // A K = 256 row of a K-quant is a single superblock, which takes 16 threads. On wave64 the other 3 thread groups
-    // of a workgroup would idle, so use 4 rows per workgroup there (see mmv_row_groups). Only enabled on RDNA4, where it was measured.
-    const bool use_kq_k256 = device->architecture == AMD_RDNA4 && subgroup_size16 == 64;
+    // of a workgroup would idle, so use 4 rows per workgroup there (see mmv_row_groups). Only enabled on RDNA3 and RDNA4, where it was measured.
+    const bool use_kq_k256 = is_rdna3_or_4 && subgroup_size16 == 64;
     const uint32_t rm_kq_k256 = 4;
     static constexpr uint32_t mul_mat_vec_num_bindings = 5;
     static constexpr uint32_t mul_mat_vec_id_num_bindings = 6;
