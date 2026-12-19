@@ -1135,6 +1135,15 @@ struct mtmd_model_loader {
                         get_i32(KEY_GEN_AUDIO_TOP_K,          hparams.gen_top_k,          false);
                         get_f32(KEY_GEN_AUDIO_PENALTY_REPEAT, hparams.gen_penalty_repeat, false);
                         get_i32(KEY_GEN_AUDIO_PENALTY_LAST_N, hparams.gen_penalty_last_n, false);
+
+                        hparams.gen_interleaved_n_text  = 6;
+                        hparams.gen_interleaved_n_audio = 12;
+                        get_u32(KEY_GEN_AUDIO_INTERLEAVED_N_TEXT,  hparams.gen_interleaved_n_text,  false);
+                        get_u32(KEY_GEN_AUDIO_INTERLEAVED_N_AUDIO, hparams.gen_interleaved_n_audio, false);
+                        if (hparams.gen_interleaved_n_text < 1 || hparams.gen_interleaved_n_audio < 1) {
+                            throw std::runtime_error(mtmd_format("%s: invalid interleave run sizes %d:%d\n", __func__,
+                                hparams.gen_interleaved_n_text, hparams.gen_interleaved_n_audio));
+                        }
                     } break;
                 case PROJECTOR_TYPE_QWEN3TTS_GEN:
                     {

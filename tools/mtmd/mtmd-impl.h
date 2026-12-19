@@ -116,6 +116,9 @@
 #define KEY_GEN_AUDIO_EOS_THRESHOLD  "clip.gen.audio.eos_threshold"
 #define KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM "clip.gen.audio.flow.time_rms_norm"
 #define KEY_AUDIO_SUBSMPL_FACTOR   "clip.audio.subsampling_factor"
+// interleaving
+#define KEY_GEN_AUDIO_INTERLEAVED_N_TEXT  "clip.gen.audio.interleaved_n_text"
+#define KEY_GEN_AUDIO_INTERLEAVED_N_AUDIO "clip.gen.audio.interleaved_n_audio"
 
 // nemotron transcribe
 #define KEY_A_ROPE_DIMS            "clip.audio.rope_dims"

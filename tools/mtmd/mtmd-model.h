@@ -216,6 +216,9 @@ struct mtmd_hparams {
     int32_t gen_top_k          = 0;
     float   gen_penalty_repeat = 1.0f;
     int32_t gen_penalty_last_n = 0;
+    // interleaved text and speech (lfm3a): text tokens, then audio frames, per block
+    int32_t gen_interleaved_n_text  = 0;
+    int32_t gen_interleaved_n_audio = 0;
 
     // pocket-tts
     static constexpr int32_t pockettts_max_spk_seconds = 30;

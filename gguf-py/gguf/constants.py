@@ -576,6 +576,9 @@ class Keys:
         SAMPLING_TOP_K          = "clip.gen.audio.sampling.top_k"
         SAMPLING_PENALTY_REPEAT = "clip.gen.audio.sampling.penalty_repeat"
         SAMPLING_PENALTY_LAST_N = "clip.gen.audio.sampling.penalty_last_n"
+        # interleaved text and speech: text tokens, then audio frames, per block
+        INTERLEAVED_N_TEXT      = "clip.gen.audio.interleaved_n_text"
+        INTERLEAVED_N_AUDIO     = "clip.gen.audio.interleaved_n_audio"
         EOS_THRESHOLD           = "clip.gen.audio.eos_threshold"
         FLOW_TIME_RMS_NORM      = "clip.gen.audio.flow.time_rms_norm"
 
