@@ -3,7 +3,9 @@
 	import { ChatMessageUserPending } from '#lib/components/app/index.ts';
 	import { LANDING_EAGER_ROWS } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { agenticStore, chatStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
+	import { serverSessions } from '#lib/stores/server-sessions.svelte.ts';
 	import type { ChatMessageActions } from '#lib/types/index.ts';
 	import {
 		buildSiblingInfoMap,
@@ -253,7 +255,26 @@
 			/>
 		{/each}
 
-		{#if conversationsStore.activeConversation && agenticStore.getPendingSteeringMessageContent(conversationsStore.activeConversation!.id) !== null}
+		{#if agentMode.server}
+			{#each serverSessions.inbox as item (item.id)}
+				{@const next = item.delivery === 'queue' ? 'steer' : 'queue'}
+				<div class="mx-auto mt-4 flex max-w-3xl items-center gap-3 text-body-sm">
+					<span class="min-w-0 flex-1 truncate"
+						>{typeof item.message.content === 'string'
+							? item.message.content
+							: 'Queued attachment'}</span
+					>
+
+					<button onclick={() => void serverSessions.changeDelivery(item.id, next)} type="button"
+						>{next === 'queue' ? 'Queue' : 'Steer'}</button
+					>
+
+					<button onclick={() => void serverSessions.changeDelivery(item.id)} type="button"
+						>Cancel</button
+					>
+				</div>
+			{/each}
+		{:else if conversationsStore.activeConversation && agenticStore.getPendingSteeringMessageContent(conversationsStore.activeConversation!.id) !== null}
 			{@const convId = conversationsStore.activeConversation!.id}
 			{@const pendingContent = agenticStore.getPendingSteeringMessageContent(convId)}
 

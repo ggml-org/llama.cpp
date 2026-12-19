@@ -1,6 +1,7 @@
 // The agentic flow end to end, with the server and the tools mocked: what the
 // model is sent each turn, and the order the flow's callbacks fire in.
 
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/services/database.service.ts', () => ({
@@ -163,6 +164,7 @@ function runFlow(callbacks: AgenticFlowCallbacks, signal?: AbortSignal) {
 }
 
 beforeEach(async () => {
+	vi.stubGlobal('fetch', async () => new Response(readFileSync('static/agent-core.wasm')));
 	vi.restoreAllMocks();
 	await activateBuiltInTools();
 	// a server that offers its tools, so the browser's tools are on
@@ -173,13 +175,13 @@ beforeEach(async () => {
 	vi.spyOn(ChatService, 'normalizeMessagesForApi').mockImplementation(
 		async (messages) => messages as ApiChatMessageData[]
 	);
-	vi.spyOn(toolsStore, 'fetchServerTools').mockResolvedValue();
 	vi.spyOn(toolsStore, 'getToolServerLabel').mockReturnValue('Browser');
 	vi.spyOn(toolsStore, 'getPermissionKey').mockReturnValue('tool-key');
 	vi.spyOn(permissionsStore, 'hasTool').mockReturnValue(true);
 });
 
 afterEach(async () => {
+	vi.unstubAllGlobals();
 	for (const id of activeExtensionIds.splice(0)) extensions.deactivate(id);
 });
 
@@ -217,6 +219,73 @@ describe('agentic flow', () => {
 
 		expect(await runFlow(recorder().callbacks)).toEqual({ handled: false });
 		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('keeps explore calls and results out of the parent history', async () => {
+		mockTools(
+			ToolSource.BROWSER,
+			BuiltInTool.SUBAGENT,
+			BuiltInTool.BROWSER_GET_DATETIME,
+			BuiltInTool.BROWSER_RUN_JAVASCRIPT
+		);
+		const task = {
+			function: {
+				arguments: JSON.stringify({ prompt: 'inspect', type: 'explore' }),
+				name: BuiltInTool.SUBAGENT
+			},
+			id: 'task'
+		};
+		const requests = mockTurns(
+			(options) => options.onToolCallChunk?.(JSON.stringify([task])),
+			(options) =>
+				options.onToolCallChunk?.(
+					toolCalls(BuiltInTool.SUBAGENT, BuiltInTool.BROWSER_RUN_JAVASCRIPT)
+				),
+			(options) => options.onChunk?.('child answer'),
+			(options) => options.onChunk?.('parent answer')
+		);
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(requests[1]).toEqual([{ content: 'inspect', role: 'user' }]);
+		expect(requests[2].slice(-2).map((msg) => msg.content)).toEqual([
+			'Error: Unknown tool: subagent',
+			'Error: Unknown tool: run_javascript'
+		]);
+		expect(requests[3]).toHaveLength(3);
+		expect(requests[3][2]).toMatchObject({
+			content: 'child answer',
+			role: 'tool',
+			tool_call_id: 'task'
+		});
+		expect(named('onChunk')).toEqual([['onChunk', 'parent answer']]);
+	});
+
+	it('returns a failed child inference to the parent as a tool result', async () => {
+		mockTools(ToolSource.BROWSER, BuiltInTool.SUBAGENT);
+		const task = {
+			function: {
+				arguments: JSON.stringify({ prompt: 'try this', type: 'general' }),
+				name: BuiltInTool.SUBAGENT
+			},
+			id: 'task'
+		};
+		const requests = mockTurns(
+			(options) => options.onToolCallChunk?.(JSON.stringify([task])),
+			() => {
+				throw new Error('child failure');
+			},
+			(options) => options.onChunk?.('recovered')
+		);
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(requests[2].at(-1)).toMatchObject({
+			content: expect.stringContaining('child failure'),
+			role: 'tool',
+			tool_call_id: 'task'
+		});
+		expect(named('onChunk')).toEqual([['onChunk', 'recovered']]);
 	});
 
 	it('runs a tool call, then lets the model answer', async () => {
@@ -311,10 +380,10 @@ describe('agentic flow', () => {
 
 		expect(named('createToolResultMessage')[0].slice(1)).toEqual([
 			'call_0',
-			'Tool execution was denied by the user.',
+			'Error: the user denied this tool call',
 			undefined
 		]);
-		expect(requests[1][2]).toMatchObject({ content: 'Tool execution was denied by the user.' });
+		expect(requests[1][2]).toMatchObject({ content: 'Error: the user denied this tool call' });
 		expect(named('onFlowComplete')[0][1]).toMatchObject({
 			agentic: { toolCalls: [{ success: false }] }
 		});

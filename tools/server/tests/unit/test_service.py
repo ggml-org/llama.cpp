@@ -172,6 +172,7 @@ def test_service_spawn_router_options(monkeypatch, tmp_path):
     global server
     monkeypatch.setenv("LLAMA_ARG_TIMEOUT", "71")
     server.api_key = "test-router-key"
+    monkeypatch.setenv("LLAMA_ARG_AGENT_KEY", "test-agent-key")
     server.start()
 
     res = _spawn(["-hf", MODEL, "--models-max", "2", "--timeout", "3600", "--api-key", "wrong-key"],
@@ -188,9 +189,15 @@ def test_service_spawn_router_options(monkeypatch, tmp_path):
     assert "LLAMA_ARG_API_KEY_FILE" in res.body["error"]["message"]
     assert "wrong-key" not in res.body["error"]["message"]
 
+    res = _spawn(["-hf", MODEL, "--no-agent", "--agent-key", "wrong-agent-key"], check_router_options=True)
+    assert res.status_code == 400
+    message = res.body["error"]["message"]
+    assert "--no-agent" in message and "--agent-key" in message
+    assert "test-agent-key" not in message and "wrong-agent-key" not in message
+
     (tmp_path / "key.txt").write_text("test-router-key\n")
     res = _spawn(["-hf", MODEL, "--models-max", "04", "--models-memory-margin", "0", "--models-autoload",
-                  "--timeout", "71", "--no-agent"],
+                  "--timeout", "71", "--agent", "--agent-key", "test-agent-key"],
                  cwd=str(tmp_path), env={"LLAMA_ARG_API_KEY_FILE": "key.txt"}, check_router_options=True)
     assert res.status_code == 200
 

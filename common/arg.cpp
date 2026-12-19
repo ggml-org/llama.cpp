@@ -962,12 +962,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.kv_overrides.back().key[0] = 0;
     }
 
-    const bool mcp_enabled = !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
-    if ((!params.server_tools.empty() || mcp_enabled || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
-        LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
-        params.cors_origins = "localhost";
-    }
-
     // pad tensor_buft_overrides for llama_params_fit:
     const size_t ntbo = llama_max_tensor_buft_overrides();
     while (params.tensor_buft_overrides.size() < ntbo) {
@@ -3519,71 +3513,70 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS"));
     add_opt(common_arg(
         {"--tools"}, "TOOL1,TOOL2,...",
-        "experimental: whether to enable built-in tools for AI agents - do not enable in untrusted environments (default: no tools)\n"
-        "specify \"all\" to enable all tools\n"
-        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, write_file, edit_file, get_info\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        ex == LLAMA_EXAMPLE_CLI ?
+        "select built-in tools for local --agent sessions (default: all, use \"none\" to disable built-ins)" :
+        "experimental: select built-in tools for the server-side agent (default: all, use \"none\" to disable built-ins)\n"
+        "available tools: read_file, file_glob_search, grep_search, exec_shell_command, background_task, write_file, edit_file, get_info, get_datetime, search_chat, subagent",
         [](common_params & params, const std::string & value) {
             params.server_tools = parse_csv_row(value);
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOLS"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TOOLS"));
     add_opt(common_arg(
         {"--tools-runtime"}, "OPTION",
         "experimental: run tools in a separate runtime environment (default: none, use host environment)\n"
         "available options:\n"
-        "  'docker:<image>', 'podman:<image>': spin up a new container and reuse it for all invocations, clean up on server exit\n"
+        "  'docker:<image>', 'podman:<image>': start a container per active agent session and remove it when the session is unloaded\n"
         "  'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit\n"
         "  'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required\n",
         [](common_params & params, const std::string & value) {
             params.server_tools_runtime = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOLS_RUNTIME"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_TOOLS_RUNTIME"));
     add_opt(common_arg(
         {"--allow-unauthenticated-tools"},
-        "allow server tools, MCP servers or MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)",
+        "allow MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled)",
         [](common_params & params) {
             params.server_tools_allow_unauth = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS"));
     add_opt(common_arg(
         {"--mcp-servers-config"}, "PATH",
-        "experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        "experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)",
         [](common_params & params, const std::string & value) {
             params.mcp_servers_config = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MCP_SERVERS_CONFIG"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MCP_SERVERS_CONFIG"));
     add_opt(common_arg(
         {"--mcp-servers-json"}, "JSON",
-        "experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        "experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)",
         [](common_params & params, const std::string & value) {
             params.mcp_servers_json = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MCP_SERVERS_JSON"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MCP_SERVERS_JSON"));
+    add_opt(common_arg(
+        {"--agent-key"}, "KEY",
+        "key for agent sessions, separate from --api-key (default: generated at startup)",
+        [](common_params & params, const std::string & value) {
+            params.agent_key = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_AGENT_KEY"));
     add_opt(common_arg(
         {"-ag", "--agent"},
         {"-no-ag", "--no-agent"},
-        "whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled)\n"
-        "note: for security reasons, this will limit --cors-origins to localhost by default",
+        ex == LLAMA_EXAMPLE_CLI ? "use server-side agent sessions over /agent/ws (default: enabled)" :
+                                 "enable server-side agent sessions at /agent/ws (default: enabled with all built-in tools)",
         [](common_params & params, bool value) {
-            if (value) {
-                params.server_tools = {"all"};
-                params.ui_mcp_proxy = true;
-            } else {
-                params.server_tools.clear();
-                params.ui_mcp_proxy = false;
-            }
-            // note: do not modify cors_origins here, as the options are not evaluated in order (user may explicitly set --cors-origins before --agent)
+            params.server_agent = value;
+            params.server_agent_explicit = true;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_AGENT"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(
-        {"--ui-agent"},
-        "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server",
-        [](common_params &) {
-            LOG_WRN("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n");
+        {"--resume"}, "ID",
+        "resume an existing agent session by ID (requires --agent)",
+        [](common_params & params, const std::string & value) {
+            params.agent_resume = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_AGENT"));
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--ui", "--webui"},
         {"--no-ui", "--no-webui"},
@@ -3637,7 +3630,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 }
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_API_KEY"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_API_KEY"));
     add_opt(common_arg(
         {"--api-key-file"}, "FNAME",
         "path to file containing API keys, one per line; lines starting with a hash are treated as comments (default: none)",

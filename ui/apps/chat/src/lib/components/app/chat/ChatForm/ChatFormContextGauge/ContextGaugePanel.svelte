@@ -55,16 +55,12 @@
 	const showCompactButton = $derived(chatStore.canCompact(conversationsStore.activeMessages));
 
 	// compacting on its own follows an agentic run, so the switch is the agent's
-	const hasAutoCompact = $derived(agentMode.fromServer);
-	const isAutoCompactOn = $derived(
-		settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] === true
-	);
+	const activeConvId = $derived(conversationsStore.activeConversation?.id ?? null);
+	const hasAutoCompact = $derived(activeConvId && (agentMode.enabled || agentMode.server));
 	const autoCompactBudget = $derived(
 		Number(settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]) ||
 			COMPACTION.DEFAULT_BUDGET_PERCENT
 	);
-
-	const activeConvId = $derived(conversationsStore.activeConversation?.id ?? null);
 
 	// A summary in flight keeps the panel open for the numbers, so the action
 	// reports the run instead of inviting a second one.
@@ -187,10 +183,9 @@
 					</span>
 
 					<Switch
-						checked={isAutoCompactOn}
+						checked={chatStore.autoCompactEnabled}
 						class="ml-auto"
-						onCheckedChange={(checked) =>
-							settingsStore.updateConfig(SETTINGS_KEYS.AGENTIC_AUTO_COMPACT, checked)}
+						onCheckedChange={(checked) => void conversationsStore.setAutoCompact(checked)}
 						size={isTouchSized ? 'lg' : 'sm'}
 					/>
 				</label>

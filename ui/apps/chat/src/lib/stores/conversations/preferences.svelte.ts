@@ -14,6 +14,7 @@
 import { REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
 import { MessageRole, ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -253,6 +254,8 @@ export class ConversationPreferences {
 	 * @param value - Absolute server-side path to the working directory, or null to clear
 	 */
 	async setCwd(value: string | null): Promise<void> {
+		if (agentMode.server) return;
+
 		const trimmed = value?.trim() || undefined;
 
 		// No chat yet - buffer for the first chat the user creates.
@@ -283,6 +286,8 @@ export class ConversationPreferences {
 	 * @param effort - The effort level ('default' | 'off' | 'low' | 'medium' | 'high' | 'max')
 	 */
 	async setReasoningEffort(effort: ReasoningEffort): Promise<void> {
+		if (agentMode.server) return;
+
 		if (!this.host.activeConversation) {
 			this.pendingReasoningEffort = effort;
 			saveReasoningEffortDefault(effort);
@@ -361,6 +366,8 @@ export class ConversationPreferences {
 	 * next message process the whole conversation again, so the change waits for the user's yes.
 	 */
 	private async guardToolChange(apply: () => Promise<void>): Promise<void> {
+		if (agentMode.server) return;
+
 		const conv = this.host.activeConversation;
 		const messages = this.host.activeMessages;
 		const accepted =

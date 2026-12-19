@@ -40,7 +40,10 @@ const chatToolResolver: ToolCallResolver = (call) => {
 				? byMatches.filter((m): m is string => typeof m === 'string' && m.trim() !== '')
 				: [];
 
-			return { phrasing: TOOL_CALL_PHRASING[call.name], target: matches.join(', ') || undefined };
+			return {
+				phrasing: TOOL_CALL_PHRASING[call.name],
+				target: matches.join(', ') || stringArg(call.args(), 'query')
+			};
 		}
 
 		case TOOL_SEARCH_PHRASING_NAME: {

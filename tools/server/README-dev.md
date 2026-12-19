@@ -26,7 +26,6 @@ Note: For security reasons, features that require reading or writing external fi
 Out-of-scope features:
 
 - Backend:
-    - Features that require a loop of external API calls, e.g. server-side agentic loop. This is because external API calls in C++ are costly to maintain. Any complex third-party logic should be implemented outside of server code.
     - Features that expose the internal state of the model to the API, example: getting the intermediate activation from API. This is because llama.cpp doesn't support a stable API for doing this, and relying on `eval_callback` can make it complicated to maintain as this API is not intended to be used in multi-sequence setup.
     - Model-specific features. All API calls and features must remain model-agnostic.
 - Frontend:
@@ -180,107 +179,79 @@ The framework automatically starts a `llama-server` instance, sends requests, an
 
 For detailed instructions, see the [test documentation](./tests/README.md).
 
-### API for tools
+### Agent sessions
 
-This endpoint is intended to be used internally by Llama Chat and subject to change or to be removed in the future.
+See [tools/agent](../agent/README.md) for the architecture, why we share the loop between native code and WASM, and [how pairing works](../agent/README.md#authentication).
 
-**GET /tools**
+[server-agent.cpp](server-agent.cpp) maps each `/agent/ws` connection to a client of [agent_native_sessions](../agent/agent-native-sessions.h). In router mode, only the router registers the agent routes. Loading or unloading a model doesn't affect the lifetime of a conversation. A standalone single-model server owns its sessions directly. Both use their own chat completions endpoint for inference.
 
-Get a list of tools, each tool has these fields:
-- `tool` (string): the ID name of the tool, to be used in POST call. Example: `read_file`
-- `display_name` (string): the name to be displayed on UI. Example: `Read file`
-- `type` (string): `"server"` for a server tool, or `"mcp"` for a tool exposed by an MCP server
-- `mcp_server` (string, only when `type` is `"mcp"`): the name of the MCP server the tool comes from, as declared in `--mcp-servers-config`. Example: `imcp`
-- `permissions` (object): a mapping string --> boolean that indicates the permission required by this tool. This is useful for the UI to ask the user before calling the tool. For now, the only permission supported is `"write"`
-- `definition` (object): the OAI-compat definition of this tool
+#### Authentication
 
-**POST /tools**
+`/agent/ws`, `POST /agent/token` and all `/agent/devices` routes require `Authorization: Bearer <agent-key>` or a paired browser cookie. The inference API key doesn't grant agent access.
 
-Invoke a tool call, request body is a JSON object with:
-- `tool` (string): the name of the tool
-- `params` (object): a mapping from argument name (string) to argument value
+| Request | What it does |
+|---|---|
+| `GET /agent/status` | Returns `authenticated` for the browser cookie, `paired` for the server and a `startup` ID that changes on restart. |
+| `POST /agent/token` | Returns `{"token":"..."}` for pairing another browser. The token works once and expires in 5 minutes. |
+| `POST /agent/auth` | Exchanges the raw token in the request body for a 366-day `HttpOnly`, `SameSite=Strict` cookie scoped to `/agent/`. |
+| `GET /agent/devices` | Returns an array of `{id, user_agent, created_at, last_seen, expires_at, current}`. Times are Unix seconds. `current` identifies the requesting browser and is false for bearer authentication. |
+| `DELETE /agent/devices/:id` | Revokes one browser and closes its WebSockets. Returns `{"revoked":true}` or 404 for an unknown ID. |
+| `DELETE /agent/devices` | Revokes all browsers including the caller and invalidates outstanding pairing codes. Returns `{"revoked":true}`. |
 
-Headers:
-- `x-tool-cwd`: optional; if set, use as the CWD for tool; this is not part of tool's params because it's meant to be set by the runtime, not the LLM itself
-- `x-tool-runtime`: optional; if set, run the tool inside this isolate instead of on the host. Either `docker-container:<id>` or `podman-container:<id>`, using an already-running container, or `ssh:<target>`, running the tool on a remote host. Refused with 403 when the server is started with `--tools-runtime`, so clients cannot move tools out of that sandbox
+Put the token in the UI URL fragment `#agent-pair=<token>`. The UI removes the fragment before it exchanges the token. Don't put the agent key in the URL.
 
-Returns JSON object. There are two response formats (MCP tools use the same two formats: their text parts are concatenated into `plain_text_response`, image and audio parts are rendered there as `data:<mime>;base64,...` lines, and RPC or tool errors are surfaced as the `error` string):
+#### WebSocket protocol
 
-Format 1: Plain text. The text will be placed into a field called `plain_text_response`, example:
+Send one JSON object per text frame. Responses contain the same `id` and either `result` or `error.message`. Notifications have no `id`. For example, use the `result.id` from the first request as `session` in the next two:
 
-```json
-{
-    "plain_text_response": "this is a text response"
-}
+```jsonl
+{"id":1,"method":"session.create","params":{"model":"my-model"}}
+{"id":2,"method":"session.subscribe","params":{"session":"...","since":0}}
+{"id":3,"method":"session.send","params":{"session":"...","content":"Hello"}}
 ```
 
-The client should extract this value and place it inside message content (note: content is no longer a JSON), example
+All methods except `session.list` and `session.create` take a `session` ID in `params`. The ID is optional for `session.tools`.
+
+| Method | Parameters and behavior |
+|---|---|
+| `session.list` | Returns conversation metadata, including the current `head` and latest `seq`. |
+| `session.create` | Optional `title`, `model`, `system`, `auto_compact` and `compaction_prompt`. Returns the new conversation's metadata. |
+| `session.update` | Change `title`, `archived` or `auto_compact`. Changing the `model`, branch `head` or `compaction_prompt` requires an idle session. |
+| `session.delete` | Delete an idle conversation and its files. |
+| `session.subscribe` | Replay messages after `since` (default `0`), then send a snapshot and live events. |
+| `session.unsubscribe` | Stop receiving events for this session on this connection. The run continues. |
+| `session.tools` | List the session's tool definitions. Omit `session` to discover the configured tools, including stdio MCP tools, without creating a conversation. |
+| `session.send` | Send `content` (a string or an array of message parts). Returns `item`, the inbox ID. Optional `delivery`, `sampling` and `tools` are described below. |
+| `session.inbox.update` | Change a pending `item`'s `delivery` to `steer` or `queue`. |
+| `session.inbox.cancel` | Remove a pending `item` before delivery. |
+| `session.cancel` | Stop the current run. Closing the socket only disconnects the client. |
+| `session.permission` | Answer a pending permission request with its `id` and an `option`. |
+| `session.permissions.reset` | Clear all remembered tool decisions for this conversation. |
+| `session.compact` | Summarize an idle conversation. |
+
+#### Events and reconnects
+
+All clients receive `session.updated` and `session.deleted`. Subscribers also receive `session.event` with `params.session`, `params.type` and `params.data`.
+
+On reconnect, pass the `seq` of the last `message` you stored as `since`. Don't use the latest `seq` from `session.list`: it may include messages you haven't received yet. After replay, the `snapshot` contains `metadata`, pending `inbox` items, `partial` output and the outstanding `permission` request, if any. Replace the old partial output with the snapshot before applying live deltas.
+
+#### Sending messages
 
 ```json
-{
-    "role": "tool",
-    "content": "this is a text response"
-}
+{"id":4,"method":"session.send","params":{"session":"...","content":"Check CMakeLists.txt","delivery":"queue","sampling":{"temperature":0.2,"top_k":20},"tools":["read_file"]}}
 ```
 
-Format 2: Normal JSON response, example:
+`steer` (default) adds a message to the current run before the next inference, after any tool results. It inherits the current run's settings. `queue` starts a separate run with its own settings. The sampling parameters and tool selection apply to every inference in that run. Omit `tools` for all configured tools, or send `[]` for none. Unknown or duplicate tool names are rejected.
+
+For a `permission` event, copy `params.data.id` into `params.id` of the reply. The outer `id` still identifies the WebSocket request:
 
 ```json
-{
-    "error": "cannot open this file"
-}
+{"id":5,"method":"session.permission","params":{"session":"...","id":"...","option":"allow_once"}}
 ```
 
-That requires `JSON.stringify` when formatted to message content:
+Use `allow_once` or `reject_once` for one call. `allow_always` and `reject_always` persist per conversation and tool across server restarts.
 
-```json
-{
-    "role": "tool",
-    "content": "{\"error\":\"cannot open this file\"}"
-}
-```
-
-When the client disconnects during an MCP tool call, or the call exceeds `timeout_ms`, `llama-server` sends `notifications/cancelled` with the request id to the MCP server and returns an error.
-
-Set `stream: true` in the request body to stream a tool's output as it runs, instead of waiting for it to finish. Only certain tools accept this (for ex. `exec_shell_command`);
-returns 404 if tool doesn't support it.
-
-Response is SSE stream, one `data: <json>` line per chunk:
-
-```json
-{"chunk": "hello\n"}
-```
-
-followed by a final event once the tool returns:
-
-```json
-{"done": true}
-```
-
-or, if `invoke()` threw:
-
-```json
-{"done": true, "error": "..."}
-```
-
-There is no `[DONE]` sentinel (unlike `/chat/completions`), the stream ends after the `done`
-
-**Background tasks**
-
-`exec_shell_command` runs every command as a task. With an `X-Conversation-Id` header, set by the client and never by the model, a task can move to the background: owned by that conversation, it keeps running after its call returns. Without the header, commands run and block as before.
-
-- `params.background: true` runs the command with no timeout: if it still runs after `params.background_after_seconds` (default 1), it moves to the background and the call returns with the output so far and a `task_id`; a command that ends before returns like any other
-- a command moved to the background, by `background` or by `POST /tools/tasks`, loses its timeout
-- task ids are random, so a client can not guess the tasks of another conversation
-- with `stream: true`, the first event carries the id of the command: `{"chunk": "", "exec_id": 3}`
-
-Routes, all scoped to the conversation the request names:
-- `POST /tools/tasks` with `{"conv_id": "c", "from_exec_id": 3}`: move a running command to the background, its call returns at once and the task keeps the same id
-- `GET /tools/tasks/events?conv_ids=a,b`: SSE, a `snapshot` of the background tasks of these conversations, then `task_started`, `task_output` (`id` and `offset`, at most one every 500 ms per task) and `task_exited`
-- `GET /tools/tasks/output?conv_id=c&id=3&from=0`: the task, its `output` since `from`, `next` for the next read, and `skipped` when older output was dropped (256 KB kept per task)
-- `DELETE /tools/tasks?conv_id=c&id=3`: stop a task and everything it started
-
-The model gets the `background_task` tool (`list`, `output`, `stop`) for the tasks of its conversation. Everything still running is stopped when the server exits.
+Automatic compaction is on by default. An empty `compaction_prompt` selects the core's default prompt. The summary is a synthetic message with `compaction_kept`, the number of recent steps retained after it. The original messages stay in history.
 
 ### Router mode: how child <--> router communicates
 
@@ -313,7 +284,9 @@ The flow for downloading a new model:
 
 ### Service socket (`llama service`)
 
-The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file inherits the permissions of the config directory.
+The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket serves the router routes without the API key or API prefix, plus `/service/*`. Only the socket serves `/service/*`. On Unix the server sets the socket mode to `0600` before accepting requests.
+
+With the agent enabled, `llama agent` calls `POST /service/agent` for the browser URL and a single-use token. `llama agent --reset` calls `DELETE /service/agent` to revoke all browser devices and pending tokens. Both handlers share the HTTP agent's authentication state. The CLI never needs the agent key for these requests.
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins

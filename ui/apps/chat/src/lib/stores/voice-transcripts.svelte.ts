@@ -13,6 +13,7 @@ import { VOICE_TRANSCRIPT_APPLY_RETRY_DELAYS_MS } from '#lib/constants/index.ts'
 import { AttachmentType } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { VoiceService } from '#lib/services/voice.service.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import type {
@@ -141,6 +142,8 @@ class VoiceTranscriptsStore {
 	}
 
 	private async writeTranscript(name: string, transcript: string): Promise<boolean> {
+		if (agentMode.server) return false;
+
 		const active = (conversationsStore.activeMessages as DatabaseMessage[]).find((message) =>
 			message.extra?.some((extra) => isPendingClip(extra, name))
 		);

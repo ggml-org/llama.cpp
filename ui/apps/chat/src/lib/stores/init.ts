@@ -1,6 +1,9 @@
 // direct imports, not via the barrel, to avoid circular deps
+import { agentMode } from './agent-mode.svelte';
+import { agentPairing } from './agent-pairing.svelte';
 import { conversationsStore } from './conversations/index.svelte';
 import { groupsStore } from './groups.svelte';
+import { serverStore } from './llama-server.svelte';
 import { permissionsStore } from './permissions.svelte';
 import { settingsStore } from './settings/index.svelte';
 import { tabsStore } from './tabs.svelte';
@@ -29,11 +32,24 @@ export function initStores(): Promise<void> {
 	if (!browser) return Promise.resolve();
 
 	startup ??= (async () => {
-		await MigrationService.runAllMigrations();
+		await MigrationService.runAllMigrations({ settingsOnly: true });
 
 		void requestPersistentStorage();
 
 		settingsStore.initialize();
+
+		if (agentMode.enabled) {
+			if (agentPairing.hasCode) {
+				localStorage.setItem(agentMode.key, 'server');
+				await agentPairing.exchange();
+			}
+
+			await serverStore.fetch();
+			agentMode.initialize();
+		}
+
+		if (!agentMode.server) await MigrationService.runAllMigrations();
+
 		permissionsStore.initialize();
 		toolsStore.initialize();
 
@@ -44,13 +60,16 @@ export function initStores(): Promise<void> {
 		void extensions.activateAll();
 
 		void versionStore.initialize();
-		void groupsStore.initialize();
+
+		if (!agentMode.server) void groupsStore.initialize();
 
 		// the full conversation list loads in the background; once it is back,
 		// prune persisted tabs against the conversations that still exist
-		void conversationsStore.initialize().then(() => {
+		const ready = conversationsStore.initialize().then(() => {
 			tabsStore.init(conversationsStore.conversations.map((c) => c.id));
 		});
+
+		if (agentMode.server) await ready;
 	})();
 
 	return startup;

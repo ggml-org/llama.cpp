@@ -5,11 +5,12 @@
 #include "server-service.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
-#include "server-tools.h"
+#include "server-agent.h"
 
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
+#include "file-lock.h"
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
@@ -265,8 +266,6 @@ static void server_register_stream_routes(
 static bool server_setup_features(
         server_http_context & ctx_http,
         const common_params & params,
-        server_mcp & mcp_mgr,
-        server_tools & tools,
         server_role_type role_type) {
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
@@ -294,17 +293,6 @@ static bool server_setup_features(
         SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
     }
 
-    // tools can run shell commands: do not expose them to the network without auth
-    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
-    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
-        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
-    });
-    if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
-        SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
-        SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
-        return false;
-    }
-
     std::vector<std::string> warn_names;
     if (role_type == SERVER_ROLE_ROUTER) {
         warn_names.push_back("router mode");
@@ -326,42 +314,23 @@ static bool server_setup_features(
         ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
     }
 
-    try {
-        mcp_mgr.start(params);
-    } catch (const std::exception & e) {
-        SRV_ERR("MCP starting failed: %s\n", e.what());
-        return false;
-    }
-
-    if (!params.server_tools.empty() || !mcp_mgr.empty()) {
+    if (params.server_agent) {
+        SRV_INF("%s", "agent mode enabled (use --no-agent to disable)\n");
         try {
-            tools.setup(params.server_tools, mcp_mgr, params.server_tools_runtime);
+            server_agent_register(ctx_http, params);
         } catch (const std::exception & e) {
-            SRV_ERR("tools setup failed: %s\n", e.what());
+            SRV_ERR("cannot initialize agent: %s\n", e.what());
             return false;
         }
-        ctx_http.get ("/tools",           ex_wrapper(tools.handle_get));
-        ctx_http.post("/tools",           ex_wrapper(tools.handle_post));
-        ctx_http.get ("/tools/tasks/events", ex_wrapper(tools.handle_tasks_events));
-        ctx_http.get ("/tools/tasks/output", ex_wrapper(tools.handle_tasks_output));
-        ctx_http.post("/tools/tasks",        ex_wrapper(tools.handle_tasks_create));
-        ctx_http.del ("/tools/tasks",        ex_wrapper(tools.handle_tasks_stop));
         if (!params.server_tools.empty()) {
             warn_names.push_back("server tools (experimental)");
         }
         if (!params.server_tools_runtime.empty()) {
             warn_names.push_back("tools runtime (experimental)");
         }
-        if (!mcp_mgr.empty()) {
+        if (!params.mcp_servers_config.empty() || !params.mcp_servers_json.empty()) {
             warn_names.push_back("MCP servers (experimental)");
         }
-    } else {
-        ctx_http.get ("/tools",           ex_wrapper(res_403));
-        ctx_http.post("/tools",           ex_wrapper(res_403));
-        ctx_http.get ("/tools/tasks/events", ex_wrapper(res_403));
-        ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
-        ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
-        ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
     }
 
     if (!warn_names.empty()) {
@@ -576,13 +545,9 @@ static int server_run_measure(common_params & params, server_role & role, common
 static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts) {
     SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
 
-    // note: this is guaranteed to out-live ctx_http and tools
-    server_mcp mcp_mgr;
-
     // the router loads no model, its context stays empty; the routes it does not proxy still need one
     server_context ctx_server;
     server_routes  routes(params, ctx_server);
-    server_tools   tools;
 
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
@@ -648,7 +613,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     };
     register_router_routes(ctx_http);
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_ROUTER)) {
+    if (!server_setup_features(ctx_http, params, SERVER_ROLE_ROUTER)) {
         return 1;
     }
 
@@ -656,7 +621,13 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     std::optional<server_service> service;
     if (!params.service_sock.empty()) {
         service.emplace();
-        if (!service->init(params, *models_routes, register_router_routes, ex_wrapper, []() { llama_server_terminate(); })) {
+        auto register_service_routes = [&](server_http_context & ctx) {
+            register_router_routes(ctx);
+            if (ctx_http.register_agent_service) {
+                ctx_http.register_agent_service(ctx);
+            }
+        };
+        if (!service->init(params, *models_routes, register_service_routes, ex_wrapper, []() { llama_server_terminate(); })) {
             return 1;
         }
     }
@@ -672,7 +643,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         if (service.has_value()) {
             service->shutdown();
         }
-        mcp_mgr.shutdown();
         llama_backend_free();
     };
 
@@ -686,6 +656,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         clean_up();
         return 1;
     }
+    if (ctx_http.start_pairing && opts.install_signal_handlers) {
+        ctx_http.start_pairing();
+    }
     ctx_http.is_ready.store(true);
 
     shutdown_handler = [&](int) {
@@ -693,7 +666,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             // important to disconnect any SSE clients
             models_routes->stopping.store(true);
         }
-        mcp_mgr.shutdown();
         if (service.has_value()) {
             service->stop();
         }
@@ -769,13 +741,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         notify("status_change", data);
     };
 
-    // note: this is guaranteed to out-live ctx_http and tools
-    server_mcp mcp_mgr;
-
     // struct that contains llama context and inference
     server_context ctx_server;
     server_routes  routes(params, ctx_server);
-    server_tools   tools;
 
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
@@ -794,26 +762,24 @@ static int server_run_instance(common_params & params, server_role & role, commo
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 
     // setup clean up function, to be called before exit
-    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
+    auto clean_up = [&ctx_http, &ctx_server, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
         ctx_http.stop();
         ctx_server.terminate();
-        mcp_mgr.shutdown();
         llama_backend_free();
     };
 
     // set before the model loads: a stop request during loading makes start_loop() return at once
     shutdown_handler = [&](int) {
         sse_stopping.store(true);
-        mcp_mgr.shutdown();
         // this will unblock start_loop()
         ctx_server.terminate();
     };
@@ -892,6 +858,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     routes.update_meta(ctx_server);
+    if (ctx_http.start_pairing && opts.install_signal_handlers) {
+        ctx_http.start_pairing();
+    }
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
@@ -979,6 +948,31 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
     if (!server_prepare_params(params, role_type)) {
+        return 1;
+    }
+    if (role.is_managed_by_router()) {
+        params.server_agent = false;
+        params.agent_key.clear();
+    }
+    std::unique_ptr<common_file_lock> agent_lock;
+    if (params.server_agent && (role_type == SERVER_ROLE_ROUTER || role_type == SERVER_ROLE_INSTANCE)) {
+        try {
+            const auto path = (fs_get_config_directory() / "agent.lock").string();
+            agent_lock = std::make_unique<common_file_lock>(path);
+            if (!agent_lock->acquire([] { return false; })) {
+                throw std::runtime_error("cannot acquire " + path + " (another agent may be running)");
+            }
+        } catch (const std::exception & e) {
+            if (params.server_agent_explicit || !params.agent_resume.empty()) {
+                SRV_ERR("agent requested but %s\n", e.what());
+                return 1;
+            }
+            SRV_WRN("disabling agent mode: %s\n", e.what());
+            agent_lock.reset();
+            params.server_agent = false;
+        }
+    }
+    if (!server_agent_prepare(params)) {
         return 1;
     }
 

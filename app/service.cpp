@@ -30,6 +30,7 @@
 int llama_server(int argc, char ** argv);
 int llama_service(int argc, char ** argv);
 int llama_serve(int argc, char ** argv);
+int llama_agent(int argc, char ** argv);
 
 static void print_usage() {
     printf(
@@ -273,7 +274,7 @@ static int service_start(const std::vector<std::string> & args) {
     for (std::string line; std::getline(log, line);) {
         const size_t pos = line.find("couldn't bind HTTP server socket");
         if (pos != std::string::npos) {
-            fprintf(stderr, "error: the service cannot listen (%s), the port may be used by another server, pick another one with --port\n",
+            fprintf(stderr, "error: the service cannot listen (%s), the port may be used by another server, use 'llama service start --port PORT' to pick another one\n",
                 string_strip(line.substr(pos)).c_str());
             return 1;
         }
@@ -331,6 +332,55 @@ static int service_status() {
         return 1;
     }
     return 0;
+}
+
+int llama_agent(int argc, char ** argv) {
+    const std::string arg = argc > 1 ? argv[1] : "";
+    const bool reset = arg == "--reset";
+    if (argc > 1 && (argc != 2 || !reset)) {
+        const bool help = argc == 2 && (arg == "--help" || arg == "-h");
+        fprintf(help ? stdout : stderr,
+                "Usage: llama agent [--reset]\n\n"
+                "Start or reuse the llama service and print a single-use pairing link.\n"
+                "  --reset  Revoke all paired browsers and pending links instead.\n");
+        return help ? 0 : 1;
+    }
+
+    if (!server_service_running() && service_start({"--agent"}) != 0) {
+        return 1;
+    }
+    auto lock = wait_service(server_service_running);
+    if (!lock || (!reset && lock->url.empty())) {
+        fprintf(stderr, "error: the llama service is not responding or has no HTTP address\n");
+        return 1;
+    }
+    try {
+        auto res = server_service_request(lock->sock, reset ? "DELETE" : "POST", "/service/agent");
+        if (res.status == 404) {
+            fprintf(stderr, "error: agent unavailable, restart the service with 'llama service restart --agent'\n");
+            return 1;
+        }
+        if (res.status != 200) {
+            fprintf(stderr, "error: agent request failed (HTTP %d)\n", res.status);
+            return 1;
+        }
+        if (reset) {
+            printf("Revoked all paired browsers and pending links. Run 'llama agent' to pair again.\n");
+            return 0;
+        }
+        const auto data = json::parse(res.body);
+        const std::string token = json_value(data, "token", std::string());
+        const std::string url = json_value(data, "url", std::string());
+        if (token.empty() || url.empty()) {
+            fprintf(stderr, "error: no pairing code returned by the service\n");
+            return 1;
+        }
+        printf("Agent pairing link (single use, expires in 5 minutes):\n%s#agent-pair=%s\n", url.c_str(), token.c_str());
+        return 0;
+    } catch (const std::exception & e) {
+        fprintf(stderr, "error: cannot contact the agent: %s\n", e.what());
+        return 1;
+    }
 }
 
 int llama_service(int argc, char ** argv) {
@@ -526,6 +576,9 @@ static int serve_through_service(const std::vector<std::string> & args) {
             }
             ready = true;
             printf("model %s is ready on %s\n", name.c_str(), lock->url.c_str());
+            if (json_value(status, "agent_enabled", false)) {
+                printf("to pair a browser with the agent, run 'llama agent'\n");
+            }
             printf("for the legacy behavior, use the llama-server command\n");
             printf("press Ctrl+C to release the model, the service keeps running ('llama service stop' stops it)\n");
             fflush(stdout);

@@ -74,8 +74,8 @@ function group(serverId: string): ToolGroup {
 
 beforeEach(async () => {
 	// as against a llama-server started with --agent
-	agentMode.serverHasTools = true;
 	vi.restoreAllMocks();
+	vi.spyOn(agentMode, 'available', 'get').mockReturnValue(true);
 	await activateBuiltInTools();
 	(toolsStore as unknown as { _serverTools: OpenAIToolDefinition[] })._serverTools = [
 		definition(BuiltInTool.SERVER_READ_FILE)
