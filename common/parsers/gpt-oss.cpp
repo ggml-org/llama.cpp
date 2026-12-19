@@ -70,7 +70,9 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
         auto start           = p.rule("start", start_assistant);
         auto end             = p.rule("end", p.token("<|end|>"));
         auto content         = p.rule("message-content", p.until(p.token("<|end|>")));
-        auto channel         = p.token("<|channel|>") + (p.literal("commentary") | p.literal("analysis"));
+        // gpt-oss-120b sometimes writes "comment" instead of "commentary"
+        auto commentary      = p.literal("commentary") | p.literal("comment");
+        auto channel         = p.token("<|channel|>") + (commentary | p.literal("analysis"));
         auto constrain_type  = p.chars("[A-Za-z0-9_-]", 1, -1);
         auto constraint      = p.optional(p.chars("[ ]", 1, -1) + p.optional(p.token("<|constrain|>")) + constrain_type);
 
@@ -85,7 +87,7 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
         }
 
         auto analysis = p.ref("analysis");
-        auto preamble = p.rule("preamble", p.token("<|channel|>") + p.literal("commentary") + p.token("<|message|>") + p.content(content) + end);
+        auto preamble = p.rule("preamble", p.token("<|channel|>") + commentary + p.token("<|message|>") + p.content(content) + end);
         auto final_msg = p.rule("final", stray_commentary + p.token("<|channel|>") + p.literal("final") + constraint + p.token("<|message|>") + p.content(content));
 
         // Consume any unsolicited tool calls, e.g. builtin functions
@@ -128,7 +130,9 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
             auto to_functions = p.tool_open(p.literal(" to=functions."));
             auto tool_call = p.choice({
                 p.trigger_rule("tool-call-in-role", start_assistant + to_functions, in_role),
-                p.trigger_rule("tool-call-in-channel", start_assistant + channel + to_functions, in_channel)
+                p.trigger_rule("tool-call-in-channel", start_assistant + channel + to_functions, in_channel),
+                // gpt-oss-120b sometimes omits the functions namespace. Not a trigger: " to=" alone would also constrain " to=assistant"
+                p.rule("tool-call-in-channel-bare", start_assistant + channel + p.tool_open(p.literal(" to=")) + in_channel)
             });
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
