@@ -2258,7 +2258,7 @@ static void test_convert_transcriptions_to_chatcmpl() {
     assert_equals((size_t)1, out_files.size());
 
     // a supplied language must not be appended back into the user turn, a known one starts the assistant turn
-    auto convert_lang = [&](const std::string & language) {
+    auto convert_lang = [&](const std::string & language, bool force_pure_content = false) {
         json input_lang = {
             { "model", "qwen3-asr" },
             { "prompt", "previous segment transcript" },
@@ -2267,7 +2267,7 @@ static void test_convert_transcriptions_to_chatcmpl() {
             { "reasoning_format", "none" },
         };
         std::vector<raw_buffer> out_files_lang;
-        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang, force_pure_content);
         const json & messages_lang = result_lang.at("messages");
         assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
         const auto user_lang = content_text(messages_lang[1].at("content"));
@@ -2287,9 +2287,8 @@ static void test_convert_transcriptions_to_chatcmpl() {
         assert_equals(false, result_lang.at("add_generation_prompt").get<bool>());
         assert_equals(std::string("auto"), result_lang.at("reasoning_format").get<std::string>());
     }
-    // an unsupported language is left to detection
-    {
-        const json result_lang = convert_lang("xx");
+    // an unsupported language, or the pure content parser, is left to detection
+    for (const auto & result_lang : { convert_lang("xx"), convert_lang("en", true) }) {
         assert_equals((size_t)2, result_lang.at("messages").size());
         assert_equals(false, result_lang.contains("continue_final_message"));
     }

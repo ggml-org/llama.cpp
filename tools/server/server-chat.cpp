@@ -728,7 +728,8 @@ json convert_transcriptions_to_chatcmpl(
         const json & inp_body,
         const common_chat_templates * tmpls,
         const std::map<std::string, uploaded_file> & in_files,
-        std::vector<raw_buffer> & out_files) {
+        std::vector<raw_buffer> & out_files,
+        bool force_pure_content) {
     // TODO @ngxson : this function may need to be improved in the future
     // handle input files
     out_files.clear();
@@ -779,6 +780,10 @@ json convert_transcriptions_to_chatcmpl(
         messages.push_back({{"role", "system"}, {"content", preset.system}});
     }
     messages.push_back({{"role", "user"}, {"content", content}});
+    // the pure content parser does not continue a prefill, so let the model detect the language
+    if (force_pure_content) {
+        preset.assistant_prefix.clear();
+    }
     if (!preset.assistant_prefix.empty()) {
         messages.push_back({{"role", "assistant"}, {"content", preset.assistant_prefix}});
     }
