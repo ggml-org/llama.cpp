@@ -133,7 +133,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
      -O ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf
 ```
 
-Run the model on one device. `GGML_OPENVINO_DEVICE` selects the device. `-c` sets the context size. The default context is the training context of the model.
+Run the model on one device. `GGML_OPENVINO_DEVICE` selects the device. `-c` sets the context size. The default context is the training context of the model, or less when `--fit` (on by default) lowers it to fit the free device memory.
 
 ```bash
 # CPU
@@ -201,7 +201,7 @@ The backend runs GGUF files with these weight types:
 
 How each device stores quantized weights:
 
-- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. `Q3_K` weights keep their values, with one scale per 16 weights. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights become 4-bit (`Q4_1_64`). `GGML_OPENVINO_REQUANT_KQUANT` can select other layouts.
+- CPU and GPU: by default, `Q2_0`, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` weights keep their GGUF layout. On the GPU with OpenVINO 2026.x, `Q2_0` weights become 4-bit, except ternary weights with a group size of 128. `Q3_K` weights keep their values, with one scale per 16 weights. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` weights become 8-bit. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights become 4-bit (`Q4_1_64`). `GGML_OPENVINO_REQUANT_KQUANT` can select other layouts.
 - NPU: `Q2_0` weights stay 2-bit and `Q8_0` weights stay 8-bit (`Q8_0_C`). The other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C`). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this, see [Advanced tuning](#advanced-tuning).
 
 Exceptions (token embedding, output weight, GPU MoE experts, NPU host gather) and the layout names: [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
@@ -383,7 +383,7 @@ The defaults fit most models. The variables below trade one property for another
 | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT` | NPU | Enum | `q8_0_c`, `q4_0_128` for `Q3_K` | Layout of a `Q6_K` or `Q3_K` `token_embd.weight` on the NPU: `q8_0_c`, `f16`, `q4_0_128` or `q4_0_c`. |
 | `GGML_OPENVINO_NPU_HOST_GATHER` | NPU | Boolean | `1` | Read the rows of embedding tables of 64 MiB or more on the host, from the GGUF data. `0` turns it off. |
 | `GGML_OPENVINO_NPU_REQUANT_POLICY` | NPU | Enum | `group-128`, `int8` for `Q8_0` weights | Layout of quantized weights on the NPU: `group-128`, `channel-wise` or `int8`. See the notes. |
-| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `host` on NPU, `device` on CPU and GPU | Where RoPE computes cos and sin: `host`, `device` or `device_f32`. |
+| `GGML_OPENVINO_ROPE_SINCOS` | all | Enum | `auto`: `host` on NPU, `device` on CPU and GPU | Where RoPE computes cos and sin: `auto`, `host`, `device` or `device_f32`. |
 | `GGML_OPENVINO_GDN_DECOMPOSE` | NPU | Boolean | `1` on the Lunar Lake NPU, else `0` | Translate `GATED_DELTA_NET` (Qwen3.5) into MatMul operations. |
 | `GGML_OPENVINO_MANUAL_GQA_ATTN` | all | Boolean | `1` on GPU, `0` on CPU and NPU | Build grouped-query attention from separate MatMul operations. |
 | `GGML_OPENVINO_REQUANT_KQUANT` | CPU, GPU | Enum | unset | Select the requantized layout of quantized weights. See the notes. |
@@ -419,7 +419,7 @@ Notes:
   - `native`: no requantization. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `q4_asym64_all` in detail (recommended for Qwen3.6-35B-A3B `Q4_K_M`):
   - It converts `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0` and `Q3_K` weights to asymmetric INT4 with group size 64. This includes the dense `Q8_0` projections.
-  - `token_embd.weight` and `output.weight` keep symmetric channel-wise INT8.
+  - `token_embd.weight` and `output.weight` keep symmetric channel-wise INT8. On the GPU, `Q5_0`, `Q5_1` and `Q8_0` tables keep their layout. `Q2_0` tables stay 2-bit.
   - `Q8_0`, `Q5_1` and `Q5_0` rows whose width is not a multiple of 64 also use channel-wise INT8.
   - For these source types, it follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`.
   - It requantizes the GGUF values, not the original floating-point model. Floating-point weights stay unchanged.
@@ -481,8 +481,8 @@ Debug output, switches that turn a default optimization off, experimental option
 - Image input fails on the NPU because of dynamic shapes. NPU image input, also for Qwen3-VL, is a work in progress.
   - **Workaround:** use the CPU or the GPU. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - `llama-server -np N` with N greater than 1 needs the unified KV cache (`--kv-unified`). Without it, requests fail with `n_seq > 1 is not supported on NPU`. Without `-np`, llama-server uses 4 slots with the unified KV cache. See [llama-server](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#llama-server).
-- `llama-perplexity` can give a wrong result unless `-ub` equals the prefill chunk size and `-b` is at most `-c`. For example, the default `-ub 512` is wrong at `-c 1024` and above, and `-ub 128` with the default chunk size (256) is wrong on some models.
-  - **Workaround:** set `-b` to at most `-c`, so that each batch holds one sequence. Set `-ub` to the prefill chunk size (default 256).
+- `llama-perplexity` can give a wrong result unless `-ub` equals the prefill chunk size and `-b` is at most `-c`. For example, the default `-ub 512` is wrong at `-c 1024` and above, and `-ub 128` with a chunk size of 256 is wrong on some models.
+  - **Workaround:** set `-b` to at most `-c`, so that each batch holds one sequence. Set `-ub` to the prefill chunk size (default 256, or 512 for a model with `GATED_DELTA_NET`).
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - Flash attention must stay on, which is the default (`-fa auto`). With `-fa off`, the run fails on the NPU. llama-server with the unified KV cache turns flash attention off by itself, and that case runs.

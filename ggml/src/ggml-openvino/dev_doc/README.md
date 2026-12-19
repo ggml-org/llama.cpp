@@ -115,6 +115,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `ggml-openvino-extra.cpp` | Variable registry (`env_vars[]`), value checks, device selection, requant policy, KV window helpers |
 | `ggml-decoder.cpp` | `GgmlOvDecoder`: finds inputs, weights and KV cache; dynamic dimensions, control inputs, output names, `cgraph_ov.txt` |
 | `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, replay writeback |
+| `ggml-openvino-file*.cpp` | Model file reads (Linux, Windows) that restore released host weights (`GGML_OPENVINO_RELEASE_WEIGHTS`) |
 | `model-cache.cpp` | Compiled model cache on disk: fingerprint, `cache_settings[]`, manifest, NPU weights file, source file identity |
 | `ggml-quants.cpp` | Extraction and requantization of the GGUF weights |
 | `device/npu_config.cpp` | NPU plugin properties: prefill, decode, GDN and MoE compile configs |
@@ -172,12 +173,12 @@ All devices:
 
 CPU and GPU:
 
-- By default, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly. `q4_sym128_all` and `q4_asym64_all` of `GGML_OPENVINO_REQUANT_KQUANT` requantize `Q4_K`; `q4_asym64_all` also requantizes `Q8_0`, `Q5_0` and `Q5_1` to `Q4_1_64`.
+- By default, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly. `q4_sym128_all` and `q4_asym64_all` of `GGML_OPENVINO_REQUANT_KQUANT` requantize `Q4_K`; `q4_asym64_all` also requantizes `Q8_0`, `Q5_0` and `Q5_1` to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64).
 - By default, `Q5_0` and `Q5_1` tensors become 8-bit values with the same scales per 32 weights (`Q5_1` also keeps its zero points).
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead, or `native`, which keeps 8-bit values with the scales per 32 (`Q5_K`) or 16 (`Q6_K`) weights. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 - `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_sym128_all` gives `Q4_0_128` and `q4_asym64_all` gives `Q4_1_64`.
 - `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128`. `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
-- MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`: `q4_sym128` and `q4_sym128_all` give `Q4_0_64`, and `q4_asym64` and `q4_asym64_all` give `Q4_1_64`.
+- MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`: `q4_sym128` and `q4_sym128_all` give `Q4_0_64`, and `q4_asym64` and `q4_asym64_all` give `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64).
 
 GPU:
 
@@ -215,8 +216,8 @@ Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks
 ### In-process caches
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
-- `graph_key` holds the node and leaf counts, the names of the first and last nodes, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, and the input shapes of static or unqualified image graphs.
-- `graph_key` does not hold the external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
+- `graph_key` holds the node and leaf counts, the names of the first and last nodes, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
+- `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
 ### Cache entries
@@ -303,7 +304,7 @@ Five variables control how the backend binds the attention KV cache. Their value
 
 ### KV windows on the NPU
 
-- `GGML_OPENVINO_KV_SLICE` sets the base of the compiled KV windows (`ggml_openvino_kv_slice_base()`). `0` turns the windows off.
+- `GGML_OPENVINO_KV_SLICE` sets the base of the compiled KV windows (`ggml_openvino_kv_slice_base()`). `1`, the default, selects a base of 1024 rows. Another positive value is the base in rows. `0` turns the windows off.
 - The window is the smallest `base * 2^k` that covers the attended length, capped by the context (`ggml_openvino_static_kv_window()`).
 - The prefill graph is compiled at the window that covers the attended length. A loaded prefill graph of a larger window also serves a shorter prompt; the extra KV rows are masked. With head-major KV (see the last item), only the exact window serves it.
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD=1`: decode attends the smallest window that covers the next position, with one decode graph for each window. The prefill windows are aligned to them. Every decode window is built, or read from the cache, on the first call.

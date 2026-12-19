@@ -215,7 +215,7 @@ slot 3 -> row 0 -> private scratch, ignored
 - Graphs with the replay interface get their own cache entries, because the interface replaces the bank Results with `Assign` sinks (an extra `extra_cfg` term in `utils.cpp`).
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
-- Cache-only MTP serving needs an OpenVINO fix that is not in a release yet: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Cache-only MTP serving needs OpenVINO 2026.5.1 or later: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).
 
 ## Testing and profiling

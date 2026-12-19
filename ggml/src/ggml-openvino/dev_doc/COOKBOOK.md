@@ -684,7 +684,7 @@ Set the prefill chunk size:
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
-# Tokens in one NPU prefill step (default 256).
+# Tokens in one NPU prefill step (default 256, or 512 for a model with GATED_DELTA_NET such as Qwen3.5).
 # A larger value can make long prompts faster. It also makes the first load longer.
 export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
@@ -765,7 +765,7 @@ export GGML_OPENVINO_DEVICE=GPU.0,GPU.1
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024 -sm layer
 ```
 
-Multi-GPU limitations (no `-sm tensor`, copies through RAM, GPUs only): [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+Multi-GPU limitations (`-sm tensor` is slower than `-sm layer`, copies through RAM, GPUs only): [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 
 ## Compiled model cache
 
@@ -813,7 +813,7 @@ Settings that must stay the same between the first run and cache-only runs, incl
 - `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_ZP_CORRECTION`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
 - `GGML_OPENVINO_STATEFUL_EXECUTION`, `GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT`, `GGML_OPENVINO_KV_SCATTER_ELEMENTS`
 - `GGML_OPENVINO_GDN_NATIVE_STATE`, `GGML_OPENVINO_GDN_DECOMPOSE`, `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`, `GGML_OPENVINO_DISABLE_PAGED_GDN`
-- `GGML_OPENVINO_REDUCE_COMPILE_MEM`, `GGML_OPENVINO_MEMORY_OPTIMIZE`, `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`, `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`, `GGML_OPENVINO_DEBUG_NODE`
+- `GGML_OPENVINO_REDUCE_COMPILE_MEM`, `GGML_OPENVINO_MEMORY_OPTIMIZE`, `GGML_OPENVINO_GPU_HOST_GET_ROWS`, `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`, `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`, `GGML_OPENVINO_DEBUG_NODE`
 - `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS` (their effective values)
 - `GGML_OPENVINO_PROFILING` (only whether it is `2` or more)
 - On the GPU, `GGML_OPENVINO_MOE_OP=0`
@@ -882,7 +882,7 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
 
 Use when: the RAM peak is too high while a model loads and compiles.
 
-While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The NPU plugin also keeps its own copy, and on the NPU both copies stay in RAM while the model runs. The settings below lower the RAM in use. They do not change the output.
+While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The NPU plugin also keeps its own copy, and on the NPU both copies stay in RAM while the model runs. The settings below lower the RAM in use. They do not change the output, except `GGML_OPENVINO_GPU_HOST_GET_ROWS`, which `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets on the GPU.
 
 Pick the setting for your case:
 
@@ -983,7 +983,7 @@ Notes:
 
 Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), a `Q4_K_M` embedding model, or a small `Q4_K_M` model on the NPU.
 
-On the NPU, `Q2_0` weights stay 2-bit, `Q8_0` weights stay 8-bit (`Q8_0_C`), and the other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+On the NPU, `Q2_0` weights stay 2-bit, `Q8_0` weights stay 8-bit (`Q8_0_C`), and the other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning). Exceptions (token embedding, output weight, weights with fewer than 16 rows): [Weight layouts](README.md#weight-layouts).
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
@@ -994,7 +994,7 @@ GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m 
 # Every quantized weight in 8 bits, for example a Q4_K_M embedding model
 GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
 # Every quantized weight in 8 bits, for a small Q4_K_M model: perplexity close to the ggml CPU backend, slower decode
-GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 256 --chunks 4
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 512 --chunks 4
 ```
 
 Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
@@ -1024,7 +1024,7 @@ The defaults give correct output and fit most models. Each row changes one defau
 | Setting | First load | RAM | Prompt speed | Decode speed | Accuracy |
 |---|---|---|---|---|---|
 | `GGML_OPENVINO_NPU_CONFIG=NPUW_LLM_GENERATE_HINT=BEST_PERF` | longer | same or a little higher | same | faster | same, better decode on Gemma 4 E2B |
-| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=512` | same or longer | same | faster | same | same |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=512` (the default with `GATED_DELTA_NET`) | same or longer | same | faster | same | same |
 | `GGML_OPENVINO_PREFILL_CHUNK_SIZE=128` | shorter | same | slower | same | same |
 | `GGML_OPENVINO_NPU_KV_ON_DEMAND=1` | same or longer | same or a little lower | same, a little faster at a long context | same at a short context, faster at a long one | same |
 | `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` | shorter | a little lower | faster | faster | lower |
@@ -1289,7 +1289,7 @@ export GGML_OPENVINO_DEVICE=GPU
 NPU:
 
 ```bash
-# -b at most -c (one sequence per batch), -ub equal to the prefill chunk size (default 256)
+# -b at most -c (one sequence per batch), -ub equal to the prefill chunk size (default 256, or 512 with GATED_DELTA_NET)
 export GGML_OPENVINO_DEVICE=NPU
 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
     -f wikitext-2-raw/wiki.test.raw -c 1024 -b 1024 -ub 256
