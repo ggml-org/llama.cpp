@@ -81,21 +81,21 @@ kernel void kernel_flash_attn_ext_rows(
     {
         const int64_t per_head = args.ne10/4;
 
-        for (int64_t i = 4*tiitg; i < args.ne_12_2*per_head; i += 4*ntg.x) {
-            const int64_t i2 = i/per_head;
-            const int64_t i0 = i%per_head;
-            const int      n  = (int) min((int64_t) 4, per_head - i0);
+        for (int64_t i2 = 0; i2 < args.ne_12_2; ++i2) {
+            for (int64_t i0 = 4*tiitg; i0 < per_head; i0 += 4*ntg.x) {
+                const int n = (int) min((int64_t) 4, per_head - i0);
 
-            device T4 * dst4 = k_dst + (i2*args.ne11 + i1)*per_head + i0;
+                device T4 * dst4 = k_dst + (i2*args.ne11 + i1)*per_head + i0;
 
-            if (row >= 0) {
-                device const T4 * src4 = (device const T4 *) (k_src + row*args.nb11 + i2*args.nb12) + i0;
-                for (int j = 0; j < n; ++j) {
-                    dst4[j] = src4[j];
-                }
-            } else {
-                for (int j = 0; j < n; ++j) {
-                    dst4[j] = (T4) ((float4) 0.0f);
+                if (row >= 0) {
+                    device const T4 * src4 = (device const T4 *) (k_src + row*args.nb11 + i2*args.nb12) + i0;
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = src4[j];
+                    }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = (T4) ((float4) 0.0f);
+                    }
                 }
             }
         }
@@ -105,21 +105,21 @@ kernel void kernel_flash_attn_ext_rows(
     {
         const int64_t per_head = args.ne20/4;
 
-        for (int64_t i = 4*tiitg; i < args.ne_12_2*per_head; i += 4*ntg.x) {
-            const int64_t i2 = i/per_head;
-            const int64_t i0 = i%per_head;
-            const int      n  = (int) min((int64_t) 4, per_head - i0);
+        for (int64_t i2 = 0; i2 < args.ne_12_2; ++i2) {
+            for (int64_t i0 = 4*tiitg; i0 < per_head; i0 += 4*ntg.x) {
+                const int n = (int) min((int64_t) 4, per_head - i0);
 
-            device T4 * dst4 = v_dst + (i2*args.ne11 + i1)*per_head + i0;
+                device T4 * dst4 = v_dst + (i2*args.ne11 + i1)*per_head + i0;
 
-            if (row >= 0) {
-                device const T4 * src4 = (device const T4 *) (v_src + row*args.nb21 + i2*args.nb22) + i0;
-                for (int j = 0; j < n; ++j) {
-                    dst4[j] = src4[j];
-                }
-            } else {
-                for (int j = 0; j < n; ++j) {
-                    dst4[j] = (T4) ((float4) 0.0f);
+                if (row >= 0) {
+                    device const T4 * src4 = (device const T4 *) (v_src + row*args.nb21 + i2*args.nb22) + i0;
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = src4[j];
+                    }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        dst4[j] = (T4) ((float4) 0.0f);
+                    }
                 }
             }
         }
@@ -132,6 +132,7 @@ template [[host_name("kernel_flash_attn_ext_rows_f16")]]  kernel kernel_flash_at
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<bfloat>;
 #endif
+template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
 
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
 constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
@@ -585,3 +586,4 @@ template [[host_name("kernel_lightning_indexer_q4_1")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_0, 2, dequantize_q5_0>;
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
+template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;

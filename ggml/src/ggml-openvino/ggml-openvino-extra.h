@@ -156,6 +156,8 @@ bool ggml_openvino_npu_fast_mask_enabled();
 
 // NPU-only performance toggles (defaults vary). Centralized here so each env-var name lives in one place; see docs/backend/OPENVINO.md for semantics.
 bool ggml_openvino_npu_hfa_prefill_enabled();
+// the single-token decode graph selects the routed experts on the device (opt-in); prefill stays host-routed
+bool ggml_openvino_npu_moe_device_routed_enabled();
 bool ggml_openvino_npu_decode_unfold_enabled();
 // Static path (NPU, or any device with GGML_OPENVINO_FORCE_STATIC): prefill only the KV-writing part of the model
 // and compute the logits with one decode step. Pays off for models whose tail layers share earlier layers' KV
@@ -238,6 +240,9 @@ bool ggml_openvino_manual_gqa_enabled();
 // Bind the stateless GPU KV cache in the 4-D in-place layout (see GgmlOvDecoder::is_kvcache_4d)
 bool ggml_openvino_kv_4d_enabled();
 
+// Load MXFP4 MoE experts as f4e2m1 weight and f32 scale planes for GatherMatmulCompressed, instead of raw blocks
+bool ggml_openvino_mxfp4_gather_matmul_enabled();
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();
@@ -261,6 +266,11 @@ bool ggml_openvino_npu_is_4000();
 // Default: on for NPU4000 only. GGML_OPENVINO_GDN_DECOMPOSE=0 turns it off, a positive integer forces it on.
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
+
+// On GPU, a plain GATED_DELTA_NET on recurrent cache cells runs as a PagedGatedDeltaNet that updates the cache in place
+// (openvino/paged_gdn_fusion.cpp). Default: on when the GPU plugin supports the op. GGML_OPENVINO_DISABLE_PAGED_GDN=1
+// turns it off.
+bool ggml_openvino_paged_gdn_enabled();
 
 // Translate the MoE block of a model (router, experts, expert sum) into the batched form of the NPUW MoE support:
 // every expert is computed (Tile + batched MatMul) and weighted by scattered router scores, and NPUW runs only the
@@ -305,6 +315,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 // Always true for MoE expert weights (llama.cpp's *_exps / *_chexps tensors). Other weights need
 // GGML_OPENVINO_EXACT_ZERO_POINT.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
+
+// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.
+bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor);
+
+// rt_info key on the weight node: the node of the zero-point rounding error of each [row, group] (ggml-quants.cpp)
+constexpr const char * GGML_OV_ZP_CORRECTION = "ggml_ov_zp_correction";
 
 // =====================================================
 // OpenVINO Tensor Extra Types

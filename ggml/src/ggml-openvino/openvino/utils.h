@@ -10,6 +10,9 @@
 #include <utility>
 
 namespace ov {
+// Runtime SDKs omit the transformation header but export this helper.
+OPENVINO_API void disable_conversion(const std::shared_ptr<Node> & node, const element::Type & to);
+
 namespace frontend {
 namespace ggml {
 
@@ -50,6 +53,15 @@ ov::Output<ov::Node> get_kq_mask_input(const NodeContext & context, size_t input
 
 // The mask of gemma-4's KV-shared layers, whose rows get_kq_mask_input() gathers from an input mask
 bool is_pruned_mask_name(const std::string & name);
+
+// Rows of a q8_0 or q4_0 KV cache in the ggml block layout, as i8 bytes [.., row bytes]. quantize_kv_rows packs f32 or f16 rows [.., n] (n a multiple of 32) into ggml q8_0 / q4_0 blocks; dequantize_kv_rows returns them as f16.
+// With cache (the whole cache) and tokens (the attended count), the block scales come from the first tokens rows of cache.
+ov::Output<ov::Node> quantize_kv_rows(const ov::Output<ov::Node> & rows, int ggml_type);
+
+ov::Output<ov::Node> dequantize_kv_rows(const ov::Output<ov::Node> & bytes,
+                                        int ggml_type,
+                                        const ov::Output<ov::Node> & cache = {},
+                                        const ov::Output<ov::Node> & tokens = {});
 
 // A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (GgmlOvDecoder::is_kvcache_4d), as opposed to
 // [1, n_seq, ctx, n_heads_kv * head_size]

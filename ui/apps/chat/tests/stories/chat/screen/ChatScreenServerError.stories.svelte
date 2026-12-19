@@ -13,6 +13,7 @@
 
 	function seedServer(state: { error: string | null; loading?: boolean; status?: number | null }) {
 		serverStore.error = state.error;
+		serverStore.isConnecting = false;
 		serverStore.loading = state.loading ?? false;
 		serverStore.status = state.status ?? null;
 	}

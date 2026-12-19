@@ -39,6 +39,8 @@ struct mtmd_image_preprocessor {
     virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img); }
     // frame size of a video with n_frames sampled frames, as the reference video processor; false if none
     virtual bool get_video_frame_size(int /*n_frames*/, int /*width*/, int /*height*/, mtmd_image_size & /*out*/) const { return false; }
+    // model-specific max sampled video frames (0 = use template default)
+    virtual int get_video_max_frames() const { return 0; }
 };
 
 /**
@@ -163,8 +165,10 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
 };
 
 // LFM3-VL, same as qwen3vl but images are sized exactly as the transformers Qwen2-VL smart_resize
+// an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
     mtmd_image_size target_size(const mtmd_image_size & original_size) const override;
 };
 
@@ -351,6 +355,8 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
+    int get_video_max_frames() const override;
 };
 
 // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels

@@ -470,6 +470,8 @@ const uint shAscales_stride = (BM + 2);
 // 1 scale per 32 elements -> 8 scales per block, per row
 shared vec2 shAscales[8 * shAscales_stride];
 uvec4 row_v;
+// Scales are stored at row % BM, where the decode reads them, because a tile row can start at any row.
+uint scale_row;
 #endif
 
 #if defined(DATA_A_Q4_K)
@@ -483,6 +485,7 @@ void fetch_scalesQ4_K(uint ir_BM, uint pos_a, uint stride_a, uint block_k, uint 
     uint tid_row = tid / tids_per_row;
 
     uint row = ir_BM + tid_row;
+    scale_row = row % BM;
     uint block_index = pos_a + row * stride_a + (block_k / QUANT_K);
     if (in_bounds || row < p.M) {
         row_v = data_a_q4_k_packed128[block_index].q4k[0];
@@ -500,6 +503,7 @@ void fetch_scalesQ5_K(uint ir_BM, uint pos_a, uint stride_a, uint block_k, uint 
     uint tid_row = tid / tids_per_row;
 
     uint row = ir_BM + tid_row;
+    scale_row = row % BM;
     uint block_index = pos_a + row * stride_a + (block_k / QUANT_K);
     if (in_bounds || row < p.M) {
         row_v = data_a_q5_k_packed128[block_index].q5k[0];
@@ -515,7 +519,6 @@ void store_scalesQ4_K(uint tid)
     uint tids_per_row = BLOCK_SIZE / BM;
     uint is_per_tid = 8 / tids_per_row;
     uint is_start = is_per_tid * (tid % tids_per_row);
-    uint tid_row = tid / tids_per_row;
 
     [[unroll]] for (uint idx = 0; idx < is_per_tid; ++idx) {
         uint is = idx + is_start;
@@ -543,7 +546,7 @@ void store_scalesQ4_K(uint tid)
 
         const float d = loadd.x * float(sc);
         const float m = loadd.y * float(mbyte);
-        shAscales[is * shAscales_stride + tid_row] = vec2(d,m);
+        shAscales[is * shAscales_stride + scale_row] = vec2(d,m);
     }
 
     barrier();

@@ -19,6 +19,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const LLAMA_VOICE_SOURCE = resolve(__dirname, '../../lib/voice/src');
 // Llama Hugging Face has no build step in the repo either: the app compiles it from source
 const LLAMA_HUGGINGFACE_ROOT = resolve(__dirname, '../../lib/huggingface');
+// the MCP client has no build step in the repo either: the app compiles it from source
+const LLAMA_MCP_ROOT = resolve(__dirname, '../../lib/mcp');
 // the harness has no build step in the repo: the app compiles it from source
 const LLAMA_HARNESS_ENTRY = resolve(__dirname, '../../lib/harness/src/index.ts');
 const LLAMA_HARNESS_TRACE_ENTRY = resolve(__dirname, '../../lib/harness/src/trace/index.ts');
@@ -27,8 +29,8 @@ const LLAMA_HARNESS_CHAT_ONLY_ENTRY = resolve(
 	__dirname,
 	'src/lib/stores/agentic/harness-chat-only.ts'
 );
-// what a build without sharing to Hugging Face (a build that is not asked for it with
-// VITE_PUBLIC_HUGGING_FACE=true) gets in place of the package's Svelte entry: an account that is
+// what a build without sharing to Hugging Face (one made with
+// VITE_PUBLIC_HUGGING_FACE=false) gets in place of the package's Svelte entry: an account that is
 // never signed in, and components that draw nothing
 const LLAMA_HUGGINGFACE_DISABLED_ENTRY = resolve(
 	__dirname,
@@ -50,14 +52,11 @@ const browserBaseConfig: any = {
 // `npm run build` runs without the env var default to ./dist.
 const outDir = process.env.LLAMA_UI_OUT_DIR ?? './dist';
 
-export default defineConfig(({ command, mode }) => {
+export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, process.cwd(), 'VITE_PUBLIC_');
 	const SERVER_ORIGIN = env.VITE_PUBLIC_SERVER_ORIGIN || 'http://localhost:9931';
-	// A build has sharing to Hugging Face only when asked for: VITE_PUBLIC_HUGGING_FACE=true. The
-	// dev server, the tests and Storybook have it unless told otherwise (=false).
-	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE
-		? env.VITE_PUBLIC_HUGGING_FACE === 'true'
-		: command === 'serve';
+	// A build has sharing to Hugging Face unless told otherwise: VITE_PUBLIC_HUGGING_FACE=false
+	const huggingFace = env.VITE_PUBLIC_HUGGING_FACE !== 'false';
 	// llama-server takes cross-origin browser requests only from --cors-origins, so the proxy
 	// calls it as its own page: the Host of the server and no Origin. Sec-Fetch-Site still
 	// passes through, so the server keeps refusing requests from other sites.
@@ -134,6 +133,12 @@ export default defineConfig(({ command, mode }) => {
 					find: /^@ggml-org\/llama-huggingface$/,
 					replacement: resolve(LLAMA_HUGGINGFACE_ROOT, 'src/index.ts')
 				},
+				// the package's logo, which the app imports as a string (?raw)
+				{
+					find: /^@ggml-org\/llama-mcp\/logo\.svg/,
+					replacement: resolve(LLAMA_MCP_ROOT, 'src/logo.svg')
+				},
+				{ find: /^@ggml-org\/llama-mcp$/, replacement: resolve(LLAMA_MCP_ROOT, 'src/index.ts') },
 				{ find: /^@ggml-org\/llama-harness\/trace$/, replacement: LLAMA_HARNESS_TRACE_ENTRY },
 				{
 					find: /^@ggml-org\/llama-harness$/,
@@ -143,7 +148,9 @@ export default defineConfig(({ command, mode }) => {
 							: LLAMA_HARNESS_ENTRY
 				},
 				{ find: 'katex-fonts', replacement: resolve('node_modules/katex/dist/fonts') }
-			]
+			],
+			// the MCP client's source imports the SDK, which only the app installs
+			dedupe: ['@modelcontextprotocol/client']
 		},
 
 		server: {
@@ -153,11 +160,12 @@ export default defineConfig(({ command, mode }) => {
 					resolve(__dirname, 'tests'),
 					LLAMA_VOICE_SOURCE,
 					LLAMA_HUGGINGFACE_ROOT,
+					LLAMA_MCP_ROOT,
 					resolve(__dirname, '../../lib/harness')
 				]
 			},
 			headers: {
-				'Cross-Origin-Embedder-Policy': 'require-corp',
+				'Cross-Origin-Embedder-Policy': 'credentialless',
 				'Cross-Origin-Opener-Policy': 'same-origin'
 			},
 			proxy: {
@@ -165,6 +173,7 @@ export default defineConfig(({ command, mode }) => {
 				'/models': toServer(),
 				'/props': toServer(),
 				'/slots': toServer(),
+				'/tokenize': toServer(),
 				'/tools': toServer(),
 				// ws: realtime transcription (/v1/realtime) is a WebSocket
 				'/v1': toServer(true)
