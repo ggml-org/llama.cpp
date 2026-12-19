@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import os
 import json
@@ -306,17 +306,22 @@ class SafetensorsLocal:
 
             metadata_str = f.read(metadata_length).decode('utf-8')
             try:
-                metadata = json.loads(metadata_str)
+                metadata = json.loads(metadata_str, object_pairs_hook=SafetensorsLocal._reject_duplicate_keys)
             except json.JSONDecodeError as e:
                 raise ValueError(f"Failed to parse safetensors metadata as JSON: {e}")
 
             data_start_offset = f.tell()
+            data_size = file_size - data_start_offset
 
             tensors: dict[str, LocalTensor] = {}
             for name, meta in metadata.items():
                 if name == "__metadata__":
                     # ignore metadata, it's not a tensor
                     continue
+
+                begin, end = meta["data_offsets"]
+                if not (0 <= begin <= end <= data_size):
+                    raise ValueError(f"Tensor {name!r} has invalid data_offsets {meta['data_offsets']} (data size is {data_size} bytes)")
 
                 tensors[name] = LocalTensor(
                     dtype=meta["dtype"],
@@ -328,9 +333,23 @@ class SafetensorsLocal:
                     ),
                 )
 
+            ranges = sorted((t.data_range.offset, t.data_range.offset + t.data_range.size, n) for n, t in tensors.items())
+            for (_, end_prev, name_prev), (begin, _, name) in zip(ranges, ranges[1:]):
+                if begin < end_prev:
+                    raise ValueError(f"Tensors {name_prev!r} and {name!r} have overlapping data")
+
             # order by name (same as default safetensors behavior)
             # ref: https://github.com/huggingface/safetensors/blob/0816a1ae1d6b731cefd67f061d80d1cadd0dd7bb/bindings/python/src/lib.rs#L606
             self.tensors = dict(sorted(tensors.items(), key=lambda t: t[0]))
+
+    @staticmethod
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate key {key!r} in safetensors metadata")
+            result[key] = value
+        return result
 
     def __enter__(self, *args, **kwargs):
         del args, kwargs  # unused
