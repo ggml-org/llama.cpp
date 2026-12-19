@@ -204,6 +204,46 @@ def test_tools_builtin_edit_file_rejects_non_unique_old_text(tmp_path):
             os.remove(log_path)
 
 
+@pytest.mark.parametrize("content,edits", [
+    ("a b c\n",      [{"old_text": " ",  "new_text": "X"}]), # present several times
+    ("abc\n",        [{"old_text": " ",  "new_text": "X"}]), # not present at all
+    ("abc\n",        [{"old_text": "\t", "new_text": "X"}]),
+    ("a b\nfoo  \n", [{"old_text": " ",  "new_text": "X"}, {"old_text": "foo\n", "new_text": "bar\n"}]), # second edit needs fuzzy match
+])
+def test_tools_builtin_edit_file_rejects_blank_old_text(tmp_path, content, edits):
+    global server
+    server.start()
+
+    path = str(tmp_path / "blank.txt")
+    with open(path, "w", newline="\n") as f:
+        f.write(content)
+    call_tool_expect_error("edit_file", {"path": path, "edits": edits})
+    with open(path, newline="\n") as f:
+        assert f.read() == content
+
+
+def test_tools_builtin_edit_file_unique_blank_old_text(tmp_path):
+    global server
+    server.start()
+
+    path = str(tmp_path / "blank.txt")
+    with open(path, "w", newline="\n") as f:
+        f.write("a b\n")
+    call_tool("edit_file", {"path": path, "edits": [{"old_text": " ", "new_text": "X"}]})
+    with open(path, newline="\n") as f:
+        assert f.read() == "aXb\n"
+
+
+def test_tools_builtin_edit_file_blank_old_text_empty_file(tmp_path):
+    global server
+    server.start()
+
+    path = str(tmp_path / "empty.txt")
+    open(path, "w").close()
+    call_tool_expect_error("edit_file", {"path": path, "edits": [{"old_text": " ", "new_text": "X"}]})
+    assert os.path.getsize(path) == 0
+
+
 def test_tools_builtin_exec_shell_command_asks_for_a_description():
     global server
     server.start()

@@ -2433,7 +2433,8 @@ struct server_tool_edit_file : server_tool {
             if (original_content.find(edits[i].old_text) != std::string::npos) continue;
             std::string fuzzy_content = normalize_for_fuzzy_match(original_content);
             std::string fuzzy_old     = normalize_for_fuzzy_match(edits[i].old_text);
-            if (fuzzy_content.find(fuzzy_old) == std::string::npos) {
+            // a blank old_text normalizes to "", which matches anywhere
+            if (fuzzy_old.empty() || fuzzy_content.find(fuzzy_old) == std::string::npos) {
                 return {{"error", string_format(
                     "could not find edits[%zu].old_text in %s, it must match the file's current content exactly",
                     i, path.c_str())}};
@@ -2447,10 +2448,17 @@ struct server_tool_edit_file : server_tool {
         std::vector<matched_edit> matched;
         matched.reserve(edits.size());
         for (size_t i = 0; i < edits.size(); i++) {
-            std::string needle = any_fuzzy ? normalize_for_fuzzy_match(edits[i].old_text) : edits[i].old_text;
-            size_t occurrences = count_occurrences(
-                normalize_for_fuzzy_match(original_content),
-                normalize_for_fuzzy_match(edits[i].old_text));
+            std::string fuzzy_old = normalize_for_fuzzy_match(edits[i].old_text);
+            if (fuzzy_old.empty() && any_fuzzy) {
+                return {{"error", string_format(
+                    "edits[%zu].old_text is only whitespace, it cannot be combined with edits that need fuzzy matching",
+                    i)}};
+            }
+            std::string needle = any_fuzzy ? fuzzy_old : edits[i].old_text;
+            // a blank old_text has no fuzzy form, count its exact occurrences
+            size_t occurrences = fuzzy_old.empty()
+                ? count_occurrences(original_content, edits[i].old_text)
+                : count_occurrences(normalize_for_fuzzy_match(original_content), fuzzy_old);
             if (occurrences > 1) {
                 return {{"error", string_format(
                     "found %zu occurrences of edits[%zu].old_text in %s, it must be unique",
