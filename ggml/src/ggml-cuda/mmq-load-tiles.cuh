@@ -1485,14 +1485,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     // iq2s_grid only contains 3 unique unsigned byte values {8, 25, 43} (with (g >> 4) in {0, 1, 2}).
     // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
-    // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) * (43 / (8 * 127)), so the larger sub-block maps
-    // {8, 25, 43} to constant {24, 74, 127} and the smaller sub-block scales by min(s0, s1) / max(s0, s1).
+    // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) / 16, so the larger sub-block maps
+    // {8, 25, 43} exactly to {16, 50, 86} and the smaller sub-block scales by min(s0, s1) / max(s0, s1).
     //
     // 8-byte signed LUT layout across (lut_pos, lut_neg) for byte permutation:
     //   bytes 0..3 (lut_pos): [+q0, +q1, +q2, unused]
     //   bytes 4..7 (lut_neg): [-q0, -q1, -q2, unused]
-    constexpr uint32_t lut_max_pos = 0x007F4A18u; // [ +24,  +74, +127, 0]
-    constexpr uint32_t lut_max_neg = 0x0081B6E8u; // [ -24,  -74, -127, 0]
+    constexpr uint32_t lut_max_pos = 0x00563210u; // [ +16,  +50,  +86, 0]
+    constexpr uint32_t lut_max_neg = 0x00AACEF0u; // [ -16,  -50,  -86, 0]
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1511,12 +1511,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int s_max      = s0_is_max ? s0 : s1;
         const int s_min      = s0_is_max ? s1 : s0;
 
-        x_df[i*sram_stride + kqsx] = __half2float(bxi->d) * (float) s_max * (43.0f / 1016.0f);
+        x_df[i*sram_stride + kqsx] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
 
         const float r = (float) s_min / (float) s_max;
-        const int q0  = __float2int_rn((8.0f  * 127.0f / 43.0f) * r);
-        const int q1  = __float2int_rn((25.0f * 127.0f / 43.0f) * r);
-        const int q2v = __float2int_rn(127.0f * r);
+        const int q0  = __float2int_rn(16.0f * r);
+        const int q1  = __float2int_rn(50.0f * r);
+        const int q2v = __float2int_rn(86.0f * r);
 
         // Pack byte 0 of (q0, q1, q2v) into bytes [0, 1, 2] of lut_min_pos (and negated into lut_min_neg):
         //   inner perm: [q0, q1, q0, q0]  (byte 0 from q0, byte 4 = byte 0 of q1)
