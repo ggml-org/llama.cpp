@@ -2224,7 +2224,9 @@ static bool llama_sampler_temp_ext_backend_init(
     auto * sctx = (llama_sampler_temp_ext *) smpl->ctx;
     GGML_UNUSED(n_outputs_max_per_seq);
 
-    const bool res = llama_sampler_backend_support(smpl, buft);
+    // fall back to host when dyn_temp can hit 0 or pow(0, exponent) is undefined/non-zero
+    const bool res = (sctx->delta <= 0.0f || (sctx->temp > sctx->delta && sctx->exponent > 0.0f)) &&
+                     llama_sampler_backend_support(smpl, buft);
 
     sctx->init(res);
 
@@ -2261,7 +2263,7 @@ static void llama_sampler_temp_ext_backend_apply(
 
     // Calculate the entropy, entropy = -Σ(p * log(p)).
     struct ggml_tensor * log_probs   = ggml_log(ctx, probs_clamped);
-    struct ggml_tensor * p_log_p     = ggml_mul(ctx, probs_clamped, log_probs);
+    struct ggml_tensor * p_log_p     = ggml_mul(ctx, probs, log_probs);
     struct ggml_tensor * sum_p_log_p = ggml_sum(ctx, p_log_p);
     struct ggml_tensor * entropy     = ggml_scale(ctx, sum_p_log_p, -1.0f);
     ggml_set_name(log_probs,   "temp_ext_log_probs");
