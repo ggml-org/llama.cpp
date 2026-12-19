@@ -530,6 +530,15 @@ inline void init_pushconst_fastdiv(vk_mat_mat_push_constants &p, uint32_t blocks
     init_pushconst_fastdiv(p);
 }
 
+// r2 and r3 are the broadcast factors ne12/ne02 and ne13/ne03
+inline void init_pushconst_fastdiv(vk_op_mul_mat_small_k_push_constants &p, uint32_t r2, uint32_t r3) {
+    init_fastdiv_values(p.M,    p.M_mp,    p.M_L);
+    init_fastdiv_values(p.ne11, p.ne11_mp, p.ne11_L);
+    init_fastdiv_values(p.ne12, p.ne12_mp, p.ne12_L);
+    init_fastdiv_values(r2,     p.r2_mp,   p.r2_L);
+    init_fastdiv_values(r3,     p.r3_mp,   p.r3_L);
+}
+
 template <> inline void init_pushconst_fastdiv(vk_mat_mat_stream_k_fixup_push_constants &p) {
     uint32_t k_units_L, blocks_m_L, blocks_n_L, work_units_L, large_group_work_L;
     init_fastdiv_values(p.k_units_per_tile, p.k_units_mp, k_units_L);
