@@ -551,14 +551,16 @@ cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Finally, after finishing your build, you should be able to do something like this:
-```bash
-# Test the output binary
-# "-ngl 99" should offload all of the layers to GPU for most (if not all) models.
-./build/bin/llama-cli -m "PATH_TO_MODEL" -p "Hi you how are you" -ngl 99
+Check that the Vulkan backend detects your GPU without loading a model:
 
-# You should see in the output, ggml_vulkan detected your GPU. For example:
-# ggml_vulkan: Using Intel(R) Graphics (ADL GT2) | uma: 1 | fp16: 1 | warp size: 32
+```sh
+./build/bin/llama-cli --list-devices
+```
+
+Look for your GPU under `Available devices` with a name such as `Vulkan0`. Use the device name from the list to run a model:
+
+```sh
+./build/bin/llama-cli -m "PATH_TO_MODEL" -p "Hi you how are you" --device Vulkan0 -ngl 99
 ```
 
 ### For Mac users:
