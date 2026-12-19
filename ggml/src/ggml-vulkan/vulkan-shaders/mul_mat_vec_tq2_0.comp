@@ -10,7 +10,7 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 // ternary TQ2_0: w = (q - 1) * d. Same qs group/level layout as q2_K, but a
 // single f16 scale per 256-block and no mins:
 //   sum_e b_e * (q_e - 1) * d  =  d * (sum_e b_e * q_e  -  sum_e b_e)
-void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint col0) {
     const uint y_idx = i * QUANT_K + y_offset;
 
     [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
@@ -27,7 +27,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
 
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
             vec2 b0 =   load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 +  0);
             vec2 b16 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 +  8);
             vec2 b32 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 16);
@@ -81,8 +81,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    for (uint i0 = 0; i0 < num_blocks_per_row; i0 += it_size)
-        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+        for (uint i0 = 0; i0 < num_blocks_per_row; i0 += it_size)
+            calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, c);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

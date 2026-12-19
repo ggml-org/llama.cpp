@@ -8,7 +8,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i,
-                               const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+                               const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint col0) {
     // Compute starting index in matrix B for this superblock
     const uint y_idx = i * QUANT_K + 32 * ib32;
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
@@ -42,7 +42,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
         }
 
         // Loop over columns of the output
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
             // Compute base index for matrix B
             const uint base_b_idx = (j * p.batch_stride_b + b_offset + y_idx) / 4;
             vec4 b_vals[8];
@@ -109,8 +109,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, c);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
