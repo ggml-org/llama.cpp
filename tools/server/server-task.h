@@ -148,6 +148,7 @@ struct task_result_state {
     // track output item / content block state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+    bool message_started = false;
 
     // transcriptions API: true if a non-space char was sent
     bool asr_text_started = false;
@@ -519,6 +520,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     bool thinking_block_started = false;
     bool text_block_started     = false;
     bool asr_text_started       = false;
+    bool first_chunk            = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;
