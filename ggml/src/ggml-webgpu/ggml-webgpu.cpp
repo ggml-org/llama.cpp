@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #ifdef GGML_WEBGPU_GPU_PROFILE
 #    include <iomanip>
@@ -5103,6 +5104,15 @@ static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
                               WEBGPU_PARAMS_BUF_SIZE_BYTES, wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Uniform,
                               "memset_params_buf");
     ctx->webgpu_global_ctx->queue = ctx->webgpu_global_ctx->device.GetQueue();
+
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+    // registered once the driver is loaded, so that the device is destroyed before the driver cleans up at exit
+    static const int registered = std::atexit([] {
+        auto * reg_ctx = static_cast<ggml_backend_webgpu_reg_context *>(ggml_backend_webgpu_reg()->context);
+        reg_ctx->webgpu_global_ctx->device.Destroy();
+    });
+    GGML_UNUSED(registered);
+#endif
 
     GGML_LOG_INFO(
         "ggml_webgpu: adapter_info: vendor_id: %u | vendor: %s | architecture: %s | device_id: %u | name: %s | "
