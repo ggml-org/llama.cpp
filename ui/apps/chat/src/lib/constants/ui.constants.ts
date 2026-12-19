@@ -87,6 +87,9 @@ export const SIDEBAR_LIST_SCROLLER_ATTRIBUTE = 'data-sidebar-list-scroller';
  */
 export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px';
 
+/** Room between a sidebar section's heading and its first row, in the part that folds, so a folded section has none. */
+export const SIDEBAR_SECTION_LIST_CLASS = 'pt-4 md:pt-1';
+
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
 

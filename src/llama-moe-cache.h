@@ -108,12 +108,19 @@ public:
     // the largest ubatch that copies no host experts to a device, 0 if none
     uint32_t borrow_n_tokens() const;
 
+    // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
+    static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
+
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 
     // borrow up to size bytes of the compute buffer of the device, once per context
-    void borrow(ggml_backend_t backend, size_t size);
+    // plan_only: nothing moves to the compute buffer, borrow_size gives what would (for a model that is loaded without allocations)
+    void borrow(ggml_backend_t backend, size_t size, bool plan_only = false);
     bool borrow_active() const;
+
+    // size of the experts that the compute buffer of a device holds, nullptr for all the devices
+    size_t borrow_size(ggml_backend_dev_t dev) const;
 
     // the banks must be filled again, e.g. a graph without them used the compute buffer
     void borrow_invalidate();

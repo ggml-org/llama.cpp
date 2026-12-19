@@ -2,7 +2,7 @@
 #include "ggml-vulkan-shaderc.h"
 
 #include <shaderc/shaderc.hpp>
-#if !defined(NDEBUG) || defined(GGML_VULKAN_VALIDATE)
+#ifdef GGML_VULKAN_VALIDATE
 #include <spirv-tools/libspirv.h>
 #endif
 
@@ -110,7 +110,7 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
         error = "Shaderc failed to compile " + name + " (" + filename + "): " + result.GetErrorMessage();
         return {};
     }
-#if !defined(NDEBUG) || defined(GGML_VULKAN_VALIDATE)
+#ifdef GGML_VULKAN_VALIDATE
     spv_context context = spvContextCreate(spv16 ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
     spv_diagnostic diagnostic = nullptr;
     if (spvValidateBinary(context, result.cbegin(), result.cend() - result.cbegin(), &diagnostic) != SPV_SUCCESS) {

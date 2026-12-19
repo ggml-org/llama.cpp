@@ -49,9 +49,15 @@ int server_service_current_pid() {
 #endif
 }
 
+// server_service_running() holds the mutex for an instant, only a service still holds it after the retries
+static bool acquire_service_mutex(common_file_lock & mutex) {
+    int n_retries = 2;
+    return mutex.acquire([&]() { return n_retries-- > 0; });
+}
+
 bool server_service_running() {
     common_file_lock probe(server_service_mutex_path().string());
-    return !probe.acquire([]() { return false; });
+    return !acquire_service_mutex(probe);
 }
 
 void server_service_pid_kill(int pid) {
@@ -79,8 +85,8 @@ std::optional<server_service_lock> server_service_lock::read() {
         json data = json::parse(raw);
         server_service_lock lock;
         lock.pid   = json_value(data, "pid",   0);
-        lock.host  = json_value(data, "host",  std::string());
         lock.port  = json_value(data, "port",  0);
+        lock.url   = json_value(data, "url",   std::string());
         lock.sock  = json_value(data, "sock",  std::string());
         lock.build = json_value(data, "build", std::string());
         lock.args  = json_value(data, "args",  std::vector<std::string>());
@@ -96,8 +102,8 @@ void server_service_lock::write() const {
     common_create_directories(server_service_dir(), ec);
     json data = {
         {"pid",   pid},
-        {"host",  host},
         {"port",  port},
+        {"url",   url},
         {"sock",  sock},
         {"build", build},
         {"args",  args},
@@ -138,9 +144,71 @@ server_service_response server_service_request(const std::string & sock, const s
     return { res->status, res->body };
 }
 
+void server_service_stream(const std::string & sock, const std::string & path, const std::map<std::string, std::string> & params,
+                           const std::function<void(const char *, size_t)> & on_data) {
+    httplib::Client cli(sock);
+    cli.set_address_family(AF_UNIX);
+    cli.set_connection_timeout(2, 0);
+    // a followed stream is quiet while the model idles
+    cli.set_read_timeout(std::chrono::hours(24));
+
+    int status = 0;
+    std::string error_body;
+    auto res = cli.Get(path, httplib::Params(params.begin(), params.end()), httplib::Headers(),
+        [&](const httplib::Response & r) {
+            status = r.status;
+            return true;
+        },
+        [&](const char * data, size_t len) {
+            if (status == 200) {
+                on_data(data, len);
+            } else {
+                error_body.append(data, len);
+            }
+            return true;
+        });
+    if (!res) {
+        throw std::runtime_error("cannot reach the service at " + sock + ": " + httplib::to_string(res.error()));
+    }
+    if (status != 200) {
+        throw std::runtime_error("status " + std::to_string(status) + ": " + error_body);
+    }
+}
+
 //
 // routes
 //
+
+// the end of a lease, see server_service_leases
+struct server_service_lease {
+    std::function<void()> on_end;
+    ~server_service_lease() {
+        on_end();
+    }
+};
+
+static void server_service_lease_end(const std::shared_ptr<server_service_leases> & leases, server_models & models, const std::string & name) {
+    {
+        std::lock_guard<std::mutex> lk(leases->mutex);
+        if (--leases->per_model[name] > 0) {
+            return; // another terminal still holds it
+        }
+        leases->per_model.erase(name);
+    }
+    // unloading waits for the child, so it runs off the HTTP thread
+    std::thread([&models, name]() {
+        auto active = [](const server_model_meta & m) {
+            return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
+        };
+        auto meta = models.get_meta(name);
+        if (meta.has_value() && active(*meta)) {
+            SRV_INF("no terminal holds model name=%s anymore, unloading it\n", name.c_str());
+            const int port = meta->port;
+            models.unload(name);
+            models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
+        }
+    }).detach();
+}
 
 static void res_ok(std::unique_ptr<server_http_res> & res, const json & response_data) {
     res->status = 200;
@@ -158,7 +226,6 @@ bool server_service::init(const common_params & params,
                           const wrap_t & wrap,
                           std::function<void()> stop_server) {
     sock = params.service_sock;
-    host = params.hostnames.empty() ? "" : params.hostnames[0];
 
     // httplib reports a socket path that does not fit in sockaddr_un as a failed bind
     if (sock.size() > sizeof(sockaddr_un::sun_path)) {
@@ -168,7 +235,7 @@ bool server_service::init(const common_params & params,
 
     // the mutex makes this process the only service of the config directory before anything binds
     mutex = std::make_unique<common_file_lock>(server_service_mutex_path().string());
-    if (!mutex->acquire([]() { return false; })) {
+    if (!acquire_service_mutex(*mutex)) {
         auto lock = server_service_lock::read();
         SRV_ERR("a service is already running with pid %d\n", lock.has_value() ? lock->pid : 0);
         return false;
@@ -205,6 +272,8 @@ bool server_service::init(const common_params & params,
             {"sock",    models_routes.params.service_sock},
             {"build",   std::string(llama_build_info())},
             {"running", running},
+            {"check_router_options", true},
+            {"check_api_key_env", true},
         });
         return res;
     };
@@ -218,6 +287,7 @@ bool server_service::init(const common_params & params,
         opts.cwd     = json_value(body, "cwd",     std::string());
         opts.name    = json_value(body, "name",    std::string());
         opts.replace = json_value(body, "replace", false);
+        opts.check_router_options = json_value(body, "check_router_options", false);
         if (body.contains("env")) {
             for (const auto & [key, value] : body.at("env").items()) {
                 if (!value.is_string()) {
@@ -243,7 +313,7 @@ bool server_service::init(const common_params & params,
         return res;
     };
 
-    this->get_logs = [&models, &models_routes](const server_http_req & req) {
+    this->get_logs = [this, &models, &models_routes](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
         std::string name = req.get_param("model");
         if (name.empty()) {
@@ -261,11 +331,25 @@ bool server_service::init(const common_params & params,
             return res;
         }
         const bool follow = req.get_param("follow") == "1" || req.get_param("follow") == "true";
+        const bool lease  = follow && (req.get_param("lease") == "1" || req.get_param("lease") == "true");
+
+        std::shared_ptr<server_service_lease> held;
+        if (lease) {
+            const std::string model_name = meta->name;
+            {
+                std::lock_guard<std::mutex> lk(leases->mutex);
+                leases->per_model[model_name]++;
+            }
+            held = std::make_shared<server_service_lease>();
+            held->on_end = [leases = leases, &models, model_name]() {
+                server_service_lease_end(leases, models, model_name);
+            };
+        }
 
         res->status       = 200;
         res->content_type = "text/plain; charset=utf-8";
         auto seq = std::make_shared<uint64_t>(0);
-        res->next = [ring, seq, follow, &req, &models_routes](std::string & output) -> bool {
+        res->next = [ring, seq, follow, held, &req, &models_routes](std::string & output) -> bool {
             output.clear();
             while (true) {
                 std::vector<std::string> lines;
@@ -305,11 +389,16 @@ void server_service::stop() {
     ctx->stop();
 }
 
-void server_service::write_lock(int port, int argc, char ** argv) {
+void server_service::write_lock(const server_http_context & ctx_http, int argc, char ** argv) {
     server_service_lock lock;
     lock.pid   = server_service_current_pid();
-    lock.host  = host;
-    lock.port  = port;
+    lock.port  = ctx_http.port;
+    for (const auto & address : ctx_http.listening_addresses) {
+        if (!string_starts_with(address, "unix://")) {
+            lock.url = address;
+            break;
+        }
+    }
     lock.sock  = sock;
     lock.build = llama_build_info();
     for (int i = 1; i < argc; i++) {
