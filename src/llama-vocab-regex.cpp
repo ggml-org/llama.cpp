@@ -789,8 +789,8 @@ std::vector<size_t> llama_vocab_regex::split_slow(const std::vector<uint32_t> & 
         size_t prev = start;
         size_t pos  = start;
         size_t no_empty_at = SIZE_MAX;
-        size_t ms;
-        size_t me;
+        size_t ms = pos;
+        size_t me = pos;
         while (pos <= end && matcher.search(pos, no_empty_at, ms, me)) {
             if (ms > prev) {
                 res.push_back(ms - prev);
