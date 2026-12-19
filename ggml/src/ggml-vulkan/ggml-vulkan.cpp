@@ -7655,7 +7655,7 @@ void ggml_vk_matmul(
         const uint32_t groups_with_extra_unit = total_work_units % stream_k_groups;
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
             k_units_per_tile, work_units_per_group, groups_with_extra_unit,
             0, 0, 0, 0, 0, 0, 0, 0
         };
@@ -7701,7 +7701,7 @@ void ggml_vk_matmul(
                 uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
                 vk_mat_mat_push_constants pc = {
-                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, uint32_t(padded_n - n_base),
+                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, uint32_t(padded_n - n_base),
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 };
                 init_pushconst_fastdiv(pc);
@@ -7729,7 +7729,7 @@ void ggml_vk_matmul(
         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         };
         init_pushconst_fastdiv(pc1);
@@ -10371,11 +10371,16 @@ static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_
 // layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.
 static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n,
                                    vk_moe_fusion fusion, const vk_moe_down_sum & ds) {
-    const ggml_tensor * mm = cgraph->nodes[node_idx];
-    const ggml_tensor * last = cgraph->nodes[node_idx + n];
+    const auto begin = cgraph->nodes + node_idx;
+    const auto end = begin + n + 1;
+    const ggml_tensor * mm = *begin;
+    const ggml_tensor * last = *(end - 1);
+    // The fused kernel requires f32 for its intermediates and output.
+    if (std::any_of(begin, end, [](const ggml_tensor * node) { return node->type != GGML_TYPE_F32; })) {
+        return false;
+    }
     // The dispatch writes the last node as one contiguous output with an aligned offset. (An in-place ADD of the expert
-    // views would make it a strided view.) The fused ops make f32 tensors with their inputs' shapes, so the nodes after mm
-    // need few shape checks.
+    // views would make it a strided view.)
     if (!ggml_vk_moe_vec_supported(ctx, mm) ||
         !ggml_is_contiguous(last) ||
         get_misalign_bytes(ctx, last) != 0 ||
