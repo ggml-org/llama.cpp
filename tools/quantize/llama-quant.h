@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <climits>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,8 +25,8 @@
 #include <unordered_set>
 
 #include "ggml-cpp.h"
+#include "log.h"
 
-#include "../../src/llama-impl.h"
 #include "../../src/llama-model.h"
 #include "../../src/llama-ext.h"
 

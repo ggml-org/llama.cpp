@@ -8,6 +8,39 @@
 #    define quant_fseek fseeko
 #endif
 
+template <typename T>
+struct quant_no_init {
+    T value;
+    quant_no_init() = default;
+};
+
+LOG_ATTRIBUTE_FORMAT(1, 2)
+static std::string format(const char * fmt, ...) {
+    va_list ap;
+    va_list ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    const int size = vsnprintf(NULL, 0, fmt, ap);
+    GGML_ASSERT(size >= 0 && size < INT_MAX); // NOLINT
+    std::vector<char> buf(size + 1);
+    const int size2 = vsnprintf(buf.data(), size + 1, fmt, ap2);
+    GGML_ASSERT(size2 == size);
+    va_end(ap2);
+    va_end(ap);
+
+    return std::string(buf.data(), size);
+}
+
+static std::string format_tensor_shape(const ggml_tensor * t) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%6" PRId64, t->ne[0]);
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
+        snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), ", %6" PRId64, t->ne[i]);
+    }
+
+    return buf;
+}
+
 // result of parsing --tensor-type option
 // (changes to this struct must be reflected in tools/quantize/quantize.cpp)
 struct tensor_type_option {
@@ -542,7 +575,7 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
     const int64_t qk_k = ggml_blck_size(target_type);
     if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
     ++qs.n_fallback;
-    LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
+    LOG_WRN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
         t->name, ncols, qk_k, ggml_type_name(target_type));
 
     ggml_type fallback_type = fallback_type_for(target_type);
@@ -554,10 +587,10 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
         // this is very rare. we can either abort the quantization, or
         // fallback to F16 / F32.
         //
-        LLAMA_LOG_WARN("(WARNING: must use F16 due to unusual shape) ");
+        LOG_WRN("(WARNING: must use F16 due to unusual shape) ");
         fallback_type = GGML_TYPE_F16;
     }
-    LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(fallback_type));
+    LOG_WRN("-> falling back to %7s\n", ggml_type_name(fallback_type));
 
     return fallback_type;
 }
@@ -860,7 +893,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
         const bool manual = manual_type != GGML_TYPE_COUNT;
         if (manual && manual_type != new_type) {
-            LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
+            LOG_WRN("%s: %-36s - applying manual override: %s -> %s\n",
                 __func__, tensor->name, ggml_type_name(new_type), ggml_type_name(manual_type));
             new_type = manual_type;
         }
@@ -1184,7 +1217,7 @@ static llama_ftype source_ftype(const quant_source & src, const LLM_KV & kv) {
         case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
         default:
             {
-                LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+                LOG_WRN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
                 ftype = LLAMA_FTYPE_ALL_F32;
             } break;
     }
@@ -1451,7 +1484,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 f = std::fopen(fname, "wbx");
                 if (!f) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(errno))); }
                 std::fclose(f);
-                if (std::remove(fname) != 0) { LLAMA_LOG_WARN("%s: failed to remove %s: %s\n", func, fname, std::strerror(errno)); }
+                if (std::remove(fname) != 0) { LOG_WRN("%s: failed to remove %s: %s\n", func, fname, std::strerror(errno)); }
             } else {
                 const bool readable = f && (std::fgetc(f) != EOF || !std::ferror(f));
                 const int err = errno;
@@ -1466,7 +1499,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         const std::string tmp = checkpoint_file + ".tmp";
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (open error)\n", func, tmp.c_str());
+            LOG_WRN("\n\t%s: failed to save progress to %s (open error)\n", func, tmp.c_str());
             return;
         }
         ofs.write((const char *)& state_magic, sizeof(state_magic));
@@ -1502,17 +1535,17 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         ofs.close();
         if (werr || ofs.fail() || ofs.bad()) {
             std::remove(tmp.c_str());
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (write error)\n", func, tmp.c_str());
+            LOG_WRN("\n\t%s: failed to save progress to %s (write error)\n", func, tmp.c_str());
             return;
         }
 
         std::remove(checkpoint_file.c_str());
         if (std::rename(tmp.c_str(), checkpoint_file.c_str()) != 0) {
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (rename error), kept in %s\n", func, checkpoint_file.c_str(), tmp.c_str());
+            LOG_WRN("\n\t%s: failed to save progress to %s (rename error), kept in %s\n", func, checkpoint_file.c_str(), tmp.c_str());
             return;
         }
 
-        LLAMA_LOG_INFO("\t%s: saved target progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
+        LOG_INF("\t%s: saved target progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
     };
 
     // Load vector<type_choice> state from disk
@@ -1525,18 +1558,18 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         ifs.read((char *)& magic, sizeof(magic));
         ifs.read((char *)& id, sizeof(id));
         if (magic == (probed ? BPW_STATE_MAGIC : PROBE_STATE_MAGIC)) {
-            LLAMA_LOG_WARN("%s: %s holds scores from a previous run %s, rescoring\n",
+            LOG_WRN("%s: %s holds scores from a previous run %s, rescoring\n",
                 func, checkpoint_file.c_str(), probed ? "without dKL probes" : "with dKL probes");
             return {};
         }
 
         if (id != model_id) {
-            LLAMA_LOG_WARN("%s: state file does not match this model, imatrix or pruned layers, ignoring\n", func);
+            LOG_WRN("%s: state file does not match this model, imatrix or pruned layers, ignoring\n", func);
             return {};
         }
 
         if (magic != state_magic) {
-            LLAMA_LOG_WARN("%s: invalid state file, ignoring\n", func);
+            LOG_WRN("%s: invalid state file, ignoring\n", func);
             return {};
         }
 
@@ -1548,7 +1581,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             uint32_t len = 0;
             ifs.read((char *)& len, sizeof(len));
             if (len >= GGML_MAX_NAME) {
-                LLAMA_LOG_WARN("%s: state file name length exceeds limits, ignoring\n", func);
+                LOG_WRN("%s: state file name length exceeds limits, ignoring\n", func);
                 return {};
             }
             std::string name(len, '\0');
@@ -1559,7 +1592,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ifs.read((char *)& sz, sizeof(sz));
             if (!ifs.good()) { break; }
             if (sz == 0 || sz > std::size(quant_types)) {
-                LLAMA_LOG_WARN("%s: candidate count out of range, ignoring state file\n", func);
+                LOG_WRN("%s: candidate count out of range, ignoring state file\n", func);
                 return {};
             }
             ifs.read((char *)& si.choice, sizeof(si.choice));
@@ -1577,7 +1610,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 ifs.read((char *)& t, sizeof(t));
                 if (!ifs.good()) { break; }
                 if (std::find(std::begin(quant_types), std::end(quant_types), t) == std::end(quant_types)) {
-                    LLAMA_LOG_WARN("%s: candidate type is not in the selection pool, ignoring state file\n", func);
+                    LOG_WRN("%s: candidate type is not in the selection pool, ignoring state file\n", func);
                     return {};
                 }
                 cd.type = (ggml_type)t;
@@ -1592,11 +1625,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         if (!ifs.good()) {
-            LLAMA_LOG_WARN("%s: state file truncated or read error, ignoring\n", func);
+            LOG_WRN("%s: state file truncated or read error, ignoring\n", func);
             return {};
         }
 
-        LLAMA_LOG_INFO("\t%s: using %s (data for %zu tensors loaded)\n", func, checkpoint_file.c_str(), out.size());
+        LOG_INF("\t%s: using %s (data for %zu tensors loaded)\n", func, checkpoint_file.c_str(), out.size());
         return out;
     };
 
@@ -1605,13 +1638,13 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         if (interrupted) {
             if (qs.params->state_file) {
                 if (qs.has_ignored_types) {
-                    LLAMA_LOG_WARN("\n\t%s: interrupted; state checkpoint is not written while --target-exclude is active\n", func);
+                    LOG_WRN("\n\t%s: interrupted; state checkpoint is not written while --target-exclude is active\n", func);
                 } else {
-                    LLAMA_LOG_INFO("\n\t%s: interrupted, saving progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
+                    LOG_INF("\n\t%s: interrupted, saving progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
                     save_state(all_tensors);
                 }
             } else {
-                LLAMA_LOG_INFO("\n\t%s: interrupted\n", func);
+                LOG_INF("\n\t%s: interrupted\n", func);
             }
 
             throw std::runtime_error("interrupted");
@@ -1912,7 +1945,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         size_t p = 0;
         while (p < n && (* stats_schema)[p] != stat_names[i]) { ++p; }
         if (p == n) {
-            LLAMA_LOG_WARN("%s: statistics have no %s metric, skipping CNIF; model quality may be compromised\n", func, stat_names[i]);
+            LOG_WRN("%s: statistics have no %s metric, skipping CNIF; model quality may be compromised\n", func, stat_names[i]);
             use_cnif = false;
         }
         stat_pos[i] = p;
@@ -2434,7 +2467,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
     auto process_tensor = [&](
         const quant_tensor_weight * tw,
-        std::vector<no_init<uint8_t>> & thread_local_buffer,
+        std::vector<quant_no_init<uint8_t>> & thread_local_buffer,
         std::vector<float> & f32_sample,
         std::vector<float> & smoothed_sample,
         std::vector<float> & val_cache,
@@ -2501,7 +2534,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         {
             std::lock_guard<std::mutex> lock(log_mutex);
-            LLAMA_LOG_INFO("\t%s: - processing tensor %45s \t(%12" PRId64 " elements)\n", func, name.c_str(), ggml_nelements(tensor));
+            LOG_INF("\t%s: - processing tensor %45s \t(%12" PRId64 " elements)\n", func, name.c_str(), ggml_nelements(tensor));
         }
 
         const size_t tensor_nbytes = ggml_nbytes(tensor);
@@ -2613,7 +2646,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             } else {
                 std::lock_guard<std::mutex> lock(log_mutex);
                 out_ptr = nullptr;
-                LLAMA_LOG_WARN("%s: side data mismatch for %s\n", func, name.c_str());
+                LOG_WRN("%s: side data mismatch for %s\n", func, name.c_str());
             }
         };
 
@@ -2843,7 +2876,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         for (int i = 0; i < n_workers; ++i) {
             threads.emplace_back([&](){
                 try {
-                    std::vector<no_init<uint8_t>> buf;
+                    std::vector<quant_no_init<uint8_t>> buf;
                     std::vector<float> f32_sample;
                     std::vector<float> smoothed_sample;
                     std::vector<float> val_cache;
@@ -2893,7 +2926,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
     throw_if_aborted(all_tensors);
     if (qs.params->state_file) {
-        if (qs.has_ignored_types) { LLAMA_LOG_WARN("\t%s: state checkpoint cannot be saved while --target-exclude is active\n", func); }
+        if (qs.has_ignored_types) { LOG_WRN("\t%s: state checkpoint cannot be saved while --target-exclude is active\n", func); }
         else { save_state(all_tensors); }
     }
 
@@ -2929,7 +2962,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             }
 
             if (!std::isfinite(row->second) || row->second <= 0.0) {
-                LLAMA_LOG_WARN("%s: dKL %g of %s at %s is not finite and positive, the tensor is not probed\n",
+                LOG_WRN("%s: dKL %g of %s at %s is not finite and positive, the tensor is not probed\n",
                     func, row->second, name.c_str(), ggml_type_name(pt));
                 unprobed.insert(name);
                 n_bad_dkl++;
@@ -2939,7 +2972,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const auto ev = std::find_if(tn.evaluations.begin(), tn.evaluations.end(), [&](const type_scores & c) { return c.type == pt; });
             if (ev == tn.evaluations.end()) {
                 if (qs.ignored_types[pt]) {
-                    LLAMA_LOG_WARN("%s: --target-exclude excludes %s, the probe type of %s, the tensor is not probed\n",
+                    LOG_WRN("%s: --target-exclude excludes %s, the probe type of %s, the tensor is not probed\n",
                         func, ggml_type_name(pt), name.c_str());
                     unprobed.insert(name);
                     n_excluded++;
@@ -2964,7 +2997,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             n_stray      += it == probe_types.end();
             n_other_type += it != probe_types.end() && it->second != row.first.second;
         }
-        LLAMA_LOG_INFO("\t%s: measured scores for %zu tensors, %zu not probed, %zu dKL probes with no matching tensor\n",
+        LOG_INF("\t%s: measured scores for %zu tensors, %zu not probed, %zu dKL probes with no matching tensor\n",
             func, probe_scale.size(), unprobed.size(), n_stray);
 
         if (probe_scale.empty()) {
@@ -2985,7 +3018,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     if (!unprobed.count(name)) { continue; }
                     const ggml_type type = mix_t.at(name);
                     if (measured_pins.emplace(name, type).second) { unprobed_pins.insert(name); }
-                    LLAMA_LOG_INFO("\t%s: unprobed tensor %s keeps %s\n",
+                    LOG_INF("\t%s: unprobed tensor %s keeps %s\n",
                         func, name.c_str(), ggml_type_name(type));
                 }
 
@@ -3005,7 +3038,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 const std::string name = ggml_get_name(tw->tensor);
                 const auto it = scores.find(name);
                 if (it == scores.end()) { continue; }
-                LLAMA_LOG_INFO("\t%s: score: %-30.30s\t%-10.8sdkl=%-30.18gerr=%-25.18gscale=%-25.18g\n",
+                LOG_INF("\t%s: score: %-30.30s\t%-10.8sdkl=%-30.18gerr=%-25.18gscale=%-25.18g\n",
                     func, name.c_str(), ggml_type_name(it->second.type), it->second.dkl, it->second.error, probe_scale.at(name));
             }
         }
@@ -3094,7 +3127,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     if (!clamped) {
         budget_bytes = total_budget_bytes - total_fixed_bytes;
         if (!pinned_tensors.empty() && budget_bytes > max_total_bytes) {
-            LLAMA_LOG_WARN("\t%s: target %s is not reachable with the pinned tensors (maximum ~%s); clamping to maximum\n",
+            LOG_WRN("\t%s: target %s is not reachable with the pinned tensors (maximum ~%s); clamping to maximum\n",
                 func, requested.c_str(), size_str(total_fixed_bytes + max_total_bytes).c_str());
         }
     } else {
@@ -3104,7 +3137,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         }
 
         const std::string pinned_min = pinned_tensors.empty() ? "" : format(" (~%s with the pinned tensors)", size_str(min_bytes).c_str());
-        LLAMA_LOG_WARN("\t%s: requested %s is smaller than minimum possible model size (~%s); clamping to minimum%s\n",
+        LOG_WRN("\t%s: requested %s is smaller than minimum possible model size (~%s); clamping to minimum%s\n",
             func, requested.c_str(), size_str(unpinned_min_bytes).c_str(), pinned_min.c_str());
 
         budget_bytes = min_total_bytes;
@@ -3121,11 +3154,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         const double shared_bpw = std::max(0.0, 8.0 * ((double)total_budget_bytes - (double)other_fixed_bytes) / (double)(pinned_elements + rest_elements));
         const double rest_bpw = 8.0 * (double)std::min(budget_bytes, max_total_bytes) / (double)rest_elements;
         const std::string n_unprobed = unprobed_pins.empty() ? "" : format(" (%zu unprobed)", unprobed_pins.size());
-        LLAMA_LOG_INFO("\t%s: pinning %zu tensors%s (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
+        LOG_INF("\t%s: pinning %zu tensors%s (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
             func, pinned_tensors.size(), n_unprobed.c_str(), 100.0 * pinned_elements / (pinned_elements + rest_elements), rest_bpw);
 
         if (!clamped && rest_bpw < boost_taper && shared_bpw >= boost_taper) {
-            LLAMA_LOG_WARN("\t%s: remaining bpw is below the %.1f safety limit; model's quality may be severely compromised\n", func, boost_taper);
+            LOG_WRN("\t%s: remaining bpw is below the %.1f safety limit; model's quality may be severely compromised\n", func, boost_taper);
         }
     }
 
@@ -3139,7 +3172,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         pinned.reserve(pinned_tensors.size());
         for (const auto & tn : pinned_tensors) { pinned[ggml_get_name(tn.w->tensor)] = & tn; }
 
-        if (!scored) { LLAMA_LOG_INFO("\t%s: tensor quantization mix:\n", func); }
+        if (!scored) { LOG_INF("\t%s: tensor quantization mix:\n", func); }
         for (const auto * tn : tensors) {
             const std::string name = ggml_get_name(tn->tensor);
 
@@ -3158,7 +3191,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 quant_mix[name] = choice.type;
                 if (scored) { continue; }
 
-                LLAMA_LOG_INFO("\t%s: %45s %s\t%8s, \t%1.4f bpw,\terror: %.4f%s\n",
+                LOG_INF("\t%s: %45s %s\t%8s, \t%1.4f bpw,\terror: %.4f%s\n",
                     func,
                     name.c_str(),
                     tp.boost > 1.0f ? "⬆︎" : "-",
@@ -3458,7 +3491,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 }
 
                 if (fill_bpw == TBT_INFINITY && qs.ignored_types[fill]) {
-                    LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n",
+                    LOG_WRN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n",
                         func, ggml_type_name(fill));
                 } else {
                     size_t locked_bytes = 0;
@@ -3723,7 +3756,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         values_data = & vdata;
         if (values_data) {
-            LLAMA_LOG_INFO("%s: have importance matrix data with %d entries", __func__, (int)values_data->size());
+            LOG_INF("%s: have importance matrix data with %d entries", __func__, (int)values_data->size());
             qs.has_imatrix = true;
             // check imatrix for nans or infs
             for (const auto & kv : * values_data) {
@@ -3741,7 +3774,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         activations_data = & adata;
         if (activations_data) {
-            LLAMA_LOG_INFO(" - %d activations", (int)activations_data->size());
+            LOG_INF(" - %d activations", (int)activations_data->size());
             qs.has_activations = true;
             // check activations for nans or infs
             for (const auto & kv : * activations_data) {
@@ -3762,11 +3795,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
 
         statistics_data = & sdata;
-        if (statistics_data) { LLAMA_LOG_INFO(" and %d statistics", (int)statistics_data->size());
+        if (statistics_data) { LOG_INF(" and %d statistics", (int)statistics_data->size());
         }
     }
 
-    LLAMA_LOG_INFO("\n");
+    LOG_INF("\n");
 
     const size_t align = GGUF_DEFAULT_ALIGNMENT;
     gguf_context_ptr ctx_out { gguf_init_empty() };
@@ -3797,7 +3830,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_STR) {
                 gguf_set_val_str(ctx_out.get(), kvo->key, kvo->val_str);
             } else {
-                LLAMA_LOG_WARN("%s: unknown KV override type for key %s\n", __func__, kvo->key);
+                LOG_WRN("%s: unknown KV override type for key %s\n", __func__, kvo->key);
             }
         }
     }
@@ -3822,12 +3855,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     for (const auto & it : src.weights) {
         const std::string remapped_name(remap_layer(it.first, prune_list, mapped, blk_id));
         if (remapped_name.empty()) {
-            LLAMA_LOG_DEBUG("%s: pruning tensor %s\n", __func__, it.first.c_str());
+            LOG_DBG("%s: pruning tensor %s\n", __func__, it.first.c_str());
             continue;
         }
         if (remapped_name != it.first) {
             ggml_set_name(it.second.tensor, remapped_name.c_str());
-            LLAMA_LOG_DEBUG("%s: tensor %s remapped to %s\n", __func__, it.first.c_str(), ggml_get_name(it.second.tensor));
+            LOG_DBG("%s: tensor %s remapped to %s\n", __func__, it.first.c_str(), ggml_get_name(it.second.tensor));
         }
         if (tensor_name_match_unused_kv(it.first, n_unused_kv_from)) { unused_kv_tensors.insert(remapped_name); }
 
@@ -3881,7 +3914,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
-            LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
+            LOG_INF("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
         }
 
@@ -3896,12 +3929,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
             if (params->dry_run) { will_require_imatrix = true; }
             else {
-                LLAMA_LOG_ERROR("\n============================================================================\n"
-                                " ERROR: this quantization requires an importance matrix!\n"
-                                "        - offending tensor: %s\n"
-                                "        - target type: %s\n"
-                                "============================================================================\n\n",
-                                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+                LOG_ERR("\n============================================================================\n"
+                        " ERROR: this quantization requires an importance matrix!\n"
+                        "        - offending tensor: %s\n"
+                        "        - target type: %s\n"
+                        "============================================================================\n\n",
+                        metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
                 throw std::runtime_error("this quantization requires an imatrix!");
             }
         }
@@ -3918,8 +3951,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
 
         if (!no_imatrix.empty()) {
-            LLAMA_LOG_WARN("%s: %zu quantizable tensors have no imatrix data:\n", __func__, no_imatrix.size());
-            for (const auto & name : no_imatrix) { LLAMA_LOG_WARN("%s:     %s\n", __func__, name.c_str()); }
+            LOG_WRN("%s: %zu quantizable tensors have no imatrix data:\n", __func__, no_imatrix.size());
+            for (const auto & name : no_imatrix) { LOG_WRN("%s:     %s\n", __func__, name.c_str()); }
         }
     }
 
@@ -3938,9 +3971,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     std::vector<std::thread> workers;
     workers.reserve(nthread);
 
-    std::vector<no_init<uint8_t>> read_data;
-    std::vector<no_init<uint8_t>> work;
-    std::vector<no_init<float>> f32_conv_buf;
+    std::vector<quant_no_init<uint8_t>> read_data;
+    std::vector<quant_no_init<uint8_t>> work;
+    std::vector<quant_no_init<float>> f32_conv_buf;
 
     const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
 
@@ -3948,12 +3981,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     if ((params->target_bpw != -1.0f || params->target_size != -1) && !params->only_copy) {
         if (params->imatrix) {
             if (params->pure) {
-                LLAMA_LOG_WARN("%s: --target-bpw/--target-size specified with --pure, ignoring --pure\n", __func__);
+                LOG_WRN("%s: --target-bpw/--target-size specified with --pure, ignoring --pure\n", __func__);
             }
             if (params->target_size >= 0) {
-                LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve file size %.2f MiB\n", __func__, (double)params->target_size / 1024.0 / 1024.0);
+                LOG_INF("%s: computing tensor quantization mix to achieve file size %.2f MiB\n", __func__, (double)params->target_size / 1024.0 / 1024.0);
             } else {
-                LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve %.4f bpw\n", __func__, params->target_bpw);
+                LOG_INF("%s: computing tensor quantization mix to achieve %.4f bpw\n", __func__, params->target_bpw);
             }
 
             if (qs.has_ignored_types) {
@@ -3965,12 +3998,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     }
                 }
 
-                LLAMA_LOG_INFO("%s: --target-exclude ignores quant types: %s\n", __func__, excluded.c_str());
+                LOG_INF("%s: --target-exclude ignores quant types: %s\n", __func__, excluded.c_str());
 
                 // pinned types have precedence over ignored
                 for (const auto & p : qs.tensor_type_patterns) {
                     if (p.type < GGML_TYPE_COUNT && qs.ignored_types[p.type]) {
-                        LLAMA_LOG_WARN("%s: --tensor-type pattern '%s' pins type %s which is ignored by --target-exclude, keeping the pinned type\n",
+                        LOG_WRN("%s: --tensor-type pattern '%s' pins type %s which is ignored by --target-exclude, keeping the pinned type\n",
                             __func__, p.pattern.c_str(), ggml_type_name(p.type));
                     }
                 }
@@ -3981,7 +4014,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 };
                 for (const auto & [flag, type] : type_flags) {
                     if (type < GGML_TYPE_COUNT && qs.ignored_types[type]) {
-                        LLAMA_LOG_WARN("%s: %s pins type %s which is ignored by --target-exclude, keeping the pinned type\n", __func__, flag, ggml_type_name(type));
+                        LOG_WRN("%s: %s pins type %s which is ignored by --target-exclude, keeping the pinned type\n", __func__, flag, ggml_type_name(type));
                     }
                 }
             }
@@ -4087,8 +4120,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             return source_read(src, weight, offs, size, read_data.data());
         };
 
-        LLAMA_LOG_INFO("[%4d/%4d] %-36s - [%s], type = %6s, ",
-            ++idx, (int) src.weights.size(), ggml_get_name(tensor), llama_format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
+        LOG_INF("[%4d/%4d] %-36s - [%s], type = %6s, ",
+            ++idx, (int) src.weights.size(), ggml_get_name(tensor), format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
 
         const ggml_type cur_type = tensor->type;
         const ggml_type new_type = tm.target_type;
@@ -4102,11 +4135,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             // the --dry-run option calculates the final quantization size without quantizing
             if (quantize) {
                 new_size = ggml_nrows(tensor) * ggml_row_size(new_type, tensor->ne[0]);
-                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0, ggml_type_name(new_type));
+                LOG_INF("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0, ggml_type_name(new_type));
                 if (!will_require_imatrix && tm.requires_imatrix) { will_require_imatrix = true; }
             } else {
                 new_size = tensor_size;
-                LLAMA_LOG_INFO("size = %.2f MiB\n", new_size/1024.0/1024.0);
+                LOG_INF("size = %.2f MiB\n", new_size/1024.0/1024.0);
             }
             total_size_org += tensor_size;
             total_size_new += new_size;
@@ -4114,7 +4147,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             // no --dry-run, perform quantization
             if (!quantize) {
                 new_size = tensor_size;
-                LLAMA_LOG_INFO("size = %.2f MiB\n", tensor_size/1024.0/1024.0);
+                LOG_INF("size = %.2f MiB\n", tensor_size/1024.0/1024.0);
 
                 // copy in slabs of whole rows, so that each slab can be validated
                 const size_t row_size   = ggml_row_size(tensor->type, tensor->ne[0]);
@@ -4129,12 +4162,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 if (values_data) {
                     auto it = values_data->find(tm.remapped_imatrix_name);
                     if (it == values_data->end()) {
-                        LLAMA_LOG_INFO("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
+                        LOG_INF("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
                     } else {
                         if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
                             imatrix = it->second.data();
                         } else {
-                            LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
+                            LOG_INF("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
                                     (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name);
 
                             // this can happen when quantizing an old mixtral model with split tensors with a new incompatible imatrix
@@ -4149,10 +4182,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     }
                 }
                 if (!imatrix && tm.requires_imatrix) {
-                    LLAMA_LOG_ERROR("\n\n============================================================\n");
-                    LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
-                    LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
-                    LLAMA_LOG_ERROR("============================================================\n\n");
+                    LOG_ERR("\n\n============================================================\n");
+                    LOG_ERR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
+                    LOG_ERR("The result will be garbage, so bailing out\n");
+                    LOG_ERR("============================================================\n\n");
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
                 }
 
@@ -4160,7 +4193,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
                 }
 
-                LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
+                LOG_INF("converting to %7s ", ggml_type_name(new_type));
+                common_log_flush(common_log_main());
                 fflush(stdout);
 
                 const int64_t n_per_row = tensor->ne[0];
@@ -4208,7 +4242,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
                 }
-                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
+                LOG_INF("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
             }
             total_size_org += tensor_size;
             total_size_new += new_size;
@@ -4224,15 +4258,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     if (!params->dry_run) { close_ofstream(); }
 
-    LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/src.n_elements);
-    LLAMA_LOG_INFO("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/1024.0/1024.0, total_size_new*8.0/src.n_elements);
+    LOG_INF("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/src.n_elements);
+    LOG_INF("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/1024.0/1024.0, total_size_new*8.0/src.n_elements);
 
     if (!params->imatrix && params->dry_run && will_require_imatrix) {
-        LLAMA_LOG_WARN("%s: WARNING: dry run completed successfully, but actually completing this quantization will require an imatrix!\n", __func__);
+        LOG_WRN("%s: WARNING: dry run completed successfully, but actually completing this quantization will require an imatrix!\n", __func__);
     }
 
     if (qs.n_fallback > 0) {
-        LLAMA_LOG_WARN("%s: WARNING: %d of %d tensor(s) required fallback quantization\n", __func__, qs.n_fallback, (int) src.weights.size());
+        LOG_WRN("%s: WARNING: %d of %d tensor(s) required fallback quantization\n", __func__, qs.n_fallback, (int) src.weights.size());
     }
 }
 
@@ -4270,13 +4304,16 @@ llama_model_quantize_params model_quantize_default_params() {
 }
 
 uint32_t model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params) {
+    uint32_t res = 0;
     try { llama_model_quantize_impl(fname_inp, fname_out, params); }
     catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
-        return 1;
+        LOG_ERR("%s: failed to quantize: %s\n", __func__, err.what());
+        res = 1;
     }
 
-    return 0;
+    common_log_flush(common_log_main());
+
+    return res;
 }
 
 // Helper functions for external tools exposed in llama-ext.h
