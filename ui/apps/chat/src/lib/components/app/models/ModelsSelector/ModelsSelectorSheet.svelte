@@ -32,7 +32,7 @@
 		SHEET_AUTO_HEIGHT_CLASS,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
-	import { ModelsSheetPage } from '#lib/enums/index.ts';
+	import { ModelNameStyle, ModelsSheetPage } from '#lib/enums/index.ts';
 	import { useLongPress } from '#lib/hooks/use-long-press.svelte.ts';
 	import { useReasoningMenu } from '#lib/hooks/use-reasoning-menu.svelte.ts';
 	import {
@@ -253,7 +253,7 @@
 	});
 
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 
 	// the height of the sheet's floating foot, which the list keeps clear below its last row

@@ -7,10 +7,10 @@ import { demoMcpServerSettings } from './fixtures/demo-config.ts';
 import { mockLlamaServer, type MockServerOptions } from './fixtures/llama-server.ts';
 import { generateTrace } from './fixtures/traces.ts';
 import { Demo, prepareDemoPage, recordDemo } from '@ggml-org/llama-demo';
-import { type Locator, type Page, test as base, type TestInfo } from '@playwright/test';
+import { type Page, test as base, type TestInfo } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 const VIDEOS_DIR = resolve(import.meta.dirname, 'videos');
 const BRAND_DIR = resolve(import.meta.dirname, '../node_modules/@ggml-org/llama-brand');
@@ -67,48 +67,22 @@ function loadTrace(name: string, dir: string): string {
 	return readFileSync(join(dir, `${name}.jsonl`), 'utf8');
 }
 
-/** Imports conversations through Settings > Data, like a user would. */
+/** Imports conversations by dropping their file on the app, like a user would. */
 export async function importTraces(page: Page, file: string): Promise<void> {
-	// the expanded sidebar adds the shortcut to the name
-	const settings = page.getByRole('button', { name: /^Settings(\s|$)/ }).first();
-	const reachable = (target: Locator) =>
-		target.click({ timeout: 2000, trial: true }).then(
-			() => true,
-			() => false
-		);
-	// a collapsed sidebar can sit under the page: on a phone the page's menu key slides it aside,
-	// on a desktop its logo expands it
-	const keys = [
-		page.locator('xpath=//button[@aria-label="Expand navigation"][not(ancestor::aside)]'),
-		page.locator('aside button[aria-label="Expand navigation"]')
-	];
+	const dataTransfer = await page.evaluateHandle(
+		({ content, name }) => {
+			const transfer = new DataTransfer();
 
-	// a few rounds, as a cold dev server reloads the page once it has optimized its dependencies,
-	// which can land right after a key opened the sidebar and close it again
-	for (let round = 0; round < 3 && !(await reachable(settings)); round++) {
-		for (const key of keys) {
-			if (await reachable(settings)) break;
+			transfer.items.add(new File([content], name, { type: 'application/jsonl' }));
 
-			if ((await key.count()) > 0 && (await reachable(key.first()))) await key.first().click();
-		}
-	}
+			return transfer;
+		},
+		{ content: readFileSync(file, 'utf8'), name: basename(file) }
+	);
 
-	await settings.click();
-
-	// a dialog on a desktop or tablet, a page of its own on a phone
-	const settingsView = page
-		.getByRole('dialog')
-		.or(page.getByRole('heading', { exact: true, level: 1, name: 'Settings' }));
-
-	await settingsView.first().waitFor();
-
-	const scope = (await page.getByRole('dialog').count()) > 0 ? page.getByRole('dialog') : page;
-
-	// import sits in General, the section settings open on, so there is no section to pick
-	const chooser = page.waitForEvent('filechooser');
-
-	await scope.getByRole('button', { name: /^Drop files here/ }).click();
-	await (await chooser).setFiles(file);
+	// the app takes drops once it has mounted
+	await page.getByRole('main').waitFor();
+	await page.dispatchEvent('body', 'drop', { dataTransfer });
 
 	// one conversation gets a preview, then a prompt to open it; several get a picker, then a list
 	const notNow = page.getByRole('button', { exact: true, name: 'Not now' });

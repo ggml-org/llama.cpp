@@ -1,0 +1,102 @@
+{%- macro content(message, state) -%}
+    {%- set state.sep = '\n\n' if state.text else '' -%}
+    {%- if message.content is string and message.content -%}
+        {{- state.sep + message.content -}}
+        {%- set state.text = true -%}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}
+                {%- if part.text -%}
+                    {{- state.sep + part.text -}}
+                    {%- set state.sep = '' -%}
+                    {%- set state.text = true -%}
+                {%- endif -%}
+            {%- elif part.type in ['image', 'image_url'] and message.role in ['user', 'tool'] -%}
+                {{- '[IMG]' -}}
+                {%- set state.sep = '' -%}
+                {%- set state.text = false -%}
+            {%- elif part.type == 'thinking' and message.role == 'assistant' -%}
+                {{- '[THINK]' + part.thinking -}}
+                {%- set state.sep = '' -%}
+                {%- set state.text = false -%}
+                {%- if part.closed is not defined or part.closed -%}
+                    {{- '[/THINK]' -}}
+                {%- endif -%}
+            {%- else -%}
+                {{- raise_exception('Unsupported content for ' + message.role) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
+{%- for message in messages -%}
+    {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
+    {%- set last = loop.last or messages[loop.index].role != message.role -%}
+    {%- if first or message.role == 'system' -%}
+        {%- set ns.text = false -%}
+    {%- endif -%}
+    {%- if message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + content(message, ns) + '[/SYSTEM_PROMPT]' -}}
+    {%- elif message.role == 'user' -%}
+        {%- if ns.first_user -%}
+            {%- set ns.first_user = false -%}
+            {%- if tools -%}
+                {{- '[AVAILABLE_TOOLS][' -}}
+                {%- for tool in tools -%}
+                    {%- set fn = tool.function -%}
+                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
+                    {{- {'type': 'function', 'function': spec} | tojson -}}
+                    {%- if not loop.last %}{{ ', ' }}{% endif -%}
+                {%- endfor -%}
+                {{- '][/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {%- set effort = reasoning_effort | default('high', true) -%}
+            {%- if effort not in ['low', 'high', 'max'] -%}
+                {{- raise_exception('reasoning_effort must be low, high or max') -}}
+            {%- endif -%}
+            {%- set settings = {'reasoning_effort': effort} -%}
+            {%- if json_schema is defined and json_schema is not none -%}
+                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
+        {%- endif -%}
+        {%- if first %}{{ '[INST]' }}{% endif -%}
+        {{- content(message, ns) -}}
+        {%- if last %}{{ '[/INST]' }}{% endif -%}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.reasoning_content -%}
+            {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+            {%- set ns.text = false -%}
+        {%- endif -%}
+        {{- content(message, ns) -}}
+        {%- if first %}{% set ns.calls = [] %}{% endif -%}
+        {%- set ns.calls = ns.calls + (message.tool_calls or []) -%}
+        {%- if last -%}
+            {%- for call in ns.calls -%}
+                {%- set args = call.function.arguments or {} -%}
+                {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' -}}
+                {{- args if args is string else args | tojson -}}
+            {%- endfor -%}
+            {%- if not message.prefix %}{{ eos_token }}{% endif -%}
+        {%- endif -%}
+    {%- elif message.role == 'tool' -%}
+        {%- set ns.results = ns.results + [message] -%}
+        {%- if last -%}
+            {%- set ids = ns.calls | map(attribute='id') | list -%}
+            {%- for id in ids if id -%}
+                {%- for result in ns.results if result.tool_call_id == id -%}
+                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                {%- endfor -%}
+            {%- endfor -%}
+            {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}
+                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+            {%- endfor -%}
+            {%- set ns.results = [] -%}
+            {%- set ns.calls = [] -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported role: ' + message.role) -}}
+    {%- endif -%}
+{%- endfor -%}

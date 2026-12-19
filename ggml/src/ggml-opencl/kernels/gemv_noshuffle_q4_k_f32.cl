@@ -377,8 +377,10 @@ inline float glu_apply(int glu_op, float g, float u) {
         return g*u*(g > 0.0f);
     } else if (glu_op == 4) { // GEGLU_ERF
         act = 0.5f*g*(1.0f + erf(g*GLU_SQRT_2_INV));
-    } else {                  // GEGLU_QUICK (glu_op == 5)
+    } else if (glu_op == 5) { // GEGLU_QUICK
         act = g*(1.0f/(1.0f + exp(GLU_QUICK_COEF*g)));
+    } else {                  // not fused by the host
+        act = NAN;
     }
     return act*u;
 }

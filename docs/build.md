@@ -441,28 +441,18 @@ On Linux it is possible to use unified memory architecture (UMA) to share main m
 
 This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1200, gfx1201) through the HRX runtime. The backend is experimental. Kernels are written in Loom and compiled for the GPU at first use, so ROCm is not required.
 
-Build and install the HRX SDK v0.2.0 from the [hrx-system release](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) source:
+The backend statically links the HRX runtime and Loom compiler. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
+
+Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
 
 ```bash
-curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz
-cd hrx-system-0.2.0
-python3 dev.py cmake setup
-source .venv/bin/activate
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
-      -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
-cmake --build build --target hrx hrx-info loomc_shared loom-link
-cmake --install build --prefix /path/to/hrx-sdk --component HrxPublicDist
-cmake --install build --prefix /path/to/hrx-sdk --component IREETool-loom-link
+cmake -B build -DGGML_HRX=ON
+cmake --build build --config Release -j4
 ```
 
-The HRX build converts the Loom kernels to `.loomb` files with `loom-link`. It looks for `loom-link` in the `bin` directory of the SDK. Set `GGML_HRX_LOOM_LINK` to use another path.
+To use a local copy of HRX, pass `-DGGML_HRX_SOURCE_DIR=/path/to/hrx-system` or set the `GGML_HRX_SOURCE_DIR` environment variable. To use HRX's pinned developer tools, run `python3 dev.py cmake setup` and `source .venv/bin/activate` in that directory before configuring llama.cpp. Creating the virtual environment requires Python 3.12.
 
-Then build llama.cpp with:
-
-```bash
-cmake -B build -DGGML_HRX=ON -DCMAKE_PREFIX_PATH=/path/to/hrx-sdk
-cmake --build build --config Release
-```
+The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data.
 
 The devices are named `HRX0`, `HRX1`, ... Use `--list-devices` to show them and `--device HRX0` to select one.
 
@@ -475,6 +465,10 @@ All other ops and types run on the CPU.
 
 ## Vulkan
 
+The Vulkan backend needs the Vulkan C and C++ headers and the loader development library. It builds Shaderc from source using CMake 3.22.1 or newer and Python 3. For a local Shaderc build, check out v2026.4 or newer, run `python3 utils/git-sync-deps` in that checkout and pass `-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc` when configuring llama.cpp.
+
+Shaderc, glslang and SPIRV-Tools are linked into the Vulkan backend. If you link a static build of the backend into an application that also links its own static copy of glslang or SPIRV-Tools, pass `-DGGML_VULKAN_SHADERC_SHARED=ON`. This builds Shaderc into a separate `ggml-vulkan-shaderc` shared library that exports only the one function the backend uses, so the symbols cannot clash. Ship that library with your application.
+
 ### For Windows Users:
 **w64devkit**
 
@@ -482,25 +476,11 @@ Download and extract [`w64devkit`](https://github.com/skeeto/w64devkit/releases)
 
 Download and install the [`Vulkan SDK`](https://vulkan.lunarg.com/sdk/home#windows) with the default settings.
 
-Launch `w64devkit.exe` and run the following commands to copy Vulkan dependencies:
-```sh
-SDK_VERSION=1.3.283.0
-cp /VulkanSDK/$SDK_VERSION/Bin/glslc.exe $W64DEVKIT_HOME/bin/
-cp /VulkanSDK/$SDK_VERSION/Lib/vulkan-1.lib $W64DEVKIT_HOME/lib/
-cp -r /VulkanSDK/$SDK_VERSION/Include/* $W64DEVKIT_HOME/include/
-cat > $W64DEVKIT_HOME/lib/pkgconfig/vulkan.pc <<EOF
-Name: Vulkan-Loader
-Description: Vulkan Loader
-Version: $SDK_VERSION
-Libs: -lvulkan-1
-EOF
+Launch `w64devkit.exe` after installing the SDK so CMake can find it through `VULKAN_SDK`. From the `llama.cpp` directory, run:
 
-```
-
-Switch into the `llama.cpp` directory and build using CMake.
 ```sh
-cmake -B build -DGGML_VULKAN=ON
-cmake --build build --config Release
+cmake -B build -G "MinGW Makefiles" -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
 **Git Bash MINGW64**
@@ -533,12 +513,12 @@ Install [MSYS2](https://www.msys2.org/) and then run the following commands in a
 pacman -S git \
     mingw-w64-ucrt-x86_64-gcc \
     mingw-w64-ucrt-x86_64-cmake \
-    mingw-w64-ucrt-x86_64-vulkan-devel \
-    mingw-w64-ucrt-x86_64-shaderc \
-    mingw-w64-ucrt-x86_64-spirv-headers
+    mingw-w64-ucrt-x86_64-vulkan-headers \
+    mingw-w64-ucrt-x86_64-vulkan-loader \
+    mingw-w64-ucrt-x86_64-python
 ```
 
-Switch into the `llama.cpp` directory and build using CMake.
+Build from the `llama.cpp` directory. If your MinGW headers default to Windows 8 or earlier, add `-DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0A00` for the CLI.
 ```sh
 cmake -B build -DGGML_VULKAN=ON
 cmake --build build --config Release
@@ -546,7 +526,7 @@ cmake --build build --config Release
 
 ### For Docker users:
 
-You don't need to install the Vulkan SDK. It will be installed inside the container.
+The Dockerfile installs the Vulkan development packages inside the container.
 
 ```sh
 # Build the image
@@ -558,33 +538,17 @@ docker run -it --rm -v "$(pwd):/app:Z" --device /dev/dri/renderD128:/dev/dri/ren
 
 ### For Linux users:
 
-#### Using the LunarG Vulkan SDK
+On Debian or Ubuntu, install the Vulkan development package and Python:
 
-First, follow the official LunarG instructions for the installation and setup of the Vulkan SDK in the [Getting Started with the Linux Tarball Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/linux/getting_started.html) guide.
-
-> [!IMPORTANT]
-> After completing the first step, ensure that you have used the `source` command on the `setup_env.sh` file inside of the Vulkan SDK in your current terminal session. Otherwise, the build won't work. Additionally, if you close out of your terminal, you must perform this step again if you intend to perform a build. However, there are ways to make this persistent. Refer to the Vulkan SDK guide linked in the first step for more information about any of this.
-
-#### Using system packages
-
-On Debian / Ubuntu, you can install the required dependencies using:
 ```sh
-sudo apt-get install libvulkan-dev glslc spirv-headers
+sudo apt-get install libvulkan-dev python3
 ```
 
-SPIRV-Headers (`spirv/unified1/spirv.hpp`) are required for the Vulkan backend and are **not** always pulled in by the Vulkan loader dev package alone. Other distros use names such as `spirv-headers` (Ubuntu / Debian / Arch), or `spirv-headers-devel` (Fedora / openSUSE). On Windows, the LunarG Vulkan SDK’s `Include` directory already contains these headers.
+You can also use the [LunarG Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/linux/getting_started.html). Source its `setup-env.sh` in the shell where you build.
 
-#### Common steps
-
-Second, after verifying that you have followed all of the SDK installation/setup steps, use this command to make sure before proceeding:
-```bash
-vulkaninfo
-```
-
-Then, assuming you have `cd` into your llama.cpp folder and there are no errors with running `vulkaninfo`, you can proceed to build llama.cpp using the CMake commands below:
-```bash
-cmake -B build -DGGML_VULKAN=1
-cmake --build build --config Release
+```sh
+cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
 Finally, after finishing your build, you should be able to do something like this:
