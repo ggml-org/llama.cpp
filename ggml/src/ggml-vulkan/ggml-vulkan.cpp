@@ -10340,6 +10340,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
     // K and V share one scratch buffer, so the sum must fit in one allocation
     const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
+    const uint64_t kv_scratch_limit = std::min<uint64_t>({ctx->device->max_buffer_size, ctx->device->max_memory_allocation_size, SIZE_MAX});
     const bool copy_dense_kv = kv_raw_strided && !kv_rows;
     vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
     vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
@@ -10355,8 +10356,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                dequant_kv_sz <= ctx->device->max_buffer_size &&
-                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
+                                dequant_kv_sz <= kv_scratch_limit &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
@@ -10785,7 +10785,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (use_dequant_kv) {
         if (ctx->prealloc_size_x < dequant_kv_sz) {
-            ctx->prealloc_size_x = dequant_kv_sz;
+            // Growing scratch waits for the GPU. Grow in 16 MiB steps to avoid a wait on every ubatch.
+            constexpr uint64_t step = 16 * 1024 * 1024;
+            ctx->prealloc_size_x = std::min(ROUNDUP_POW2(dequant_kv_sz, step), kv_scratch_limit);
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
