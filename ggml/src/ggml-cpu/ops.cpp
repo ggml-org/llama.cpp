@@ -9499,7 +9499,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 }
 
 // Reduction function: combines partial results across KV chunks
-// Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
+// Partials layout in wdata: [n_rows][n_chunks][2 + DV]
 static void ggml_flash_attn_ext_reduce_partials(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9510,10 +9510,10 @@ static void ggml_flash_attn_ext_reduce_partials(
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
 
-    const int64_t DK        = k->ne[0];
-    const int64_t DV        = v->ne[0];
-    const int64_t nek1      = k->ne[1];
-    const int64_t n_q_heads = q->ne[2];
+    const int64_t DK     = k->ne[0];
+    const int64_t DV     = v->ne[0];
+    const int64_t nek1   = k->ne[1];
+    const int64_t n_rows = q->ne[2]*q->ne[3]; // (head, sequence) rows
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -9530,8 +9530,8 @@ static void ggml_flash_attn_ext_reduce_partials(
     const int64_t ne2 = dst->ne[2];
     const size_t  nb1 = dst->nb[1];
 
-    // Each thread reduces a subset of query heads
-    for (int64_t q_head = ith; q_head < n_q_heads; q_head += nth) {
+    // Each thread reduces a subset of the (head, sequence) rows
+    for (int64_t row = ith; row < n_rows; row += nth) {
         float   M_final   = -INFINITY;
         float   S_final   = 0.0f;
         float * VKQ_final = thread_wdata;
@@ -9542,7 +9542,7 @@ static void ggml_flash_attn_ext_reduce_partials(
             const int64_t ic_start = chunk_idx * chunk_size;
             if (ic_start >= nek1) continue;
 
-            const float * partial   = partials_base + (q_head * n_chunks + chunk_idx) * partial_size;
+            const float * partial   = partials_base + (row * n_chunks + chunk_idx) * partial_size;
             const float   M_chunk   = partial[0];
             const float   S_chunk   = partial[1];
             const float * VKQ_chunk = partial + 2;
@@ -9565,8 +9565,10 @@ static void ggml_flash_attn_ext_reduce_partials(
             const float S_inv = 1.0f / S_final;
             ggml_vec_scale_f32(DV, VKQ_final, S_inv);
         }
-        // iq1=0, iq3=0 for decode
-        memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
+        // iq1=0 for decode; row = iq3*neq2 + iq2
+        const int64_t i2 = row % ne1;
+        const int64_t i3 = row / ne1;
+        memcpy((char *) dst->data + (i3*ne2*ne1 + i2 + 0*ne1)*nb1, VKQ_final, nb1);
     }
 }
 
@@ -9624,13 +9626,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
-    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && !kv_rows && neq1 == 1 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
 
-        // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
+        // rows are the flattened (head, sequence) pairs of q
+        const int64_t n_rows = neq2*neq3;
+
+        // Partials buffer layout: [row][kv_chunk][M, S, VKQ]
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
@@ -9641,16 +9645,14 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         float *       chunk_partials = partials_base + ith * partial_size;
 
         if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
+            ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                params, dst, 0, n_rows, ic_start, ic_end,
+                chunk_partials, partial_stride);
         } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
+            for (int64_t row = 0; row < n_rows; row++) {
+                float * row_partials = chunk_partials + row * partial_stride;
+                row_partials[0] = -INFINITY;  // M
+                row_partials[1] = 0.0f;       // S
             }
         }
 
