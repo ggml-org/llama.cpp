@@ -133,6 +133,30 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     return std::max({err(result[0], ref00), err(result[1], ref10), err(result[bs], ref01), err(result[bs + 1], ref11)});
 }
 
+// vec_dot error against the dot product of the dequantized rows, for types without a CPU from_float
+// test_data2 holds integers in [-127, 127] with 127 in every block, so q8_0 and q8_K store it exactly
+static float dot_product_error_dequant(const ggml_type_traits_cpu * qfns_cpu, ggml_type src0_type, size_t test_size,
+                                       const float * test_data1, const float * test_data2) {
+    const auto * vdot = ggml_get_type_traits_cpu(qfns_cpu->vec_dot_type);
+
+    std::vector<uint8_t> tmp_q1(ggml_row_size(src0_type, test_size));
+    std::vector<uint8_t> tmp_q2(ggml_row_size(qfns_cpu->vec_dot_type, test_size));
+    std::vector<float> imatrix(test_size, 1.0f);
+
+    ggml_quantize_chunk(src0_type, test_data1, tmp_q1.data(), 0, 1, test_size, imatrix.data());
+    vdot->from_float(test_data2, tmp_q2.data(), test_size);
+
+    std::vector<float> deq1(test_size);
+    ggml_get_type_traits(src0_type)->to_float(tmp_q1.data(), deq1.data(), test_size);
+
+    float result = INFINITY;
+    qfns_cpu->vec_dot(test_size, &result, 0, tmp_q1.data(), 0, tmp_q2.data(), 0, 1);
+
+    const float dot_ref = dot_product(deq1.data(), test_data2, test_size);
+    const float err = std::fabs(result - dot_ref) / test_size;
+    return std::isfinite(err) ? err : INFINITY;
+}
+
 static int test_vec_dot_f32(bool verbose) {
     const auto * f32 = ggml_get_type_traits_cpu(GGML_TYPE_F32);
     int num_failed = 0;
@@ -318,6 +342,11 @@ static int test_vec_dot_q(bool verbose) {
     generate_data(3.0, test_data3.size(), test_data3.data(), 1.0f);
     generate_data(4.0, test_data4.size(), test_data4.data(), 1.5f);
 
+    std::vector<float> test_data_int(test_size);
+    for (size_t i = 0; i < test_size; i++) {
+        test_data_int[i] = i % 32 == 0 ? 127.0f : (float) ((i * 37) % 255) - 127.0f;
+    }
+
     for (int i = 0; i < GGML_TYPE_COUNT; i++) {
         ggml_type type = (ggml_type) i;
         const auto * qfns = ggml_get_type_traits(type);
@@ -385,6 +414,13 @@ static int test_vec_dot_q(bool verbose) {
                 if (failed || verbose) {
                     printf("%5s dot product error (nrc=2):    %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], vec_dot_error_nrc2);
                 }
+            }
+        } else if (qfns_cpu->vec_dot && qfns->to_float && qfns->is_quantized) {
+            const float vec_dot_error = dot_product_error_dequant(qfns_cpu, type, test_size, test_data.data(), test_data_int.data());
+            const bool failed = !(vec_dot_error < MAX_QUANTIZATION_REFERENCE_ERROR);
+            num_failed += failed;
+            if (failed || verbose) {
+                printf("%5s dot product error (dequant ref): %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], vec_dot_error);
             }
         }
     }
