@@ -4230,14 +4230,18 @@ bool llama_model_is_diffusion(const llama_model * model) {
     return llm_arch_is_diffusion(model->arch);
 }
 
-bool llama_model_tensor_quantizable(const llama_model * model, const char * name) {
+bool llama_model_tensor_is_quantizable(const llama_model * model, const char * name) {
     const llm_arch    arch = model->arch;
     const std::string tn   = name;
 
+    const auto ends_with = [&tn](const std::string & suffix) {
+        return tn.size() >= suffix.size() && tn.compare(tn.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+
     bool quantizable = true;
 
-    // tensors without the suffix (ssm_a, ssm_d, biases) are elementwise operands or F32-only op inputs
-    quantizable &= tn.size() >= 6 && tn.compare(tn.size() - 6, 6, "weight") == 0;
+    // tensors without the suffix (ssm_a, ssm_d, biases) are elementwise operands or F32-only op inputs; graniteswitch's lora_a and lora_b are ggml_mul_mat_id src0
+    quantizable &= ends_with("weight") || (arch == LLM_ARCH_GRANITE_SWITCH && (ends_with(".lora_a") || ends_with(".lora_b")));
 
     // ggml_mul operands
     quantizable &= tn.find("_norm.weight")       == std::string::npos;
@@ -4252,6 +4256,22 @@ bool llama_model_tensor_quantizable(const llama_model * model, const char * name
     // ggml_ssm_conv takes F32 kernels
     quantizable &= tn.find("ssm_conv1d")            == std::string::npos;
     quantizable &= tn.find("shortconv.conv.weight") == std::string::npos;
+    quantizable &= tn.find("conv_dw")               == std::string::npos;
+
+    // multimodal projector ggml_add operands
+    quantizable &= tn.find(".position_embd") == std::string::npos;
+    quantizable &= tn.find("sam.pos_embd")   == std::string::npos;
+
+    // multimodal projector conv kernels: ggml_mul_mat src1, CONV_2D and CONV_2D_DW take no block type
+    quantizable &= tn.find("conv2d_spatial.weight") == std::string::npos;
+    quantizable &= tn.rfind("a.conv1d.", 0)         != 0;
+    quantizable &= tn.find("sam.neck.")             == std::string::npos;
+    quantizable &= tn.find("sam.net_")              == std::string::npos;
+    quantizable &= tn.find(".patch_embd")           == std::string::npos;
+    quantizable &= tn.find(".patch_merger")         == std::string::npos;
+
+    // ggml_sqr and ggml_sum_rows take F32 only
+    quantizable &= tn.find("a.rvq.codebook") == std::string::npos;
 
     // RWKV: ggml_rwkv_wkv6 reads time_mix_first as F32; time_mix_lerp_fused is a ggml_add and ggml_mul operand
     quantizable &= tn.find("time_mix_first.weight")      == std::string::npos;

@@ -698,7 +698,7 @@ extern "C" {
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
     // Returns true if the tensor can be quantized without breaking the model's graph
-    LLAMA_API bool llama_model_tensor_quantizable(const struct llama_model * model, const char * name);
+    LLAMA_API bool llama_model_tensor_is_quantizable(const struct llama_model * model, const char * name);
 
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(
