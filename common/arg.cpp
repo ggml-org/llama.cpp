@@ -1267,8 +1267,10 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             val = argv[++i];
         }
         if (opt.value_hint_2 != nullptr) {
-            // TODO: support arg with 2 values
-            throw std::invalid_argument("error: argument with 2 values is not yet supported\n");
+            // arg with 2 values: store as one whitespace-separated string,
+            // matching the preset INI representation (see common/preset.cpp)
+            check_arg(i);
+            val += " " + std::string(argv[++i]);
         }
         out_map[opt] = val;
     }

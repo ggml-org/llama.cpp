@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "preset.h"
 #include "common.h"
 #include "download.h"
 #include "llama.h"
@@ -455,6 +456,49 @@ static void test(void) {
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
+
+    printf("test-arg-parser: test two-value options in presets\n\n");
+    {
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        const auto & opt = ctx.key_to_opt.at("control-vector-layer-range");
+
+        common_preset preset;
+        preset.name = "test-model";
+        preset.options[opt] = "1 2";
+
+        // preset -> CLI args expands into two separate tokens
+        const auto args = preset.to_args();
+        assert(args == std::vector<std::string>({"--control-vector-layer-range", "1", "2"}));
+
+        // preset -> params applies both values
+        common_params preset_params;
+        preset.apply_to_params(preset_params);
+        assert(preset_params.control_vector_layer_start == 1);
+        assert(preset_params.control_vector_layer_end == 2);
+
+        // CLI args -> preset round-trips through the INI representation
+        std::vector<std::string> argv_str = {"binary_name", "--control-vector-layer-range", "3", "4"};
+        std::vector<char *> argv_c;
+        for (auto & a : argv_str) {
+            argv_c.push_back(a.data());
+        }
+        const auto from_args = ctx.load_from_args((int) argv_c.size(), argv_c.data());
+        assert(from_args.to_ini().find("control-vector-layer-range = 3 4") != std::string::npos);
+        assert(from_args.to_args() == std::vector<std::string>({"--control-vector-layer-range", "3", "4"}));
+
+        // malformed values are rejected instead of silently truncated
+        for (const char * bad : {"1", "1 2 3", ""}) {
+            common_preset bad_preset;
+            bad_preset.options[opt] = bad;
+            bool threw = false;
+            try {
+                bad_preset.to_args();
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            assert(threw);
+        }
+    }
 
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";

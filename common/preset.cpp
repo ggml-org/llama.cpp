@@ -17,6 +17,20 @@ static std::string rm_leading_dashes(const std::string & str) {
     return str.substr(pos);
 }
 
+// two-value options are stored in presets as a single whitespace-separated
+// string, e.g. "control-vector-layer-range = 1 2"
+static std::pair<std::string, std::string> split_two_values(const common_arg & opt, const std::string & value) {
+    std::istringstream iss(value);
+    std::string first, second, extra;
+    if (!(iss >> first >> second) || (iss >> extra)) {
+        throw std::runtime_error(string_format(
+            "option '%s' expects two whitespace-separated values, got '%s'",
+            opt.args.back(), value.c_str()
+        ));
+    }
+    return {first, second};
+}
+
 static std::string canonical_tag(const std::string & tag) {
     static const std::regex re_tag("[-.]([A-Z0-9_]+)$", std::regex::icase);
     std::smatch m;
@@ -63,15 +77,14 @@ std::vector<std::string> common_preset::to_args(const std::string & bin_path) co
                 }
             }
         }
-        if (opt.value_hint != nullptr) {
+        if (opt.value_hint != nullptr && opt.value_hint_2 != nullptr) {
+            // two values, stored as one whitespace-separated string
+            const auto [first, second] = split_two_values(opt, value);
+            args.push_back(first);
+            args.push_back(second);
+        } else if (opt.value_hint != nullptr) {
             // single value
             args.push_back(value);
-        }
-        if (opt.value_hint != nullptr && opt.value_hint_2 != nullptr) {
-            throw std::runtime_error(string_format(
-                "common_preset::to_args(): option '%s' has two values, which is not supported yet",
-                opt.args.back()
-            ));
         }
     }
 
@@ -154,11 +167,8 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
         } else if (opt.handler_bool) {
             opt.handler_bool(params, common_arg_utils::is_truthy(val));
         } else if (opt.handler_str_str) {
-            // not supported yet
-            throw std::runtime_error(string_format(
-                "%s: option with two values is not supported yet",
-                __func__
-            ));
+            const auto [first, second] = split_two_values(opt, val);
+            opt.handler_str_str(params, first, second);
         } else if (opt.handler_void) {
             opt.handler_void(params);
         } else {
