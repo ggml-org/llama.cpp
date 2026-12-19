@@ -7829,6 +7829,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist)
             .run();
 
+        // Thinking disabled without tools: " to=user<|message|>" joins the generation prompt
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        // Thinking disabled with tools: the model writes its own header
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call)
+            .run();
+
+        // tool_choice none with tools listed: the grammar covers the turn
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .expect_grammar()
+            .run();
+
         // A tool call as the first message of the turn: "<|start|>assistant" is the
         // generation prompt, so the output starts at " to=".
         tst.test(" to=special_function<|message|>" + call_markup)
@@ -7982,6 +8006,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_assist)
+            .run();
+
+        // Thinking disabled without tools: " to=user<|message|>" joins the generation prompt
+        tst.test("Hello, world!\nWhat's up?<|eot|>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        // Thinking disabled with tools: the model writes its own header
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call)
+            .run();
+
+        // tool_choice none with tools listed: the grammar covers the turn
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .expect_grammar()
             .run();
 
         // A commentary message is user facing content, not reasoning
