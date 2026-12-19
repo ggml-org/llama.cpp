@@ -988,7 +988,7 @@ static __global__ void mul_mat_q_few(
 // The src0 scales of a sub-block are applied to the int32 MMA results, the src1 scales come through the LDS of the warp.
 
 static constexpr __host__ __device__ bool mmq_few_hip_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 static constexpr int MMQ_FEW_HIP_MAX_NWARPS = 8;
@@ -1136,6 +1136,7 @@ static constexpr int mmq_few_hip_x_nw() {
         case GGML_TYPE_Q5_K:   return 4 + NG*NI + NI;     // header, qs, qh
         case GGML_TYPE_Q8_0:   return NI == 4 ? 36 : 17*NG;
         case GGML_TYPE_IQ4_NL: return NI == 4 ? 36 :  9*NG;
+        case GGML_TYPE_MXFP4:  return NG == 1 ?  9 : 34;
         case GGML_TYPE_Q6_K:   return NI == 4 ? 43 : NG == 1 ? 25 : 55;
         default:               return 1;
     }
@@ -1148,6 +1149,7 @@ struct mmq_few_hip_x {
 
 // Q4_K, Q5_K: the qs of pair j of sub-blocks at w[4 + NI*j], the qh at w[4 + NG*NI].
 // Q8_0, IQ4_NL: the blocks 2j and 2j + 1. Q8_0 on RDNA4: the qs of the half at w[9j] (5 words) and w[9j + 5] (4 words).
+// MXFP4: CDNA: the 9 words with the blocks 2g and 2g + 1, they start at byte 2*(g % 2). RDNA: the whole unit, block b at byte 17b.
 // Q6_K CDNA: ql (9 words), qh (9), scales (5), d and offset. RDNA3: words [0, 52) of the block, the last scale word, d and offset.
 // Q6_K RDNA4: the 2 pieces of 8 bytes of the half of each ql and qh pair, 3 words each, then the scales, d and offset.
 template <ggml_type type, int ncg>
@@ -1201,6 +1203,21 @@ static __device__ __forceinline__ void mmq_few_hip_load_x(mmq_few_hip_x<type> & 
             mmq_few_hip_load_ints<4>(xr.w + 9*j + 0, p + 9*j + 0);
             mmq_few_hip_load_ints<4>(xr.w + 9*j + 4, p + 9*j + 4);
             xr.w[9*j + 8] = p[9*j + 8];
+        }
+    } else if constexpr (type == GGML_TYPE_MXFP4) {
+        // blocks of 17 bytes, the units are 4 byte aligned
+        const int * p = (const int *) x;
+        if constexpr (NG == 1) {
+            p += 17*(g/2) + 8*(g % 2);
+            mmq_few_hip_load_ints<4>(xr.w + 0, p + 0);
+            mmq_few_hip_load_ints<4>(xr.w + 4, p + 4);
+            xr.w[8] = p[8];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 32; i += 4) {
+                mmq_few_hip_load_ints<4>(xr.w + i, p + i);
+            }
+            mmq_few_hip_load_ints<2>(xr.w + 32, p + 32);
         }
     } else if constexpr (type == GGML_TYPE_Q6_K) {
         // Q6_K units are only 2 byte aligned: read 4 byte aligned words, the decoder shifts them by the offset
@@ -1496,7 +1513,7 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q6_K(
     }
 }
 
-// Q8_0 and IQ4_NL have a block with its own d per 32 values. On CDNA with ncg == 0 the d of the other lane groups come from their lanes.
+// Q8_0, IQ4_NL and MXFP4 have a block with its own d per 32 values. On CDNA with ncg == 0 the d of the other lane groups come from their lanes.
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
         const mmq_few_hip_x<type> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
@@ -1510,26 +1527,44 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
     constexpr int nq = nw/2; // qs words per block, the second block starts at word nq
     const int h = threadIdx.x / 16;
     const int * w = xr.w;
+    // MXFP4 on CDNA: the byte offset of the blocks of the lane group in w
+    [[maybe_unused]] const int o = 2*(mmq_few_hip_slot<ncg>() % 2);
 
     // CDNA: dx[bb] holds the d of the blocks of lane group bb. RDNA: dx[j] holds the d of pair j.
     constexpr int ndx = NG == 1 ? nblk : NG;
     float2 dx[ndx];
 #pragma unroll
     for (int j = 0; j < ndx; ++j) {
-        int dd;
-        if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
-            // half 0 has the d of block 2j in the low bytes of its word 9j, half 1 the d of block 2j + 1 in the high bytes of its word 9j + 4
-            const int mine  = h == 0 ? w[9*j] : w[9*j + 4];
-            const int other = ggml_cuda_shfl_xor(mine, 16);
-            dd = ((h == 0 ? mine : other) & 0x0000FFFF) | ((h == 0 ? other : mine) & 0xFFFF0000);
-        } else {
-            const int jw = NG == 1 ? 0 : j;
-            dd = (w[nw*jw] & 0x0000FFFF) | (w[nw*jw + nq] & 0xFFFF0000);
-            if constexpr (NG == 1 && ncg == 0) {
-                dd = ggml_cuda_shfl(dd, 16*j + threadIdx.x % 16);
+        if constexpr (type == GGML_TYPE_MXFP4) {
+            // the e of the 2 blocks in bytes 0 and 1, the d is e times 0.5 as kvalues_mxfp4 holds twice the values
+            int ee;
+            if constexpr (NG == 1) {
+                ee = ((w[0] >> (8*o)) & 0xFF) | (((w[4] >> (8*o + 8)) & 0xFF) << 8);
+                if constexpr (ncg == 0) {
+                    ee = ggml_cuda_shfl(ee, 16*j + threadIdx.x % 16);
+                }
+            } else {
+                const int nb0 = 34*j;
+                const int nb1 = 34*j + 17;
+                ee = ((w[nb0/4] >> (8*(nb0 % 4))) & 0xFF) | (((w[nb1/4] >> (8*(nb1 % 4))) & 0xFF) << 8);
             }
+            dx[j] = make_float2(ggml_cuda_e8m0_to_fp32(ee & 0xFF)*0.5f, ggml_cuda_e8m0_to_fp32((ee >> 8) & 0xFF)*0.5f);
+        } else {
+            int dd;
+            if constexpr (type == GGML_TYPE_Q8_0 && NI == 4) {
+                // half 0 has the d of block 2j in the low bytes of its word 9j, half 1 the d of block 2j + 1 in the high bytes of its word 9j + 4
+                const int mine  = h == 0 ? w[9*j] : w[9*j + 4];
+                const int other = ggml_cuda_shfl_xor(mine, 16);
+                dd = ((h == 0 ? mine : other) & 0x0000FFFF) | ((h == 0 ? other : mine) & 0xFFFF0000);
+            } else {
+                const int jw = NG == 1 ? 0 : j;
+                dd = (w[nw*jw] & 0x0000FFFF) | (w[nw*jw + nq] & 0xFFFF0000);
+                if constexpr (NG == 1 && ncg == 0) {
+                    dd = ggml_cuda_shfl(dd, 16*j + threadIdx.x % 16);
+                }
+            }
+            dx[j] = __half22float2(*(const half2 *) &dd);
         }
-        dx[j] = __half22float2(*(const half2 *) &dd);
     }
 
 #pragma unroll
@@ -1550,12 +1585,23 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
                 }
             }
         } else {
-            // the 16 qs bytes of IQ4_NL hold the values [0, 16) in the low and [16, 32) in the high nibbles
+            // the 16 qs bytes of IQ4_NL and MXFP4 hold the values [0, 16) in the low and [16, 32) in the high nibbles
             constexpr int nqi = type == GGML_TYPE_Q8_0 ? 8 : 4;
+            const int8_t * table = type == GGML_TYPE_MXFP4 ? kvalues_mxfp4 : kvalues_iq4nl;
             int q[nqi];
 #pragma unroll
             for (int i = 0; i < nqi; ++i) {
-                q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[nw*j + i + 1], w[nw*j + i], 2) : w[nw*j + nq + 1 + i];
+                if constexpr (type == GGML_TYPE_MXFP4 && NG == 1) {
+                    // the qs of block c at byte 17c + 1 + o
+                    q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[i + 1], w[i], o + 1) :
+                           o == 0 ? __builtin_amdgcn_alignbyte(w[i + 5], w[i + 4], 2) : w[i + 5];
+                } else if constexpr (type == GGML_TYPE_MXFP4) {
+                    // the qs of block k at byte 17k + 1
+                    const int ob = 17*k + 1;
+                    q[i] = ob % 4 == 0 ? w[ob/4 + i] : __builtin_amdgcn_alignbyte(w[ob/4 + i + 1], w[ob/4 + i], ob % 4);
+                } else {
+                    q[i] = c == 0 ? __builtin_amdgcn_alignbyte(w[nw*j + i + 1], w[nw*j + i], 2) : w[nw*j + nq + 1 + i];
+                }
             }
             if constexpr (type == GGML_TYPE_Q8_0) {
 #pragma unroll
@@ -1565,12 +1611,12 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
             } else if constexpr (NI == 4) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    b[i] = get_int_from_table_16(q[i] >> (4*h), kvalues_iq4nl).x;
+                    b[i] = get_int_from_table_16(q[i] >> (4*h), table).x;
                 }
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const int2 v = get_int_from_table_16(q[i], kvalues_iq4nl);
+                    const int2 v = get_int_from_table_16(q[i], table);
                     b[i + 0] = v.x;
                     b[i + 4] = v.y;
                 }
@@ -1599,7 +1645,7 @@ static __device__ __forceinline__ void mmq_few_hip_vec_dot_q8_0_iq4_nl(
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_hip_vec_dot(
         const mmq_few_hip_x<type> & xr, const mmq_few_hip_y<ncg> & yr, const float4 * ds, float (&sum)[mmq_few_hip_nc<ncg>()]) {
-    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4) {
         mmq_few_hip_vec_dot_q8_0_iq4_nl<type, ncg>(xr, yr, ds, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_hip_vec_dot_q45_K<type, ncg>(xr, yr, ds, sum);
@@ -1885,6 +1931,7 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
             case GGML_TYPE_Q5_K:   return make_int2(3, 16);
             case GGML_TYPE_Q6_K:   return make_int2(3, 16);
             case GGML_TYPE_IQ4_NL: return make_int2(2, 16);
+            case GGML_TYPE_MXFP4:  return make_int2(3, 16);
             default:               return make_int2(0,  0);
         }
     }
@@ -1906,6 +1953,7 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
             case GGML_TYPE_Q6_K:   return make_int2(4, 16);
             case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
+            case GGML_TYPE_MXFP4:  return make_int2(6, 16);
             default:               return make_int2(0,  0);
         }
     }
@@ -1953,6 +2001,9 @@ static void ggml_cuda_mul_mat_q_few_hip(ggml_backend_cuda_context & ctx, const g
             break;
         case GGML_TYPE_IQ4_NL:
             launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), cc, stream);
+            break;
+        case GGML_TYPE_MXFP4:
+            launch_mul_mat_q_few_hip_switch_ncg<GGML_TYPE_MXFP4>(src0, src1, dst, src1_q.get(), cc, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA or MFMA");
@@ -2201,8 +2252,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         if (src1->ne[1] > mmq_few_hip_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
             return false;
         }
-        // the decoders read whole 4 byte values from 16 byte aligned units, Q6_K values 2 bytes at a time
-        const int x_alignment = mmq_few_unaligned(src0->type, 1) ? 2 : 16;
+        // the decoders read whole 4 byte values from 16 byte aligned units, MXFP4 from 4 byte aligned units, Q6_K values 2 bytes at a time
+        const int x_alignment = mmq_few_unaligned(src0->type, 1) ? (mmq_few_unit_size(src0->type) % 4 == 0 ? 4 : 2) : 16;
         return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
     }
     // the row must hold a whole number of ring stages of the launched kernel
