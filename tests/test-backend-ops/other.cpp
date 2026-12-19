@@ -5115,6 +5115,8 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_rms_norm(type, {4096, n_tokens, 1, 1}));
             test_cases.emplace_back(new test_rms_norm(type, {128, 32*n_tokens, 1, 1}));
         }
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {256, n_tokens, 1, 1}));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {8192, n_tokens, 1, 1}));
     }
 
     // LEAKY_RELU at FFN activation width, for direct comparison with RELU
