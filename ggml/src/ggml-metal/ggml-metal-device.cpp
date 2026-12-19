@@ -1490,16 +1490,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
+                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                    suffix = "_r4";
+                    nr0 = N_R0_ID_Q4_K;
+                }
             } break;
         case GGML_TYPE_Q5_K:
             {
                 nsg = N_SG_Q5_K;
-                nr0 = N_R0_Q5_K;
+                nr0 = N_R0_ID_Q5_K;
+                if (ne00 == 512) {
+                    // rows of 2 super-blocks leave half of the lanes idle: two row groups a simdgroup
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
                 nsg = N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
+                if (ne00 <= N_R0_ID_SHORT_MAX) {
+                    suffix = "_r4";
+                    nr0 = N_R0_ID_Q6_K;
+                }
             } break;
         case GGML_TYPE_IQ2_XXS:
             {
@@ -1592,7 +1605,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
-                nr0 = N_R0_IQ4_XS;
+                nr0 = N_R0_ID_IQ4_XS;
                 smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
@@ -2497,7 +2510,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_meta
 
     GGML_ASSERT(ggml_is_contiguous(op->src[1]));
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->type         == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->type         == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16);
 
     const bool is_2D = ((const int32_t *)(op->op_params))[6] == 1;
     const int64_t KH = is_2D ? ne01 : 1;
@@ -2694,7 +2707,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduc
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw(ggml_metal_library_t lib, const ggml_tensor * op, bool tiled) {
     assert(op->op == GGML_OP_CONV_2D_DW);
 
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->type         == GGML_TYPE_F32);
 

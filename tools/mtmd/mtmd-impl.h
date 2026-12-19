@@ -54,6 +54,7 @@
 #define KEY_IMAGE_SIZE              "clip.vision.image_size"
 #define KEY_IMAGE_MIN_PIXELS        "clip.vision.image_min_pixels"
 #define KEY_IMAGE_MAX_PIXELS        "clip.vision.image_max_pixels"
+#define KEY_IMAGE_INPUT_MAX_PIXELS  "clip.vision.image_input_max_pixels"
 #define KEY_PREPROC_MIN_TILES       "clip.vision.preproc_min_tiles"
 #define KEY_PREPROC_MAX_TILES       "clip.vision.preproc_max_tiles"
 #define KEY_PREPROC_IMAGE_SIZE      "clip.vision.preproc_image_size"
@@ -112,6 +113,8 @@
 #define KEY_GEN_AUDIO_TOP_K          "clip.gen.audio.sampling.top_k"
 #define KEY_GEN_AUDIO_PENALTY_REPEAT "clip.gen.audio.sampling.penalty_repeat"
 #define KEY_GEN_AUDIO_PENALTY_LAST_N "clip.gen.audio.sampling.penalty_last_n"
+#define KEY_GEN_AUDIO_EOS_THRESHOLD  "clip.gen.audio.eos_threshold"
+#define KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM "clip.gen.audio.flow.time_rms_norm"
 #define KEY_AUDIO_SUBSMPL_FACTOR   "clip.audio.subsampling_factor"
 
 // nemotron transcribe
@@ -401,6 +404,7 @@
 #define TN_FFN_NORM        "%s.blk.%d.ffn_norm.%s"
 #define TN_FFN_NORM_1      "%s.blk.%d.ffn_norm_1.%s"
 #define TN_FFN_UP_1        "%s.blk.%d.ffn_up_1.%s"
+#define TN_FFN_GATE_1      "%s.blk.%d.ffn_gate_1.%s"
 #define TN_FFN_DOWN_1      "%s.blk.%d.ffn_down_1.%s"
 #define TN_POS_BIAS_U      "%s.blk.%d.pos_bias_u"
 #define TN_POS_BIAS_V      "%s.blk.%d.pos_bias_v"
@@ -563,6 +567,7 @@ enum projector_type {
     PROJECTOR_TYPE_LLAMA4,
     PROJECTOR_TYPE_QWEN2A,
     PROJECTOR_TYPE_QWEN3A,
+    PROJECTOR_TYPE_FISH_RT_A,
     PROJECTOR_TYPE_GLMA,
     PROJECTOR_TYPE_HIGGS_AUDIO,
     PROJECTOR_TYPE_VIBEVOICE_ASR,
@@ -606,6 +611,7 @@ enum projector_type {
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
     PROJECTOR_TYPE_GRANITE_SPEECH,
     PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
+    PROJECTOR_TYPE_COHERE_ASR_V2,
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_MAGEVL,
     PROJECTOR_TYPE_MINIMAX_M3,
@@ -627,10 +633,13 @@ enum projector_type {
     PROJECTOR_TYPE_YUE2_GEN,
     PROJECTOR_TYPE_VOXCPM2_GEN,
     PROJECTOR_TYPE_VOXCPM2_SPKENC,
+    PROJECTOR_TYPE_REVERB_GEN,
+    PROJECTOR_TYPE_REVERB_SPKENC,
     PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN,
     PROJECTOR_TYPE_FISH_S2_GEN,
     PROJECTOR_TYPE_FISH_S2_SPKENC,
     PROJECTOR_TYPE_MUSE_GLIMMER,
+    PROJECTOR_TYPE_MUSE_GLIMMER_1_5,
     PROJECTOR_TYPE_SENSENOVA_U1,
     PROJECTOR_TYPE_COHERE2V,
     PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
@@ -666,6 +675,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LLAMA4,            "llama4"},
     { PROJECTOR_TYPE_QWEN2A,            "qwen2a"},
     { PROJECTOR_TYPE_QWEN3A,            "qwen3a"},
+    { PROJECTOR_TYPE_FISH_RT_A,         "fish_rt_a"},
     { PROJECTOR_TYPE_GLMA,              "glma"},
     { PROJECTOR_TYPE_HIGGS_AUDIO,       "higgs_audio"},
     { PROJECTOR_TYPE_VIBEVOICE_ASR,     "vibevoice_asr"},
@@ -708,6 +718,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MINICPM_OCR_1_0,   "minicpm_ocr_1_0"},
     { PROJECTOR_TYPE_GRANITE_SPEECH,    "granite_speech"},
     { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
+    { PROJECTOR_TYPE_COHERE_ASR_V2,     "cohere_asr_v2"},
     { PROJECTOR_TYPE_MIMOVL,            "mimovl"},
     { PROJECTOR_TYPE_MAGEVL,            "magevl"},
     { PROJECTOR_TYPE_MINIMAX_M3,        "minimax_m3"},
@@ -730,10 +741,13 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_YUE2_GEN,          "yue2_gen"},
     { PROJECTOR_TYPE_VOXCPM2_GEN,       "voxcpm2_gen"},
     { PROJECTOR_TYPE_VOXCPM2_SPKENC,    "voxcpm2_spkenc"},
+    { PROJECTOR_TYPE_REVERB_GEN,        "reverb_gen"},
+    { PROJECTOR_TYPE_REVERB_SPKENC,     "reverb_spkenc"},
     { PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN, "minimax_music3_gen"},
     { PROJECTOR_TYPE_FISH_S2_GEN,       "fish_s2_gen"},
     { PROJECTOR_TYPE_FISH_S2_SPKENC,    "fish_s2_spkenc"},
     { PROJECTOR_TYPE_MUSE_GLIMMER,      "muse-glimmer"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER_1_5,  "muse-glimmer-1.5"},
     { PROJECTOR_TYPE_SENSENOVA_U1,      "sensenova_u1"},
     { PROJECTOR_TYPE_COHERE2V,          "cohere2v"},
     { PROJECTOR_TYPE_MUSE_SPARK_AUDIO,  "muse-spark-audio"},
@@ -927,6 +941,8 @@ struct mtmd_image_f32 {
     void cpy_buf(const std::vector<float> & new_buf) {
         buf = new_buf;
     }
+
+    void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
 
     void from_u8(const mtmd_image_u8 & img) {
         auto size = img.get_size();

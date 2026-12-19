@@ -148,7 +148,7 @@ typedef struct spine_tcm_handle {
 } spine_tcm_handle_t;
 
 static inline spine_tcm_handle_t * spine_tcm_default_handle(void) {
-    static spine_tcm_handle_t handle = { 0 };
+    static spine_tcm_handle_t handle;
     return &handle;
 }
 

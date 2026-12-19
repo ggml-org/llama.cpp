@@ -1,10 +1,10 @@
 <!--
 	A phone's settings: a full-height sheet, laid out as the settings dialog is. Its first page has
-	the theme, the few settings most people change, the feature switches with a row for the MCP
-	servers under Enable MCP, and a row for the data. The other settings sit behind an Advanced
-	settings row, which pushes a page with a row per topic; the Tools row pushes the tools' own
-	pages. A search on the first page shows the settings it finds in place of it. A change applies
-	as it is made, the native way, so there is nothing to save.
+	the theme, the few settings most people change, and the feature switches with a row for the MCP
+	servers under Enable MCP. The other settings, the data's included, sit behind an Advanced
+	settings row, which pushes a page with a row per topic. A search on the first page shows the
+	settings it finds in place of it. A change applies as it is made, the native way, so there is
+	nothing to save.
 -->
 <script lang="ts">
 	import {
@@ -23,11 +23,10 @@
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
-		SettingsChatVoiceTab,
-		SettingsHuggingFaceAccount
+		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
-		AGENTIC_ENABLED,
+		AGENT_ENABLED,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
@@ -35,7 +34,6 @@
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
-		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
@@ -44,17 +42,17 @@
 		settingsChatSections,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
-	import { SettingsSheetPage } from '#lib/enums/index.ts';
+	import { SettingsSheetPage, ToolSource } from '#lib/enums/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
-		settingsStore
+		settingsStore,
+		toolsStore
 	} from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
@@ -96,25 +94,21 @@
 		essentialFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
 
-	// the sections with a page of their own on the first level, as in the settings dialog: the
-	// MCP servers, on a server that runs agents while Enable MCP is on, beside that switch, and
-	// the data in a group of its own
+	// the section with a page of its own on the first level, as in the settings dialog: the MCP
+	// servers, on a server that runs agents while Enable MCP is on, beside that switch
 	const mcpSections = $derived(
-		settingsChatSections(agenticMode.enabled, mcpStore.isFeatureEnabled, false).filter(
-			(entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
-		)
+		settingsChatSections(
+			agentMode.fromServer,
+			toolsStore.isSourceEnabled(ToolSource.MCP),
+			false
+		).filter((entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS)
 	);
-	const dataSections = SETTINGS_CHAT_SECTIONS.filter(
-		(entry) => entry.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT
-	);
-	const mainSections = $derived([...mcpSections, ...dataSections]);
 
 	const form = useSettingsForm(() => mcpSections.length > 0);
 
-	// every other setting, in sections by topic: the agent's only on a server that runs agents, the
-	// tools' in a plain chat too; a setting for another kind of device is left out
+	// every other setting, in sections by topic; a setting for another kind of device is left out
 	const advancedSections = $derived(
-		settingsAdvancedSections(agenticMode.enabled)
+		settingsAdvancedSections(agentMode.fromServer)
 			.map((entry) => ({
 				...entry,
 				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
@@ -129,7 +123,7 @@
 
 	let slug = $derived(page.id === SettingsSheetPage.SECTION ? page.slug : undefined);
 	let advancedSection = $derived(advancedSections.find((entry) => entry.slug === slug));
-	let section = $derived(advancedSection ?? mainSections.find((entry) => entry.slug === slug));
+	let section = $derived(advancedSection ?? mcpSections.find((entry) => entry.slug === slug));
 
 	const title = $derived.by(() => {
 		switch (page.id) {
@@ -183,7 +177,7 @@
 		if (advancedSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.ADVANCED });
 			openPage({ id: SettingsSheetPage.SECTION, slug });
-		} else if (mainSections.some((entry) => entry.slug === slug)) {
+		} else if (mcpSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.SECTION, slug });
 		}
 
@@ -428,7 +422,8 @@
 		/>
 	{/if}
 
-	{#if AGENTIC_ENABLED}
+	<!-- a chat-only build has no MCP -->
+	{#if AGENT_ENABLED}
 		<SettingsChatFieldsInset
 			fields={SETTINGS_FEATURE_FIELDS}
 			localConfig={config}
@@ -440,18 +435,6 @@
 			{/each}
 		</SettingsChatFieldsInset>
 	{/if}
-
-	<!-- the models manager is an app surface of its own, on the first page as in the dialog -->
-	<SettingsChatFieldsInset
-		fields={SETTINGS_MODELS_MANAGER_FIELDS}
-		localConfig={config}
-		onConfigChange={commit}
-		title={SETTINGS_SHEET_TEXT.MODELS}
-	/>
-
-	<SettingsHuggingFaceAccount inset />
-
-	{@render sectionRows(dataSections)}
 
 	<InsetList caption={SETTINGS_SHEET_TEXT.SAVED_NOTE}>
 		<InsetListRow
@@ -495,6 +478,7 @@
 			inset
 			localConfig={config}
 			onConfigChange={commit}
+			withPicker
 		/>
 	{:else}
 		{#each advancedSection?.groups ?? [] as group (group.title)}

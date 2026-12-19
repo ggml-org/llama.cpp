@@ -46,6 +46,7 @@ struct htp_copy_context {
     uint32_t tile_start;
     uint32_t ntiles;
     uint32_t tiles_per_hvx;
+    const HVX_Vector * packed_offsets;
 };
 
 #define cpy_preamble                                                     \
@@ -213,6 +214,43 @@ static inline HVX_Vector cpy_transpose_offsets(const struct htp_copy_transpose_p
     return *(HVX_Vector *) offsets;
 }
 
+// Gather offsets for non-power-of-2 packed transpose (P = tp->packed vectors per period).
+static inline void cpy_transpose_offsets_packed(HVX_Vector * tab, const struct htp_copy_transpose_params * tp) {
+    const uint32_t P   = tp->packed;
+    const uint32_t ne0 = tp->ne[0];
+    const uint32_t es  = tp->elem_size;
+    uint32_t a0 = 0;
+    uint32_t ik = 0;
+    if (es != 2) {
+        const uint32_t m   = 1u << tp->log2_m;
+        const uint32_t epv = 32u >> tp->log2_m;
+        for (uint32_t p = 0; p < P; p++) {
+            int32_t * off = (int32_t *) &tab[p];
+            for (uint32_t e = 0; e < epv; e++) {
+                const int32_t base = (int32_t) (a0 * tp->in_stride + ik * es);
+                for (uint32_t w = 0; w < m; w++) {
+                    off[e * m + w] = base + (int32_t) (w * 4);
+                }
+                if (++a0 == ne0) {
+                    a0 = 0;
+                    ik++;
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t p = 0; p < P; p++) {
+        int16_t * off = (int16_t *) &tab[p];
+        for (uint32_t l = 0; l < 64; l++) {
+            off[l] = (int16_t) (a0 * tp->in_stride + ik * 2);
+            if (++a0 == ne0) {
+                a0 = 0;
+                ik++;
+            }
+        }
+    }
+}
+
 static inline void cpy_transpose_push_in(dma_queue * q, const struct htp_copy_transpose_params * tp, dma_addr_t src,
                                          const struct cpy_tile_cursor * c, uint8_t * buf) {
     const uint32_t a0  = c->ib0 * tp->blk0;
@@ -246,7 +284,7 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
     const uint32_t in_stride  = tp->in_stride;
     const uint32_t out_stride = tp->out_stride;
 
-    const HVX_Vector offsets   = cpy_transpose_offsets(tp);
+    const HVX_Vector offsets   = tp->packed <= 1 ? cpy_transpose_offsets(tp) : Q6_V_vzero();
     const uint32_t packed_mu   = (ne0 - 1) * in_stride + 127;
     const uint32_t packed_step = 128 >> tp->log2_r;
     const uint32_t epv         = 1u << tp->log2_r;
@@ -291,7 +329,7 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
-        if (tp->packed) {
+        if (tp->packed == 1) {
             const uint32_t nvec = (nk * ne0 * es + 127) >> 7;
             if (es != 2) {
                 #pragma unroll(4)
@@ -302,6 +340,25 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
                 #pragma unroll(4)
                 for (uint32_t v = 0; v < nvec; v++) {
                     Q6_vgather_ARMVh((HVX_Vector *) (out + v * 128), (size_t) (in + v * packed_step), packed_mu, offsets);
+                }
+            }
+        } else if (tp->packed > 1) {
+            const uint32_t     P       = tp->packed;
+            const uint32_t     nvec    = (nk * ne0 * es + 127) >> 7;
+            const HVX_Vector * off_tab = ct->packed_offsets;
+            if (es != 2) {
+                for (uint32_t v = 0, grp = 0; v < nvec; grp++) {
+                    const uint8_t * s = in + grp * packed_step;
+                    for (uint32_t p = 0; p < P && v < nvec; p++, v++) {
+                        Q6_vgather_ARMVw((HVX_Vector *) (out + v * 128), (size_t) s, packed_mu, off_tab[p]);
+                    }
+                }
+            } else {
+                for (uint32_t v = 0, grp = 0; v < nvec; grp++) {
+                    const uint8_t * s = in + grp * packed_step;
+                    for (uint32_t p = 0; p < P && v < nvec; p++, v++) {
+                        Q6_vgather_ARMVh((HVX_Vector *) (out + v * 128), (size_t) s, packed_mu, off_tab[p]);
+                    }
                 }
             }
         } else {
@@ -685,8 +742,18 @@ static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_ke
     ct.tiles_per_hvx = fastdiv(ntiles + n_hvx - 1, &octx->n_hvx_div);
 
     uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
-    ct.vtcm_src0 = vtcm_base;
-    ct.vtcm_dst  = vtcm_base + (size_t) n_hvx * 2 * tp->in_buf_size;
+    ct.vtcm_src0      = vtcm_base;
+    ct.vtcm_dst       = vtcm_base + (size_t) n_hvx * 2 * tp->in_buf_size;
+    ct.packed_offsets = NULL;
+    if (tp->packed > 1) {
+        const size_t tab_bytes = (size_t) tp->packed * sizeof(HVX_Vector);
+        if (!octx->ctx->ddr_spad_base || octx->ctx->ddr_spad_size < tab_bytes) {
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        HVX_Vector * tab = (HVX_Vector *) octx->ctx->ddr_spad_base;
+        cpy_transpose_offsets_packed(tab, tp);
+        ct.packed_offsets = tab;
+    }
 
     work_queue_run(octx->ctx->hvx_queue, cpy_thread_transpose, &ct, n_hvx);
     return HTP_STATUS_OK;

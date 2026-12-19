@@ -1,12 +1,16 @@
 // The sidebar's actions are one list at its top: a new chat, a search, the models behind their
 // setting, the MCP servers behind theirs, and the settings - in that order, a chat first and the
 // app around it last.
+import { activateMcp } from '../helpers/mcp';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { MODELS_MANAGER_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
+
+// the models manager is off for now, so its setting shows no Models row
+const MODELS = MODELS_MANAGER_ENABLED ? ['Models'] : [];
 
 function labels(container: HTMLElement): string[] {
 	return [...container.querySelectorAll<HTMLElement>('[data-slot="button"]')].map(
@@ -15,8 +19,13 @@ function labels(container: HTMLElement): string[] {
 }
 
 describe('sidebar actions', () => {
+	// the MCP row shows while MCP's tools are offered
+	beforeAll(activateMcp);
+
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
+		// MCP is off by default
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	afterEach(() => {
@@ -29,7 +38,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'MCP', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'MCP', 'Settings'])
 		);
 	});
 
@@ -50,7 +59,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'Models', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Settings'])
 		);
 	});
 });

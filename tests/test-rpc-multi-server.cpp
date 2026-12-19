@@ -160,6 +160,40 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(result[i] == data_a[i] + data_b2[i]);
         }
 
+        // The server and the client must also agree on the number of cached graphs after a buffer is freed:
+        // both evict all of their graphs when GRAPH_CACHE_MAX (1024) is reached. Cache graphs, free a buffer,
+        // cache graph X and enough other graphs to reach the limit only with the graphs from before the free.
+        // The server must not drop X while the client still counts it as cached.
+        for (int i = 0; i < 600; i++) {
+            graph_add->uid = 0x10000 + i;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        }
+        {
+            ggml_context * ctx_tmp2 = ggml_init(params);
+            ggml_new_tensor_1d(ctx_tmp2, GGML_TYPE_F32, 4);
+            ggml_backend_buffer_t buffer_tmp2 = ggml_backend_alloc_ctx_tensors(ctx_tmp2, backend_a);
+            GGML_ASSERT(buffer_tmp2 != nullptr);
+            ggml_backend_buffer_free(buffer_tmp2);
+            ggml_free(ctx_tmp2);
+        }
+        const uint64_t uid_x = 0x20000;
+        graph_add->uid = uid_x;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 500; i++) {
+            graph_add->uid = 0x30000 + i;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        }
+
+        const float data_b3[4] = { 1000.0f, 2000.0f, 3000.0f, 4000.0f };
+        ggml_backend_tensor_set(b, data_b3, 0, sizeof(data_b3));
+        graph_add->uid = uid_x;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+
+        ggml_backend_tensor_get(c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; i++) {
+            GGML_ASSERT(result[i] == data_a[i] + data_b3[i]);
+        }
+
         ggml_backend_buffer_free(buffer_graph);
         ggml_free(ctx_graph);
     }

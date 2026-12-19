@@ -272,7 +272,7 @@
 		<SettingsFieldRevert fieldKey={field.key} />
 
 		<Switch
-			checked={Boolean(localConfig[field.key])}
+			checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
 			disabled={locked}
 			onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 			size="lg"
