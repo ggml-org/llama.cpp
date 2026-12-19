@@ -10,6 +10,7 @@ Use unittest discovery so the repository root is available for imports.
 from __future__ import annotations
 
 import json
+from itertools import permutations
 from pathlib import Path
 import tempfile
 import traceback
@@ -22,11 +23,13 @@ from safetensors.torch import save_file
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
+from conversion.limite import LimiteModel
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
 from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
 from conversion.qwen4exp import Qwen4ExpTextModel
+from conversion.rwkv import Rwkv6Model
 
 
 class ForcedF16Model(Qwen2MoeModel):
@@ -56,6 +59,22 @@ class ReorderedRowsModel(Qwen2MoeModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+class ScaledKModel(LlamaModel):
+    model_arch = gguf.MODEL_ARCH.LLAMA
+
+    def set_vocab(self):
+        pass
+
+    def get_tensors(self):
+        for name in self.hparams["order"]:
+            yield name, self.model_tensors[name]()
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name.endswith("k_proj.weight"):
+            data_torch = data_torch * 0.5
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 class TestFP8Conversion(unittest.TestCase):
     def convert(self, model_class, tensors, eager=False, check_lazy=False, scan_nvfp4=False, ftype=gguf.LlamaFileType.GUESSED, hparams_override=None, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
@@ -66,7 +85,7 @@ class TestFP8Conversion(unittest.TestCase):
                 traceback.clear_frames(e.__traceback__)
                 raise
 
-    def _convert(self, path, model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs):
+    def _convert(self, path, model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, expected_ftype=None, **kwargs):
         hparams = {
             "model_type": "qwen2_moe",
             "architectures": ["Qwen2MoeForCausalLM"],
@@ -104,8 +123,12 @@ class TestFP8Conversion(unittest.TestCase):
             model._generate_nvfp4_tensors()
             self.assertEqual(reads, [])
         model.prepare_tensors()
+        if expected_ftype is not None:
+            model.prepare_metadata(vocab_only=False)
+            self.assertEqual(model.ftype, expected_ftype)
         if check_lazy:
-            deferred = {name for name, tensor in tensors.items() if name in model.model_tensors and (tensor.numel() != 1 or name.endswith((".weight", ".bias")))}
+            deferred = {model._source_tensor_names[name] for name, tensor in tensors.items()
+                        if model._source_tensor_names.get(name) in model.model_tensors and (tensor.numel() != 1 or name.endswith((".weight", ".bias")))}
             self.assertFalse(deferred.intersection(reads), f"Materialized during preparation: {reads}")
             for name, info in model.gguf_writer.tensors[0].items():
                 if name.endswith((".weight", ".bias")):
@@ -1058,6 +1081,233 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+
+class TestMXFP8Conversion(unittest.TestCase):
+    convert = TestFP8Conversion.convert
+    _convert = TestFP8Conversion._convert
+
+    @staticmethod
+    def _make_mxfp8(shape, offset=0, use_e8m0_dtype=False, exp_span=17, exp_base=115):
+        n_blocks = shape[-1] // 32
+        idx = torch.arange(int(np.prod(shape)), dtype=torch.int64).reshape(shape)
+        codes = ((idx * 13 + offset) % 256).to(torch.uint8)
+        codes[(codes & 0x7F) == 0x7F] = 0x7E
+        weight = codes.view(torch.float8_e4m3fn)
+        scale_shape = (*shape[:-1], n_blocks)
+        exps = (((torch.arange(int(np.prod(scale_shape)), dtype=torch.int64).reshape(scale_shape) * 11 + offset) % exp_span) + exp_base).to(torch.uint8)
+        exps.reshape(-1)[0] = 0
+        if exps.numel() > 1:
+            exps.reshape(-1)[1] = 130
+        scale = exps.view(torch.float8_e8m0fnu) if use_e8m0_dtype and hasattr(torch, "float8_e8m0fnu") else exps
+        expected_raw = torch.cat((exps.unsqueeze(-1), codes.reshape(*shape[:-1], n_blocks, 32)), dim=-1).reshape(*shape[:-1], n_blocks * 33).numpy()
+        expected_f32 = (weight.float() * (exps.float() - 127.0).exp2().repeat_interleave(32, dim=-1)).numpy()
+        return weight, scale, expected_raw, expected_f32
+
+    def test_mxfp8_nan_scale(self):
+        codes = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
+        scale = torch.full((8, 1), 0xFF, dtype=torch.uint8)
+        packed = codes.to(torch.int16) | (scale.to(torch.int16) << 8)
+        raw = torch.cat((scale, codes), dim=1).numpy()
+        self.assertTrue(np.isnan(gguf.dequantize(raw, gguf.GGMLQuantizationType.MXFP8_E4M3)).all())
+        self.assertTrue(LlamaModel._decode_e8m0(scale).isnan().all())
+        self.assertTrue(LlamaModel._unpack_mxfp8(packed).isnan().all())
+
+    def test_mxfp8_native_widths_and_scales(self):
+        for width in (32, 96, 256, 288, 512, 640):
+            for use_e8m0 in (False, True):
+                for eager in (False, True):
+                    with self.subTest(width=width, use_e8m0=use_e8m0, eager=eager):
+                        name = "model.layers.0.mlp.down_proj.weight"
+                        w, s, expected_raw, expected_f32 = self._make_mxfp8((4, width), offset=width // 32, use_e8m0_dtype=use_e8m0)
+                        result = self.convert(
+                            LlamaModel,
+                            {name: w, name + "_scale": s},
+                            eager=eager,
+                            check_lazy=not eager,
+                            hparams_override={"hidden_size": width, "quantization_config": {"quant_method": "mxfp8"}},
+                        )
+                        self.assertEqual(set(result), {"blk.0.ffn_down.weight"})
+                        dtype, data = result["blk.0.ffn_down.weight"]
+                        self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8_E4M3)
+                        np.testing.assert_array_equal(data, expected_raw)
+                        np.testing.assert_array_equal(gguf.dequantize(data, dtype).view(np.uint32), expected_f32.view(np.uint32))
+
+    def test_qwen2moe_all_and_mixed_precision_mxfp8(self):
+        n_experts, rows, cols = 2, 4, 64
+        for mode in ("all_mxfp8", "down_bf16", "gate_up_bf16"):
+            for eager in (False, True):
+                with self.subTest(mode=mode, eager=eager):
+                    tensors = {}
+                    expected = {}
+                    for proj in ("down_proj", "gate_proj", "up_proj"):
+                        is_mxfp8 = (
+                            mode == "all_mxfp8"
+                            or (mode == "down_bf16" and proj != "down_proj")
+                            or (mode == "gate_up_bf16" and proj == "down_proj")
+                        )
+                        parts = []
+                        for xid in range(n_experts):
+                            name = f"model.layers.0.mlp.experts.{xid}.{proj}.weight"
+                            if is_mxfp8:
+                                w, s, raw, f32 = self._make_mxfp8((rows, cols), offset=xid * 3 + len(proj))
+                                tensors[name] = w
+                                tensors[name + "_scale"] = s
+                                parts.append(raw if mode == "all_mxfp8" else f32)
+                            else:
+                                vals = (torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) / 16.0 - 1.5).to(torch.bfloat16)
+                                tensors[name] = vals
+                                parts.append(vals.float().numpy())
+                        expected[proj] = np.stack(parts, axis=0)
+                    result = self.convert(
+                        Qwen2MoeModel,
+                        tensors,
+                        eager=eager,
+                        check_lazy=not eager,
+                        hparams_override={"hidden_size": cols, "num_experts": n_experts, "quantization_config": {"quant_method": "mxfp8"}},
+                    )
+                    for proj, gguf_name in (
+                        ("down_proj", "blk.0.ffn_down_exps.weight"),
+                        ("gate_proj", "blk.0.ffn_gate_exps.weight"),
+                        ("up_proj", "blk.0.ffn_up_exps.weight"),
+                    ):
+                        dtype, data = result[gguf_name]
+                        if mode == "all_mxfp8":
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8_E4M3)
+                            np.testing.assert_array_equal(data, expected[proj])
+                        else:
+                            self.assertEqual(dtype, gguf.GGMLQuantizationType.BF16)
+                            np.testing.assert_array_equal(data, gguf.quantize(expected[proj].astype(np.float32), gguf.GGMLQuantizationType.BF16))
+
+    def test_mixed_experts_single_mxfp8_block(self):
+        # A single E8M0 exponent of 126 means 0.5, not a scalar FP8 multiplier of 126
+        tensors = {}
+        for expert in range(2):
+            for proj in ("gate", "up", "down"):
+                name = f"model.layers.0.mlp.experts.{expert}.{proj}_proj.weight"
+                tensors[name] = torch.ones((1, 32)).to(torch.float8_e4m3fn)
+                tensors[name + "_scale"] = torch.tensor([0.5]) if proj == "down" else torch.tensor([[126]], dtype=torch.uint8)
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(Qwen2MoeModel, tensors, eager=eager, check_lazy=not eager, hparams_override={"hidden_size": 32})
+                self.assertEqual(len(result), 3)
+                for dtype, data in result.values():
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                    np.testing.assert_array_equal(data, np.full((2, 1, 32), 0.5, dtype=np.float16))
+
+    def test_limite_numeric_scaling_fallback(self):
+        hparams = {
+            "model_type": "limite", "architectures": ["LimiteForCausalLM"],
+            "hidden_size": 32, "num_attention_heads": 2, "head_dim": 16, "rope_n_pairs": 4,
+            "pos_mode": "rope", "qk_norm": "rms_pre_rope", "rope_per_layer": False,
+            "rope_style": "interleaved_pairs_odd_lane_sign_flip", "mlp_type": "swiglu",
+            "rms_norm_has_weight": False, "rms_norm_eps_mode": "torch_finfo_default",
+            "attn_gate_applied": "per_head_before_o_proj", "attn_gate_scale": 0.5,
+            "ve_head_slice": "first_num_key_value_heads", "ve_applied_before_qk_norm": True,
+            "global_nope": True, "global_window": -1, "mudd_r_site": "resid",
+            "tie_word_embeddings": True, "final_softcap": 0.0, "softcap_logits": {"kind": "sigmoid"},
+            "quantization_config": {"quant_method": "mxfp8"},
+        }
+        prefix = "model.layers.0."
+        tensors = {
+            prefix + "self_attn.qkv_scale": torch.tensor([0.25]),
+            prefix + "self_attn.o_scale": torch.tensor([0.75]),
+            prefix + "post_lambda_attn": torch.tensor([1.5]),
+            prefix + "post_lambda_mlp": torch.tensor([0.625]),
+        }
+        expected = {}
+        for proj, target, rows, factor in (
+            ("self_attn.q", "attn_q", 32, 0.25), ("self_attn.k", "attn_k", 16, 0.25),
+            ("self_attn.v", "attn_v", 16, 0.25), ("self_attn.o", "attn_output", 32, 0.75 * 1.5 * 0.5),
+            ("mlp.down", "ffn_down", 32, 0.625), ("mlp.gate", "ffn_gate", 32, None),
+        ):
+            name = prefix + proj + "_proj.weight"
+            weight, scale, raw, values = self._make_mxfp8((rows, 32), offset=len(expected) + 1)
+            tensors[name], tensors[name + "_scale"] = weight, scale
+            if target in ("attn_q", "attn_k"):
+                # Swap the first four RoPE pairs in each head
+                order = [1, 0, 3, 2, 5, 4, 7, 6, *range(8, 16)]
+                values = values.reshape(-1, 16, 32)[:, order].reshape(rows, 32)
+            expected[f"blk.0.{target}.weight"] = raw if factor is None else (values * factor).astype(np.float16)
+
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(LimiteModel, tensors, eager=eager, check_lazy=not eager, hparams_override=hparams)
+                self.assertEqual(set(result), set(expected))
+                for name, ref in expected.items():
+                    dtype, data = result[name]
+                    expected_type = gguf.GGMLQuantizationType.MXFP8_E4M3 if ref.dtype == np.uint8 else gguf.GGMLQuantizationType.F16
+                    self.assertEqual(dtype, expected_type)
+                    np.testing.assert_array_equal(data, ref)
+
+        # The same scaling must work when the JSON value is an integer and the result is still block-aligned
+        name = "model.value_embeds.weight"
+        weight, scale, _, values = self._make_mxfp8((4, 64))
+        hp = dict(hparams, num_key_value_heads=2, ve_dim=16, ve_gate_scale=2)
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(LimiteModel, {name: weight, name + "_scale": scale}, eager=eager, check_lazy=not eager, hparams_override=hp)
+                dtype, data = result["value_embd.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, (values[:, :32] * 2).astype(np.float16))
+
+    def test_mxfp8_qwen4_mtp(self):
+        hp = {"model_type": "qwen4exp", "architectures": ["Qwen4ExpForCausalLM"], "mtp_num_hidden_layers": 1,
+              "hidden_size": 64, "quantization_config": {"quant_method": "mxfp8"}}
+        for packed in ("embedding", "hidden", "both", "neither"):
+            tensors, parts = {}, []
+            for i, part in enumerate(("embedding", "hidden")):
+                name = f"mtp.fc_{part}.weight"
+                if packed in (part, "both"):
+                    weight, scale, raw, values = self._make_mxfp8((4, 64), offset=i + 1)
+                    tensors[name], tensors[name + "_scale"] = weight, scale
+                    parts.append(raw if packed == "both" else values)
+                else:
+                    tensors[name] = torch.full((4, 64), i + 0.5, dtype=torch.bfloat16)
+                    parts.append(tensors[name].float().numpy())
+            expected = np.concatenate(parts, axis=1)
+            if packed != "both":
+                expected = gguf.quantize(expected, gguf.GGMLQuantizationType.BF16)
+            for eager in (False, True):
+                with self.subTest(packed=packed, eager=eager):
+                    result = self.convert(Qwen4ExpTextModel, tensors, eager=eager, check_lazy=not eager, hparams_override=hp)
+                    dtype, data = result["blk.1.nextn.eh_proj.weight"]
+                    self.assertEqual(dtype, gguf.GGMLQuantizationType.MXFP8_E4M3 if packed == "both" else gguf.GGMLQuantizationType.BF16)
+                    np.testing.assert_array_equal(data, expected)
+
+    def test_mxfp8_rwkv_rescale(self):
+        name = "rwkv.blocks.1.attention.output.weight"
+        weight, scale, _, values = self._make_mxfp8((4, 32), offset=2)
+        hp = {"num_hidden_layers": 2, "rescale_every": 1, "hidden_size": 32, "quantization_config": {"quant_method": "mxfp8"}}
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                result = self.convert(Rwkv6Model, {name: weight, name + "_scale": scale}, eager=eager, check_lazy=not eager, hparams_override=hp)
+                dtype, data = result["blk.1.time_mix_output.weight"]
+                self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                np.testing.assert_array_equal(data, (values / 2).astype(np.float16))
+
+    def test_fuse_qkv_partial_numeric_fallback(self):
+        tensors, values = {}, {}
+        for i, proj in enumerate("qkv", 1):
+            name = f"layers.0.self_attn.{proj}_proj.weight"
+            weight, scale, _, values[proj] = self._make_mxfp8((8, 32), offset=i)
+            tensors[name], tensors[name + "_scale"] = weight, scale
+        rows = [0, 4, 1, 5, 2, 6, 3, 7]
+        expected = np.concatenate([values["q"][rows], values["k"][rows] * 0.5, values["v"]]).astype(np.float16)
+        # LlamaModel adds the model prefix in modify_tensors; LlamaForCausalLM already has it
+        for arch, prefix in (("LlamaModel", ""), ("LlamaForCausalLM", "model.")):
+            source = {prefix + name: t for name, t in tensors.items()}
+            for order in permutations(name for name in source if name.endswith(".weight")):
+                for eager in (False, True):
+                    with self.subTest(arch=arch, order=order, eager=eager):
+                        hp = {"model_type": "llama", "architectures": [arch], "hidden_size": 32, "vocab_size": 32,
+                              "order": order, "quantization_config": {"quant_method": "mxfp8"}}
+                        result = self.convert(ScaledKModel, source, eager=eager, check_lazy=not eager, fuse_qkv=True,
+                                              hparams_override=hp, expected_ftype=gguf.LlamaFileType.MOSTLY_F16)
+                        self.assertEqual(set(result), {"blk.0.attn_qkv.weight"})
+                        dtype, data = result["blk.0.attn_qkv.weight"]
+                        self.assertEqual(dtype, gguf.GGMLQuantizationType.F16)
+                        np.testing.assert_array_equal(data, expected)
 
 
 if __name__ == "__main__":
