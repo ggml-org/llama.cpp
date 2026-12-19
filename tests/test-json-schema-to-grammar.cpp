@@ -149,6 +149,58 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         SUCCESS,
+        "min 100",
+        R"""({
+            "type": "integer",
+            "minimum": 100
+        })""",
+        R"""(
+            root ::= ([1] ([0-9]{2,15}) | [2-9] [0-9]{2,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "min 115",
+        R"""({
+            "type": "integer",
+            "minimum": 115
+        })""",
+        R"""(
+            root ::= ([1] ([0] [0-9]{2,14} | [1] ([0-4] [0-9]{1,13} | [5-9] [0-9]{0,13}) | [2-9] [0-9]{1,14}) | [2-9] [0-9]{2,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "min 1010",
+        R"""({
+            "type": "integer",
+            "minimum": 1010
+        })""",
+        R"""(
+            root ::= ([1] ([0] ([0] [0-9]{2,13} | [1] ([0-9]{1,13}) | [2-9] [0-9]{1,13}) | [1-9] [0-9]{2,14}) | [2-9] [0-9]{3,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "max -100",
+        R"""({
+            "type": "integer",
+            "maximum": -100
+        })""",
+        R"""(
+            root ::= ("-" ([1] ([0-9]{2,15}) | [2-9] [0-9]{2,15}))
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
         "max 30",
         R"""({
             "type": "integer",
@@ -194,7 +246,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
+            root ::= ("-" ([1-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -774,6 +826,45 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             root ::= "\"" ("\"") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after an escaped char",
+        R"""({
+            "type": "string",
+            "pattern": "^www\\.?example$"
+        })""",
+        R"""(
+            root ::= "\"" ("www" "."? "example") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after a quote",
+        R"""({
+            "type": "string",
+            "pattern": "^a\"+$"
+        })""",
+        R"""(
+            root ::= "\"" ("a" "\""+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after a non-ASCII char",
+        R"""({
+            "type": "string",
+            "pattern": "^aé+$"
+        })""",
+        R"""(
+            root ::= "\"" ("a" "é"+) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
