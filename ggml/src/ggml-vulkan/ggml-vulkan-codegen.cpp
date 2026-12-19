@@ -741,7 +741,8 @@ std::string ggml_vk_codegen_describe(const ggml_tensor * anchor, const vk_epilog
         }
     }
     if (!ggml_vk_codegen_is_chain(ep)) {
-        // List the branches, e.g. MUL_MAT+RESHAPE+[CONT+ADD,CONT,x], where x stores the trunk's result.
+        // List the branches, e.g. MUL_MAT+RESHAPE+[CONT+ADD;CONT;x], where x stores the trunk's result. The
+        // separator is not a comma, so the labels can go in CSV files like the test-fusion baseline.
         desc += "+[";
         for (size_t b = 0; b < ep.branches.size(); ++b) {
             std::string branch;
@@ -750,7 +751,7 @@ std::string ggml_vk_codegen_describe(const ggml_tensor * anchor, const vk_epilog
                     branch += (branch.empty() ? "" : "+") + step_name(s);
                 }
             }
-            desc += (b ? "," : "") + (branch.empty() ? std::string("x") : branch);
+            desc += (b ? ";" : "") + (branch.empty() ? std::string("x") : branch);
         }
         desc += "]";
     }

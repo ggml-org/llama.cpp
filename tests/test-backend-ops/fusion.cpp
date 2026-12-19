@@ -3266,6 +3266,20 @@ struct test_mul_mat_epilogue : public test_case {
         return 5e-4;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // The same tolerances as MUL_MAT: src1 may be quantized to FP4 on Blackwell, or converted to FP8 on backends
+        // with native FP8.
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+                !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT) &&
+                backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
+            return 2e-2;
+        }
+        if (type_a == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
+            return 5e-3;
+        }
+        return max_nmse_err();
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         // The rounding error of the mat-mul (e.g. of f16 weights) grows with the size of its results,
         // and exp turns it into a relative error of the same size. So with exp the inputs are smaller,
