@@ -1236,6 +1236,15 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
+    const int64_t n_layer_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+    if (n_layer_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), n_layer_id) == GGUF_TYPE_UINT32) {
+        info.n_layer = gguf_get_val_u32(gguf_ctx.get(), n_layer_id);
+    }
+    const int64_t nextn_id = gguf_find_key(gguf_ctx.get(), (arch + ".nextn_predict_layers").c_str());
+    if (nextn_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), nextn_id) == GGUF_TYPE_UINT32) {
+        info.n_layer_nextn = std::min(gguf_get_val_u32(gguf_ctx.get(), nextn_id), info.n_layer);
+    }
+
     return info;
 }
 
@@ -1427,6 +1436,7 @@ void common_moe_cache_fit(common_params & params) {
     const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
+    std::string placement_args;
     if (!placement_user) {
         bool fits = true;
         int64_t free_sum = 0;
@@ -1446,7 +1456,15 @@ void common_moe_cache_fit(common_params & params) {
         if (tbo.size() < llama_max_tensor_buft_overrides()) {
             tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
         }
-        tbo[0] = llm_ffn_exps_cpu_override();
+        // the MTP context has no MoE cache, so the experts of the NextN layers would run on the CPU
+        int32_t n_nextn_dev = 0;
+        if (spec_mtp) {
+            const common_gguf_info info = common_get_gguf_info(paths.front());
+            n_nextn_dev = (int32_t) info.n_layer_nextn;
+            tbo[0] = llm_ffn_exps_cpu_override_except((int32_t) (info.n_layer - info.n_layer_nextn), n_nextn_dev);
+        } else {
+            tbo[0] = llm_ffn_exps_cpu_override();
+        }
         params.moe_cache_size = 0;
         const bool ok = measure(m);
         params.moe_cache_size = size_user;
@@ -1455,7 +1473,9 @@ void common_moe_cache_fit(common_params & params) {
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
         }
-        line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
+        line_placement = string_format("all%s, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)",
+            n_nextn_dev > 0 ? " but those of the MTP layers" : "", used_sum/MiB, free_sum/MiB);
+        placement_args = n_nextn_dev > 0 ? string_format("-ot '%s=CPU' ", tbo[0].pattern) : "-cmoe ";
     }
     const int64_t host_model   = host_weights(m);
     const int64_t host_experts = placement_user ? host_model : host_model - host_before;
@@ -1683,7 +1703,7 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_user ? "" : "-cmoe ",
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_args.c_str(),
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
         params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "");

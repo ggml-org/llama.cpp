@@ -5,6 +5,7 @@
 #include "speculative.h"
 
 #include <cmath>
+#include <regex>
 #include <limits>
 #include <string>
 #include <vector>
@@ -34,6 +35,27 @@ static void test(void) {
             std::numeric_limits<int32_t>::max(),
             std::numeric_limits<int32_t>::max(),
             std::numeric_limits<int32_t>::max());
+
+    {
+        const auto matches = [](const llama_model_tensor_buft_override & o, const char * name) {
+            return std::regex_search(name, std::regex(o.pattern));
+        };
+        const auto except_mtp = llm_ffn_exps_cpu_override_except(40, 1);
+        assert(except_mtp.buft == ggml_backend_cpu_buffer_type());
+        assert( matches(except_mtp, "blk.0.ffn_up_exps.weight"));
+        assert( matches(except_mtp, "blk.39.ffn_gate_up_exps.weight"));
+        assert( matches(except_mtp, "blk.4.ffn_down_exps.weight"));
+        assert( matches(except_mtp, "blk.140.ffn_down_exps.weight"));
+        assert(!matches(except_mtp, "blk.40.ffn_down_exps.weight"));
+        assert(!matches(except_mtp, "blk.39.ffn_down_shexp.weight"));
+
+        const auto except_two = llm_ffn_exps_cpu_override_except(46, 2);
+        assert( matches(except_two, "blk.45.ffn_up_exps.weight"));
+        assert(!matches(except_two, "blk.46.ffn_up_exps.weight"));
+        assert(!matches(except_two, "blk.47.ffn_up_exps.weight"));
+
+        assert(std::string(llm_ffn_exps_cpu_override_except(40, 0).pattern) == LLM_FFN_EXPS_REGEX);
+    }
 
     {
         common_params_speculative spec;
