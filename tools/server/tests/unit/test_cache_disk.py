@@ -80,7 +80,6 @@ def test_cache_disk_restart():
 
     server.start()
     timings = process_prompt(PROMPT_A + [7, 8, 9])
-    assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A)
     assert timings["prompt_n"] == 3
 
@@ -93,6 +92,7 @@ def test_cache_disk_restart():
 
     # the longer prompt replaces its prefix on disk
     server.stop()
+    assert TAG_DISK_LOAD in read_log()
     assert len(cache_files()) == 1
 
 
@@ -103,11 +103,11 @@ def test_cache_disk_partial_match():
 
     server.start()
     timings = process_prompt(PROMPT_A[:150] + PROMPT_B[:50])
-    assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == 150
     assert timings["prompt_n"] == 50
 
     server.stop()
+    assert TAG_DISK_LOAD in read_log()
     assert len(cache_files()) == 2
 
 
@@ -142,8 +142,10 @@ def test_cache_disk_no_match():
 
     server.start()
     timings = process_prompt(PROMPT_B)
-    assert TAG_DISK_LOAD not in read_log()
     assert timings["cache_n"] == 0
+
+    server.stop()
+    assert TAG_DISK_LOAD not in read_log()
 
 
 def test_cache_disk_ram_first():
@@ -155,8 +157,10 @@ def test_cache_disk_ram_first():
     assert len(cache_files()) == 0
 
     timings = process_prompt(PROMPT_A)
-    assert TAG_DISK_LOAD not in read_log()
     assert timings["cache_n"] > 0
+
+    server.stop()
+    assert TAG_DISK_LOAD not in read_log()
 
 
 def test_cache_disk_ram_eviction():
@@ -229,9 +233,11 @@ def test_cache_disk_shared_dir():
     # each server finds its own prompt
     server.start()
     timings = process_prompt(PROMPT_A)
-    assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
     assert get_metric("files") == 2
+
+    server.stop()
+    assert TAG_DISK_LOAD in read_log()
 
 
 def test_cache_disk_lora():

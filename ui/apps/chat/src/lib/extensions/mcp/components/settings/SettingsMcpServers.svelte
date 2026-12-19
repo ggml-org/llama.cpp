@@ -24,11 +24,11 @@
 
 	interface Props {
 		class?: string;
-		/** The host's heading: above the list, and gone while a server's details or the add form are open. */
-		title?: Snippet;
+		/** The host's row: under the list, and gone while a server's details or the add form are open. */
+		footer?: Snippet;
 	}
 
-	let { class: className, title }: Props = $props();
+	let { class: className, footer }: Props = $props();
 
 	let servers = $derived(mcpStore.getServers());
 	// the servers llama-server runs from its config file, read-only here
@@ -121,17 +121,17 @@
 			class="col-start-1 row-start-1 flex min-w-0 flex-col"
 		>
 			{@render serverList()}
+
+			{#if footer}
+				<div class="mt-6 border-t border-divider pt-5 md:mt-8">
+					{@render footer()}
+				</div>
+			{/if}
 		</div>
 	{/if}
 </div>
 
 {#snippet serverList()}
-	{#if title}
-		<div class="mb-6 md:mb-8">
-			{@render title()}
-		</div>
-	{/if}
-
 	{#if servers.length === 0 && llamaServers.length === 0}
 		<div class="flex flex-1 items-center justify-center pb-20 pt-10 my-auto">
 			<Empty.Root class="max-w-md">
