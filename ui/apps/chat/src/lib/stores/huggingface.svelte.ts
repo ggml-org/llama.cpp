@@ -56,11 +56,6 @@ export function isHuggingFaceHubOn(): boolean {
 	);
 }
 
-/** Whether the Hub's MCP server is among the saved MCP servers, on or not. */
-export function hasHuggingFaceHubServer(): boolean {
-	return savedHubServers().length > 0;
-}
-
 // asked for every model avatar: the saved servers are parsed once per change
 let hubServerSettings: unknown;
 let hubServers: MCPServerSettingsEntry[] = [];

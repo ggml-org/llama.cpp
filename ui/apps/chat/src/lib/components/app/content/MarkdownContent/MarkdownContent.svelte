@@ -9,10 +9,9 @@
 		DialogCodePreview,
 		DialogMermaidPreview
 	} from '#lib/components/app/index.ts';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { AttachmentType, ColorMode } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
-	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
+	import { mediaGalleryStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 	import { copyCodeToClipboard, copyToClipboard, loadHighlightTheme } from '#lib/utils/index.ts';
 	import { mode } from 'mode-watcher';
@@ -35,7 +34,6 @@
 	}: Props = $props();
 
 	const DEFAULT_PREVIEW_LANGUAGE = 'text';
-	const FULL_HEIGHT_CLASS = 'full-height-code-blocks';
 	const INCOMPLETE_DIAGRAM_LABEL = 'Diagram incomplete';
 	const ATTACHMENT_KEY_SEPARATOR = '\n';
 
@@ -66,11 +64,6 @@
 
 		return getHtmlBlockProcessor({ attachments: keptAttachments, disableMath });
 	});
-	const surfaceClass = $derived(
-		settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS]
-			? `${className} ${FULL_HEIGHT_CLASS}`
-			: className
-	);
 
 	function copy(text: string, kind: MarkdownCopyKind) {
 		return kind === MarkdownCopyKind.CODE ? copyCodeToClipboard(text) : copyToClipboard(text);
@@ -131,7 +124,7 @@
 
 <Markdown
 	{allowHtml}
-	class={surfaceClass}
+	class={className}
 	{content}
 	{copy}
 	{disableMath}

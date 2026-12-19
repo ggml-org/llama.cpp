@@ -82,6 +82,38 @@ class registry {
                     /* kernels  */
                     // rows/set_rows_f32.loom
                     ggml_hrx_symbol_set_rows_f32);
+        register_op({ GGML_OP_GET_ROWS },
+                    /* compute  */ ggml_hrx_op_get_rows,
+                    /* supports */ ggml_hrx_supports_get_rows,
+                    /* kernels  */
+                    // rows/get_rows_q4_k.loom
+                    ggml_hrx_symbol_get_rows_q4_k,
+                    // rows/get_rows_f32.loom
+                    ggml_hrx_symbol_get_rows_f32_stream, ggml_hrx_symbol_get_rows_f32_rows, ggml_hrx_symbol_get_rows_f32);
+        register_op({ GGML_OP_RMS_NORM },
+                    /* compute  */ ggml_hrx_op_rms_norm,
+                    /* supports */ ggml_hrx_supports_rms_norm,
+                    /* kernels  */
+                    // norm/rms_norm_f32.loom
+                    ggml_hrx_symbol_rms_norm_f32, ggml_hrx_symbol_rms_norm_f32_rows, ggml_hrx_symbol_rms_norm_f32_wg);
+        register_op({ GGML_OP_L2_NORM },
+                    /* compute  */ ggml_hrx_op_l2_norm,
+                    /* supports */ ggml_hrx_supports_l2_norm,
+                    /* kernels  */
+                    // norm/l2_norm_f32.loom
+                    ggml_hrx_symbol_l2_norm_f32);
+        register_op({ GGML_OP_ROPE },
+                    /* compute  */ ggml_hrx_op_rope,
+                    /* supports */ ggml_hrx_supports_rope,
+                    /* kernels  */
+                    // rope/rope_f32.loom
+                    ggml_hrx_symbol_rope_f32);
+        register_op({ GGML_OP_SOFT_MAX },
+                    /* compute  */ ggml_hrx_op_soft_max,
+                    /* supports */ ggml_hrx_supports_soft_max,
+                    /* kernels  */
+                    // softmax/soft_max_f32.loom
+                    ggml_hrx_symbol_soft_max_f32);
         register_op({ GGML_OP_MUL_MAT },
                     /* compute  */ ggml_hrx_op_mul_mat,
                     /* supports */ ggml_hrx_supports_mul_mat,

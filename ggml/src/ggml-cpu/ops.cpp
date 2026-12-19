@@ -12520,9 +12520,10 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     GGML_ASSERT(ggml_is_scalar(dst));
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    // TODO: handle transposed/permuted matrices
     const int64_t nc = src0->ne[0];
     const int64_t nr = ggml_nrows(src0);
+    const int64_t ne1 = src0->ne[1];
+    const int64_t ne2 = src0->ne[2];
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -12540,9 +12541,13 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t i1 = ir0; i1 < ir1; ++i1) {
-        const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1]);
-        const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1]);
+    for (int64_t row = ir0; row < ir1; ++row) {
+        const int64_t i1 =  row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 =  row / (ne1 * ne2);
+
+        const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+        const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1] + i2*src1->nb[2] + i3*src1->nb[3]);
 
 #ifndef NDEBUG
         for (int64_t i = 0; i < nc; ++i) {
@@ -12609,18 +12614,19 @@ static void ggml_compute_forward_cross_entropy_loss_back_f32(
     const ggml_tensor * src0f = dst->src[1]; // src0 of forward pass
     const ggml_tensor * src1f = dst->src[2]; // src1 of forward pass
 
-    GGML_ASSERT(ggml_is_contiguous(dst));
-    GGML_ASSERT(ggml_is_contiguous(src0f));
-    GGML_ASSERT(ggml_is_contiguous(src1f));
-    GGML_ASSERT(ggml_is_contiguous(grad));
+    GGML_ASSERT(dst->nb[0]   == ggml_type_size(dst->type));
+    GGML_ASSERT(src0f->nb[0] == ggml_type_size(src0f->type));
+    GGML_ASSERT(src1f->nb[0] == ggml_type_size(src1f->type));
+    GGML_ASSERT(ggml_is_scalar(grad));
     GGML_ASSERT(ggml_are_same_shape(src0f, src1f) && ggml_are_same_shape(src0f, dst));
 
     const int64_t ith = params->ith;
     const int64_t nth = params->nth;
 
-    // TODO: handle transposed/permuted matrices
     const int64_t nc = src0f->ne[0];
     const int64_t nr = ggml_nrows(src0f);
+    const int64_t ne1 = src0f->ne[1];
+    const int64_t ne2 = src0f->ne[2];
 
     // rows per thread
     const int64_t dr = (nr + nth - 1)/nth;
@@ -12631,10 +12637,14 @@ static void ggml_compute_forward_cross_entropy_loss_back_f32(
 
     const float d_by_nr = ((const float *) grad->data)[0] / (float) nr;
 
-    for (int64_t i1 = ir0; i1 < ir1; i1++) {
-        float       * ds0 = (float       *)((char       *) dst->data   + i1*dst->nb[1]);
-        const float * s0  = (const float *)((const char *) src0f->data + i1*src0f->nb[1]);
-        const float * s1  = (const float *)((const char *) src1f->data + i1*src1f->nb[1]);
+    for (int64_t row = ir0; row < ir1; ++row) {
+        const int64_t i1 =  row % ne1;
+        const int64_t i2 = (row / ne1) % ne2;
+        const int64_t i3 =  row / (ne1 * ne2);
+
+        float       * ds0 = (float       *)((char       *) dst->data   + i1*dst->nb[1]   + i2*dst->nb[2]   + i3*dst->nb[3]);
+        const float * s0  = (const float *)((const char *) src0f->data + i1*src0f->nb[1] + i2*src0f->nb[2] + i3*src0f->nb[3]);
+        const float * s1  = (const float *)((const char *) src1f->data + i1*src1f->nb[1] + i2*src1f->nb[2] + i3*src1f->nb[3]);
 
 #ifndef NDEBUG
         for (int64_t i = 0; i < nc; ++i) {

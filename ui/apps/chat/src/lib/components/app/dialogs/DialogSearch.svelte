@@ -29,11 +29,9 @@
 		ICON_CLASS_XS,
 		SETTINGS_DIALOG_MAX_WIDTH,
 		SETTINGS_SEARCH_TEXT,
-		SETTINGS_SECTION_SLUGS,
-		settingsChatSections,
 		settingsSearchSections
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, ToolSource } from '#lib/enums/index.ts';
+	import { KeyboardKey } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -47,7 +45,6 @@
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -357,11 +354,6 @@
 		const found = searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
-				mcpServersShown: settingsChatSections(
-					agentMode.fromServer,
-					toolsStore.isSourceEnabled(ToolSource.MCP),
-					false
-				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverOffersTools: agentMode.fromServer
 			}),
 			query,
