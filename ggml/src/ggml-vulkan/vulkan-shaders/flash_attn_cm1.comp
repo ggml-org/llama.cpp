@@ -40,6 +40,13 @@ const uint32_t MatBr = 16;
 const uint32_t MatBc = 16;
 const uint32_t q_tiles = Br / MatBr;
 
+// one accumulator variable per 16-row tile, no coopmat arrays: AMD's Windows compiler crashes on them (#32466)
+#define FA_CM1_MAX_Q_TILES 8
+#define ALL_Q_TILES(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define FOR_Q_TILES(X) X(0) \
+    if (q_tiles > 1) { X(1) } if (q_tiles > 2) { X(2) } if (q_tiles > 3) { X(3) } if (q_tiles > 4) { X(4) } \
+    if (q_tiles > 5) { X(5) } if (q_tiles > 6) { X(6) } if (q_tiles > 7) { X(7) }
+
 const uint32_t rows_per_thread = Br / row_split;
 const uint32_t cols_per_iter = gl_WorkGroupSize.x / row_split;
 const uint32_t cols_per_thread = Bc / cols_per_iter;
@@ -99,6 +106,8 @@ const bool kvsh_used = SHMEM_STAGING != 0 || USE_DECODE_K || USE_DECODE_V || KV_
 shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];
 
 shared ACC_TYPE slope[Br];
+// GQA_TOK > 1: mask row offset of each tile row
+shared uint32_t fold_m_row[GQA_TOK > 1 ? Br : 1];
 
 // row-tiled builds stage the PV result through sfsh
 const uint32_t osh_stride = col_sgs * MatBr / 4;
@@ -319,14 +328,13 @@ void main() {
     }
 
     // ALiBi
+    // Strided: a folded tile can have more rows than the workgroup has threads
     if (p.max_bias > 0.0f) {
-        if (tid < Br) {
-            uint r = tid;
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
             slope[r] = perElemOpComputeSlope(r, col_tid, ACC_TYPE(0), iq2);
         }
     } else {
-        if (tid < Br) {
-            uint r = tid;
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
             slope[r] = ACC_TYPE(1.0);
         }
     }
@@ -356,12 +364,11 @@ void main() {
         mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
-    // GQA_TOK > 1: mask row of each row in this thread's 4-row mask group (the group is tid % (Br / 4) for every idx)
-    uint32_t fold_m_offset[4];
     if (GQA_TOK > 1) {
-        [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-            fold_m_offset[k] = m_offset + min(row_tok((tid % (Br / 4)) * 4 + k), p.nem1 - 1) * KV;
+        [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
+            fold_m_row[r] = m_offset + min(row_tok(r), p.nem1 - 1) * KV;
         }
+        barrier();
     }
 
     uint32_t mask_opt = 0;
@@ -426,10 +433,10 @@ void main() {
                                 m = f16vec4(0.0);
                                 max_mask = 0.0;
                             } else if (GQA_TOK > 1) {
-                                m = f16vec4(data_m[fold_m_offset[0] + (j * Bc + c)],
-                                            data_m[fold_m_offset[1] + (j * Bc + c)],
-                                            data_m[fold_m_offset[2] + (j * Bc + c)],
-                                            data_m[fold_m_offset[3] + (j * Bc + c)]);
+                                m = f16vec4(data_m[fold_m_row[r * 4    ] + (j * Bc + c)],
+                                            data_m[fold_m_row[r * 4 + 1] + (j * Bc + c)],
+                                            data_m[fold_m_row[r * 4 + 2] + (j * Bc + c)],
+                                            data_m[fold_m_row[r * 4 + 3] + (j * Bc + c)]);
                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
                             } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
@@ -538,9 +545,9 @@ void main() {
         // K * Q^T -> S^T: Bc x HSK_pad * HSK_pad x Br -> Bc x Br
         // Bc split across workgroup (four subgroups), loop over HSK in chunks of 16: 16 x 16 * 16 x 16 -> 16 x 16
         // This is written transposed in order to allow for N being 8 if implementations need it
-        // No coopmat arrays: AMD's Windows compiler crashes on loop-indexed ones. q_tiles <= 2.
-        coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfMat0 = coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
-        coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfMat1 = coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
+#define SF_DECL(q) coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfMat##q = \
+    coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
+        ALL_Q_TILES(SF_DECL)
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
@@ -637,19 +644,14 @@ void main() {
                 coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
             }
 
-            if (Q_IN_REGS) {
-                SfMat0 = coopMatMulAdd(KMat, Qreg[d * q_tiles], SfMat0);
-                if (q_tiles > 1) {
-                    SfMat1 = coopMatMulAdd(KMat, Qreg[d * q_tiles + 1], SfMat1);
-                }
-            } else {
-                coopMatLoad(QMat, Qf, d * 16 / 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
-                SfMat0 = coopMatMulAdd(KMat, QMat, SfMat0);
-                if (q_tiles > 1) {
-                    coopMatLoad(QMat, Qf, d * 16 / 4 + MatBr * qstride, qstride, gl_CooperativeMatrixLayoutColumnMajor);
-                    SfMat1 = coopMatMulAdd(KMat, QMat, SfMat1);
-                }
-            }
+#define SF_MULADD(q) \
+    if (Q_IN_REGS) { \
+        SfMat##q = coopMatMulAdd(KMat, Qreg[d * q_tiles + q], SfMat##q); \
+    } else { \
+        coopMatLoad(QMat, Qf, d * 16 / 4 + q * MatBr * qstride, qstride, gl_CooperativeMatrixLayoutColumnMajor); \
+        SfMat##q = coopMatMulAdd(KMat, QMat, SfMat##q); \
+    }
+            FOR_Q_TILES(SF_MULADD)
         }
 #endif
 
@@ -668,10 +670,9 @@ void main() {
                 }
             }
         } else {
-            coopMatStore(SfMat0, sfsh, sg_col * MatBc * sfshstride, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
-            if (q_tiles > 1) {
-                coopMatStore(SfMat1, sfsh, sg_col * MatBc * sfshstride + MatBr / 4, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
-            }
+#define SF_STORE(q) \
+    coopMatStore(SfMat##q, sfsh, sg_col * MatBc * sfshstride + q * MatBr / 4, sfshstride, gl_CooperativeMatrixLayoutRowMajor);
+            FOR_Q_TILES(SF_STORE)
         }
         barrier();
 
@@ -840,8 +841,9 @@ void main() {
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
             const uint hsv_offset = (hsv_tile * col_sgs + sg_col) * 16;
 
-            coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat0 = coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
-            coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat1 = coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
+#define PV_DECL(q) coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat##q = \
+    coopmat<O_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
+            ALL_Q_TILES(PV_DECL)
 #if defined(FA_FP8)
             coopmat<floate4m3_t, gl_ScopeSubgroup, MatBc, FP8_K, gl_MatrixUseA> PMat8;
             coopmat<floate4m3_t, gl_ScopeSubgroup, FP8_K, MatBr, gl_MatrixUseB> VMat8;
@@ -940,18 +942,17 @@ void main() {
                         coopMatLoad(QMat, kvsh, v_tile_offset, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                     }
 
-                    coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
-                    PVMat0 = coopMatMulAdd(KMat, QMat, PVMat0);
-                    if (q_tiles > 1) {
-                        coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride + MatBc / 4, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
-                        PVMat1 = coopMatMulAdd(KMat, QMat, PVMat1);
-                    }
+#define PV_MULADD(q) \
+    coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride + q * MatBr / 4, psh_stride, gl_CooperativeMatrixLayoutColumnMajor); \
+    PVMat##q = coopMatMulAdd(KMat, QMat, PVMat##q);
+                    FOR_Q_TILES(PV_MULADD)
                 }
 #endif
 
                 if (q_tiles > 1) {
-                    coopMatStore(PVMat0, sfsh, o_offset / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatStore(PVMat1, sfsh, (o_offset + MatBc * osh_stride) / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
+#define PV_STORE(q) \
+    coopMatStore(PVMat##q, sfsh, (o_offset + q * MatBr * osh_stride) / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
+                    FOR_Q_TILES(PV_STORE)
                 } else if (sg_half == sg_split - 1) {
                     coopMatStore(PVMat0, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
                 }

@@ -1639,6 +1639,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
+    // a few tokens at 16:1 GQA over a long cache (a speculative verify): Vulkan coopmat1 folds them into one tile
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 8192, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {16, 1}, 8192, 8, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
