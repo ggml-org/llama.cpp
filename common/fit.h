@@ -114,5 +114,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level,
-                           uint32_t * hp_n_layer_nextn = nullptr); // NextN layers of the model, loaded or not
+                           uint32_t * hp_n_layer_nextn, // NextN layers of the model, loaded or not; may be nullptr
+                     ggml_log_level   log_level);
