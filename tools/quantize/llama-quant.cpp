@@ -1,5 +1,13 @@
 #include "llama-quant.h"
 
+#ifdef _WIN32
+#    define quant_ftell _ftelli64
+#    define quant_fseek _fseeki64
+#else
+#    define quant_ftell ftello
+#    define quant_fseek fseeko
+#endif
+
 // result of parsing --tensor-type option
 // (changes to this struct must be reflected in tools/quantize/quantize.cpp)
 struct tensor_type_option {
@@ -947,40 +955,45 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     return new_size;
 }
 
-// a source tensor and where its data is
+// source tensor
 struct quant_tensor_weight {
     uint16_t      idx;  // split index
     size_t        offs; // data offset in the split file
     ggml_tensor * tensor;
 };
 
-// by layer, then by name; the output keeps this order
-struct quant_weight_name_less {
+// order by layer then by name
+struct quant_weight_name_order {
     bool operator()(const std::string & a, const std::string & b) const {
         int a_layer = -1;
         int b_layer = -1;
         sscanf(a.c_str(), "blk.%d.", &a_layer);
         sscanf(b.c_str(), "blk.%d.", &b_layer);
-        if (a_layer != b_layer) {
-            return a_layer < b_layer;
-        }
+        if (a_layer != b_layer) { return a_layer < b_layer; }
+
         return a < b;
     }
 };
 
-// the source model: a gguf context and a plain file for each split
+struct quant_file_closer {
+    void operator()(FILE * f) const { std::fclose(f); }
+};
+
+using quant_file_ptr = std::unique_ptr<FILE, quant_file_closer>;
+
+// source model
 struct quant_source {
     const llama_model_kv_override * kv_overrides = nullptr;
 
-    std::vector<gguf_context_ptr> ggufs; // ggufs[0] holds the model metadata
+    std::vector<gguf_context_ptr> ggufs; // ggufs[0] holds model metadata
     std::vector<ggml_context_ptr> ctxs;
-    std::vector<std::ifstream>    files;
+    std::vector<quant_file_ptr>   files;
 
-    std::map<std::string, quant_tensor_weight, quant_weight_name_less> weights;
+    std::map<std::string, quant_tensor_weight, quant_weight_name_order> weights;
     uint64_t n_elements = 0;
 };
 
-// read a key of the model metadata; an override of the same kind wins, and a stored value must have the exact type
+// read model metadata and override if needed
 template <typename T>
 static bool source_get_key(const quant_source & src, const std::string & key, T & result) {
     static_assert(std::is_same_v<T, std::string> || std::is_same_v<T, uint16_t> || std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>);
@@ -993,6 +1006,7 @@ static bool source_get_key(const quant_source & src, const std::string & key, T 
             else { result = (T) o->val_i64; }
             return true;
         }
+
         break;
     }
 
@@ -1012,15 +1026,17 @@ static bool source_get_key(const quant_source & src, const std::string & key, T 
     else if constexpr (std::is_same_v<T, uint16_t>) { result = gguf_get_val_u16(meta, kid); }
     else if constexpr (std::is_same_v<T, uint32_t>) { result = gguf_get_val_u32(meta, kid); }
     else { result = gguf_get_val_i32(meta, kid); }
+
     return true;
 }
 
 static void source_add_split(quant_source & src, const std::string & path, gguf_context_ptr gguf, ggml_context_ptr ctx) {
-    std::ifstream file(path, std::ios::binary);
+    quant_file_ptr file(ggml_fopen(path.c_str(), "rb"));
     if (!file) { throw std::runtime_error(format("failed to open %s: %s", path.c_str(), std::strerror(errno))); }
-    file.seekg(0, std::ios::end);
-    const std::streamoff file_size = file.tellg();
-    if (!file || file_size < 0) { throw std::runtime_error(format("failed to get the size of %s", path.c_str())); }
+
+    int64_t file_size = -1;
+    if (quant_fseek(file.get(), 0, SEEK_END) == 0) { file_size = quant_ftell(file.get()); }
+    if (file_size < 0) { throw std::runtime_error(format("failed to get the size of %s", path.c_str())); }
 
     const uint16_t idx = (uint16_t) src.files.size();
     for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
@@ -1051,12 +1067,14 @@ static void source_add_split(quant_source & src, const std::string & path, gguf_
 static void source_open(quant_source & src, const std::string & fname, const LLM_KV & kv) {
     auto init = [](const std::string & path, ggml_context_ptr & ctx) {
         ggml_context * ctx_raw = nullptr;
-        gguf_init_params params = {
+        const gguf_init_params params = {
             /*.no_alloc = */ true,
             /*.ctx      = */ &ctx_raw,
         };
+
         gguf_context_ptr gguf { gguf_init_from_file(path.c_str(), params) };
         ctx.reset(ctx_raw);
+
         return gguf;
     };
 
@@ -1074,6 +1092,7 @@ static void source_open(quant_source & src, const std::string & fname, const LLM
     if (!source_get_key(src, kv_split_no, split_no)) {
         throw std::runtime_error(format("key not found in model: %s", kv_split_no.c_str()));
     }
+
     if (split_no != 0) {
         throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", split_no, fname.c_str()));
     }
@@ -1092,9 +1111,11 @@ static void source_open(quant_source & src, const std::string & fname, const LLM
         if (kid < 0) {
             throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
         }
+
         if (gguf_get_kv_type(gguf.get(), kid) != GGUF_TYPE_UINT16) {
             throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), path.c_str()));
         }
+
         if (gguf_get_val_u16(gguf.get(), kid) != i) {
             throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %d", gguf_get_val_u16(gguf.get(), kid), path.c_str(), i));
         }
@@ -1107,12 +1128,13 @@ static void source_open(quant_source & src, const std::string & fname, const LLM
     if (!source_get_key(src, kv_n_tensors, n_declared)) {
         throw std::runtime_error(format("key not found in model: %s", kv_n_tensors.c_str()));
     }
+
     if (n_declared != (int32_t) src.weights.size()) {
         throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", n_declared, src.weights.size()));
     }
 }
 
-// general.file_type, else the most common tensor type, marked as guessed
+// general.file_type else the most common tensor type marked as guessed
 static llama_ftype source_ftype(const quant_source & src, const LLM_KV & kv) {
     uint32_t ftype_val = 0;
     if (source_get_key(src, kv(LLM_KV_GENERAL_FILE_TYPE), ftype_val)) { return (llama_ftype) ftype_val; }
@@ -1175,10 +1197,8 @@ static const void * source_read(quant_source & src, const quant_tensor_weight & 
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
     GGML_ASSERT(buf != nullptr);
 
-    std::ifstream & file = src.files.at(w.idx);
-    file.seekg((std::streamoff) (w.offs + offs));
-    file.read((char *) buf, (std::streamsize) size);
-    if (!file) {
+    FILE * file = src.files.at(w.idx).get();
+    if (quant_fseek(file, (int64_t) (w.offs + offs), SEEK_SET) != 0 || std::fread(buf, 1, size, file) != size) {
         throw std::runtime_error(format("failed to read %zu bytes at offset %zu for tensor '%s'", size, w.offs + offs, ggml_get_name(w.tensor)));
     }
 
@@ -3713,6 +3733,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
         }
     }
+
     if (params->activations) {
         for (const llama_model_imatrix_data * a = params->activations; a->name != nullptr; a++) {
             adata.emplace(a->name, std::vector<float>(a->data, a->data + a->size));
@@ -3730,6 +3751,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
         }
     }
+
     if (params->statistics) {
         for (const llama_model_imatrix_data * s = params->statistics; s->name != nullptr; s++) {
             sdata.emplace(s->name, std::vector<float>(s->data, s->data + s->size));
@@ -3743,11 +3765,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (statistics_data) { LLAMA_LOG_INFO(" and %d statistics", (int)statistics_data->size());
         }
     }
+
     LLAMA_LOG_INFO("\n");
 
     const size_t align = GGUF_DEFAULT_ALIGNMENT;
     gguf_context_ptr ctx_out { gguf_init_empty() };
-
     std::vector<int> prune_list = {};
     if (params->prune_layers) {
         for (const int32_t * p = params->prune_layers; * p != -1; p++) { prune_list.push_back(* p); }
@@ -4061,9 +4083,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         // read a byte range of the current tensor
         auto load_range = [&](size_t offs, size_t size) -> const void * {
-            if (read_data.size() < size) {
-                read_data.resize(size);
-            }
+            if (read_data.size() < size) { read_data.resize(size); }
             return source_read(src, weight, offs, size, read_data.data());
         };
 
