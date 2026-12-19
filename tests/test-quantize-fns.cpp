@@ -13,6 +13,7 @@
 #include <string>
 #include <cstring>
 #include <vector>
+#include <stdint.h>
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -392,6 +393,84 @@ static int test_vec_dot_q(bool verbose) {
     return num_failed;
 }
 
+static int test_quantize_exact_zero_bias(bool verbose) {
+
+    const ggml_type types[] = {
+        GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ2_XS,
+        GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ3_XXS,
+        GGML_TYPE_IQ3_S,
+    };
+
+    const int64_t nrows     = 64;
+    const int64_t n_per_row = 5120;
+    const int64_t n         = nrows * n_per_row;
+
+    std::vector<float>   x(n);
+    std::vector<float>   x_mixed(n);
+    std::vector<float>   out(n);
+    std::vector<float>   imatrix(n_per_row, 1.0f);
+    std::vector<uint8_t> is_zero(n);
+
+    uint32_t state = 0x12345678u;
+    auto next_float = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (float) (state >> 8) * (1.0f / 16777216.0f);
+    };
+
+    for (int64_t i = 0; i < n; ++i) {
+        const float v = next_float() + next_float() + next_float() + next_float() - 2.0f;
+        is_zero[i] = next_float() < 0.1156f;
+        x[i]       = is_zero[i] ? 0.0f : v;
+        x_mixed[i] = is_zero[i] && (i & 1) ? -0.0f : x[i];
+    }
+
+    int nfail = 0;
+
+    for (const ggml_type type : types) {
+        ggml_quantize_init(type);
+
+        const ggml_type_traits * traits = ggml_get_type_traits(type);
+        std::vector<uint8_t> q((size_t) nrows * ggml_row_size(type, n_per_row));
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const float * src = mode == 0 ? x.data() : x_mixed.data();
+            ggml_quantize_chunk(type, src, q.data(), 0, nrows, n_per_row, imatrix.data());
+            traits->to_float(q.data(), out.data(), n);
+
+            double  zero_sum   = 0.0;
+            double  zero_sq    = 0.0;
+            int64_t zero_count = 0;
+
+            for (int64_t i = 0; i < n; ++i) {
+                if (is_zero[i]) {
+                    zero_sum += (double) out[i];
+                    zero_sq  += (double) out[i] * (double) out[i];
+                    ++zero_count;
+                }
+            }
+
+            const double zero_mean = zero_sum / (double) zero_count;
+            const double zero_rms  = std::sqrt(zero_sq / (double) zero_count);
+            const double ratio     = zero_rms > 0.0 ? std::fabs(zero_mean) / zero_rms : 1.0;
+            const bool   ok        = ratio < 0.02;
+
+            if (verbose || !ok) {
+                printf("exact-zero bias %-8s %-5s zero_mean=%+.6e zero_rms=%.6e ratio=%.6f %s\n",
+                    traits->type_name, mode == 0 ? "+0" : "+0/-0",
+                    zero_mean, zero_rms, ratio, RESULT_STR[ok ? 0 : 1]);
+            }
+
+            nfail += ok ? 0 : 1;
+        }
+    }
+
+    return nfail;
+}
+
 // In every group, all values with importance are equal, and the max (0) has none.
 // The scale search in make_qkx3_quants then fits min == max and passes inf/nan to nearest_int (#29804).
 static int test_quantize_imatrix_degenerate(bool verbose) {
@@ -513,6 +592,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_quantize_exact_zero_bias(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

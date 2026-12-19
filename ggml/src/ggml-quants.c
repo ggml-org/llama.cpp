@@ -3537,10 +3537,11 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros by group and position: no bias
+                    const int neg = xv == 0 ? (int)((((xb - x) >> 8) + k + i) & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -3727,10 +3728,11 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros by group and position: no bias
+                    const int neg = xv == 0 ? (int)((((xb - x) >> 8) + k + i) & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -4220,10 +4222,11 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros by group and position: no bias
+                    const int neg = xv == 0 ? (int)((((xb - x) >> 8) + k + i) & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -4439,10 +4442,11 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros by group and position: no bias
+                    const int neg = xv == 0 ? (int)((((xb - x) >> 8) + k + i) & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { s |= (1 << i); }
                 }
                 block_signs[k] = s;
             }
@@ -5379,10 +5383,11 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros by group and position: no bias
+                    const int neg = xv == 0 ? (int)((((xb - x) >> 8) + k + i) & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { s |= (1 << i); }
                 }
                 block_signs[k] = s;
             }
