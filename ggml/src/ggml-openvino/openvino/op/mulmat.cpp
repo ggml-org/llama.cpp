@@ -48,6 +48,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
     // oneDNN's fusable-order whitelist before composing transpose_b=true, so {2,0,1,3} and
     // {3,0,1,2} pass the check and then fail gemm_onednn with swapped order {2,0,3,1}/{3,0,2,1}.
     // Fold transpose_b into the Transpose so TransposeFusion sees the composed order directly.
+    // Remove this when TransposeMatMulMatcher checks the composed order.
     if (transpose_b && !zp_correction && ggml_openvino_is_gpu()) {
         ov::Output<ov::Node> b_cur = B;
         if (auto * reshape = ov::as_type<ov::op::v1::Reshape>(b_cur.get_node())) {

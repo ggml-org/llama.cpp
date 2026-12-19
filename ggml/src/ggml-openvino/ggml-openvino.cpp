@@ -2401,7 +2401,7 @@ static bool has_strides_on_element_grid(const ggml_tensor * t) {
 }
 
 // A 1D sliding-window VIEW (e.g. gemma4a chunked K/V blocks): expands one contiguous source axis into
-// [window_size, n_windows] with step < window_size. process_view_input_new translates it as Gather + Squeeze.
+// [window_size, n_windows] with step < window_size. process_view_input_new translates it with Slice, Reshape and Concat.
 static bool is_sliding_window_view(const ggml_tensor * t) {
     if (is_stateful_enabled()) {
         return false;
@@ -2567,7 +2567,8 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
                 continue;
             }
             // Cacheless vision/audio K/V cast to f16 via CPY before PERMUTE (e.g. Qwen2.5-VL, Qwen3-VL, Qwen3-ASR)
-            if (src->src[0]->op == GGML_OP_CPY && src->src[0]->src[0] != nullptr) {
+            if (i > 0 && src->src[0]->op == GGML_OP_CPY && src->src[0]->view_src == nullptr &&
+                src->src[0]->src[0] != nullptr) {
                 continue;
             }
             // MLA: Q = PERMUTE -> CONCAT(q_nope_absorbed, q_pe); V = PERMUTE -> VIEW -> VIEW -> K cache
