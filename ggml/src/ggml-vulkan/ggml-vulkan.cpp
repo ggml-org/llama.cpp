@@ -8381,18 +8381,19 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
-    // Aligned subgroup and coopmat1 loads index each batch in units of the load width.
-    const bool f16_vector_loads = !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
-    const bool bf16_vector_loads = mmp_type_a == GGML_TYPE_BF16 && (!ctx->device->coopmat2 || !ctx->device->coopmat_bf16_support);
-    const bool f16_cm1 = f16_vector_loads && ctx->device->coopmat_support;
-    const uint32_t batch_alignment = f16_vector_loads && (f16_cm1 || ctx->device->fp16) ? matmul_fp16_vector_width : 4;
-    const bool batch_aligned = (!f16_vector_loads && !bf16_vector_loads) ||
-        ((ne02*ne03 == 1 || stride_batch_x % batch_alignment == 0) &&
-         (ne12*ne13 == 1 || stride_batch_y % batch_alignment == 0));
+    // Coopmat2 checks batch offsets in the shader. Other aligned shaders index in units of the load width.
+    const bool use_cm2 = ctx->device->coopmat2 && (mmp_type_a != GGML_TYPE_BF16 || ctx->device->coopmat_bf16_support);
+    const uint32_t load_width = (ctx->device->fp16 || ctx->device->coopmat_support) ? matmul_fp16_vector_width : 4;
+    const uint32_t load_width_a = (mmp_type_a == GGML_TYPE_BF16 || mmp_type_a == GGML_TYPE_F8_E4M3) ? 4 : load_width;
+    const uint32_t load_width_b = mmp_type_b == GGML_TYPE_BF16 ? 4 : load_width;
+    const bool batch_aligned = use_cm2 ||
+        ((ne02*ne03 == 1 || stride_batch_x % load_width_a == 0) &&
+         (ne12*ne13 == 1 || stride_batch_y % load_width_b == 0));
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
-    const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
+    const bool aligned_k_tail = can_align && !use_cm2 && ctx->device->coopmat_support &&
+                                mmp_type_a == GGML_TYPE_F16 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     // Keep using the smaller tile if a column of large tiles would leave SMs idle.
     const uint32_t fp8_small_tile_n_max =
