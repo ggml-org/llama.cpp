@@ -2408,8 +2408,8 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     // source contiguous along dim 1 (e.g. ggml_cont(ggml_transpose(x))): copy in 32x32 tiles, so reads and writes are both coalesced
     // only when the tiles are at least a quarter full, smaller matrices are faster with the regular kernel
     const bool use_transpose =
-        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16) &&
-        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16) &&
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16 || tsrc == GGML_TYPE_BF16) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_BF16) &&
         ggml_are_same_shape(op->src[0], op) &&
         std::min<int64_t>(ne00, 32)*std::min<int64_t>(ne01, 32) >= 256 &&
         nb01 == ggml_type_size(tsrc) && nb00 >= ne01*nb01 && nb0 == ggml_type_size(tdst);

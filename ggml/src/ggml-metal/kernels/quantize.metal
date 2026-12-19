@@ -43,6 +43,7 @@ template [[host_name("kernel_cpy_f32_i32")]]   kernel kernel_cpy_t kernel_cpy_t_
 template [[host_name("kernel_cpy_i32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<int32_t, float>;
 template [[host_name("kernel_cpy_i32_i32")]]   kernel kernel_cpy_t kernel_cpy_t_t<int32_t, int32_t>;
 #if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_f16_bf16")]]  kernel kernel_cpy_t kernel_cpy_t_t<half,    bfloat>;
 template [[host_name("kernel_cpy_f32_bf16")]]  kernel kernel_cpy_t kernel_cpy_t_t<float,   bfloat>;
 #endif
 template [[host_name("kernel_cpy_f16_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<half,    float>;
@@ -50,6 +51,7 @@ template [[host_name("kernel_cpy_f16_f16")]]   kernel kernel_cpy_t kernel_cpy_t_
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_cpy_bf16_f32")]]  kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  float>;
 template [[host_name("kernel_cpy_bf16_bf16")]] kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  bfloat>;
+template [[host_name("kernel_cpy_bf16_f16")]]  kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  half>;
 #endif
 
 template<typename T0, typename T1>
@@ -96,6 +98,13 @@ template [[host_name("kernel_cpy_transpose_f32_f32")]] kernel kernel_cpy_transpo
 template [[host_name("kernel_cpy_transpose_f32_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, half>;
 template [[host_name("kernel_cpy_transpose_f16_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  float>;
 template [[host_name("kernel_cpy_transpose_f16_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_transpose_f32_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, bfloat>;
+template [[host_name("kernel_cpy_transpose_f16_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  bfloat>;
+template [[host_name("kernel_cpy_transpose_bf16_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, float>;
+template [[host_name("kernel_cpy_transpose_bf16_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, half>;
+template [[host_name("kernel_cpy_transpose_bf16_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, bfloat>;
+#endif
 
 template<typename T1>
 kernel void kernel_cpy_f8_e4m3_t(
