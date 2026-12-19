@@ -597,13 +597,14 @@ static test_status test_fp8_kv(const std::string & path, const char * target_bac
     }
     if (!target_backend && supports_tensor_split && !devices_meta.empty()) {
         const bool native_fp8 = std::any_of(devices_meta.begin(), devices_meta.end(), [](ggml_backend_dev_t dev) { return dev_has_feature(dev, "NATIVE_FP8"); });
+        const double max_error = native_fp8 ? 5e-3 : 1e-5;
         devices_meta.push_back(nullptr);
         params.devices = devices_meta.data();
         params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
         LOG("FP8 KV: tensor split\n");
         llama_model_ptr model = load_model(path, params);
-        check_fp8_attention(model.get(), true, native_fp8 ? 5e-3 : 1e-5);
-        check_fp8_attention(model.get(), false);
+        check_fp8_attention(model.get(), true, max_error);
+        check_fp8_attention(model.get(), false, max_error);
     }
     return test_status::PASS;
 }

@@ -344,6 +344,12 @@ bool fa_mask_index(uint lin, out uint mask_col) {
 // Based on ggml-cuda issue https://github.com/ggml-org/llama.cpp/issues/18606
 const float FATTN_KQ_MAX_OFFSET = 3.0f*0.6931f;
 
+const float E4M3_MAX = 448.0f;
+// fp8 P: exp(S - M) <= exp(-FATTN_KQ_MAX_OFFSET) = 0.125, so P * FA_FP8_P_SCALE must stay below E4M3_MAX
+const float FA_FP8_P_SCALE     = 2048.0f;
+const float FA_FP8_P_RSCALE    = 1.0f / FA_FP8_P_SCALE;
+const float FA_FP8_P_SCALE_LOG = 7.6246189861593985f; // ln(FA_FP8_P_SCALE)
+
 // Store the output when doing grouped query attention.
 // Rows index by Q's dimension 2, and the first N rows are valid.
 void gqaStore(const in uint32_t r, const in uint32_t c, const in O_TYPEV4 elems, const in uint32_t o_offset, const in uint32_t iq2, const in uint32_t N)

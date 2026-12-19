@@ -138,7 +138,6 @@ layout (binding = 2) readonly buffer V16V4 {FLOAT_TYPEV4 data_v16v4[];};
 // e4m3 K/V feed the MMAs directly, 16-byte units
 layout (binding = 1) readonly buffer K8 {uvec4 data_k8[];};
 layout (binding = 2) readonly buffer V8 {uvec4 data_v8[];};
-const bool FP8_PV = (Flags & 4096) != 0;
 #endif
 
 // K/V/mask offsets in 16-bit elements for the current head/batch, set in main().
@@ -278,7 +277,7 @@ ACC_TYPE faAbs(const in uint32_t row, const in uint32_t col, const in ACC_TYPE e
 
 // scale each Q row so that its amax maps to the e4m3 maximum
 ACC_TYPE faQScale(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem) {
-    return elem > ACC_TYPE(0) ? ACC_TYPE(448.0) / elem : ACC_TYPE(0);
+    return elem > ACC_TYPE(0) ? ACC_TYPE(E4M3_MAX) / elem : ACC_TYPE(0);
 }
 #endif
 
@@ -429,7 +428,7 @@ void main() {
     coopMatPerElementNV(Qabs, Q, faAbs);
     coopMatReduceNV(Qscale, Qabs, gl_CooperativeMatrixReduceRowNV, maxReduce);
     coopMatReduceNV(Qdq, Qabs, gl_CooperativeMatrixReduceRowNV, maxReduce);
-    Qdq *= ACC_TYPE(1.0 / 448.0);
+    Qdq *= ACC_TYPE(1.0 / E4M3_MAX);
     coopMatPerElementNV(Qscale, Qscale, faQScale);
     Q = Q * Qscale;
     coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Q8 = coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Q);
@@ -614,7 +613,7 @@ void main() {
         coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
 
 #if defined(FA_FP8)
-        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FP8_PV ? FATTN_KQ_MAX_OFFSET - ACC_TYPE(7.6246189861593985) : FATTN_KQ_MAX_OFFSET);
+        rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET - ACC_TYPE(FA_FP8_P_SCALE_LOG));
 #else
         rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
 #endif
@@ -643,19 +642,11 @@ void main() {
         coopMatReduceNV(rowsum, P, gl_CooperativeMatrixReduceRowNV, addReduce);
 
         uint32_t v_offset = iv2*p.nb22 + iv3*p.nb23;
-        coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P8;
+        // M is lowered by FA_FP8_P_SCALE_LOG, so P is scaled by FA_FP8_P_SCALE
+        coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> P16 = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(P);
+        coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P8 = coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P16);
         coopmat<floate4m3_t, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V8;
-        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A;
-        coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> V;
-        if (FP8_PV) {
-            // M is lowered by log(2048), so P <= 0.125 * 2048 = 256 stays below the e4m3 maximum of 448
-            coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> P16 = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(P);
-            P8 = coopmat<floate4m3_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P16);
-            coopMatLoadTensorNV(V8, data_v8, v_offset / 16, sliceTensorLayoutNV(tensorLayoutV8, j * Bc, Bc, 0, HSV_pad));
-        } else {
-            P_A = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
-            coopMatLoadTensorNV(V, data_v, v_offset, sliceTensorLayoutNV(tensorLayoutV, j * Bc, Bc, 0, HSV_pad) FADECODEV);
-        }
+        coopMatLoadTensorNV(V8, data_v8, v_offset / 16, sliceTensorLayoutNV(tensorLayoutV8, j * Bc, Bc, 0, HSV_pad));
 #else
         coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A = coopmat<FLOAT_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
 
@@ -690,22 +681,16 @@ void main() {
 
         O *= coopmat<O_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(eMdiag);
 #if defined(FA_FP8)
-        if (FP8_PV) {
-            O = coopMatMulAdd(P8, V8, O);
-        } else {
-            O = coopMatMulAdd(P_A, V, O);
-        }
+        O = coopMatMulAdd(P8, V8, O);
 #else
         O = coopMatMulAdd(P_A, V, O);
 #endif
     }
 
 #if defined(FA_FP8)
-    if (FP8_PV) {
-        O *= O_TYPE(1.0 / 2048.0);
-        L *= ACC_TYPE(1.0 / 2048.0);
-        M += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(ACC_TYPE(7.6246189861593985));
-    }
+    O *= O_TYPE(FA_FP8_P_RSCALE);
+    L *= ACC_TYPE(FA_FP8_P_RSCALE);
+    M += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(ACC_TYPE(FA_FP8_P_SCALE_LOG));
 #endif
 
     // If there is split_k, then the split_k resolve shader does the final

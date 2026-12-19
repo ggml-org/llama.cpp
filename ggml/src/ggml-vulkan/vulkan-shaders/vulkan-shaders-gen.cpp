@@ -443,8 +443,7 @@ void process_shaders() {
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
 
-    // f8qk: fp8 QK, V dequantized to f16
-    // f8qkpv: fp8 QK and PV
+    // fp8 QK and PV
     std::map<std::string, std::string> fa_fp8_dict = {
         {"FLOAT_TYPE",   "float16_t"},
         {"FLOAT_TYPEV2", "f16vec2"},
@@ -459,26 +458,19 @@ void process_shaders() {
         {"D_TYPEV4",     "vec4"},
         {"DATA_A_IQ4_NL", "1"},
         {"COOPMAT",      "1"},
-        {"FA_FP8_QK",    "1"},
+        {"FA_FP8",       "1"},
+        {"FA_FP8_O_F32", "1"},
         {"USE_NATIVE_FP8", "1"},
     };
-    string_to_spv("flash_attn_f32_f16_f8qk", "flash_attn_cm1.comp", fa_fp8_dict, true, true);
-    fa_fp8_dict["FA_FP8_PV"] = "1";
-    fa_fp8_dict["FA_FP8_O_F32"] = "1";
-    string_to_spv("flash_attn_f32_f16_f8qkpv", "flash_attn_cm1.comp", fa_fp8_dict, true, true);
+    string_to_spv("flash_attn_f32_f16_f8", "flash_attn_cm1.comp", fa_fp8_dict, true, true);
     // f8_flip: fp8 QK and PV with flipped ownership, each subgroup owns 16 Q rows.
     std::map<std::string, std::string> fa_fp8_flip_dict = fa_fp8_dict;
-    for (const char * key : {"DATA_A_IQ4_NL", "FA_FP8_QK", "FA_FP8_PV", "FA_FP8_O_F32"}) {
+    for (const char * key : {"DATA_A_IQ4_NL", "FA_FP8_O_F32"}) {
         fa_fp8_flip_dict.erase(key);
     }
-    fa_fp8_flip_dict["FA_FP8"] = "1";
     string_to_spv("flash_attn_f32_f16_f8_flip", "flash_attn_cm1_flip.comp", fa_fp8_flip_dict, true, true);
-    // cm2: fp8 QK, fp8 PV unless the Flags spec constant selects QK only
     std::map<std::string, std::string> fa_fp8_cm2_dict = fa_fp8_dict;
-    for (const char * key : {"COOPMAT", "FA_FP8_QK", "FA_FP8_PV"}) {
-        fa_fp8_cm2_dict.erase(key);
-    }
-    fa_fp8_cm2_dict["FA_FP8"] = "1";
+    fa_fp8_cm2_dict.erase("COOPMAT");
     string_to_spv("flash_attn_f32_f16_f8", "flash_attn_cm2.comp", fa_fp8_cm2_dict, true, false, true);
 
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm2.comp",

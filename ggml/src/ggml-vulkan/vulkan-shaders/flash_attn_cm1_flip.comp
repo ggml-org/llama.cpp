@@ -138,9 +138,7 @@ void fl_load_a(out coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a
 }
 
 #if defined(FA_FP8)
-// exp(S - M) <= exp(-FATTN_KQ_MAX_OFFSET) = 0.125, so P * 2048 stays below the e4m3 maximum of 448.
 // A stale M would saturate P, so M follows every tile.
-const float FL_P_SCALE = 2048.0;
 const float FL_TAU = 0.0;
 #elif defined(ACC_TYPE_MAX)
 const float FL_TAU = 0.0;
@@ -326,8 +324,8 @@ void main() {
         }
     }
     q_amax = fl_row_max(q_amax);
-    const float q_enc = q_amax > 0.0 ? 448.0 / q_amax : 0.0;
-    const float qs = q_amax > 0.0 ? q_amax * (1.0 / 448.0) : 1.0;
+    const float q_enc = q_amax > 0.0 ? E4M3_MAX / q_amax : 0.0;
+    const float qs = q_amax > 0.0 ? q_amax * (1.0 / E4M3_MAX) : 1.0;
     const uint32_t qdt = Bc / 4;
     [[unroll]] for (uint32_t dbase = 0; dbase < HSK_pad / 16; dbase += qdt) {
         [[unroll]] for (uint32_t dd = 0; dd < qdt; ++dd) {
@@ -562,7 +560,7 @@ void main() {
             const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
             L += pv.x + pv.y + pv.z + pv.w;
 #if defined(FA_FP8)
-            fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, pv * FL_P_SCALE);
+            fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, pv * FA_FP8_P_SCALE);
 #else
             fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
 #endif
@@ -619,7 +617,7 @@ void main() {
         o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + myrow * p.ne1 * HSV) / 4;
     }
 #if defined(FA_FP8)
-    oscale *= 1.0 / FL_P_SCALE;
+    oscale *= FA_FP8_P_RSCALE;
 #endif
 
     [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
