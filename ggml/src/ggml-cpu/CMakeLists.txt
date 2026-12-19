@@ -125,6 +125,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             endif()
 
             if (GGML_NATIVE)
+                if (GGML_CPU_ARM_ARCH)
+                    message(WARNING "GGML_CPU_ARM_ARCH is ignored when GGML_NATIVE=ON; pass -DGGML_NATIVE=OFF to use -march=${GGML_CPU_ARM_ARCH}")
+                endif()
+
                 # -mcpu=native does not always enable all the features in some compilers,
                 # so we check for them manually and enable them if available
 
@@ -151,8 +155,21 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                     endif()
 
                     if ("${ARM_NATIVE_FLAG}" STREQUAL "")
-                        set(ARM_NATIVE_FLAG -mcpu=native)
-                        message(WARNING "ARM -march/-mcpu not found, -mcpu=native will be used")
+                        # GCC rejects extension modifiers on -mcpu=native (e.g. -mcpu=native+dotprod); fall back to -march=armv8-a on AArch64 so feature probes can run
+                        check_cxx_compiler_flag(-mcpu=native+fp GGML_COMPILER_SUPPORTS_MCPU_NATIVE_EXT)
+                        if (NOT GGML_COMPILER_SUPPORTS_MCPU_NATIVE_EXT AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+                            check_cxx_compiler_flag(-march=armv8-a+fp GGML_COMPILER_SUPPORTS_MARCH_ARMV8A_EXT)
+                            if (GGML_COMPILER_SUPPORTS_MARCH_ARMV8A_EXT)
+                                set(ARM_NATIVE_FLAG -march=armv8-a)
+                            endif()
+                        endif()
+
+                        if ("${ARM_NATIVE_FLAG}" STREQUAL "")
+                            set(ARM_NATIVE_FLAG -mcpu=native)
+                            message(WARNING "ARM -march/-mcpu not found, -mcpu=native will be used")
+                        else()
+                            message(WARNING "ARM -march/-mcpu not found and -mcpu=native rejects extensions, ${ARM_NATIVE_FLAG} will be used for feature probing")
+                        endif()
                     else()
                         message(STATUS "ARM detected flags: ${ARM_NATIVE_FLAG}")
                     endif()
