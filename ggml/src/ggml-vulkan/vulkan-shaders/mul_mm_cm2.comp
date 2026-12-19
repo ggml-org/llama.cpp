@@ -558,7 +558,11 @@ void main() {
     if (!stream_k) {
         fast_path = row_base + BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
-                    (stride_a % 8) == 0 &&
+                    (stride_a % 8) == 0 && (pos_a % 8) == 0 &&
+#endif
+                    // FP8 pos_b is already in 16-byte uvec4 units.
+#ifndef DATA_B_F8_E4M3
+                    (pos_b % B_ELEMS_16B) == 0 &&
 #endif
                     (stride_b % B_ELEMS_16B) == 0;
     }
