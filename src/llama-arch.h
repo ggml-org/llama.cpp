@@ -705,6 +705,8 @@ enum llm_tensor {
     LLM_TENSOR_LAUREL_R,             // gemma3n
     LLM_TENSOR_LAUREL_POST_NORM,     // gemma3n
     LLM_TENSOR_SSM_IN,
+    LLM_TENSOR_SSM_IN_Z,
+    LLM_TENSOR_SSM_IN_XBCDT,
     LLM_TENSOR_SSM_CONV1D,
     LLM_TENSOR_SSM_X,
     LLM_TENSOR_SSM_DT,

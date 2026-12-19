@@ -982,6 +982,8 @@ class MODEL_TENSOR(IntEnum):
     LAUREL_R             = auto() # gemma3n
     LAUREL_POST_NORM     = auto() # gemma3n
     SSM_IN               = auto()
+    SSM_IN_Z             = auto()
+    SSM_IN_XBCDT         = auto()
     SSM_CONV1D           = auto()
     SSM_X                = auto()
     SSM_DT               = auto()
@@ -2024,6 +2026,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LAUREL_R:                  "blk.{bid}.laurel_r",             # gemma3n
     MODEL_TENSOR.LAUREL_POST_NORM:          "blk.{bid}.laurel_post_norm",     # gemma3n
     MODEL_TENSOR.SSM_IN:                    "blk.{bid}.ssm_in",
+    MODEL_TENSOR.SSM_IN_Z:                  "blk.{bid}.ssm_in_z",
+    MODEL_TENSOR.SSM_IN_XBCDT:              "blk.{bid}.ssm_in_xbcdt",
     MODEL_TENSOR.SSM_CONV1D:                "blk.{bid}.ssm_conv1d",
     MODEL_TENSOR.SSM_X:                     "blk.{bid}.ssm_x",
     MODEL_TENSOR.SSM_DT:                    "blk.{bid}.ssm_dt",
@@ -5673,6 +5677,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT,
         MODEL_TENSOR.ATTN_NORM,
         MODEL_TENSOR.SSM_IN,
+        MODEL_TENSOR.SSM_IN_Z,
+        MODEL_TENSOR.SSM_IN_XBCDT,
         MODEL_TENSOR.SSM_CONV1D,
         MODEL_TENSOR.SSM_DT,
         MODEL_TENSOR.SSM_A,
