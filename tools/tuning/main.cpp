@@ -5,18 +5,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 struct tuner_def {
     const char * name;
     bool (*run)(ggml_backend_t, ggml_backend_dev_t, const tuner_opts &);
+    bool (*pool)(const std::vector<std::string> &, const tuner_opts &);
+    bool (*evaluate)(const char *, const std::vector<std::string> &, const tuner_opts &);
 };
 
 static const tuner_def k_tuners[] = {
-    { "fa-vec", tuner_fa_vec_run },
+    { "fa-vec", tuner_fa_vec_run, tuner_fa_vec_pool, tuner_fa_vec_evaluate },
 };
 
 static void usage(const char * argv0) {
-    printf("usage: %s <tuner> [options]\n", argv0);
+    printf("usage: %s <tuner> [options] [logs...]\n", argv0);
     printf("\n");
     printf("  offline kernel tuner for the Metal backend: sweeps a kernel's config grid and\n");
     printf("  prints pasteable table rows for the machine it runs on. never a pass/fail test.\n");
@@ -35,6 +39,10 @@ static void usage(const char * argv0) {
     printf("    --cool-eps <f>    anchor tolerance to consider the GPU cool again (default: 0.03)\n");
     printf("    --cool-max-wait <s> give up cooling a cell after this many seconds (default: 120)\n");
     printf("    --cool-max-retry <n> re-measure rounds per cell before giving up (default: 2)\n");
+    printf("    --pool            re-emit the table from the given sweep logs, pooled per GPU family\n");
+    printf("    --evaluate <file> score a table (--pool output or ggml-metal-tuning.cpp) over the given\n");
+    printf("                      sweep logs\n");
+    printf("    --family <n>      with --pool or --evaluate, only Apple<n> (default: every family found)\n");
     printf("\n");
     printf("  the table goes to stdout, all diagnostics to stderr:\n");
     printf("    %s fa-vec > rows.txt 2> sweep.log\n", argv0);
@@ -43,7 +51,11 @@ static void usage(const char * argv0) {
 int main(int argc, char ** argv) {
     const char * tuner = nullptr;
     const char * bname = nullptr;
+    const char * table = nullptr;
+    bool         pool  = false;
     tuner_opts   opts;
+
+    std::vector<std::string> logs;
 
     for (int i = 1; i < argc; i++) {
         const char * a = argv[i];
@@ -70,8 +82,16 @@ int main(int argc, char ** argv) {
             opts.cool_max_wait = atoi(argv[++i]);
         } else if (strcmp(a, "--cool-max-retry") == 0 && i + 1 < argc) {
             opts.cool_max_retry = atoi(argv[++i]);
+        } else if (strcmp(a, "--pool") == 0) {
+            pool = true;
+        } else if (strcmp(a, "--evaluate") == 0 && i + 1 < argc) {
+            table = argv[++i];
+        } else if (strcmp(a, "--family") == 0 && i + 1 < argc) {
+            opts.family_filter = atoi(argv[++i]);
         } else if (a[0] != '-' && tuner == nullptr) {
             tuner = a;
+        } else if (a[0] != '-') {
+            logs.push_back(a);
         } else {
             fprintf(stderr, "error: unrecognized or incomplete argument: %s\n\n", a);
             usage(argv[0]);
@@ -97,6 +117,21 @@ int main(int argc, char ** argv) {
     }
     if (t == nullptr) {
         fprintf(stderr, "error: unknown tuner: %s\n\n", tuner);
+        usage(argv[0]);
+        return 1;
+    }
+
+    if (pool || table != nullptr) {
+        if (logs.empty()) {
+            fprintf(stderr, "error: %s needs at least one sweep log\n", table ? "--evaluate" : "--pool");
+            return 1;
+        }
+
+        return (table ? t->evaluate(table, logs, opts) : t->pool(logs, opts)) ? 0 : 1;
+    }
+
+    if (!logs.empty()) {
+        fprintf(stderr, "error: unexpected argument: %s (only --pool and --evaluate read logs)\n\n", logs[0].c_str());
         usage(argv[0]);
         return 1;
     }
