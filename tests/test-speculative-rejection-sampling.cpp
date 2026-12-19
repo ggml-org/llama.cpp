@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
@@ -46,6 +47,33 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     if (!smpl) {
         LOG_ERR("failed to initialize target sampler\n");
         return 1;
+    }
+
+    // Reuse one logits row. A synthetic rejection must stop even when the draw matches.
+    {
+        common_params_sampling greedy;
+        greedy.temp = 0.0f;
+        common_sampler_ptr verifier(common_sampler_init(model_tgt, greedy));
+        const llama_token next = common_sampler_sample(verifier.get(), ctx_tgt, -1);
+        const llama_tokens draft = { next };
+        const std::vector<int32_t> rows = { -1, -1 };
+        const std::vector<double> rates = { 0.0 };
+        std::mt19937 rng(42);
+        common_sampler_accept_params options;
+        options.synth_probs = &rates;
+        options.synth_rng   = &rng;
+        const auto rejected = common_sampler_sample_and_accept_n(verifier.get(), ctx_tgt, common_draft_tree{draft}, rows, options);
+        GGML_ASSERT(rejected == draft);
+
+        // Checkpoint replay must preserve the previous decision, even when the new draw differs.
+        const llama_tokens saved = { next == 1 ? 2 : 1 };
+        options.replay = true;
+        for (int i = 0; i < 2; ++i) {
+            const auto replayed = common_sampler_sample_and_accept_n(verifier.get(), ctx_tgt, common_draft_tree{saved}, rows, options);
+            GGML_ASSERT(replayed.size() == 2 && replayed.front() == saved.front() && replayed.back() == next);
+            options.synth_probs = nullptr;
+            options.synth_rng   = nullptr;
+        }
     }
 
     // Sample once so the sampler chain runs and populates cur_p. We don't need
