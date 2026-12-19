@@ -8118,7 +8118,7 @@ static uint32_t ggml_vk_fp8_a_index_size(const vk_device & device, const ggml_te
 
 static bool ggml_vk_matmul_batch_aligned(const vk_device & device, ggml_type type_a, ggml_type type_b,
                                          uint64_t batches_a, uint32_t stride_a, uint64_t batches_b, uint32_t stride_b) {
-    // Coopmat2 checks batch offsets in the shader. Other aligned shaders index in units of the load width.
+    // Coopmat2 computes batch offsets without dividing by LOAD_VEC_A or LOAD_VEC_B.
     if (device->coopmat2 && (type_a != GGML_TYPE_BF16 || device->coopmat_bf16_support)) {
         return true;
     }
