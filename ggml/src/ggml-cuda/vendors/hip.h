@@ -315,6 +315,13 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     return (ne_any_bit >> 7) * 0xff;
 }
 
+static __device__ __forceinline__ int ggml_hip_apply_signs_nz_swar(const uint32_t grid, const uint32_t signs) {
+    // IQ2/IQ3 grid bytes are nonzero, so negation cannot carry across bytes.
+    const uint32_t b = ((signs & 0x0Fu) * 0x204081u) & 0x01010101u;
+    const uint32_t m = b * 0xFFu;
+    return (int) ((grid ^ m) + b);
+}
+
 // v_perm_b32 with selector bytes in [0, 7]: 0-3 pick bytes of lo, 4-7 pick bytes of hi.
 static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, const uint32_t lo, const uint32_t sel) {
 #if __has_builtin(__builtin_amdgcn_is_invocable)
