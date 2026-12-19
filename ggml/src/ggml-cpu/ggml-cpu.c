@@ -1362,6 +1362,49 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 #endif
 
+#if defined(__k1om__)
+    // KNC, F16 times F32 (the attention: K times q, V times the softmax rows): tiles of 8 rows x 2 columns
+    // (x 1 for a single column), so each 32 values of a column are loaded once for 8 rows, and the rows are
+    // read straight from memory, f16 -> f32, by the multiply-adds. Needs rows aligned to 32 bytes and a length
+    // that is a multiple of 32; otherwise the plain loop below.
+    if (type == GGML_TYPE_F16 && vec_dot_type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ne00 % 32 == 0 && nb01 % 32 == 0 && nb02 % 32 == 0 && nb03 % 32 == 0 && ((uintptr_t) src0->data) % 32 == 0 &&
+        nb10 == sizeof(float) && nb0 == sizeof(float)) {
+        void ggml_knc_f16_f32_8x2(int n, const void * x, size_t bx, const float * y0, const float * y1, float * s0, float * s1);
+        void ggml_knc_f16_f32_8x1(int n, const void * x, size_t bx, const float * y0, float * s0);
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
+            const int64_t i13 = (ir1 / (ne12 * ne1));
+            const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+            const int64_t ncol = (ir1 + 1 < ir1_end && i11 + 1 < ne11) ? 2 : 1;     // two columns of the same head
+
+            const char * src0_row = (const char *) src0->data + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+            const char * src1_col = (const char *) wdata +
+                (src1_cont ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+            const size_t src1_next = src1_cont ? row_size : nb11;
+            float * dst_col  = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+            float * dst_next = (float *) ((char *) dst_col + nb1);
+
+            int64_t ir0 = ir0_start;
+            for (; ir0 + 8 <= ir0_end; ir0 += 8) {
+                if (ncol == 2) {
+                    ggml_knc_f16_f32_8x2(ne00, src0_row + ir0 * nb01, nb01, (const float *) src1_col, (const float *) (src1_col + src1_next), dst_col + ir0, dst_next + ir0);
+                } else {
+                    ggml_knc_f16_f32_8x1(ne00, src0_row + ir0 * nb01, nb01, (const float *) src1_col, dst_col + ir0);
+                }
+            }
+            for (; ir0 < ir0_end; ++ir0) {                                          // the last rows, one at a time
+                vec_dot(ne00, dst_col + ir0, 0, src0_row + ir0 * nb01, 0, src1_col, 0, 1);
+                if (ncol == 2) {
+                    vec_dot(ne00, dst_next + ir0, 0, src0_row + ir0 * nb01, 0, src1_col + src1_next, 0, 1);
+                }
+            }
+            ir1 += ncol;
+        }
+        return;
+    }
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
