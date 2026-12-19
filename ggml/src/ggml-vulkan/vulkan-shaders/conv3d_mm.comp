@@ -116,7 +116,14 @@ const uint32_t Csh_len    = BS_K * Csh_stride;
 #else
 const uint32_t Csh_len    = csh_store != 0 ? BS_K * Csh_stride : 8; // 8 to workaround compiler bug
 #endif
-shared SHMEM_TYPE Csh[Csh_len];  // K x NPQ
+#ifdef ACC_F32
+#define ACC_TYPE float
+#define CSH_TYPE float
+#else
+#define ACC_TYPE float16_t
+#define CSH_TYPE SHMEM_TYPE
+#endif
+shared CSH_TYPE Csh[Csh_len];  // K x NPQ
 #endif
 
 // Threadtile sizes
@@ -173,7 +180,6 @@ void split_npq(uint32_t npq_idx, out uint32_t n, out uint32_t od, out uint32_t o
 }
 
 #ifdef COOPMAT2
-#define ACC_TYPE float16_t
 
 // Pass the tile position explicitly to avoid slow private-variable loads in the callback.
 ACC_TYPE perElemOpStore(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem,
@@ -203,9 +209,9 @@ void main() {
     coopmat<ACC_TYPE, gl_ScopeWorkgroup, BS_K, BS_NPQ, gl_MatrixUseAccumulator> matC;
     matC = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BS_K, BS_NPQ, gl_MatrixUseAccumulator>(0.0);
 #elif defined(COOPMAT)
-    coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+    coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
-        sums[i] = coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+        sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
     }
     const uint warp_r = gl_SubgroupID / warps_N;
     const uint warp_c = gl_SubgroupID % warps_N;
