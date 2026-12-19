@@ -68,7 +68,7 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 
 ## Speculative decoding
 
-Speculative decoding (for example `--spec-type draft-mtp`) checks a draft of several tokens in one small ubatch. The shared weights and the KV cache are read once for all of these tokens, but each token selects its own experts, so a step uploads more cache misses than a single token does. The draft context also takes device memory from the cache. With `--spec-type draft-mtp`, also give `--spec-draft-n-ubatch 512`: the draft context cannot share the compute buffers that the cache uses during generation, and at the full ubatch its own compute buffer is large.
+Speculative decoding (for example `--spec-type draft-mtp`) checks a draft of several tokens in one small ubatch. The shared weights and the KV cache are read once for all of these tokens, but each token selects its own experts, so a step uploads more cache misses than a single token does. The draft context also takes device memory from the cache: it cannot share the compute buffers that the cache uses during generation, so it has its own. A small `--spec-draft-n-ubatch`, such as 512, keeps this buffer small.
 
 Speculative decoding is faster only when the uploads take a small part of the decode time. To find out, run the server without speculative decoding and read the statistics that it prints when it stops:
 
