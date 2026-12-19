@@ -1346,6 +1346,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
     // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) * (43 / (8 * 127)), so the larger sub-block maps
     // {8, 25, 43} to constant {24, 74, 127} and the smaller sub-block scales by min(s0, s1) / max(s0, s1).
+    //
+    // 8-byte signed LUT layout across (lut_pos, lut_neg) for byte permutation:
+    //   bytes 0..3 (lut_pos): [+q0, +q1, +q2, unused]
+    //   bytes 4..7 (lut_neg): [-q0, -q1, -q2, unused]
     constexpr uint32_t lut_max_pos = 0x007F4A18u; // [ +24,  +74, +127, 0]
     constexpr uint32_t lut_max_neg = 0x0081B6E8u; // [ -24,  -74, -127, 0]
 
@@ -1373,10 +1377,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int q1  = __float2int_rn((25.0f * 127.0f / 43.0f) * r);
         const int q2v = __float2int_rn(127.0f * r);
 
+        // Pack byte 0 of (q0, q1, q2v) into bytes [0, 1, 2] of lut_min_pos (and negated into lut_min_neg):
+        //   inner perm: [q0, q1, q0, q0]  (byte 0 from q0, byte 4 = byte 0 of q1)
+        //   outer perm: [q0, q1, q2v, q0] (bytes 0, 1 from inner, byte 4 = byte 0 of q2v; byte 3 is unused)
 #ifdef GGML_USE_HIP
+        // ggml_hip_perm(hi, lo, sel): 1 selector byte per output byte (0..3 -> lo, 4..7 -> hi).
         const uint32_t lut_min_pos = ggml_hip_perm( q2v, ggml_hip_perm( q1,  q0, 0x00000400u), 0x00040100u);
         const uint32_t lut_min_neg = ggml_hip_perm(-q2v, ggml_hip_perm(-q1, -q0, 0x00000400u), 0x00040100u);
 #else
+        // __byte_perm(lo, hi, sel): 1 selector nibble per output byte (0..3 -> lo, 4..7 -> hi).
         const uint32_t lut_min_pos = __byte_perm(__byte_perm( q0,  q1, 0x0040),  q2v, 0x0410);
         const uint32_t lut_min_neg = __byte_perm(__byte_perm(-q0, -q1, 0x0040), -q2v, 0x0410);
 #endif // GGML_USE_HIP
@@ -1393,13 +1402,22 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint2 grid_pos = ((const uint2 *) iq2xs_grid)[q2[l] & 0x1FF];
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
+            // Build 4 byte-wide LUT indices in {0, 1, 2, 4, 5, 6}:
+            //   bits 0..1: (grid_byte >> 4) maps {8, 25, 43} -> {0, 1, 2}
+            //   bit  2:    sign bit (+4 selects lut_neg bytes 4..6 instead of lut_pos bytes 0..2)
+            // Layout of idx0/idx1 (MSB..LSB): [0x0i3, 0x0i2, 0x0i1, 0x0i0]
             const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x08040201u, 0) & 0x04040404u);
             const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x80402010u, 0) & 0x04040404u);
 
 #ifdef GGML_USE_HIP
+            // ggml_hip_perm(hi, lo, sel) takes 1 selector byte per output byte directly (0..3 -> lut_pos, 4..7 -> lut_neg).
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_hip_perm(lut_neg, lut_pos, idx0);
             x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_hip_perm(lut_neg, lut_pos, idx1);
 #else
+            // __byte_perm(lo, hi, sel) takes 4 selector nibbles packed in the low 16 bits: 0x0000[i3][i2][i1][i0].
+            // Since each i_k only uses bits 0..2:
+            //   idx | (idx >> 4) -> [..., (i3<<4)|i2, ..., (i1<<4)|i0] in bytes [3, 2, 1, 0]
+            //   __byte_perm(..., 0, 0x0020) extracts bytes 0 and 2 -> 0x0000[i3][i2][i1][i0].
             const int sel0 = __byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
             const int sel1 = __byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = __byte_perm(lut_pos, lut_neg, sel0);
