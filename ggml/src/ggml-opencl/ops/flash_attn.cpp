@@ -625,17 +625,64 @@ bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend
     return true;
 }
 
+// MQ decode with K bound as an image1d_buffer_t, so K is read through the texture cache.
+// Built for the X2E where one workgroup owns the whole gqa group (head_sub 1): with
+// head_sub > 1 each KV row is read several times and the image path loses. DK=512 at
+// gqa 2 (gemma-4-E4B MTP drafter) also loses and is left out.
+// GGML_OPENCL_FA_MQ_KIMG=0/1 turns it off/on on any Adreno.
+static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_context * backend_ctx,
+                                                          const ggml_opencl_fa_dim * cfg, int gqa) {
+    const int dk = cfg->dk;
+    const int dv = cfg->dv;
+    const std::tuple<int, int, int> key = {dk, dv, gqa};
+    auto & fa = backend_ctx->fa;
+    static const int env = [] {
+        const char * e = getenv("GGML_OPENCL_FA_MQ_KIMG");
+        return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool on = env >= 0 ? env == 1 :
+                    (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && !(dk == 512 && gqa == 2));
+    if (!on || dk == 64 || dk == 128 || fa.f32_f16_mq_decode_k_img.count(key) > 0 ||
+        fa.f32_f16_mq_decode_hs.count(key) == 0 || fa.f32_f16_mq_decode_hs.at(key) != 1) {
+        return;
+    }
+    // V loads moved ahead of the K dot; slower at MQ_GQA 2
+    const std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, FA_VARIANT_F32_F16) +
+                             " -D FA_MQ_ONLY -D FA_MQ_SPLIT_ONLY -D FA_MQ_KIMG -D FA_HEAD_SUB=1" +
+                             " -D MQ_GQA=" + std::to_string(gqa) +
+                             (gqa != 2 ? " -D FA_MQS_VPRE" : "");
+    const std::string src = ggml_opencl_fa_kernel_src(FA_VARIANT_F32_F16);
+    const char * kernel_name = "flash_attn_f32_f16_q1_vec_mq_split_k_img";
+    for (int nsg = 4; nsg >= 1; nsg /= 2) {
+        const size_t wg = 64 * nsg;
+        cl_program prog = build_program_from_source_ex(
+            backend_ctx->context, backend_ctx->device, src.c_str(),
+            opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg),
+            /*fatal=*/false, "fa f32_f16 mq decode k_img", backend_ctx->queue);
+        if (!prog) {
+            continue;
+        }
+        cl_int err;
+        cl_kernel kernel = clCreateKernel(prog, kernel_name, &err);
+        clReleaseProgram(prog);
+        if (err != CL_SUCCESS) {
+            continue;
+        }
+        if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, kernel, wg, kernel_name, dk, dv)) {
+            clReleaseKernel(kernel);
+            continue;
+        }
+        fa.f32_f16_mq_decode_k_img[key] = kernel;
+        fa.f32_f16_mq_decode_k_img_wg[key] = wg;
+        return;
+    }
+}
+
 static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context * backend_ctx, int dk, int dv, int gqa) {
     const std::tuple<int, int, int> key = {dk, dv, gqa};
     auto & fa = backend_ctx->fa;
     if (fa.f32_f16_mq_decode.count(key) > 0 || fa.f32_f16_mq_decode_attempted.count(key) > 0 ||
         backend_ctx->kernel_compile_opts.empty()) {
-        return;
-    }
-    if (gqa == 4 && dk != 128 && fa.f32_f16_q1_vec_mq_split.count({dk, dv}) > 0) {
-        fa.f32_f16_mq_decode[key] = fa.f32_f16_q1_vec_mq_split.at({dk, dv});
-        fa.f32_f16_mq_decode_wg[key] = 256;
-        fa.f32_f16_mq_decode_hs[key] = 1;
         return;
     }
     fa.f32_f16_mq_decode_attempted.insert(key);
@@ -649,9 +696,18 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
     if (cfg == nullptr) {
         return;
     }
+    if (gqa == 4 && dk != 128 && fa.f32_f16_q1_vec_mq_split.count({dk, dv}) > 0) {
+        fa.f32_f16_mq_decode[key] = fa.f32_f16_q1_vec_mq_split.at({dk, dv});
+        fa.f32_f16_mq_decode_wg[key] = 256;
+        fa.f32_f16_mq_decode_hs[key] = 1;
+        ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(backend_ctx, cfg, gqa);
+        return;
+    }
 
     const bool cluster = dk == 64 || dk == 128;
+    // an odd ratio (Llama-3.2-3B: 24 Q heads over 8 KV heads) cannot be split, so one group takes all of it
     const int head_sub = gqa == 16 ? (cluster ? 4 : 8) :
+                         gqa % 2   ? 1 :
                          cluster   ? 2 : (gqa == 8 ? (dk == 512 ? 4 : 2) : 1);
     const int nsg_max = dk == 64 ? 1 : (dk == 128 || (gqa == 8 && dk == 256) ? 2 : 4);
     const char * kernel_name = cluster ? "flash_attn_f32_f16_q1_vec_mq_split_c8" : "flash_attn_f32_f16_q1_vec_mq_split";
@@ -684,6 +740,7 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
         fa.f32_f16_mq_decode[key] = kernel;
         fa.f32_f16_mq_decode_wg[key] = wg;
         fa.f32_f16_mq_decode_hs[key] = head_sub;
+        ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(backend_ctx, cfg, gqa);
         return;
     }
 }
@@ -4042,7 +4099,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
     const bool mq_decode_kernel = backend_ctx->gpu_family == ADRENO && is_mixed &&
                                   d_head_q == d_head_v && n_head_kv > 0 && n_head % n_head_kv == 0 &&
-                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && mq_gqa == 4)) &&
+                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && (mq_gqa == 3 || mq_gqa == 4))) &&
                                     ggml_opencl_fa_use_c8(backend_ctx)) ||
                                    ((d_head_q == 256 || d_head_q == 512) && (mq_gqa == 4 || mq_gqa == 8)) ||
                                    mq_decode_x2e);
@@ -4419,6 +4476,11 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 fd_head_sub = backend_ctx->fa.f32_f16_mq_decode_hs.at(mq_decode_key);
                 use_fd_mq = true;
                 use_fd_mq_decode = true;
+                if (backend_ctx->fa.f32_f16_mq_decode_k_img.count(mq_decode_key) > 0) {
+                    fd_k_split = backend_ctx->fa.f32_f16_mq_decode_k_img.at(mq_decode_key);
+                    fd_mq_wg = backend_ctx->fa.f32_f16_mq_decode_k_img_wg.at(mq_decode_key);
+                    use_fa_k_img = true;
+                }
             } else if (nq1_only && lmq_on && is_mixed && d_head_q == 128 && d_head_v == 128 &&
                 gqa_ratio_dispatch == 8 &&
                 backend_ctx->fa.f32_f16_q1_local_mq_split_g8.count(dk_dv) > 0) {
@@ -4766,7 +4828,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 
             // if image creation fails, fallback to buffer based kernels
             if (k_img == nullptr) {
-                if (gqa_ratio_dispatch == 4 &&
+                if (use_fd_mq_decode) {
+                    k_split = backend_ctx->fa.f32_f16_mq_decode.at(mq_decode_key);
+                    fd_mq_wg = backend_ctx->fa.f32_f16_mq_decode_wg.at(mq_decode_key);
+                } else if (gqa_ratio_dispatch == 4 &&
                     backend_ctx->fa.f32_f16_q1_vec_mq_split.count(dk_dv) > 0) {
                     k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split.at(dk_dv);
                 } else {
