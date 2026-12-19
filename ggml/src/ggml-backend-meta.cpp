@@ -818,15 +818,40 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
     };
 
+    // result[:, j, k, l] = data[:, idx[j, k, l], k, l]
     auto handle_get_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            return src_ss[0];
+        }
+        // each device has all data, so it can get the rows for its part of the indices
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            ggml_backend_meta_split_state ret = src_ss[1];
+            ret.axis = GGML_BACKEND_SPLIT_AXIS_1;
+            return ret;
+        }
+        // data and indices are split along the same batch axis (idx axis i is data axis i+1), so each device uses only its own batches
+        if ((src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3) &&
+                int(src_ss[1].axis) == int(src_ss[0].axis) - 1) {
+            ggml_backend_meta_split_state idx_ss = src_ss[1];
+            idx_ss.axis = src_ss[0].axis;
+            GGML_ASSERT(split_states_equal(src_ss[0], idx_ss));
             return src_ss[0];
         }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
     auto handle_set_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // src[0] = values, src[1] = row indices, src[2] = destination
         GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_1);
+        // values, indices and destination are split along the same batch axis (idx axis i is values axis i+1), so each device writes only into its own batches
+        if ((src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3) &&
+                int(src_ss[1].axis) == int(src_ss[0].axis) - 1) {
+            ggml_backend_meta_split_state idx_ss = src_ss[1];
+            idx_ss.axis = src_ss[0].axis;
+            GGML_ASSERT(split_states_equal(src_ss[0], idx_ss));
+            GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]));
+            return src_ss[0];
+        }
         GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]));
         return src_ss[0];
@@ -845,7 +870,46 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return src_ss[0];
     };
 
+    auto handle_pool_2d = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // op_params: {op, k0, k1, s0, s1, p0, p1}
+        const int32_t * params = tensor->op_params;
+        switch (src_ss[0].axis) {
+            case GGML_BACKEND_SPLIT_AXIS_1: {
+                // the window must not span or move along axis 1, so each output row uses only its own input row
+                GGML_ASSERT(params[2] == 1 && params[4] == 1 && params[6] == 0);
+                return src_ss[0];
+            }
+            case GGML_BACKEND_SPLIT_AXIS_2:
+            case GGML_BACKEND_SPLIT_AXIS_3:
+            case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+                // each plane along axes 2 and 3 is pooled on its own
+                return src_ss[0];
+            }
+            default: {
+                // axis 0 is the pooled axis, and max pooling of partial sums is not valid
+                GGML_ABORT("fatal error");
+            }
+        }
+    };
+
     auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // Q split along axis 3: output channel c uses only channel c of Q, K, V and the mask
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3) {
+            GGML_ASSERT(split_states_equal(src_ss[0], src_ss[1]));
+            GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]));
+            if (tensor->src[3] != nullptr) {
+                if (src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    // a mirrored mask is valid only when all channels use the same mask
+                    GGML_ASSERT(tensor->src[3]->ne[3] == 1);
+                } else {
+                    GGML_ASSERT(split_states_equal(src_ss[0], src_ss[3]));
+                }
+            }
+            // the sinks are per head (axis 2 of Q), and this split does not divide the heads
+            GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            return src_ss[0];
+        }
+
         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         // every device reads its K/V heads through the full row lists
         GGML_ASSERT(tensor->src[5] == nullptr || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -1132,10 +1196,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_CONV_2D_DW:
             case GGML_OP_CONV_TRANSPOSE_2D:
             case GGML_OP_POOL_1D:
-            case GGML_OP_POOL_2D:
             case GGML_OP_POOL_2D_BACK:
             case GGML_OP_UPSCALE: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
+            case GGML_OP_POOL_2D: {
+                split_state = handle_pool_2d(src_ss);
             } break;
             case GGML_OP_PAD: {
                 split_state = handle_pad(src_ss);

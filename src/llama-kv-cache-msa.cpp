@@ -46,7 +46,9 @@ llama_kv_cache_msa::llama_kv_cache_msa(
     kv_idx = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_idx, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
-            n_swa, swa_type, nullptr, filter_idx, reuse, nullptr);
+            n_swa, swa_type, nullptr, filter_idx, reuse, nullptr,
+            // without the tag, -sm tensor would split this single-head cache by KV heads like the main cache
+            "idx_");
 }
 
 void llama_kv_cache_msa::clear(bool data) {
