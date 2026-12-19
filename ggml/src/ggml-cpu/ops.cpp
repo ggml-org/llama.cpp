@@ -11293,6 +11293,117 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#define GGML_GDN_USE_SIMD 1
+static inline float ggml_gdn_hsum_f32(GGML_F32_VEC v) {
+#if defined(__AVX512F__)
+    return _mm512_reduce_add_ps(v);
+#elif defined(__AVX__)
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    return _mm_cvtss_f32(_mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1)));
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    return vaddvq_f32(v);
+#else
+    GGML_F32_VEC arr[GGML_F32_ARR];
+    arr[0] = v;
+    for (int i = 1; i < GGML_F32_ARR; ++i) { arr[i] = GGML_F32_VEC_SET1(0.0f); }
+    ggml_float sum = 0;
+    GGML_F32_VEC_REDUCE(sum, arr);
+    return (float) sum;
+#endif
+}
+#endif
+
+// Process tc_n tokens over 4-row L1D-resident state blocks (M[j][i] = S[i][j]); requires S_v % 4 == 0.
+template <bool KDA, bool HAS_Q>
+static void ggml_gdn_run_chunk(
+        int64_t S_v, int64_t tc_n, bool first_from_in, const float * s_in, float * s_out,
+        const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
+        const float * g_vals, const float * g_exp_buf, const float * beta_vals, float scale,
+        float * attn_chunk, int64_t attn_stride, float * keep_dst,
+        int64_t snap_slot0, int64_t K, float * snap_base, int64_t snap_stride) {
+    for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
+        float * row_out = s_out + j0 * S_v;
+        float * d0 = row_out, * d1 = row_out + S_v, * d2 = row_out + 2 * S_v, * d3 = row_out + 3 * S_v;
+        for (int64_t tc = 0; tc < tc_n; ++tc) {
+            const float * sb = (first_from_in && tc == 0) ? (s_in + j0 * S_v) : row_out;
+            const float * s0 = sb, * s1 = sb + S_v, * s2 = sb + 2 * S_v, * s3 = sb + 3 * S_v;
+            const float * k_d = k_ptrs[tc], * v_d = v_ptrs[tc] + j0;
+            const float * q_d = HAS_Q ? q_ptrs[tc] : nullptr;
+            const float * g_e = KDA ? (g_exp_buf + tc * S_v) : nullptr;
+            const float g_val = g_vals[tc], beta = beta_vals[tc];
+            float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
+            int64_t i = 0;
+#ifdef GGML_GDN_USE_SIMD
+            GGML_F32_VEC a0 = GGML_F32_VEC_SET1(0.0f), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+            for (; i + 2 * GGML_F32_EPR <= S_v; i += 2 * GGML_F32_EPR) {
+                GGML_F32_VEC vk0 = GGML_F32_VEC_LOAD(k_d + i), vk1 = GGML_F32_VEC_LOAD(k_d + i + GGML_F32_EPR);
+                if constexpr (KDA) {
+                    vk0 = GGML_F32_VEC_MUL(vk0, GGML_F32_VEC_LOAD(g_e + i));
+                    vk1 = GGML_F32_VEC_MUL(vk1, GGML_F32_VEC_LOAD(g_e + i + GGML_F32_EPR));
+                }
+                a0 = GGML_F32_VEC_FMA(a0, GGML_F32_VEC_LOAD(s0 + i), vk0); b0 = GGML_F32_VEC_FMA(b0, GGML_F32_VEC_LOAD(s0 + i + GGML_F32_EPR), vk1);
+                a1 = GGML_F32_VEC_FMA(a1, GGML_F32_VEC_LOAD(s1 + i), vk0); b1 = GGML_F32_VEC_FMA(b1, GGML_F32_VEC_LOAD(s1 + i + GGML_F32_EPR), vk1);
+                a2 = GGML_F32_VEC_FMA(a2, GGML_F32_VEC_LOAD(s2 + i), vk0); b2 = GGML_F32_VEC_FMA(b2, GGML_F32_VEC_LOAD(s2 + i + GGML_F32_EPR), vk1);
+                a3 = GGML_F32_VEC_FMA(a3, GGML_F32_VEC_LOAD(s3 + i), vk0); b3 = GGML_F32_VEC_FMA(b3, GGML_F32_VEC_LOAD(s3 + i + GGML_F32_EPR), vk1);
+            }
+            kv0 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a0, b0)); kv1 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a1, b1));
+            kv2 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a2, b2)); kv3 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a3, b3));
+#endif
+            for (; i < S_v; ++i) {
+                float kg = k_d[i]; if constexpr (KDA) { kg *= g_e[i]; }
+                kv0 += s0[i] * kg; kv1 += s1[i] * kg; kv2 += s2[i] * kg; kv3 += s3[i] * kg;
+            }
+            const float del0 = (v_d[0] - (KDA ? kv0 : g_val * kv0)) * beta;
+            const float del1 = (v_d[1] - (KDA ? kv1 : g_val * kv1)) * beta;
+            const float del2 = (v_d[2] - (KDA ? kv2 : g_val * kv2)) * beta;
+            const float del3 = (v_d[3] - (KDA ? kv3 : g_val * kv3)) * beta;
+            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+            i = 0;
+#ifdef GGML_GDN_USE_SIMD
+            const GGML_F32_VEC vd0 = GGML_F32_VEC_SET1(del0), vd1 = GGML_F32_VEC_SET1(del1), vd2 = GGML_F32_VEC_SET1(del2), vd3 = GGML_F32_VEC_SET1(del3);
+            const GGML_F32_VEC vg_scal = GGML_F32_VEC_SET1(g_val);
+            GGML_F32_VEC sq0 = GGML_F32_VEC_SET1(0.0f), sq1 = sq0, sq2 = sq0, sq3 = sq0;
+            for (; i + GGML_F32_EPR <= S_v; i += GGML_F32_EPR) {
+                const GGML_F32_VEC vk = GGML_F32_VEC_LOAD(k_d + i);
+                GGML_F32_VEC vg = vg_scal, vq, vs;
+                if constexpr (KDA) { vg = GGML_F32_VEC_LOAD(g_e + i); }
+                if constexpr (HAS_Q) { vq = GGML_F32_VEC_LOAD(q_d + i); }
+                vs = GGML_F32_VEC_FMA(GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(s0 + i), vg), vk, vd0);
+                GGML_F32_VEC_STORE(d0 + i, vs); if constexpr (HAS_Q) { sq0 = GGML_F32_VEC_FMA(sq0, vs, vq); }
+                vs = GGML_F32_VEC_FMA(GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(s1 + i), vg), vk, vd1);
+                GGML_F32_VEC_STORE(d1 + i, vs); if constexpr (HAS_Q) { sq1 = GGML_F32_VEC_FMA(sq1, vs, vq); }
+                vs = GGML_F32_VEC_FMA(GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(s2 + i), vg), vk, vd2);
+                GGML_F32_VEC_STORE(d2 + i, vs); if constexpr (HAS_Q) { sq2 = GGML_F32_VEC_FMA(sq2, vs, vq); }
+                vs = GGML_F32_VEC_FMA(GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(s3 + i), vg), vk, vd3);
+                GGML_F32_VEC_STORE(d3 + i, vs); if constexpr (HAS_Q) { sq3 = GGML_F32_VEC_FMA(sq3, vs, vq); }
+            }
+            if constexpr (HAS_Q) {
+                q0 = ggml_gdn_hsum_f32(sq0); q1 = ggml_gdn_hsum_f32(sq1);
+                q2 = ggml_gdn_hsum_f32(sq2); q3 = ggml_gdn_hsum_f32(sq3);
+            }
+#endif
+            for (; i < S_v; ++i) {
+                const float ki = k_d[i]; float gi = g_val; if constexpr (KDA) { gi = g_e[i]; }
+                d0[i] = s0[i] * gi + del0 * ki; d1[i] = s1[i] * gi + del1 * ki;
+                d2[i] = s2[i] * gi + del2 * ki; d3[i] = s3[i] * gi + del3 * ki;
+                if constexpr (HAS_Q) {
+                    const float qi = q_d[i];
+                    q0 += d0[i] * qi; q1 += d1[i] * qi; q2 += d2[i] * qi; q3 += d3[i] * qi;
+                }
+            }
+            if constexpr (HAS_Q) {
+                float * a_out = attn_chunk + tc * attn_stride + j0;
+                a_out[0] = q0 * scale; a_out[1] = q1 * scale; a_out[2] = q2 * scale; a_out[3] = q3 * scale;
+                const int64_t slot = snap_slot0 - tc;
+                if (slot >= 0 && slot < K) { memcpy(snap_base + slot * snap_stride + j0 * S_v, row_out, (size_t) 4 * S_v * sizeof(float)); }
+            }
+        }
+        if (keep_dst) { memcpy(keep_dst + j0 * S_v, row_out, (size_t) 4 * S_v * sizeof(float)); }
+    }
+}
+
 // T: type of q, k and v
 template <typename T>
 static void ggml_compute_forward_gated_delta_net_one_chunk(
@@ -11399,6 +11510,84 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        if (!params->use_ref && S_v >= 4 && S_v % 4 == 0) {
+            constexpr int64_t GDN_TB_MAX = 8, GDN_G_CAP = 1024, GDN_QKV_CAP = 3072; // 16 KiB stack (L1D-resident)
+            const int64_t tb = std::max<int64_t>(1, std::min({ GDN_TB_MAX, kda ? GDN_G_CAP / S_v : GDN_TB_MAX, GDN_QKV_CAP / (3 * S_v) }));
+            float g_exp_stack[GDN_G_CAP], qkv_stack[GDN_QKV_CAP];
+            float * g_exp_buf = (kda && tb * S_v <= GDN_G_CAP) ? g_exp_stack : delta;
+            float * qkv_buf   = (tb * 3 * S_v <= GDN_QKV_CAP) ? qkv_stack : qkv_rows;
+            const float * q_ptrs[GDN_TB_MAX], * k_ptrs[GDN_TB_MAX], * v_ptrs[GDN_TB_MAX];
+            float g_vals[GDN_TB_MAX], beta_vals[GDN_TB_MAX];
+            float * snap_head_base = state_out_base + (iv3 * H + iv1) * S_v * S_v;
+            auto fill_g = [&](int64_t tc, const float * g_d) {
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) { g_exp_buf[tc * S_v + i] = expf(g_d[i]); }
+                }
+                g_vals[tc] = kda ? 1.0f : expf(g_d[0]);
+            };
+            bool state_in_out = false;
+            if (src_pk) {
+                const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+                GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
+                if (n_r == 0 && keep) { memcpy(snap_head_base, s_in, S_v * S_v * sizeof(float)); }
+                const char * pk  = (const char *) src_pk->data  + iv3 * src_pk->nb[3]  + ik1 * src_pk->nb[1];
+                const char * pv  = (const char *) src_pv->data  + iv3 * src_pv->nb[3]  + iv1 * src_pv->nb[1];
+                const char * pgb = (const char *) src_pgb->data + iv3 * src_pgb->nb[3] + iv1 * src_pgb->nb[1];
+                for (int64_t rt0 = 0; rt0 < n_r; rt0 += tb) {
+                    const int64_t tc_n = std::min(tb, n_r - rt0);
+                    for (int64_t tc = 0; tc < tc_n; ++tc) {
+                        const int64_t t = rt0 + tc;
+                        k_ptrs[tc]    = (const float *) (pk + t * src_pk->nb[2]);
+                        v_ptrs[tc]    = (const float *) (pv + t * src_pv->nb[2]);
+                        beta_vals[tc] = *(const float *) (pgb + (n_pend + t) * src_pgb->nb[2]);
+                        fill_g(tc, (const float *) (pgb + t * src_pgb->nb[2]));
+                    }
+                    (kda ? ggml_gdn_run_chunk<true, false> : ggml_gdn_run_chunk<false, false>)(
+                        S_v, tc_n, !state_in_out, s_in, s_out, nullptr, k_ptrs, v_ptrs, g_vals, g_exp_buf,
+                        beta_vals, scale, nullptr, 0, (keep && rt0 + tc_n == n_r) ? snap_head_base : nullptr,
+                        -1, 1, nullptr, 0);
+                    state_in_out = true;
+                }
+            }
+            float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+            const bool pack_f32 = (!convert_qkv && n_tokens > 1 && tb * 3 * S_v <= GDN_QKV_CAP);
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += tb) {
+                const int64_t tc_n = std::min(tb, n_tokens - t0);
+                for (int64_t tc = 0; tc < tc_n; ++tc) {
+                    const int64_t t = t0 + tc;
+                    const T * q_t = (const T *) ((const char *) src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+                    const T * k_t = (const T *) ((const char *) src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+                    const T * v_t = (const T *) ((const char *) src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+                    if (convert_qkv || (pack_f32 && tc_n > 1)) {
+                        float * qkv_t = qkv_buf + tc * 3 * S_v;
+                        if constexpr (convert_qkv) {
+                            for (int64_t i = 0; i < S_v; ++i) {
+                                qkv_t[i]           = type_conversion_table<T>::to_f32(q_t[i]);
+                                qkv_t[S_v + i]     = type_conversion_table<T>::to_f32(k_t[i]);
+                                qkv_t[2 * S_v + i] = type_conversion_table<T>::to_f32(v_t[i]);
+                            }
+                        } else {
+                            // Pack multi-token F32 rows contiguously to avoid 4 KiB L1D set-conflict thrashing.
+                            memcpy(qkv_t,           q_t, (size_t) S_v * sizeof(float));
+                            memcpy(qkv_t + S_v,     k_t, (size_t) S_v * sizeof(float));
+                            memcpy(qkv_t + 2 * S_v, v_t, (size_t) S_v * sizeof(float));
+                        }
+                        q_ptrs[tc] = qkv_t; k_ptrs[tc] = qkv_t + S_v; v_ptrs[tc] = qkv_t + 2 * S_v;
+                    } else {
+                        q_ptrs[tc] = (const float *) q_t; k_ptrs[tc] = (const float *) k_t; v_ptrs[tc] = (const float *) v_t;
+                    }
+                    beta_vals[tc] = *(const float *) ((const char *) src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                    fill_g(tc, (const float *) ((const char *) src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
+                }
+                (kda ? ggml_gdn_run_chunk<true, true> : ggml_gdn_run_chunk<false, true>)(
+                    S_v, tc_n, !state_in_out, s_in, s_out, q_ptrs, k_ptrs, v_ptrs, g_vals, g_exp_buf,
+                    beta_vals, scale, attn_data + t0 * S_v * H, S_v * H, nullptr,
+                    (K > 1) ? (n_tokens - 1 - t0) : -1, K, snap_head_base, state_size_per_snap);
+                state_in_out = true;
+            }
+            if (!state_in_out && !(K > 1 || keep)) { memcpy(s_out, s_in, S_v * S_v * sizeof(float)); }
+            continue;
+        }
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
 
         if (src_pk) {
