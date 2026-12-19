@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <cinttypes>
 #include <list>
 #include <set>
 #include <sstream>
@@ -1348,9 +1349,9 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override_except(uint32_
     static std::set<std::string> buft_override_strings;
     std::string blocks;
     for (uint32_t i = 0; i < n; ++i) {
-        blocks += string_format("%s%u", i > 0 ? "|" : "", il_first + i);
+        blocks += string_format("%s%" PRIu32, i > 0 ? "|" : "", il_first + i);
     }
-    const auto it = buft_override_strings.insert(string_format("blk\\.(?!(%s)\\.)[0-9]+%s", blocks.c_str(), LLM_FFN_EXPS_REGEX)).first;
+    const auto it = buft_override_strings.insert(string_format("blk\\.(?!(?:%s)\\.)[0-9]+%s", blocks.c_str(), LLM_FFN_EXPS_REGEX)).first;
     return { it->c_str(), ggml_backend_cpu_buffer_type() };
 }
 

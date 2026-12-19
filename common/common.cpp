@@ -1456,13 +1456,20 @@ void common_moe_cache_fit(common_params & params) {
             params.moe_cache_size = 0;
             const bool ok = measure(m);
             params.moe_cache_size = size_user;
-            return ok && (room(m) > 0 || size_user != 0);
+            if (!ok) {
+                return false;
+            }
+            // the experts of the NextN layers stay on the devices only if the given cache, or some cache, still fits next to them
+            if (n_nextn_dev > 0) {
+                return room(m) > std::max<int64_t>((int64_t) size_user, 8*MiB);
+            }
+            return room(m) > 0 || size_user != 0;
         };
         // an MTP context on the main model has no MoE cache, so the experts of its NextN layers would run on the CPU
         uint32_t n_nextn_dev = spec_mtp && !has_draft ? m.n_layer_nextn : 0;
         bool placed = place_experts(n_nextn_dev);
         if (!placed && n_nextn_dev > 0) {
-            LOG_WRN("%s: the experts of the MTP layers do not fit in the device memory, they run on the CPU, which makes MTP slow\n", __func__);
+            LOG_WRN("%s: the experts of the MTP layers do not fit in the device memory next to a MoE cache, they run on the CPU, which makes MTP slow\n", __func__);
             n_nextn_dev = 0;
             placed = place_experts(n_nextn_dev);
         }

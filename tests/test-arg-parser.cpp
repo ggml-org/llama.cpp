@@ -47,6 +47,8 @@ static void test(void) {
         assert( matches(except_mtp, "blk.4.ffn_down_exps.weight"));
         assert( matches(except_mtp, "blk.140.ffn_down_exps.weight"));
         assert(!matches(except_mtp, "blk.40.ffn_down_exps.weight"));
+        assert(!matches(except_mtp, "blk.40.ffn_up_chexps.weight"));
+        assert( matches(except_mtp, "blk.39.ffn_up_chexps.weight"));
         assert(!matches(except_mtp, "blk.39.ffn_down_shexp.weight"));
 
         const auto except_two = llm_ffn_exps_cpu_override_except(46, 2);
