@@ -14,9 +14,6 @@
 
 #define MAX_REPETITION_THRESHOLD 2000
 #define GRAMMAR_RECURSIVE_LIMIT 256
-// ambiguous grammars (e.g. rules that can be empty, used twice, nested) make the parse stacks grow exponentially
-#define GRAMMAR_MAX_STACKS 4096                // max stacks in one stack list
-#define GRAMMAR_MAX_STACKS_PER_TOKEN 1000000   // max stacks built to check the candidates of one token
 //
 // helpers
 //
@@ -970,13 +967,27 @@ bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token) {
     return it != grammar.opaque_tokens.begin() && std::prev(it)->second >= id;
 }
 
-// adds stack to stacks if it is not already there
+// the work of one grammar call (init, accepting a char or a token, rejecting candidates), counted in stacks
+// a grammar that would go over LLAMA_GRAMMAR_MAX_WORK fails the call with llama_grammar_limit_error
+struct llama_grammar_budget {
+    size_t n_left = LLAMA_GRAMMAR_MAX_WORK;
+
+    void spend(size_t n) {
+        if (n > n_left) {
+            throw llama_grammar_limit_error("grammar is too ambiguous: one grammar step needs more than " + std::to_string(LLAMA_GRAMMAR_MAX_WORK) + " parse stack operations, please simplify the grammar");
+        }
+        n_left -= n;
+    }
+};
+
+// adds stack to stacks unless it is already there
+// throws llama_grammar_limit_error instead of growing the list past LLAMA_GRAMMAR_MAX_STACKS
 static void llama_grammar_add_stack(llama_grammar_stacks & stacks, const llama_grammar_stack & stack) {
     if (std::find(stacks.begin(), stacks.end(), stack) != stacks.end()) {
         return;
     }
-    if (stacks.size() >= GRAMMAR_MAX_STACKS) {
-        throw std::runtime_error("grammar is too ambiguous: more than " + std::to_string(GRAMMAR_MAX_STACKS) + " parse stacks, please simplify the grammar");
+    if (stacks.size() >= LLAMA_GRAMMAR_MAX_STACKS) {
+        throw llama_grammar_limit_error("grammar is too ambiguous: more than " + std::to_string(LLAMA_GRAMMAR_MAX_STACKS) + " parse stacks, please simplify the grammar");
     }
     stacks.emplace_back(stack);
 }
@@ -986,7 +997,8 @@ static void llama_grammar_add_stack(llama_grammar_stacks & stacks, const llama_g
 static void llama_grammar_advance_stack(
         const llama_grammar_rules  & rules,
         const llama_grammar_stack  & stack,
-        llama_grammar_stacks & new_stacks) {
+        llama_grammar_stacks & new_stacks,
+        llama_grammar_budget & budget) {
     std::vector<llama_grammar_stack> todo;
     todo.push_back(stack);
 
@@ -1003,6 +1015,9 @@ static void llama_grammar_advance_stack(
     while (!todo.empty()) {
         llama_grammar_stack curr_stack_candidate = std::move(todo.back());
         todo.pop_back();
+
+        // every stack taken off todo was copied and goes through seen, duplicates included
+        budget.spend(1);
 
         auto [curr_stack_it, inserted] = seen.insert(std::move(curr_stack_candidate));
         if (!inserted) {
@@ -1284,7 +1299,8 @@ static void llama_grammar_accept_chr(
         struct llama_grammar       & grammar,
         const llama_grammar_stack  & stack,
               uint32_t               chr,
-              llama_grammar_stacks & new_stacks) {
+              llama_grammar_stacks & new_stacks,
+              llama_grammar_budget & budget) {
     if (stack.empty()) {
         return;
     }
@@ -1302,19 +1318,24 @@ static void llama_grammar_accept_chr(
         if (!llama_grammar_is_end_of_sequence(match.second)) {
             new_stack.push_back(match.second);
         }
-        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks);
+        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks, budget);
     }
 }
 
-void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
+static void llama_grammar_accept_chr_all(struct llama_grammar * grammar, uint32_t chr, llama_grammar_budget & budget) {
     llama_grammar_stacks stacks_new;
     stacks_new.reserve(grammar->stacks.size());
 
     for (const auto & stack : grammar->stacks) {
-        llama_grammar_accept_chr(*grammar, stack, chr, stacks_new);
+        llama_grammar_accept_chr(*grammar, stack, chr, stacks_new, budget);
     }
 
     grammar->stacks = std::move(stacks_new);
+}
+
+void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
+    llama_grammar_budget budget;
+    llama_grammar_accept_chr_all(grammar, chr, budget);
 }
 
 // checks the code point at depth of each candidate (an index into the input) against the stack
@@ -1327,7 +1348,11 @@ static bool llama_grammar_reject_step(
         const std::vector<uint32_t>    & cur,
               std::vector<uint32_t>    & rejects,
               std::vector<uint32_t>    & next,
-              llama_grammar_stacks     & next_stacks) {
+              llama_grammar_stacks     & next_stacks,
+              llama_grammar_budget     & budget) {
+    // checking a stack costs one, even when no candidate matches and it builds no stacks
+    budget.spend(1);
+
     rejects.reserve(cur.size());
 
     if (stack.empty()) {
@@ -1387,7 +1412,7 @@ static bool llama_grammar_reject_step(
     if (!llama_grammar_is_end_of_sequence(stack_pos_after)) {
         stack_after.push_back(stack_pos_after);
     }
-    llama_grammar_advance_stack(rules, stack_after, next_stacks);
+    llama_grammar_advance_stack(rules, stack_after, next_stacks, budget);
 
     return true;
 }
@@ -1415,7 +1440,7 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
     levels.push_back({ stacks, 0, std::move(all), {} });
 
     // each code point level advances the stacks again, so ambiguous grammars rebuild the same stacks many times
-    size_t n_stacks_built = 0;
+    llama_grammar_budget budget;
 
     while (true) {
         level & lv = levels.back();
@@ -1438,17 +1463,13 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
         std::vector<uint32_t> next;
         llama_grammar_stacks  next_stacks;
 
-        if (!llama_grammar_reject_step(rules, lv.stacks[lv.i], candidates, levels.size() - 1, lv.cur, rejects, next, next_stacks)) {
+        if (!llama_grammar_reject_step(rules, lv.stacks[lv.i], candidates, levels.size() - 1, lv.cur, rejects, next, next_stacks, budget)) {
             lv.cur = std::move(rejects);
             lv.i++;
             continue;
         }
 
         GGML_ASSERT(!next_stacks.empty());
-        n_stacks_built += next_stacks.size();
-        if (n_stacks_built > GRAMMAR_MAX_STACKS_PER_TOKEN) {
-            throw std::runtime_error("grammar is too ambiguous: checking one token needs more than " + std::to_string(GRAMMAR_MAX_STACKS_PER_TOKEN) + " parse stacks, please simplify the grammar");
-        }
         lv.rejects = std::move(rejects);
         levels.push_back({ std::move(next_stacks), 0, std::move(next), {} });
     }
@@ -1523,6 +1544,7 @@ struct llama_grammar * llama_grammar_init_impl(
 
     // loop over alternates of start rule to build initial stacks
     llama_grammar_stacks stacks;
+    llama_grammar_budget budget;
     pos = vec_rules[start_rule_index].data();
     do {
         llama_grammar_stack stack;
@@ -1531,8 +1553,8 @@ struct llama_grammar * llama_grammar_init_impl(
             stack.push_back(pos);
         }
         try {
-            llama_grammar_advance_stack(vec_rules, stack, stacks);
-        } catch (const std::exception & err) {
+            llama_grammar_advance_stack(vec_rules, stack, stacks, budget);
+        } catch (const llama_grammar_limit_error & err) {
             LLAMA_LOG_ERROR("unsupported grammar: %s\n", err.what());
             return nullptr;
         }
@@ -1633,6 +1655,7 @@ struct llama_grammar * llama_grammar_init_impl(
 
     // loop over alternates of start rule to build initial stacks
     llama_grammar_stacks stacks;
+    llama_grammar_budget budget;
     pos = vec_rules[start_rule_index].data();
     do {
         llama_grammar_stack stack;
@@ -1641,8 +1664,8 @@ struct llama_grammar * llama_grammar_init_impl(
             stack.push_back(pos);
         }
         try {
-            llama_grammar_advance_stack(vec_rules, stack, stacks);
-        } catch (const std::exception & err) {
+            llama_grammar_advance_stack(vec_rules, stack, stacks, budget);
+        } catch (const llama_grammar_limit_error & err) {
             LLAMA_LOG_ERROR("unsupported grammar: %s\n", err.what());
             return nullptr;
         }
@@ -1811,8 +1834,9 @@ void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string 
     const auto   decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
     const auto & code_points = decoded.first;
 
+    llama_grammar_budget budget;
     for (auto it = code_points.begin(), end = code_points.end() - 1; it != end; ++it) {
-        llama_grammar_accept(&grammar, *it);
+        llama_grammar_accept_chr_all(&grammar, *it, budget);
     }
 
     grammar.partial_utf8 = decoded.second;
@@ -1833,6 +1857,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
 
     const bool opaque = llama_grammar_is_opaque(grammar, token);
 
+    llama_grammar_budget budget;
     llama_grammar_stacks stacks_new;
     stacks_new.reserve(grammar.stacks.size());
 
@@ -1850,7 +1875,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 if (!llama_grammar_is_end_of_sequence(match.second)) {
                     new_stack.push_back(match.second);
                 }
-                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new);
+                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new, budget);
             }
         } else if (!opaque) {
             llama_grammar_stacks current_stacks = {stack};
@@ -1859,7 +1884,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 llama_grammar_stacks next_stacks;
 
                 for (const auto & cur_stack : current_stacks) {
-                    llama_grammar_accept_chr(grammar, cur_stack, *it, next_stacks);
+                    llama_grammar_accept_chr(grammar, cur_stack, *it, next_stacks, budget);
                 }
 
                 current_stacks = std::move(next_stacks);
