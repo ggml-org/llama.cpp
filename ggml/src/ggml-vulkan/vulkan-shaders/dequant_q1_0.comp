@@ -4,7 +4,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer A {block_q1_0 data_a[];};
+layout (binding = 0) readonly buffer A {block_q1_0_packed16 data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -21,7 +21,7 @@ void main() {
     const uint b_idx = 512*i + 128*ir + 8*il;
 
     const float d = float(data_a[ib].d);
-    const uint bits = uint(data_a[ib].qs[il]);
+    const uint bits = uint(data_a[ib].qs[il / 2]) >> (8 * (il & 1));
 
     [[unroll]] for (uint l = 0; l < 8; ++l) {
         data_b[b_idx + l] = D_TYPE((bits & (1u << l)) != 0u ? d : -d);

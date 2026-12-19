@@ -225,11 +225,18 @@ struct block_q1_0
     uint8_t qs[QUANT_K_Q1_0 / 8];
 };
 
+struct block_q1_0_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_Q1_0 / 16];
+};
+
 #if defined(DATA_A_Q1_0)
 #define QUANT_K QUANT_K_Q1_0
 #define QUANT_R QUANT_R_Q1_0
 #define QUANT_AUXF 1
 #define A_TYPE block_q1_0
+#define A_TYPE_PACKED16 block_q1_0_packed16
 #endif
 
 #define QUANT_K_Q2_0 64
