@@ -388,16 +388,28 @@ void quantize_row_mxfp8_e4m3_ref(const float * GGML_RESTRICT x, block_mxfp8_e4m3
     for (int64_t i = 0; i < nb; i++) {
         const float * xb = x + i*qk;
         float amax = 0.0f;
+        bool has_nonfinite = false;
 
         for (int j = 0; j < qk; j++) {
             const float ax = fabsf(xb[j]);
-            if (ax > amax) {
+            if (!isfinite(ax)) {
+                has_nonfinite = true;
+            } else if (ax > amax) {
                 amax = ax;
             }
         }
 
+        if (has_nonfinite) {
+            y[i].e = 0xFF;
+            for (int j = 0; j < qk; j++) {
+                y[i].qs[j].bits = 0x7F;
+            }
+            continue;
+        }
+
         int e = 127;
         if (amax > 0.0f) {
+            // OCP MX v1.1 sec 6.3 (expAdj): round E8M0 scale up when m > 0.875 to avoid saturating E4M3 (max 448).
             int exp = 136;
             const float m = frexpf(amax, &exp);
             e = MAX(0, MIN(254, exp + 118 + (m > 0.875f)));

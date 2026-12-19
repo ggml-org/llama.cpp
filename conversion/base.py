@@ -186,7 +186,7 @@ class ModelBase:
         self._nvfp4_layer_algo: dict[str, str | None] = {} # per-layer quant_algo, keyed by HF module path
         self._prec_a4: dict[str, bool] = {} # gguf tensor name -> can use 4-bit (A4) activations
         self._fp8_as_q8 = fp8_as_q8
-        self._keep_native_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
+        self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
         self._mxfp8_preserved: set[str] = set()
@@ -702,7 +702,7 @@ class ModelBase:
         return None
 
     def _prepare_fp8_e4m3_tensors(self):
-        if not self._keep_native_fp8:
+        if not self._preserve_fp8:
             return
 
         quant_config = self.hparams.get("quantization_config") or {}
@@ -1594,7 +1594,7 @@ class ModelBase:
         return repack(packed)
 
     def _prepare_mxfp8_tensors(self):
-        if not self._keep_native_fp8:
+        if not self._preserve_fp8:
             return
 
         block_size, _ = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.MXFP8_E4M3]
@@ -1762,7 +1762,7 @@ class ModelBase:
                 continue
 
             # FP8 transforms must only reorder values; norms and vectors use numeric F32 transforms.
-            preserve_fp8_e4m3 = self._keep_native_fp8 and data_torch.dtype == torch.float8_e4m3fn and data_torch.ndim >= 2 and not name.endswith(("norm.weight", "norm_f.weight"))
+            preserve_fp8_e4m3 = self._preserve_fp8 and data_torch.dtype == torch.float8_e4m3fn and data_torch.ndim >= 2 and not name.endswith(("norm.weight", "norm_f.weight"))
             if preserve_fp8_e4m3:
                 for new_name in self._map_fp8_weight_names(name):
                     mapped_bid = next((int(part) for part in new_name.split(".") if part.isdecimal()), None)
