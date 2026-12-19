@@ -3294,6 +3294,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
+        /*.hparams_only                =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
@@ -3784,6 +3785,84 @@ bool llama_model_is_hybrid(const llama_model * model) {
 
 bool llama_model_is_diffusion(const llama_model * model) {
     return llm_arch_is_diffusion(model->arch);
+}
+
+bool llama_model_tensor_is_quantizable(const llama_model * model, const char * name) {
+    const llm_arch    arch = model->arch;
+    const std::string tn   = name;
+
+    const auto ends_with = [&tn](const std::string & suffix) {
+        return tn.size() >= suffix.size() && tn.compare(tn.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+
+    bool quantizable = true;
+
+    // tensors without the suffix (ssm_a, ssm_d, biases) are elementwise operands or F32-only op inputs; graniteswitch's lora_a and lora_b are ggml_mul_mat_id src0
+    quantizable &= ends_with("weight") || (arch == LLM_ARCH_GRANITE_SWITCH && (ends_with(".lora_a") || ends_with(".lora_b")));
+
+    // ggml_mul operands
+    quantizable &= tn.find("_norm.weight")       == std::string::npos;
+    quantizable &= tn.find("engram_gate.weight") == std::string::npos;
+
+    // i32 token-id -> expert-id routing table (DeepSeek-V4)
+    quantizable &= tn.find("ffn_gate_tid2eid.weight") == std::string::npos;
+
+    // a row of it is a ggml_add operand
+    quantizable &= tn != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
+
+    // ggml_ssm_conv takes F32 kernels
+    quantizable &= tn.find("ssm_conv1d")            == std::string::npos;
+    quantizable &= tn.find("shortconv.conv.weight") == std::string::npos;
+    quantizable &= tn.find("conv_dw")               == std::string::npos;
+
+    // multimodal projector ggml_add operands
+    quantizable &= tn.find(".position_embd") == std::string::npos;
+    quantizable &= tn.find("sam.pos_embd")   == std::string::npos;
+
+    // multimodal projector conv kernels: ggml_mul_mat src1, CONV_2D and CONV_2D_DW take no block type
+    quantizable &= tn.find("conv2d_spatial.weight") == std::string::npos;
+    quantizable &= tn.rfind("a.conv1d.", 0)         != 0;
+    quantizable &= tn.find("sam.neck.")             == std::string::npos;
+    quantizable &= tn.find("sam.net_")              == std::string::npos;
+    quantizable &= tn.find(".patch_embd")           == std::string::npos;
+    quantizable &= tn.find(".patch_merger")         == std::string::npos;
+
+    // ggml_sqr and ggml_sum_rows take F32 only
+    quantizable &= tn.find("a.rvq.codebook") == std::string::npos;
+
+    // RWKV: ggml_rwkv_wkv6 reads time_mix_first as F32; time_mix_lerp_fused is a ggml_add and ggml_mul operand
+    quantizable &= tn.find("time_mix_first.weight")      == std::string::npos;
+    quantizable &= tn.find("time_mix_lerp_fused.weight") == std::string::npos;
+
+    // ggml_add operands
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        quantizable &= tn.find("engram_kv_b.weight")            == std::string::npos;
+        quantizable &= tn.find("engram_hc_scale.weight")        == std::string::npos;
+        quantizable &= tn.find("indexer_compressor_ape.weight") == std::string::npos;
+    }
+
+    // ggml_ssm_conv kernels, ggml_mul scales, ggml_mul_mat src1 queries, and a bias that ggml_pad (F32 only) reads
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        quantizable &= tn.find("_conv.weight")          == std::string::npos;
+        quantizable &= tn.find("_clip.weight")          == std::string::npos;
+        quantizable &= tn.find("_res_query.weight")     == std::string::npos;
+        quantizable &= tn.find("loop_msg_query.weight") == std::string::npos;
+        quantizable &= tn.find("attn_rel_bias.weight")  == std::string::npos;
+    }
+
+    // ggml_mul and ggml_add operands
+    if (arch == LLM_ARCH_METIS16) {
+        quantizable &= tn != "depth_mem_stream_gate.weight";
+        quantizable &= tn != "depth_mem_entry_bias.weight";
+        quantizable &= tn.find("stream_embd") == std::string::npos;
+    }
+
+    // a ggml_add operand
+    if (arch == LLM_ARCH_GLM5_NEXT) {
+        quantizable &= tn.find("indexer_compressor_ape") == std::string::npos;
+    }
+
+    return quantizable;
 }
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {

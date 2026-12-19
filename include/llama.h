@@ -361,6 +361,7 @@ extern "C" {
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
+        bool hparams_only;    // only load the hyperparameters, no vocabulary and no weights
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
@@ -697,6 +698,9 @@ extern "C" {
 
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
+
+    // Returns true if the tensor can be quantized without breaking the model's graph
+    LLAMA_API bool llama_model_tensor_is_quantizable(const struct llama_model * model, const char * name);
 
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(

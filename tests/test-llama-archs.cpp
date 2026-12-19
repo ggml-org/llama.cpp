@@ -192,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --quantizable            Check llama_model_tensor_is_quantizable per rule and per load mode\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2222,6 +2223,160 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+static void record_tensor_name(struct ggml_tensor * tensor, void * userdata) {
+    ((std::vector<std::string> *) userdata)->push_back(tensor->name);
+}
+
+static int test_quantizable(const std::string & arch_filter, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    struct quantizable_case {
+        llm_arch     arch;
+        const char * name;
+        bool         expected;
+    };
+
+    const quantizable_case cases[] = {
+        // one per correctness rule
+        { LLM_ARCH_MAMBA,          "blk.0.ssm_a",                           false },
+        { LLM_ARCH_LLAMA,          "blk.0.attn_q.lora_a",                   false },
+        { LLM_ARCH_MAMBA2,         "blk.0.ssm_norm.weight",                 false },
+        { LLM_ARCH_DEEPSEEK41,     "blk.0.engram_gate.weight",              false },
+        { LLM_ARCH_DEEPSEEK4,      "blk.0.ffn_gate_tid2eid.weight",         false },
+        { LLM_ARCH_BERT,           "token_types.weight",                    false },
+        { LLM_ARCH_MAMBA,          "blk.0.ssm_conv1d.weight",               false },
+        { LLM_ARCH_LFM2,           "blk.0.shortconv.conv.weight",           false },
+        { LLM_ARCH_CLIP,           "a.blk.0.conv_dw.weight",                false },
+        { LLM_ARCH_CLIP,           "v.position_embd.weight",                false },
+        { LLM_ARCH_CLIP,           "v.sam.pos_embd.weight",                 false },
+        { LLM_ARCH_CLIP,           "v.blk.0.conv2d_spatial.weight",         false },
+        { LLM_ARCH_CLIP,           "a.conv1d.1.weight",                     false },
+        { LLM_ARCH_CLIP,           "v.sam.neck.0.weight",                   false },
+        { LLM_ARCH_CLIP,           "v.sam.net_2.weight",                    false },
+        { LLM_ARCH_CLIP,           "v.patch_embd.weight",                   false },
+        { LLM_ARCH_CLIP,           "mm.patch_merger.weight",                false },
+        { LLM_ARCH_CLIP,           "a.rvq.codebook.weight",                 false },
+        { LLM_ARCH_RWKV6,          "blk.0.time_mix_first.weight",           false },
+        { LLM_ARCH_RWKV7,          "blk.0.time_mix_lerp_fused.weight",      false },
+        { LLM_ARCH_HY_V4_FLASH,    "blk.0.engram_kv_b.weight",              false },
+        { LLM_ARCH_HY_V4_FLASH,    "blk.0.engram_hc_scale.weight",          false },
+        { LLM_ARCH_HY_V4_FLASH,    "blk.0.indexer_compressor_ape.weight",   false },
+        { LLM_ARCH_INKLING2,       "blk.0.attn_k_conv.weight",              false },
+        { LLM_ARCH_INKLING2,       "blk.0.attn_q_clip.weight",              false },
+        { LLM_ARCH_INKLING2,       "blk.0.attn_res_query.weight",           false },
+        { LLM_ARCH_INKLING2_LOOP,  "blk.0.loop_msg_query.weight",           false },
+        { LLM_ARCH_INKLING2,       "blk.0.attn_rel_bias.weight",            false },
+        { LLM_ARCH_METIS16,        "depth_mem_stream_gate.weight",          false },
+        { LLM_ARCH_METIS16,        "depth_mem_entry_bias.weight",           false },
+        { LLM_ARCH_METIS16,        "stream_embd.weight",                    false },
+        { LLM_ARCH_GLM5_NEXT,      "blk.0.indexer_compressor_ape.weight",   false },
+        // these must stay quantizable
+        { LLM_ARCH_LLAMA,          "blk.0.ffn_up.weight",                   true  },
+        { LLM_ARCH_LLAMA,          "blk.0.ffn_gate_inp.weight",             true  },
+        { LLM_ARCH_LLAMA,          "blk.0.engram_kv_b.weight",              true  },
+        { LLM_ARCH_LLAMA,          "blk.0.attn_k_conv.weight",              true  },
+        { LLM_ARCH_LLAMA,          "depth_mem_stream_gate.weight",          true  },
+        { LLM_ARCH_DEEPSEEK4,      "blk.0.indexer_compressor_ape.weight",   true  },
+        { LLM_ARCH_INKLING2_LOOP,  "blk.0.loop_q_ctrl_down.weight",         true  },
+        { LLM_ARCH_METIS16,        "depth_mem_query.weight",                true  },
+        { LLM_ARCH_GRANITE_SWITCH, "blk.0.attn_q.lora_a",                   true  },
+        { LLM_ARCH_GRANITE_SWITCH, "blk.0.ffn_down.lora_b",                 true  },
+        { LLM_ARCH_BERT,           "position_embd.weight",                  true  },
+        { LLM_ARCH_CLIP,           "a.gen.wav.quant.first.codebook.weight", true  },
+        { LLM_ARCH_CLIP,           "mm.a.code_embd.weight",                 true  },
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+
+    for (const quantizable_case & c : cases) {
+        llama_quant_model_desc desc = {};
+        desc.architecture = llama_arch_name(c.arch);
+        desc.n_layer      = 1;
+        llama_model_ptr model(llama_quant_model_from_metadata(&desc));
+        n_tests++;
+        if (llama_model_tensor_is_quantizable(model.get(), c.name) != c.expected) {
+            n_failed++;
+            LOG_ERR("%s: %s %s: expected quantizable = %d\n", __func__, llama_arch_name(c.arch), c.name, c.expected);
+        }
+    }
+
+    // the check reads only the arch, so the loads without tensors must give the same answers
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+
+            std::vector<std::string> names;
+            for (const quantizable_case & c : cases) {
+                names.push_back(c.name);
+            }
+
+            ggml_backend_dev_t devs[] = { nullptr };
+            llama_model_params params = llama_model_default_params();
+            params.devices = devs;
+            llama_model_ptr full(llama_model_init_from_user(gguf_ctx.get(), record_tensor_name, &names, params));
+            params.hparams_only = true;
+            llama_model_ptr hparams_only(llama_model_init_from_user(gguf_ctx.get(), nullptr, nullptr, params));
+            params.hparams_only = false;
+            params.vocab_only   = true;
+            llama_model_ptr vocab_only(llama_model_init_from_user(gguf_ctx.get(), nullptr, nullptr, params));
+
+            if (!full || !hparams_only || !vocab_only) {
+                n_tests++;
+                n_failed++;
+                LOG_ERR("%s: %s (%s): a load failed\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
+                continue;
+            }
+            for (const std::string & name : names) {
+                n_tests++;
+                const bool quantizable = llama_model_tensor_is_quantizable(full.get(), name.c_str());
+                if (llama_model_tensor_is_quantizable(hparams_only.get(), name.c_str()) != quantizable ||
+                        llama_model_tensor_is_quantizable(vocab_only.get(), name.c_str()) != quantizable) {
+                    n_failed++;
+                    LOG_ERR("%s: %s (%s) %s: results differs between load types\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", name.c_str());
+                }
+            }
+        }
+    }
+
+    LOG("%s: %zu/%zu tests passed\n", __func__, n_tests - n_failed, n_tests);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2261,6 +2416,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool quantizable = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2340,6 +2496,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--quantizable") == 0) {
+            quantizable = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2360,6 +2518,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (quantizable) {
+            return test_quantizable(arch_filter, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
