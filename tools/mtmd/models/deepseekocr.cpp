@@ -105,7 +105,25 @@ static ggml_tensor * conv_2d_f32(ggml_context * ctx0, ggml_tensor * a, ggml_tens
 }
 
 
+// the global attention mask has (side/patch_size)^4 elements per image
+// run a few images at a time, so that a batch does not need more memory than one global view
 ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
+    const int    n_img        = inp_raw->ne[3];
+    const int    n_groups_max = 6; // each group adds nodes to the graph, stay below max_nodes
+    const double ratio        = (double) hparams.image_size / inp_raw->ne[0];
+    const int    n_per_group  = std::max({1, (int) std::pow(ratio, 4), (n_img + n_groups_max - 1) / n_groups_max});
+
+    ggml_tensor * res = nullptr;
+    for (int i = 0; i < n_img; i += n_per_group) {
+        ggml_tensor * imgs = ggml_view_4d(ctx0, inp_raw, inp_raw->ne[0], inp_raw->ne[1], inp_raw->ne[2], std::min(n_per_group, n_img - i),
+                                          inp_raw->nb[1], inp_raw->nb[2], inp_raw->nb[3], i * inp_raw->nb[3]);
+        ggml_tensor * cur = build_sam_group(imgs);
+        res = res ? ggml_concat(ctx0, res, cur, 3) : cur;
+    }
+    return res;
+}
+
+ggml_tensor * mtmd_graph_deepseekocr::build_sam_group(ggml_tensor * inp_raw) {
     // Building SAM
     const int n_embd  = hparams.sam_n_embd;
     const int n_layer = hparams.sam_n_layer;
@@ -300,23 +318,10 @@ ggml_cgraph * mtmd_graph_deepseekocr::build() {
         inp_raw = ggml_reshape_4d(ctx0, inp_raw, img.nx(), img.nx(), 3, n_tiles_per_row * n_rows_batch);
     }
 
-    ggml_tensor * sam_out = nullptr;
+    ggml_tensor * sam_out = build_sam(inp_raw);
 
-    if (is_overview) {
-        sam_out = build_sam(inp_raw);
-    } else {
+    if (!is_overview) {
         n_batch = n_tiles_per_row * n_rows_batch;
-
-        // the SAM global attention mask has (side/patch_size)^4 elements per tile
-        // run a few tiles at a time, so that a long row does not need more memory than the global view
-        const double ratio       = (double) hparams.image_size / img.nx();
-        const int    n_tiles_max = std::max(1, (int) std::pow(ratio, 4));
-        for (int i = 0; i < n_batch; i += n_tiles_max) {
-            ggml_tensor * tiles = ggml_view_4d(ctx0, inp_raw, inp_raw->ne[0], inp_raw->ne[1], inp_raw->ne[2], std::min(n_tiles_max, n_batch - i),
-                                               inp_raw->nb[1], inp_raw->nb[2], inp_raw->nb[3], i * inp_raw->nb[3]);
-            ggml_tensor * cur = build_sam(tiles);
-            sam_out = sam_out ? ggml_concat(ctx0, sam_out, cur, 3) : cur;
-        }
     }
 
     const int clip_n_patches = sam_out->ne[0] * sam_out->ne[1];
