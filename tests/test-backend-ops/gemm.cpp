@@ -239,6 +239,23 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// MUL_MAT with f32 accumulators requested
+struct test_mul_mat_acc_f32 : public test_mul_mat {
+    test_mul_mat_acc_f32(ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, type_b, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",acc=f32";
+    }
+
+    using test_mul_mat::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1481,6 +1498,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, 256, {2, 3}, {1, 1}, {0, 1, 3, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, 256, {2, 3}, {1, 1}, {0, 3, 2, 1}));
+
+    // BF16 mat-mat with f32 accumulators, at a size where Vulkan coopmat2 would pick its largest tile
+    // (which it does not use with f32 accumulators), aligned and unaligned K
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 6144, 400, 384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 6144, 400, 386, {1, 1}, {1, 1}));
+    // same for F16 with f32 accumulators requested
+    test_cases.emplace_back(new test_mul_mat_acc_f32(GGML_TYPE_F16, GGML_TYPE_F32, 6144, 400, 384));
+    test_cases.emplace_back(new test_mul_mat_acc_f32(GGML_TYPE_F16, GGML_TYPE_F32, 6144, 400, 386));
+    // and for quantized types with f32 accumulators requested
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4}) {
+        test_cases.emplace_back(new test_mul_mat_acc_f32(type_a, GGML_TYPE_F32, 6144, 400, 512));
+    }
 
     // BF16 in src1, as ggml_conv_1d_dw emits it for a BF16 kernel
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 1, 256, {1, 1}, {1, 1}));
