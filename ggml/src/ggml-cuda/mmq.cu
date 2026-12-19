@@ -454,6 +454,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             break;
     }
 
+    // SM80 (A100) hybrid dispatch:
+    // - ne11 < 256 (decode + DFlash verify): keep MMVQ / MMQ
+    // - ne11 >= 256 (prompt prefill): fall through to cuBLAS FP16 Tensor Cores
+    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0 && ne11 >= 256) {
+        return false;
+    }
+
     if (!mmq_supported) {
         return false;
     }
