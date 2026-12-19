@@ -388,17 +388,11 @@ void main() {
             }
         }
 
-        if (KV_bounds_check) {
-            [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                if (k >= valid_cols) {
-                    s[k] = -1.0 / 0.0;
-                }
+        float mx = NEG_FLT_MAX_OVER_2;
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            if (k < valid_cols) {
+                mx = max(mx, s[k]);
             }
-        }
-
-        float mx = s[0];
-        [[unroll]] for (uint32_t k = 1; k < FL_CPL; ++k) {
-            mx = max(mx, s[k]);
         }
         mx = fl_row_max(mx) + FATTN_KQ_MAX_OFFSET;
 
@@ -417,7 +411,12 @@ void main() {
 
         fl_sg_barrier();
         [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
-            const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+            vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                if (v * 4 + k >= valid_cols) {
+                    pv[k] = 0.0;
+                }
+            }
             L += pv.x + pv.y + pv.z + pv.w;
             fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
         }
