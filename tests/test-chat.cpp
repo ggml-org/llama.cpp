@@ -3455,6 +3455,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_rules({ "tool-0" })
             .run();
 
+        // Tool call arguments in non-alphabetical order must not be dropped (#35022)
+        tst.test(
+                "<|tool_call>call:edit{newString:<|\"|>b<|\"|>,oldString:<|\"|>a<|\"|>,filename:<|\"|>f.txt<|\"|>}<tool_call|>")
+            .tools({ edit_tool })
+            .expect(message_with_tool_calls("edit", R"({"newString": "b", "oldString": "a", "filename": "f.txt"})"))
+            .run();
+
         // Tool call with string argument containing special chars
         tst.test(
                 "<|tool_call>call:get_time{city:<|\"|>San Francisco<|\"|>}<tool_call|>")
