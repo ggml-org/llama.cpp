@@ -709,6 +709,13 @@ struct mtmd_model_loader {
                         if (hparams.custom_image_max_tokens <= 0) {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
+                        // optional video limits of the model (e.g. vllm-d3), else the ones of Qwen3VLVideoProcessor
+                        get_u32(KEY_VIDEO_MAX_FRAMES,       hparams.video_max_frames,       false);
+                        get_u32(KEY_VIDEO_MAX_FRAME_TOKENS, hparams.video_max_frame_tokens, false);
+                        if (hparams.video_max_frames > 768 || hparams.video_max_frame_tokens > 16384) {
+                            throw std::runtime_error(mtmd_format("%s: video_max_frames (%d) must be <= 768 and video_max_frame_tokens (%d) <= 16384\n",
+                                __func__, hparams.video_max_frames, hparams.video_max_frame_tokens));
+                        }
                         hparams.set_default_max_tokens(46*46);
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {

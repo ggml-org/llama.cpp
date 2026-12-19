@@ -5030,7 +5030,12 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
     }
 
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
-    n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    // a model may sample fewer frames than its processor (e.g. vllm-d3: 32)
+    int32_t max_frames = tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768;
+    if (preproc && preproc->get_video_max_frames() > 0) {
+        max_frames = std::min(max_frames, preproc->get_video_max_frames());
+    }
+    n = std::clamp(n, 4, std::max(4, max_frames));
     n = std::min(n, src_n_frames);
     cfg.n_frames = n;
 

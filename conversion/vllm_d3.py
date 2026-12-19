@@ -58,3 +58,11 @@ class VllmD3Model(PplxDeciderModel):
 class VllmD3VisionModel(PplxDeciderVisionModel):
     # d3_runtime.py reads an image at 65536 to 1638400 pixels
     _IMAGE_PIXELS = (65_536, 1_638_400)
+    # d3_runtime.py samples at most 32 frames of a video and reads each at up to 200704 pixels (196 tokens)
+    _VIDEO_MAX_FRAMES       = 32
+    _VIDEO_MAX_FRAME_TOKENS = 196
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_video_max_frames(self._VIDEO_MAX_FRAMES)
+        self.gguf_writer.add_vision_video_max_frame_tokens(self._VIDEO_MAX_FRAME_TOKENS)

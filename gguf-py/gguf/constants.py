@@ -478,6 +478,8 @@ class Keys:
         IMAGE_MIN_PIXELS      = "clip.vision.image_min_pixels"
         IMAGE_MAX_PIXELS      = "clip.vision.image_max_pixels"
         IMAGE_INPUT_MAX_PIXELS = "clip.vision.image_input_max_pixels"  # a larger input image is first downscaled to this many pixels
+        VIDEO_MAX_FRAMES       = "clip.vision.video_max_frames"        # at most this many frames are sampled from a video
+        VIDEO_MAX_FRAME_TOKENS = "clip.vision.video_max_frame_tokens"  # a video frame is read at up to this many tokens
         PREPROC_MIN_TILES     = "clip.vision.preproc_min_tiles"
         PREPROC_MAX_TILES     = "clip.vision.preproc_max_tiles"
         PREPROC_IMAGE_SIZE    = "clip.vision.preproc_image_size"
