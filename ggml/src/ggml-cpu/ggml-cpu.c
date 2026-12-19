@@ -3620,6 +3620,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
 #ifdef GGML_USE_OPENMP
+#if defined(__gnu_linux__)
+    cpu_set_t caller_affinity;
+    const bool restore_affinity = n_threads > 1 && ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask) &&
+            pthread_getaffinity_np(pthread_self(), sizeof(caller_affinity), &caller_affinity) == 0;
+#endif
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
@@ -3657,7 +3662,17 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
 
     // don't leave affinity set on the main thread
-    clear_numa_thread_affinity();
+#if defined(GGML_USE_OPENMP) && defined(__gnu_linux__)
+    if (restore_affinity) {
+        int err = pthread_setaffinity_np(pthread_self(), sizeof(caller_affinity), &caller_affinity);
+        if (err != 0) {
+            fprintf(stderr, "warning: failed to restore caller affinity: %s (%d)\n", strerror(err), err);
+        }
+    } else
+#endif
+    {
+        clear_numa_thread_affinity();
+    }
 
     enum ggml_status ret = threadpool->ec;
 
