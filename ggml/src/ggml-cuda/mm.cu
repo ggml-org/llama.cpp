@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "mmbfp.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -485,6 +486,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         dst_vec.nb[3] = dst_vec.nb[1];
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
+    }
+    if (cc == GGML_CUDA_CC_DP4A) {
+        bool bfp_folded = false;
+        const ggml_tensor * w_scale = ggml_get_src_scale(dst, 0);
+        if (ggml_cuda_mul_mat_bfp(ctx, src0, src1, dst, w_scale, &bfp_folded)) {
+            return bfp_folded;
+        }
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
