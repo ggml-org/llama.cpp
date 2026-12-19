@@ -8,8 +8,30 @@
 
 #include "json.h"
 
+#include <map>
+#include <set>
+#include <utility>
+
+// Maps Responses API tool names to the flat names in the model prompt.
+struct server_responses_tool_names {
+    using qualified_name = std::pair<std::string, std::string>;
+
+    void reserve(const std::string & name);
+    std::string add(const std::string & ns, const std::string & name);
+    const qualified_name * find(const std::string & alias) const;
+
+private:
+    std::set<std::string> used;
+    std::map<qualified_name, std::string> forward;
+    std::map<std::string, qualified_name> reverse;
+};
+
 // Convert OpenAI Responses API format to OpenAI Chat Completions API format
-json server_chat_convert_responses_to_chatcmpl(const json & body);
+json server_chat_convert_responses_to_chatcmpl(
+    const json & body, server_responses_tool_names * tool_names = nullptr);
+
+// Restore names in a Responses API result or batch of SSE events.
+void server_chat_restore_responses_tool_names(json & result, const server_responses_tool_names & tool_names);
 
 // Convert OpenAI Responses API tools to OpenAI Chat Completions API tools, non-function tools are skipped
 json server_chat_convert_responses_tools(const json & tools);
