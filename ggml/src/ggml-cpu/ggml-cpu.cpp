@@ -7,7 +7,11 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef GGML_USE_CPU_HBM
@@ -80,9 +84,13 @@ static ggml_backend_buffer_type_t * ggml_backend_cpu_device_get_extra_buffers_ty
         return bufts;
     }();
 
-    return extra_bufts.data();
+    // the extra buffer types belong to the CPU device, the virtual devices have none
+    static ggml_backend_buffer_type_t no_extra_bufts[] = { nullptr };
+    if (device != ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0)) {
+        return no_extra_bufts;
+    }
 
-    GGML_UNUSED(device);
+    return extra_bufts.data();
 }
 
 static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buft) {
@@ -96,6 +104,29 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
 
 // CPU backend - backend (stream)
 
+// thread of a virtual device: it runs copies of the device's graphs, so that several devices can compute at the same time
+struct ggml_backend_cpu_virtual_worker {
+    std::thread             thread;
+    std::mutex              mutex;
+    std::condition_variable cv;
+    ggml_cgraph *           graph  = nullptr; // graph that is queued or running, points to graph_copy
+    ggml_status             status = GGML_STATUS_SUCCESS;
+    bool                    stop   = false;
+
+    // copy of the queued graph: the caller may free or rebuild its graph as soon as graph_compute returns
+    ggml_cgraph                graph_copy = {};
+    std::vector<ggml_tensor>   tensors;
+    std::vector<ggml_tensor *> nodes;
+    std::vector<ggml_tensor *> hash_keys;
+    std::vector<ggml_bitset_t> hash_used;
+    std::vector<int32_t>       use_counts;
+
+    // used while copying: a hash set of the caller's tensors, ids[slot] is the index of the copy in tensors
+    std::vector<ggml_tensor *> id_keys;
+    std::vector<ggml_bitset_t> id_used;
+    std::vector<int32_t>       ids;
+};
+
 struct ggml_backend_cpu_context {
     int                 n_threads;
     ggml_threadpool_t   threadpool;
@@ -107,16 +138,25 @@ struct ggml_backend_cpu_context {
     void *              abort_callback_data;
 
     bool                use_ref;  // use reference implementation
+
+    ggml_backend_cpu_virtual_worker * worker; // virtual devices only
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
-    return "CPU";
-
-    GGML_UNUSED(backend);
+    return ggml_backend_dev_name(backend->device);
 }
 
 static void ggml_backend_cpu_free(ggml_backend_t backend) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+    if (cpu_ctx->worker) {
+        {
+            std::lock_guard<std::mutex> lock(cpu_ctx->worker->mutex);
+            cpu_ctx->worker->stop = true;
+        }
+        cpu_ctx->worker->cv.notify_all();
+        cpu_ctx->worker->thread.join();
+        delete cpu_ctx->worker;
+    }
     delete[] cpu_ctx->work_data;
     delete cpu_ctx;
     delete backend;
@@ -209,6 +249,157 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .graph_optimize          = */ NULL,
 };
 
+static void ggml_backend_cpu_virtual_worker_main(ggml_backend_t backend) {
+    ggml_backend_cpu_virtual_worker * worker = ((ggml_backend_cpu_context *) backend->context)->worker;
+
+    std::unique_lock<std::mutex> lock(worker->mutex);
+    while (true) {
+        worker->cv.wait(lock, [worker] { return worker->graph != nullptr || worker->stop; });
+        ggml_cgraph * graph = worker->graph;
+        if (graph == nullptr) {
+            break;
+        }
+
+        lock.unlock();
+        const ggml_status status = ggml_backend_cpu_graph_compute(backend, graph);
+        lock.lock();
+
+        if (worker->status == GGML_STATUS_SUCCESS) {
+            worker->status = status;
+        }
+        worker->graph = nullptr;
+        worker->cv.notify_all();
+    }
+}
+
+static void ggml_backend_cpu_virtual_synchronize(ggml_backend_t backend) {
+    ggml_backend_cpu_virtual_worker * worker = ((ggml_backend_cpu_context *) backend->context)->worker;
+
+    std::unique_lock<std::mutex> lock(worker->mutex);
+    worker->cv.wait(lock, [worker] { return worker->graph == nullptr; });
+}
+
+// copies the nodes and their sources, the compute code reads no other tensors (no src of a src, no view_src)
+// a custom op (GGML_OP_CUSTOM, GGML_OP_MAP_CUSTOM*) gets these copies: their view_src and the src of a src are the caller's tensors
+static void ggml_backend_cpu_virtual_worker_copy_graph(ggml_backend_cpu_virtual_worker * worker, const ggml_cgraph * cgraph) {
+    size_t n_max = cgraph->n_nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (cgraph->nodes[i]->src[j] != nullptr) {
+                n_max++;
+            }
+        }
+    }
+
+    // own hash set: the caller's visited_hash_set can be incomplete (the Meta backend puts only the nodes in it, or nothing)
+    const size_t id_size = 2*n_max + 1;
+    worker->id_keys.resize(id_size); // a key is read only if its used bit is set
+    worker->id_used.assign(ggml_bitset_size(id_size), 0);
+    worker->ids.resize(id_size);
+    ggml_hash_set id_set = { id_size, worker->id_used.data(), worker->id_keys.data() };
+
+    worker->tensors.clear();
+    auto add = [worker, &id_set](ggml_tensor * t) {
+        const size_t slot = ggml_hash_insert(&id_set, t);
+        if (slot != GGML_HASHSET_ALREADY_EXISTS) {
+            worker->ids[slot] = (int32_t) worker->tensors.size();
+            worker->tensors.push_back(*t);
+        }
+    };
+    auto copy_of = [worker, &id_set](const ggml_tensor * t) {
+        return &worker->tensors[worker->ids[ggml_hash_find(&id_set, t)]];
+    };
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        add(cgraph->nodes[i]);
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (cgraph->nodes[i]->src[j] != nullptr) {
+                add(cgraph->nodes[i]->src[j]);
+            }
+        }
+    }
+
+    // read the sources from the caller's node: a graph can contain the same node more than once
+    // tensors does not grow from here, so the pointers into it stay valid
+    worker->nodes.resize(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * orig = cgraph->nodes[i];
+        ggml_tensor * node = copy_of(orig);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (orig->src[j] != nullptr) {
+                node->src[j] = copy_of(orig->src[j]);
+            }
+        }
+        worker->nodes[i] = node;
+    }
+
+    // the CPU fusion reads the use count of a node through the graph hash set
+    const size_t hash_size = 2*(size_t) cgraph->n_nodes + 1;
+    worker->hash_keys.assign(hash_size, nullptr);
+    worker->hash_used.assign(ggml_bitset_size(hash_size), 0);
+    worker->use_counts.assign(hash_size, 0);
+
+    worker->graph_copy                       = {};
+    worker->graph_copy.size                  = cgraph->n_nodes;
+    worker->graph_copy.n_nodes               = cgraph->n_nodes;
+    worker->graph_copy.nodes                 = worker->nodes.data();
+    worker->graph_copy.use_counts            = worker->use_counts.data();
+    worker->graph_copy.visited_hash_set.size = hash_size;
+    worker->graph_copy.visited_hash_set.used = worker->hash_used.data();
+    worker->graph_copy.visited_hash_set.keys = worker->hash_keys.data();
+    worker->graph_copy.order                 = cgraph->order;
+
+    const bool has_use_counts = cgraph->use_counts != nullptr && cgraph->visited_hash_set.size > 0;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const size_t pos = ggml_hash_insert(&worker->graph_copy.visited_hash_set, worker->nodes[i]);
+        if (pos != GGML_HASHSET_ALREADY_EXISTS && has_use_counts) {
+            worker->use_counts[pos] = ggml_node_get_use_count(cgraph, i);
+        }
+    }
+}
+
+// returns before the graph is done, the error of a graph is returned by the next call
+static enum ggml_status ggml_backend_cpu_virtual_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    ggml_backend_cpu_virtual_worker * worker = ((ggml_backend_cpu_context *) backend->context)->worker;
+
+    std::unique_lock<std::mutex> lock(worker->mutex);
+    worker->cv.wait(lock, [worker] { return worker->graph == nullptr; });
+
+    const ggml_status status = worker->status;
+    worker->status = GGML_STATUS_SUCCESS;
+    if (status != GGML_STATUS_SUCCESS) {
+        return status;
+    }
+
+    // like a GPU backend, do not read the caller's graph after returning
+    ggml_backend_cpu_virtual_worker_copy_graph(worker, cgraph);
+
+    worker->graph = &worker->graph_copy;
+    worker->cv.notify_all();
+
+    return GGML_STATUS_SUCCESS;
+}
+
+static const struct ggml_backend_i ggml_backend_cpu_virtual_i = {
+    /* .get_name                = */ ggml_backend_cpu_get_name,
+    /* .free                    = */ ggml_backend_cpu_free,
+    /* .set_tensor_async        = */ NULL,
+    /* .get_tensor_async        = */ NULL,
+    /* .set_tensor_2d_async     = */ NULL,
+    /* .get_tensor_2d_async     = */ NULL,
+    /* .cpy_tensor_async        = */ NULL,
+    /* .synchronize             = */ ggml_backend_cpu_virtual_synchronize,
+    /* .graph_plan_create       = */ NULL,
+    /* .graph_plan_free         = */ NULL,
+    /* .graph_plan_update       = */ NULL,
+    /* .graph_plan_compute      = */ NULL,
+    /* .graph_compute           = */ ggml_backend_cpu_virtual_graph_compute,
+    /* .event_record            = */ NULL,
+    /* .event_wait              = */ NULL,
+    /* .graph_optimize          = */ NULL,
+};
+
 static ggml_guid_t ggml_backend_cpu_guid(void) {
     static ggml_guid guid = { 0xaa, 0x67, 0xc7, 0x43, 0x96, 0xe6, 0xa3, 0x8a, 0xe3, 0xaf, 0xea, 0x92, 0x36, 0xbc, 0xfc, 0x89 };
     return &guid;
@@ -230,6 +421,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
+    ctx->worker              = NULL;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
@@ -254,11 +446,20 @@ void ggml_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+
+    // a virtual device keeps its own thread count: -t is for the CPU device, like with GPU devices,
+    // otherwise every virtual device in layer split mode would use all the threads
+    if (ctx->worker != NULL) {
+        return;
+    }
+
     ctx->n_threads = n_threads;
 }
 
 void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool_t threadpool) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
+
+    ggml_backend_synchronize(backend_cpu);
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
 
@@ -272,6 +473,8 @@ void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool
 void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
+    ggml_backend_synchronize(backend_cpu);
+
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
     ctx->abort_callback = abort_callback;
     ctx->abort_callback_data = abort_callback_data;
@@ -280,14 +483,46 @@ void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_
 void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref) {
     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
 
+    ggml_backend_synchronize(backend_cpu);
+
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
     ctx->use_ref = use_ref;
 }
 
 // CPU backend - device
 
+#define GGML_CPU_MAX_DEVICES 16
+
+// GGML_CPU_DEVICES=N adds the virtual devices CPU0 ... CPU<N-1> after the CPU device, to test multi-device code without a GPU
+static int ggml_backend_cpu_parse_virtual_devices(void) {
+    const char * env = getenv("GGML_CPU_DEVICES");
+    if (env == nullptr) {
+        return 0;
+    }
+    int n_virt = atoi(env);
+    if (n_virt <= 0) {
+        GGML_LOG_WARN("%s: ignoring invalid GGML_CPU_DEVICES=\"%s\"\n", __func__, env);
+        return 0;
+    }
+    if (n_virt > GGML_CPU_MAX_DEVICES) {
+        GGML_LOG_WARN("%s: requested %d devices, clamping to GGML_CPU_MAX_DEVICES=%d\n", __func__, n_virt, GGML_CPU_MAX_DEVICES);
+        n_virt = GGML_CPU_MAX_DEVICES;
+    }
+    GGML_LOG_INFO("%s: emulating %d virtual CPU device(s) (GGML_CPU_DEVICES)\n", __func__, n_virt);
+    return n_virt;
+}
+
+static int ggml_backend_cpu_n_virtual_devices(void) {
+    static const int n = ggml_backend_cpu_parse_virtual_devices();
+    return n;
+}
+
 struct ggml_backend_cpu_device_context {
     std::string description = "CPU";
+    std::string name        = "CPU";
+    int         virt        = -1; // index of a virtual device, -1 for the CPU device
+
+    ggml_backend_buffer_type buft = {}; // virtual devices only
 
     ggml_backend_cpu_device_context() {
 #ifdef __APPLE__
@@ -351,9 +586,9 @@ struct ggml_backend_cpu_device_context {
 };
 
 static const char * ggml_backend_cpu_device_get_name(ggml_backend_dev_t dev) {
-    return "CPU";
+    struct ggml_backend_cpu_device_context * ctx = (struct ggml_backend_cpu_device_context *)dev->context;
 
-    GGML_UNUSED(dev);
+    return ctx->name.c_str();
 }
 
 static const char * ggml_backend_cpu_device_get_description(ggml_backend_dev_t dev) {
@@ -378,7 +613,13 @@ static void ggml_backend_cpu_device_get_memory(ggml_backend_dev_t dev, size_t * 
     *free = *total;
 #endif // _WIN32
 
-    GGML_UNUSED(dev);
+    // the virtual devices are not bound to NUMA nodes, so each one reports an equal share of the system memory
+    // with NUMA binding, a device should report the memory of its node (/sys/devices/system/node/node<N>/meminfo) divided by the devices on that node
+    const struct ggml_backend_cpu_device_context * ctx = (const struct ggml_backend_cpu_device_context *)dev->context;
+    if (ctx->virt >= 0) {
+        *total /= ggml_backend_cpu_n_virtual_devices();
+        *free  /= ggml_backend_cpu_n_virtual_devices();
+    }
 }
 
 static enum ggml_backend_dev_type ggml_backend_cpu_device_get_type(ggml_backend_dev_t dev) {
@@ -392,10 +633,13 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
     props->description = ggml_backend_cpu_device_get_description(dev);
     props->type        = ggml_backend_cpu_device_get_type(dev);
     ggml_backend_cpu_device_get_memory(dev, &props->memory_free, &props->memory_total);
+
+    // a buffer from a host pointer has the CPU buffer type, which a virtual device does not use
+    const bool virt = ((struct ggml_backend_cpu_device_context *)dev->context)->virt >= 0;
     props->caps = {
-        /* .async                 = */ false,
+        /* .async                 = */ virt,
         /* .host_buffer           = */ false,
-        /* .buffer_from_host_ptr  = */ true,
+        /* .buffer_from_host_ptr  = */ !virt,
         /* .events                = */ false,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
@@ -403,16 +647,30 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
 }
 
 static ggml_backend_t ggml_backend_cpu_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    return ggml_backend_cpu_init();
+    ggml_backend_t backend = ggml_backend_cpu_init();
 
-    GGML_UNUSED(dev);
+    const struct ggml_backend_cpu_device_context * dev_ctx = (const struct ggml_backend_cpu_device_context *)dev->context;
+    if (backend != NULL && dev_ctx->virt >= 0) {
+        backend->device = dev;
+        backend->iface  = ggml_backend_cpu_virtual_i;
+
+        struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend->context;
+        ctx->worker = new ggml_backend_cpu_virtual_worker;
+        ctx->worker->thread = std::thread(ggml_backend_cpu_virtual_worker_main, backend);
+    }
+
+    return backend;
+
     GGML_UNUSED(params);
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cpu_device_get_buffer_type(ggml_backend_dev_t dev) {
-    return ggml_backend_cpu_buffer_type();
+    struct ggml_backend_cpu_device_context * ctx = (struct ggml_backend_cpu_device_context *)dev->context;
+    if (ctx->virt >= 0) {
+        return &ctx->buft;
+    }
 
-    GGML_UNUSED(dev);
+    return ggml_backend_cpu_buffer_type();
 }
 
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
@@ -589,8 +847,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    // like a GPU, a virtual device only uses its own buffers
+    struct ggml_backend_cpu_device_context * ctx = (struct ggml_backend_cpu_device_context *)dev->context;
+    if (ctx->virt >= 0) {
+        return buft == &ctx->buft;
+    }
+
     return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft);
-    GGML_UNUSED(dev);
 }
 
 static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
@@ -620,22 +883,85 @@ static const char * ggml_backend_cpu_reg_get_name(ggml_backend_reg_t reg) {
 }
 
 static size_t ggml_backend_cpu_reg_get_device_count(ggml_backend_reg_t reg) {
-    return 1;
+    return 1 + ggml_backend_cpu_n_virtual_devices();
 
     GGML_UNUSED(reg);
 }
 
-static ggml_backend_dev_t ggml_backend_cpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    GGML_ASSERT(index == 0);
+static const char * ggml_backend_cpu_virtual_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    return ((struct ggml_backend_cpu_device_context *)buft->context)->name.c_str();
+}
 
-    static ggml_backend_cpu_device_context ctx;
-    static ggml_backend_device ggml_backend_cpu_device = {
-        /* .iface   = */ ggml_backend_cpu_device_i,
-        /* .reg     = */ reg,
-        /* .context = */ &ctx,
+// not host, like the Metal virtual devices: code that reads host buffers directly can not read the split tensors of the meta backend
+static bool ggml_backend_cpu_virtual_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    return false;
+
+    GGML_UNUSED(buft);
+}
+
+// virtual buffers are host memory: a copy from one of them or from a host buffer is one memcpy, not the slow path of ggml_backend_tensor_copy
+static bool ggml_backend_cpu_virtual_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_backend_buffer_is_host(src->buffer) || src->buffer->buft->iface.get_name == ggml_backend_cpu_virtual_buffer_type_get_name) {
+        memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
+    }
+    return false;
+
+    GGML_UNUSED(buffer);
+}
+
+// a normal CPU buffer, with the copy above
+static ggml_backend_buffer_t ggml_backend_cpu_virtual_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_type()->iface.alloc_buffer(buft, size);
+    if (buffer != NULL) {
+        buffer->iface.cpy_tensor = ggml_backend_cpu_virtual_buffer_cpy_tensor;
+    }
+    return buffer;
+}
+
+static ggml_backend_dev_t ggml_backend_cpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
+    struct cpu_devices {
+        std::vector<ggml_backend_cpu_device_context> ctxs;
+        std::vector<ggml_backend_device>             devs;
     };
 
-    return &ggml_backend_cpu_device;
+    // callers keep pointers to the devices, so build them once and never resize
+    static cpu_devices * devices = [reg]() {
+        const int n_devs = 1 + ggml_backend_cpu_n_virtual_devices();
+
+        cpu_devices * d = new cpu_devices();
+        d->ctxs.resize(n_devs);
+        d->devs.resize(n_devs);
+
+        for (int i = 0; i < n_devs; i++) {
+            d->devs[i] = {
+                /* .iface   = */ ggml_backend_cpu_device_i,
+                /* .reg     = */ reg,
+                /* .context = */ &d->ctxs[i],
+            };
+        }
+
+        // the buffer type of a virtual device is the CPU buffer type with its own name and device
+        for (int i = 1; i < n_devs; i++) {
+            ggml_backend_cpu_device_context & ctx = d->ctxs[i];
+            ctx.virt         = i - 1;
+            ctx.name         = "CPU" + std::to_string(ctx.virt);
+            ctx.description += " (dev p0/v" + std::to_string(ctx.virt) + ")";
+
+            ctx.buft                    = *ggml_backend_cpu_buffer_type();
+            ctx.buft.iface.get_name     = ggml_backend_cpu_virtual_buffer_type_get_name;
+            ctx.buft.iface.is_host      = ggml_backend_cpu_virtual_buffer_type_is_host;
+            ctx.buft.iface.alloc_buffer = ggml_backend_cpu_virtual_buffer_type_alloc_buffer;
+            ctx.buft.device             = &d->devs[i];
+            ctx.buft.context            = &ctx;
+        }
+
+        return d;
+    }();
+
+    GGML_ASSERT(index < devices->devs.size());
+
+    return &devices->devs[index];
 }
 
 // This is intended to replace the the ggml_cpu_has_* functions when loading the CPU backend dynamically,
