@@ -983,6 +983,19 @@ const char * socket_t::transport_name() const {
     return pimpl->use_rdma ? "RDMA" : "TCP";
 }
 
+#ifndef _WIN32
+bool socket_t::local_endpoint(char * host, size_t host_size, int * port) const {
+    sockaddr_in addr = {};
+    socklen_t len = sizeof(addr);
+    if (getsockname(pimpl->fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0 || addr.sin_family != AF_INET ||
+        inet_ntop(AF_INET, &addr.sin_addr, host, host_size) == nullptr) {
+        return false;
+    }
+    *port = ntohs(addr.sin_port);
+    return true;
+}
+#endif
+
 static bool is_valid_fd(sockfd_t sockfd) {
 #ifdef _WIN32
     return sockfd != INVALID_SOCKET;

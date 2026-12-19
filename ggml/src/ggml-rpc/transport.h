@@ -25,6 +25,10 @@ struct socket_t {
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
     const char * transport_name() const;
+#ifndef _WIN32
+    // IPv4 address and port of this end of the socket
+    bool local_endpoint(char * host, size_t host_size, int * port) const;
+#endif
 
     static socket_ptr create_server(const char * host, int port);
     static socket_ptr connect(const char * host, int port);
