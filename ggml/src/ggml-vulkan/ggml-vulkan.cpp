@@ -7030,7 +7030,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    // On RDNA3 the larger workgroups help only the dequant path for 8-bit and 16-bit weights.
+    const bool amd_rdna3_large = ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == vk_device_architecture::AMD_RDNA3 &&
+                                 b_type != GGML_TYPE_Q8_1 && (a_type == GGML_TYPE_Q8_0 || a_type == GGML_TYPE_F16 || a_type == GGML_TYPE_BF16);
+    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL || amd_rdna3_large) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
