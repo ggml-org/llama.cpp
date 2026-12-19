@@ -3521,6 +3521,56 @@ struct test_mul_mat_epilogue : public test_case {
     }
 };
 
+// An OUT_PROD followed by elementwise ops a backend may fuse into it, as in the depth mix of Inkling 2:
+// [n, Q, T] = states [n, k, T] times the transposed scores [k, Q, T]. With query, the ops follow a strided
+// view of one query's output instead. Each entry of ops is scale, tanh, or mul or add with a new operand.
+struct test_out_prod_epilogue : public test_case {
+    const bool query;
+    const std::vector<std::string> ops;
+
+    test_out_prod_epilogue(bool query, std::vector<std::string> ops)
+        : query(query), ops(std::move(ops)) {}
+
+    std::string vars() override {
+        std::string chain;
+        for (const std::string & op : ops) {
+            chain += (chain.empty() ? "" : "+") + op;
+        }
+        return VARS_TO_STR2(query, chain);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "OUT_PROD_EPILOGUE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n = 64, k = 6, Q = 3, T = 5;
+        ggml_tensor * states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, k, T);
+        ggml_tensor * scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, Q, T);
+        ggml_tensor * x = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        if (query) {
+            x = ggml_view_2d(ctx, x, n, T, x->nb[2], x->nb[1]);
+        }
+
+        for (const std::string & op : ops) {
+            if (op == "scale") {
+                x = ggml_scale(ctx, x, 0.5f);
+            } else if (op == "tanh") {
+                x = ggml_tanh(ctx, x);
+            } else {
+                ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+                ggml_set_name(o, "operand");
+                x = op == "mul" ? ggml_mul(ctx, x, o) : ggml_add(ctx, x, o);
+            }
+        }
+        ggml_set_name(x, "out");
+        return x;
+    }
+};
+
 // Mat-vecs whose result is split into parts (slices, permutations) that are processed and stored
 // separately, as when a fused projection is split up afterwards. A backend may fuse each part's ops
 // into the mat-vec.
@@ -4642,6 +4692,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const char * pattern : {"permute", "slices", "heads", "cpy", "multi_use", "inplace", "cpy_transposed", "concat_conv", "concat_rows"}) {
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_F16, n, pattern));
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
+        }
+    }
+    // fusable ops after an outer product
+    for (bool query : {false, true}) {
+        for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {
+            test_cases.emplace_back(new test_out_prod_epilogue(query, ops));
         }
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",
