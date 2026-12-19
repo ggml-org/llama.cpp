@@ -112,6 +112,190 @@ llama_tokens common_ngram_simple_draft(
 }
 
 
+// experimental: n-gram suffix
+//
+
+// extend the automaton with one token at history position p
+void common_suffix_automaton::extend(llama_token c, int p) {
+    const int cur = (int) states.size();
+    states.push_back(state());
+    states[cur].len     = states[last].len + 1;
+    states[cur].last_pos = p;
+
+    int pre = last;
+    while (pre != -1 && states[pre].next.find(c) == states[pre].next.end()) {
+        states[pre].next.emplace(c, cur);
+        pre = states[pre].link;
+    }
+
+    if (pre == -1) {
+        states[cur].link = 0;
+    } else {
+        const int q = states[pre].next[c];
+        if (states[pre].len + 1 == states[q].len) {
+            states[cur].link = q;
+        } else {
+            // clone q: copy, shorten, redirect transitions on the suffix chain
+            const int clone = (int) states.size();
+            states.push_back(states[q]);
+            states[clone].len = states[pre].len + 1;
+            while (pre != -1 && states[pre].next[c] == q) {
+                states[pre].next[c] = clone;
+                pre = states[pre].link;
+            }
+            states[q].link   = clone;
+            states[cur].link = clone;
+        }
+    }
+
+    // Keep two ends per suffix because the latest occurrence may have no successor.
+    for (int v = cur; v != -1; v = states[v].link) {
+        states[v].prev_pos = states[v].last_pos;
+        states[v].last_pos = p;
+    }
+    last = cur;
+}
+
+llama_tokens common_ngram_suffix_draft(
+        const common_params_speculative_ngram_suffix & config,
+        common_suffix_automaton & sam,
+        const llama_tokens & tokens, llama_token sampled) {
+    llama_tokens draft_tokens;
+
+    const size_t cur_len = tokens.size();
+    const size_t n_max   = config.size_n;
+    const size_t n_min   = config.min_len;
+
+    if (cur_len < 2 || n_min > n_max) {
+        return draft_tokens;
+    }
+
+    if (sam.n_built > cur_len) {
+        // history shrank (e.g. after a context reset): rebuild
+        sam.reset();
+    }
+
+    sam.ingest(tokens, cur_len);
+
+    // Only consider matches that end with the sampled token.
+    llama_tokens pattern;
+    pattern.reserve(n_max);
+    const size_t pat_len = std::min(n_max, cur_len + 1); // history tokens + sampled
+    for (size_t j = cur_len + 1 - pat_len; j < cur_len; ++j) {
+        pattern.push_back(tokens[j]);
+    }
+    pattern.push_back(sampled);
+
+    for (size_t drop = 0; drop + n_min <= pattern.size(); ++drop) {
+        // Dropping a prefix cannot increase the match length.
+        int v   = 0;
+        int len = 0;
+        for (size_t i = drop; i < pattern.size(); ++i) {
+            const llama_token c = pattern[i];
+            while (v != 0 && sam.states[v].next.find(c) == sam.states[v].next.end()) {
+                v   = sam.states[v].link;
+                len = sam.states[v].len;
+            }
+            const auto it = sam.states[v].next.find(c);
+            if (it != sam.states[v].next.end()) {
+                v = it->second;
+                ++len;
+            } else {
+                v   = 0;
+                len = 0;
+            }
+        }
+        if (len < (int) n_min || v == 0) {
+            break;
+        }
+
+        // The live tail has no successor to draft.
+        const int L_last = (int) cur_len - 1;
+        int e = sam.states[v].last_pos;
+        if (e == L_last) {
+            e = sam.states[v].prev_pos;
+        }
+        if (e >= 0 && e < L_last) {
+            const int n_draft = std::min((int) config.size_m, L_last - e);
+            draft_tokens.reserve(n_draft);
+            for (int i = 0; i < n_draft; ++i) {
+                draft_tokens.push_back(tokens[e + 1 + i]);
+            }
+            LOG_DBG("%s: #tokens = %zu: longest match %d at end pos %d, draft length %d\n",
+                    __func__, cur_len, len, e, n_draft);
+            return draft_tokens;
+        }
+        // live-tail match with nothing to draft after it: shorten the chain and retry
+    }
+
+    return draft_tokens;
+}
+
+// experimental: n-gram skipgram
+//
+
+// index the skip-grams "x ? y" whose y ends at each new position p (x at p-2)
+void common_skipgram_map::ingest(const llama_tokens & tokens, size_t upto) {
+    if (upto > tokens.size()) {
+        upto = tokens.size();
+    }
+    if (upto < n_built) {
+        // history shrank: rebuild
+        reset();
+    }
+    for (size_t p = n_built < 2 ? 2 : n_built; p < upto; ++p) {
+        const uint64_t key = ((uint64_t) (uint32_t) tokens[p - 2] << 32) | (uint32_t) tokens[p];
+        const auto it = pair_last.find(key);
+        if (it != pair_last.end()) {
+            pair_prev[key] = it->second; // keep the previous occurrence
+        }
+        pair_last[key] = (int) (p - 2);  // most recent position of x
+    }
+    n_built = upto;
+}
+
+llama_tokens common_ngram_skipgram_draft(
+        common_skipgram_map & map,
+        const llama_tokens & tokens, llama_token sampled) {
+    llama_tokens draft_tokens;
+
+    const size_t cur_len = tokens.size();
+    if (cur_len < 4) {
+        return draft_tokens;
+    }
+
+    if (map.n_built > cur_len) {
+        map.reset();
+    }
+    map.ingest(tokens, cur_len);
+
+    // the pair to align: the 2-gram at the current position
+    const uint64_t key = ((uint64_t) (uint32_t) tokens[cur_len - 1] << 32) | (uint32_t) sampled;
+    const auto it = map.pair_last.find(key);
+    if (it == map.pair_last.end()) {
+        return draft_tokens;
+    }
+
+    // For x at j and y at j + 2, we need the successor at j + 3.
+    int j = it->second;
+    if (j + 3 > (int) cur_len - 1) {
+        const auto it_prev = map.pair_prev.find(key);
+        if (it_prev == map.pair_prev.end()) {
+            return draft_tokens;
+        }
+        j = it_prev->second;
+    }
+    if (j + 3 > (int) cur_len - 1) {
+        return draft_tokens;
+    }
+
+    // propose the token that followed the pair in the history
+    draft_tokens.push_back(tokens[j + 3]);
+    LOG_DBG("%s: #tokens = %zu: skip-gram pair at pos %d, draft token %d\n",
+            __func__, cur_len, j, (int) tokens[j + 3]);
+    return draft_tokens;
+}
+
 // n-gram map
 //
 
