@@ -45,6 +45,21 @@
 #include <windows.h>
 #endif
 
+// the server always accepts "none" and "off", so list them before the template levels
+static json server_chat_template_caps(const common_chat_templates * tmpls) {
+    json caps = common_chat_templates_get_caps(tmpls);
+    std::vector<std::string> options = { "none", "off" };
+    if (caps.contains("reasoning_effort_levels")) {
+        for (const auto & level : caps.at("reasoning_effort_levels").get<std::vector<std::string>>()) {
+            if (std::find(options.begin(), options.end(), level) == options.end()) {
+                options.push_back(level);
+            }
+        }
+    }
+    caps["reasoning_effort_options"] = options;
+    return caps;
+}
+
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
@@ -5672,7 +5687,7 @@ server_context_meta server_context::get_meta() const {
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
-        /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
+        /* chat_template_caps      */ server_chat_template_caps(impl->chat_params.tmpls.get()),
 
         /* bos_token_str           */ bos_token_str,
         /* eos_token_str           */ eos_token_str,
