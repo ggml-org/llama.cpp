@@ -1665,7 +1665,11 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
 
             cl_mem buf_td = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size_d, NULL, &err);
             CL_CHECK(err);
-            transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            if (use_q4_0_bin_kernels(backend_ctx, parent)) {
+                transpose_2d_as_32b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 8);
+            } else {
+                transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            }
             transpose_2d_as_16b(backend_ctx, extra->d, buf_td, size_d, p_ne01, p_ne00 / 32);
 
             cl_uchar mask_0F = 0x0F;
@@ -6441,7 +6445,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     // quant kv without FA
     // used for non-contiguous src0 (the usual head-major permuted K view when n_head_kv>1)
     // AND for the contiguous case that occurs when n_head_kv==1 (e.g. Gemma-4 E2B)
-    // Q4_0 bin kernels use a special weight layout, which the restore below does not support.
+    // keep contiguous non-view Q4_0 bin-kernel weights on the native broadcast path
     bool q4_0_bin_layout = false;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     q4_0_bin_layout = src0t == GGML_TYPE_Q4_0 && src0->view_src == nullptr &&
