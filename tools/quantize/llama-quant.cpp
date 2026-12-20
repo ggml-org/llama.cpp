@@ -8,6 +8,28 @@
 #    define quant_fseek fseeko
 #endif
 
+// mmap increases speed on Linux and Windows but causes a slowdown on macOS so we use fread instead
+#if defined(__linux__) || defined(_WIN32)
+#    define QUANT_MMAP 1
+#endif
+
+#ifdef QUANT_MMAP
+#    ifdef _WIN32
+#        ifndef WIN32_LEAN_AND_MEAN
+#            define WIN32_LEAN_AND_MEAN
+#        endif
+#        ifndef NOMINMAX
+#            define NOMINMAX
+#        endif
+#        include <io.h>
+#        include <windows.h>
+#    else
+#        include <fcntl.h>
+#        include <sys/mman.h>
+#        include <unistd.h>
+#    endif
+#endif
+
 template <typename T>
 struct quant_no_init {
     T value;
@@ -945,6 +967,80 @@ struct quant_file_closer {
 
 using quant_file_ptr = std::unique_ptr<FILE, quant_file_closer>;
 
+#ifdef QUANT_MMAP
+// read-only mapping of the whole file
+struct quant_mapping {
+    uint8_t * addr = nullptr;
+    size_t    size = 0;
+#ifdef _WIN32
+    HANDLE handle = nullptr;
+#else
+    std::vector<std::pair<size_t, size_t>> unmapped;
+#endif
+
+    quant_mapping(FILE * file, size_t file_size) : size(file_size) {
+#ifdef _WIN32
+        handle = CreateFileMappingA((HANDLE) _get_osfhandle(_fileno(file)), nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (handle == nullptr) { throw std::runtime_error(string_format("CreateFileMappingA failed: error %lu", GetLastError())); }
+
+        addr = (uint8_t *) MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
+        if (addr == nullptr) {
+            const DWORD err = GetLastError();
+            CloseHandle(handle);
+            throw std::runtime_error(string_format("MapViewOfFile failed: error %lu", err));
+        }
+#else
+        const int fd = fileno(file);
+#ifdef __linux__
+        const int err = posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        if (err != 0) { LOG_WRN("%s: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n", __func__, std::strerror(err)); }
+#endif
+        void * ptr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (ptr == MAP_FAILED) { throw std::runtime_error(string_format("mmap failed: %s", std::strerror(errno))); }
+
+        addr = (uint8_t *) ptr;
+#endif
+    }
+
+    quant_mapping(const quant_mapping &) = delete;
+    quant_mapping & operator=(const quant_mapping &) = delete;
+
+    ~quant_mapping() {
+#ifdef _WIN32
+        UnmapViewOfFile(addr);
+        CloseHandle(handle);
+#else
+        std::sort(unmapped.begin(), unmapped.end());
+        size_t pos = 0;
+        for (const auto & [first, last] : unmapped) {
+            if (pos < first) { munmap(addr + pos, first - pos); }
+            pos = std::max(pos, last);
+        }
+        if (pos < size) { munmap(addr + pos, size - pos); }
+#endif
+    }
+
+    void unmap(size_t first, size_t last) {
+#ifdef _WIN32
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+#else
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        first = (first + page - 1) / page * page;
+        last  = last / page * page;
+        if (first >= last) { return; }
+
+        if (munmap(addr + first, last - first) != 0) {
+            LOG_WRN("%s: munmap failed: %s\n", __func__, std::strerror(errno));
+            return;
+        }
+
+        unmapped.emplace_back(first, last);
+#endif
+    }
+};
+#endif
+
 // source model
 struct quant_source {
     const llama_model_kv_override * kv_overrides = nullptr;
@@ -952,6 +1048,9 @@ struct quant_source {
     std::vector<gguf_context_ptr> ggufs; // ggufs[0] holds model metadata
     std::vector<ggml_context_ptr> ctxs;
     std::vector<quant_file_ptr>   files;
+#ifdef QUANT_MMAP
+    std::vector<std::unique_ptr<quant_mapping>> mappings; // null where a file is read with fread
+#endif
 
     std::map<std::string, quant_tensor_weight, quant_weight_name_order> weights;
     uint64_t n_elements = 0;
@@ -1003,6 +1102,15 @@ static void source_add_split(quant_source & src, const std::string & path, gguf_
     if (quant_fseek(file.get(), 0, SEEK_END) == 0) { file_size = quant_ftell(file.get()); }
     if (file_size < 0) { throw std::runtime_error(string_format("failed to get the size of %s", path.c_str())); }
 
+#ifdef QUANT_MMAP
+    std::unique_ptr<quant_mapping> mapping;
+    try {
+        mapping = std::make_unique<quant_mapping>(file.get(), (size_t) file_size);
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: cannot map %s (%s), reading it instead\n", __func__, path.c_str(), e.what());
+    }
+#endif
+
     const uint16_t idx = (uint16_t) src.files.size();
     for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
         if (src.weights.count(cur->name)) {
@@ -1026,6 +1134,9 @@ static void source_add_split(quant_source & src, const std::string & path, gguf_
     src.ggufs.push_back(std::move(gguf));
     src.ctxs.push_back(std::move(ctx));
     src.files.push_back(std::move(file));
+#ifdef QUANT_MMAP
+    src.mappings.push_back(std::move(mapping));
+#endif
 }
 
 // open the model file and, for a split model, the other splits
@@ -1157,21 +1268,48 @@ static llama_ftype source_ftype(const quant_source & src) {
     return (llama_ftype) (ftype | LLAMA_FTYPE_GUESSED);
 }
 
-// read a byte range of a tensor, and check its rows
+// the mapped bytes of a split, or null where the split is read with fread
+static const uint8_t * source_mapped(const quant_source & src, uint16_t idx) {
+#ifdef QUANT_MMAP
+    const quant_mapping * mapping = src.mappings.at(idx).get();
+    return mapping ? mapping->addr : nullptr;
+#else
+    GGML_UNUSED(src);
+    GGML_UNUSED(idx);
+    return nullptr;
+#endif
+}
+
+// free the mapped pages of a tensor that is done
+static void source_unmap(quant_source & src, const quant_tensor_weight & w) {
+#ifdef QUANT_MMAP
+    if (quant_mapping * mapping = src.mappings.at(w.idx).get()) { mapping->unmap(w.offs, w.offs + ggml_nbytes(w.tensor)); }
+#else
+    GGML_UNUSED(src);
+    GGML_UNUSED(w);
+#endif
+}
+
+// a byte range of a tensor, from the mapping or read into buf, with its rows checked
 static const void * source_read(quant_source & src, const quant_tensor_weight & w, size_t offs, size_t size, void * buf) {
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
-    GGML_ASSERT(buf != nullptr);
 
-    FILE * file = src.files.at(w.idx).get();
-    if (quant_fseek(file, (int64_t) (w.offs + offs), SEEK_SET) != 0 || std::fread(buf, 1, size, file) != size) {
-        throw std::runtime_error(string_format("failed to read %zu bytes at offset %zu for tensor '%s'", size, w.offs + offs, ggml_get_name(w.tensor)));
+    const void * data = buf;
+    if (const uint8_t * mapped = source_mapped(src, w.idx)) {
+        data = mapped + w.offs + offs;
+    } else {
+        GGML_ASSERT(buf != nullptr);
+        FILE * file = src.files.at(w.idx).get();
+        if (quant_fseek(file, (int64_t) (w.offs + offs), SEEK_SET) != 0 || std::fread(buf, 1, size, file) != size) {
+            throw std::runtime_error(string_format("failed to read %zu bytes at offset %zu for tensor '%s'", size, w.offs + offs, ggml_get_name(w.tensor)));
+        }
     }
 
-    if (!ggml_validate_row_data(w.tensor->type, buf, size)) {
+    if (!ggml_validate_row_data(w.tensor->type, data, size)) {
         throw std::runtime_error(string_format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
     }
 
-    return buf;
+    return data;
 }
 
 // GGML_TYPE scores
@@ -2471,10 +2609,11 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         const size_t tensor_nbytes = ggml_nbytes(tensor);
         const size_t row_nbytes = ggml_row_size(tensor->type, tensor->ne[0]);
-        const bool stream_rows = tensor_nbytes > max_buf_worker;
+        const bool mapped = source_mapped(src, tw->idx) != nullptr;
+        const bool stream_rows = !mapped && tensor_nbytes > max_buf_worker;
 
         if (!stream_rows) {
-            if (thread_local_buffer.size() < tensor_nbytes) { thread_local_buffer.resize(tensor_nbytes); }
+            if (!mapped && thread_local_buffer.size() < tensor_nbytes) { thread_local_buffer.resize(tensor_nbytes); }
             std::lock_guard<std::mutex> lock(loader_mutex);
             tensor->data = const_cast<void *>(source_read(src, *tw, 0, tensor_nbytes, thread_local_buffer.data()));
         } else if (thread_local_buffer.size() < row_nbytes) {
@@ -4049,7 +4188,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         // read a byte range of the current tensor
         auto load_range = [&](size_t offs, size_t size) -> const void * {
-            if (read_data.size() < size) { read_data.resize(size); }
+            if (!source_mapped(src, weight.idx) && read_data.size() < size) { read_data.resize(size); }
             return source_read(src, weight, offs, size, read_data.data());
         };
 
@@ -4186,6 +4325,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             // tensor data is already written, add the padding
             zeros(fout, GGML_PAD(new_size, align) - new_size);
+
+            source_unmap(src, weight);
         }
     }
 
