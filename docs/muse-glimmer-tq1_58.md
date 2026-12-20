@@ -15,11 +15,15 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
 ## Implemented backends
 
 - CPU: dequantize_row_tq1_58, quantize_row_tq1_58_ref, and
-  ggml_vec_dot_tq1_58_q8_0 (used by mul_mat).
+  ggml_vec_dot_tq1_58_q8_0. The vec_dot keeps weights in packed base-3/base-81
+  form and uses a per-thread activation LUT (81 ternary dot products per group
+  of 4 activations), so no trit array is unpacked.
 - CUDA/HIP (shared ggml-cuda sources): dequantize_tq1_58 for the
-  conversion/cuBLAS path and vec_dot_tq1_58_q8_1 for the MMVQ path used
-  for token generation. Prompt batches larger than MMVQ_MAX_BATCH_SIZE (8)
-  take the existing cuBLAS conversion path.
+  conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and a lazy device-side
+  TQ1_58 -> TQ1_0 shadow conversion. The shadow preserves the exact ternary
+  values and fp16 scales (54-byte TQ1_0 blocks) and lets the optimized TQ1_0
+  ternary MMVQ kernel and dequantization kernels run at full speed. The GGUF
+  file itself remains TQ1_58.
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
 
@@ -75,13 +79,25 @@ A separate official-compatible mmproj GGUF also works with the text-only model.
 
 ## Measured on this machine
 
-AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads, -ngl 99:
+AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads, -ngl 99,
+all 53/53 layers on ROCm0 (llama-bench, 2 repetitions):
 
-- text generation: about 0.72 s/token (~1.4 tok/s) for the 1.58-bit FFN model
-- 4-bit Q4_0 KV cache + FlashAttention: about 0.69 s/token
-- CPU-only comparison (32 threads): about 2.0 s/token
+- default F16 KV: pp128 = 151.39 +- 1.67 t/s, tg64 = 19.86 +- 0.03 t/s
+- Q4_0 4-bit KV + FlashAttention: pp128 = 153.69 +- 1.78 t/s, tg64 = 19.59 +- 0.02 t/s
+- CPU direct ternary-state LUT (32 threads): about 1.84 s/token (0.54 tok/s)
+- CPU dequantizing path before the LUT change: about 2.0 s/token
 
-The first GPU kernel is correctness-oriented: each lane decodes the base-3
-chunks it needs from the 53-byte block. Further optimization (warp/shared
-decode, dedicated MMQ tile kernel, native FP4 E2M1 KV cache) can be added
-without changing the GGUF format.
+Measured device copy bandwidth on this machine is about 209 GB/s total
+(read+write), consistent with the LPDDR5 quad-channel integrated memory.
+The model reads about 8 GB of weights per generated token, so the practical
+bandwidth ceiling is roughly 25 tok/s; the remaining gap is attention/Q4_1
+layer overhead and kernel efficiency.
+
+## MTP / DFlash
+
+Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The official
+companion is a separate DFlash-2 drafter checkpoint
+(dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf). It can be enabled with
+--spec-draft-model and --spec-type draft-dflash; in a quick test with the
+ternary target it ran at about 16.1 tok/s, slightly below target-only
+generation because the drafter was trained for the INT4 target.

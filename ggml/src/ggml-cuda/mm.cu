@@ -113,6 +113,12 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const ggml_type src0_convert_type = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const void * src0_data = src0_is_tq1_58
+        ? ggml_cuda_tq1_58_get_shadow_tq1_0(src0, main_stream)
+        : src0->data;
+
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);
     int64_t s01 = nb01 / src0_ts;
@@ -140,17 +146,17 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_alloc.alloc(ggml_nelements(src0));
 
         if (ggml_is_contiguously_allocated(src0)) {
-            const auto convert_func = traits::convert(src0->type);
+            const auto convert_func = traits::convert(src0_convert_type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
-            const size_t src0_bs = ggml_blck_size(src0->type);
+            convert_func(src0_data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            const size_t src0_bs = ggml_blck_size(src0_convert_type);
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
         } else {
-            const auto convert_func = traits::convert_nc(src0->type);
+            const auto convert_func = traits::convert_nc(src0_convert_type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            convert_func(src0_data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
             s01 = ne00;
             s02 = ne01*s01;
             s03 = ne02*s02;

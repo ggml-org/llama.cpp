@@ -679,6 +679,70 @@ static void tq1_58_decode_block_cpu(const block_tq1_58 * GGML_RESTRICT blk, int8
     }
 }
 
+// Direct ternary-state CPU inference for TQ1_58:
+// weights stay as packed base-3 digits. For every group of 4 activations we
+// precompute all 3^4 = 81 ternary dot products (int16), then each packed
+// base-81 weight digit becomes one table lookup - no trit array is unpacked.
+#if defined(_MSC_VER)
+#define GGML_TQ1_58_TLS __declspec(thread)
+#else
+#define GGML_TQ1_58_TLS _Thread_local
+#endif
+
+typedef struct {
+    const void * vy;
+    int n;
+    size_t by;
+    uint64_t sample;
+    int16_t * lut;
+    size_t cap;
+} tq1_58_lut_cache_t;
+
+static GGML_TQ1_58_TLS tq1_58_lut_cache_t g_tq1_58_lut = {0};
+
+static uint64_t tq1_58_sample_hash(const block_q8_0 * y, int n) {
+    const int nb8 = n / QK8_0;
+    uint64_t h = 1469598103934665603ULL;
+    for (int s = 0; s < 16; ++s) {
+        const int idx = (int) ((long long) s * (nb8 - 1) / 15);
+        const block_q8_0 * b = &y[idx];
+        uint16_t d;
+        uint32_t q0, q1;
+        memcpy(&d,  &b->d,            sizeof(d));
+        memcpy(&q0,  b->qs,           4);
+        memcpy(&q1,  b->qs + QK8_0 - 4, 4);
+        const uint64_t v = (uint64_t) d | ((uint64_t) q0 << 16) | ((uint64_t) q1 << 48);
+        h ^= v;
+        h *= 1099511628211ULL;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+static void tq1_58_build_activation_lut(const block_q8_0 * y, int n, int16_t * lut) {
+    static const int8_t trits2[9][2] = {
+        {-1,-1}, {0,-1}, {1,-1},
+        {-1, 0}, {0, 0}, {1, 0},
+        {-1, 1}, {0, 1}, {1, 1},
+    };
+    const int groups = n / 4;
+    for (int g = 0; g < groups; ++g) {
+        const int8_t * qs = y[g >> 3].qs + 4 * (g & 7);
+        const int a = qs[0], b = qs[1], c = qs[2], d = qs[3];
+        int16_t t0[9], t1[9];
+        for (int i = 0; i < 9; ++i) {
+            t0[i] = (int16_t) (a * trits2[i][0] + b * trits2[i][1]);
+            t1[i] = (int16_t) (c * trits2[i][0] + d * trits2[i][1]);
+        }
+        int16_t * row = lut + (size_t) g * 81;
+        for (int hi = 0; hi < 9; ++hi) {
+            for (int lo = 0; lo < 9; ++lo) {
+                row[hi*9 + lo] = (int16_t) (t0[lo] + t1[hi]);
+            }
+        }
+    }
+}
+
 void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK_TQ1_58;
     const int nb = n / qk;
@@ -687,27 +751,72 @@ void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
-    UNUSED(by);
     UNUSED(bs);
 
     const block_tq1_58 * GGML_RESTRICT x = vx;
     const block_q8_0   * GGML_RESTRICT y = vy;
 
+    tq1_58_lut_cache_t * cache = &g_tq1_58_lut;
+    const uint64_t sample = tq1_58_sample_hash(y, n);
+    if (cache->vy != vy || cache->n != n || cache->by != by || cache->sample != sample) {
+        const size_t need = (size_t) (n / 4) * 81;
+        if (cache->cap < need) {
+            int16_t * p = (int16_t *) realloc(cache->lut, need * sizeof(int16_t));
+            GGML_ASSERT(p != NULL);
+            cache->lut = p;
+            cache->cap = need;
+        }
+        tq1_58_build_activation_lut(y, n, cache->lut);
+        cache->vy = vy;
+        cache->n = n;
+        cache->by = by;
+        cache->sample = sample;
+    }
+    const int16_t * GGML_RESTRICT lut = cache->lut;
+
+    const uint32_t M = 43046721u;
+    const uint64_t R = 428528437130ULL;
+    static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+
     float sumf = 0.0f;
-
     for (int i = 0; i < nb; ++i) {
-        int8_t q[QK_TQ1_58];
-        tq1_58_decode_block_cpu(&x[i], q);
-
-        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
-        float sumi = 0.0f;
-        for (int k = 0; k < QK_TQ1_58 / QK8_0; ++k) {
-            const block_q8_0 * GGML_RESTRICT yb = &y[i * (QK_TQ1_58 / QK8_0) + k];
-            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
-            int sumi_block = 0;
-            for (int b = 0; b < QK8_0; ++b) {
-                sumi_block += (int) q[k*QK8_0 + b] * (int) yb->qs[b];
+        const block_tq1_58 * blk = &x[i];
+        uint32_t limbs[13];
+        for (int k = 0; k < 13; ++k) {
+            const uint8_t * p = blk->qs + 4*k;
+            uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            if (k < 12) {
+                v |= (uint32_t) p[3] << 24;
             }
+            limbs[k] = v;
+        }
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(blk->d);
+        float sumi = 0.0f;
+        for (int k8 = 0; k8 < QK_TQ1_58 / QK8_0; ++k8) {
+            int sumi_block = 0;
+            for (int half = 0; half < 2; ++half) {
+                const int j = 2*k8 + half;
+                uint32_t rem = 0;
+                for (int k = limb_count[j] - 1; k >= 0; --k) {
+                    const uint64_t cur = ((uint64_t) rem << 32) | limbs[k];
+                    uint64_t q = tq1_58_mulhi_u64(cur, R);
+                    uint64_t r = cur - q * (uint64_t) M;
+                    if (r >= M) {
+                        r -= M;
+                        ++q;
+                    }
+                    limbs[k] = (uint32_t) q;
+                    rem = (uint32_t) r;
+                }
+                const int group0 = i * (QK_TQ1_58 / 4) + j * 4;
+                for (int t = 0; t < 4; ++t) {
+                    const uint32_t digit = rem % 81u;
+                    rem /= 81u;
+                    sumi_block += (int) lut[(size_t) (group0 + t) * 81 + digit];
+                }
+            }
+            const float d1 = GGML_CPU_FP16_TO_FP32(y[i * (QK_TQ1_58 / QK8_0) + k8].d);
             sumi += d1 * (float) sumi_block;
         }
         sumf += d0 * sumi;

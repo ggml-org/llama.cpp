@@ -656,6 +656,7 @@ static __device__ __forceinline__ void tq1_58_decode_block_dev(const block_tq1_5
 
 static __device__ __forceinline__ float vec_dot_tq1_58_q8_1(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    (void) iqs;
     const block_tq1_58 * bq = (const block_tq1_58 *) vbq + kbx;
 
     uint32_t limbs[13];
@@ -672,46 +673,46 @@ static __device__ __forceinline__ float vec_dot_tq1_58_q8_1(
     const uint32_t M = 43046721u;             // 3^16
     const unsigned long long R = 428528437130ULL; // floor(2^64 / 3^16)
     static constexpr int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
-    static constexpr uint32_t pow81[4] = {1u, 81u, 6561u, 531441u};
-
-    // Each thread (iqs = 0..7) owns four consecutive trits of every 32-weight Q8_1 block.
-    // Within the 16-trit base-3 chunks, those four trits are the base-81 digit at offset (iqs & 3)
-    // of chunks with parity (iqs >> 2).
-    const int parity = iqs >> 2;
-    const int digit  = iqs & 3;
-    const uint32_t div81 = pow81[digit];
 
     float sumf = 0.0f;
 
+    // One lane owns the whole 256-weight block (qi = 1): decode 16 base-3 chunks,
+    // pack each group of four trits into a signed int8x4 word, and accumulate the
+    // eight Q8_1 sub-block dot products with dp4a.
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        uint32_t rem = 0;
-        for (int k = limb_count[j] - 1; k >= 0; --k) {
-            const unsigned long long cur = ((unsigned long long)rem << 32) | limbs[k];
-            unsigned long long q = __umul64hi(cur, R);
-            unsigned long long r = cur - q * (unsigned long long)M;
-            if (r >= M) {
-                r -= M;
-                ++q;
+    for (int k8 = 0; k8 < QK_TQ1_58 / QK8_1; ++k8) {
+        int sumi = 0;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int j = 2*k8 + half;
+            uint32_t rem = 0;
+            for (int k = limb_count[j] - 1; k >= 0; --k) {
+                const unsigned long long cur = ((unsigned long long)rem << 32) | limbs[k];
+                unsigned long long q = __umul64hi(cur, R);
+                unsigned long long r = cur - q * (unsigned long long)M;
+                if (r >= M) {
+                    r -= M;
+                    ++q;
+                }
+                limbs[k] = (uint32_t)q;
+                rem = (uint32_t)r;
             }
-            limbs[k] = (uint32_t)q;
-            rem = (uint32_t)r;
-        }
-
-        if ((j & 1) == parity) {
-            uint32_t g = (rem / div81) % 81u;
-            uint32_t s4 = 0;
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const uint32_t c = g % 3u;
-                g /= 3u;
-                s4 |= (uint32_t)((uint8_t)(int8_t)((int)c - 1)) << (8*t);
+                uint32_t g = rem % 81u;
+                rem /= 81u;
+                uint32_t s4 = 0;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t c = g % 3u;
+                    g /= 3u;
+                    s4 |= (uint32_t)((uint8_t)(int8_t)((int)c - 1)) << (8*q);
+                }
+                const int u = get_int_b4(bq8_1[k8].qs, 4*half + t);
+                sumi = ggml_cuda_dp4a((int)s4, u, sumi);
             }
-            const int k8 = j >> 1;
-            const int u = get_int_b4(bq8_1[k8].qs, iqs);
-            const int sumi = ggml_cuda_dp4a((int)s4, u, 0);
-            sumf += __low2float(bq8_1[k8].ds) * (float)sumi;
         }
+        sumf += __low2float(bq8_1[k8].ds) * (float)sumi;
     }
 
     return (float) bq->d * sumf;

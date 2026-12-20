@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
+#include <mutex>
+#include <unordered_map>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1858,6 +1860,68 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+// TQ1_58 -> TQ1_0 device shadow conversion.
+// The ternary values and fp16 scales are identical; only the packing changes
+// from base-3 (53 bytes) to TQ1_0's 5-trits-per-byte layout (54 bytes), which
+// lets the existing optimized TQ1_0 ternary MMVQ kernel consume the weights.
+static __global__ void tq1_58_to_tq1_0_kernel(
+        const block_tq1_58 * __restrict__ src, block_tq1_0 * __restrict__ dst, const int64_t n_blocks) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
+            i += (int64_t) gridDim.x * blockDim.x) {
+        int8_t q[QK_TQ1_58];
+        tq1_58_decode_block_dev(&src[i], q);
+
+        block_tq1_0 out;
+        for (int m = 0; m < 32; ++m) {
+            uint32_t val = 0;
+            for (int n = 0; n < 5; ++n) {
+                val = val * 3u + (uint32_t) (q[m + n*32] + 1);
+            }
+            out.qs[m] = (uint8_t) ((val * 256u + 242u) / 243u);
+        }
+        for (int m = 0; m < 16; ++m) {
+            uint32_t val = 0;
+            for (int n = 0; n < 5; ++n) {
+                val = val * 3u + (uint32_t) (q[160 + m + n*16] + 1);
+            }
+            out.qs[32 + m] = (uint8_t) ((val * 256u + 242u) / 243u);
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint32_t val = 0;
+            for (int m = 0; m < 4; ++m) {
+                val = val * 3u + (uint32_t) (q[240 + j + m*4] + 1);
+            }
+            val *= 3u;
+            out.qh[j] = (uint8_t) ((val * 256u + 242u) / 243u);
+        }
+        out.d = src[i].d;
+        dst[i] = out;
+    }
+}
+
+const void * ggml_cuda_tq1_58_get_shadow_tq1_0(const ggml_tensor * tensor, cudaStream_t stream) {
+    static std::mutex mutex;
+    static std::unordered_map<const void *, void *> cache;
+
+    const void * key = tensor->data;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+
+    const int64_t n_blocks = ggml_nelements(tensor) / QK_TQ1_58;
+    void * dst = nullptr;
+    CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * sizeof(block_tq1_0)));
+    const int threads = 256;
+    const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
+    tq1_58_to_tq1_0_kernel<<<blocks, threads, 0, stream>>>(
+        (const block_tq1_58 *) tensor->data, (block_tq1_0 *) dst, n_blocks);
+    CUDA_CHECK(cudaGetLastError());
+    cache.emplace(key, dst);
+    return dst;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1868,6 +1932,16 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const void * src0_data = src0_is_tq1_58 ? ggml_cuda_tq1_58_get_shadow_tq1_0(src0, stream) : src0->data;
+    const auto data_for_type = [&](const ggml_tensor * t) -> const void * {
+        if (t == nullptr) {
+            return nullptr;
+        }
+        return t->type == GGML_TYPE_TQ1_58 ? ggml_cuda_tq1_58_get_shadow_tq1_0(t, stream) : t->data;
+    };
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);
@@ -1904,8 +1978,8 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->shared_up->nb[1] == nb01 && ggml_is_matrix(fusion->shared_up));
             GGML_ASSERT(fusion->shared_dst->type == dst->type && ggml_is_contiguous(fusion->shared_dst));
             GGML_ASSERT(fusion->shared_dst->ne[0] == ne0 && fusion->shared_dst->ne[1] == ne2);
-            fusion_local.shared_up   = fusion->shared_up->data;
-            fusion_local.shared_gate = fusion->shared_gate->data;
+            fusion_local.shared_up   = data_for_type(fusion->shared_up);
+            fusion_local.shared_gate = data_for_type(fusion->shared_gate);
             fusion_local.shared_dst  = fusion->shared_dst->data;
             fusion_local.shared_stride_col_dst = fusion->shared_dst->nb[1] / ts_dst;
         }
@@ -1921,7 +1995,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
-            fusion_local.gate = fusion->gate->data;
+            fusion_local.gate = data_for_type(fusion->gate);
         }
         if (fusion->gate_bias) {
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
@@ -1983,7 +2057,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+        src0_data, type_x, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
@@ -2012,9 +2086,15 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int stride_row_x = ne00 / ggml_blck_size(src0->type);
     const int stride_col_y = src1_padded_row_size / QK8_1;
 
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const void * src0_data = src0_is_tq1_58
+        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq1_0(src0, stream) + (size_t) row_low * stride_row_x * sizeof(block_tq1_0)
+        : (const void *) src0_dd_i;
+
     ggml_cuda_mm_fusion_args_device fusion_local{};
     mul_mat_vec_q_switch_type(
-        src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, row_diff, stride_row_x, stride_col_y, nrows_dst,
+        src0_data, type_x, src1_ddq_i, nullptr, fusion_local, dst_dd_i, GGML_TYPE_F32, ne00, row_diff, src1_ncols, row_diff, stride_row_x, stride_col_y, nrows_dst,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
