@@ -24,13 +24,6 @@ static std::string format_tensor_shape(const ggml_tensor * t) {
     return buf;
 }
 
-// result of parsing --tensor-type option
-// (changes to this struct must be reflected in tools/quantize/quantize.cpp)
-struct tensor_type_option {
-    std::string name;
-    ggml_type   type = GGML_TYPE_COUNT;
-};
-
 // tensor categorization - used to avoid repeated string matching in quantization logic.
 // this is different from LLM_TN - we want broad categories, not specific tensor names per arch.
 enum tensor_category {

@@ -31,6 +31,12 @@
 #include "llama.h"
 #include "log.h"
 
+// result of parsing --tensor-type option
+struct tensor_type_option {
+    std::string name;
+    ggml_type type = GGML_TYPE_COUNT;
+};
+
 // the model attributes that the quantizer reads, as plain data that a test can fill without a model file
 struct quant_model_attributes {
     std::string arch_name; // general.architecture

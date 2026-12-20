@@ -1,7 +1,9 @@
 #include "../src/llama-ext.h"
 #include "ggml-cpp.h"
 #include "gguf-model-data.h"
+#include "llama-quant.h"
 #include "llama.h"
+#include "log.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -246,6 +248,17 @@ static llama_model * build_mock_model_from_remote(const gguf_remote_model & remo
     return llama_quant_model_from_metadata(&desc);
 }
 
+static quant_model_attributes attributes_from_remote(const gguf_remote_model & remote, const llama_model * model) {
+    quant_model_attributes attr;
+    attr.arch_name = remote.architecture;
+    attr.n_layer   = remote.n_layer;
+    attr.n_head    = remote.n_head;
+    attr.n_head_kv = remote.n_head_kv;
+    attr.n_expert  = remote.n_expert;
+    attr.model     = model;
+    return attr;
+}
+
 // Single ggml context holding all quantizable tensors for a model.
 struct mock_tensors {
     ggml_context_ptr           ctx;
@@ -262,7 +275,7 @@ static mock_tensors build_mock_tensors(const quantize_state_impl * qs, const ggu
     for (const auto & t : remote.tensors) {
         ggml_tensor * gt = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, t.ne[0], t.ne[1], t.ne[2], t.ne[3]);
         ggml_set_name(gt, t.name.c_str());
-        if (llama_quant_tensor_allows_quantization(qs, gt)) {
+        if (quant_tensor_allows_quantization(qs, gt)) {
             result.push_back(gt);
         }
     }
@@ -302,7 +315,7 @@ static std::string generate_snapshot(const std::string &       name,
 
     for (int i = 0; i < LLAMA_FTYPE_GUESSED; i++) {
         llama_ftype ft           = (llama_ftype) i;
-        ggml_type   default_type = llama_ftype_get_default_type(ft);
+        ggml_type   default_type = ftype_get_default_type(ft);
         if (default_type == GGML_TYPE_COUNT) {
             continue;
         }
@@ -312,7 +325,7 @@ static std::string generate_snapshot(const std::string &       name,
         }
 
         std::vector<ggml_type> result_types(mt.tensors.size());
-        llama_quant_compute_types(qs, ft, mt.tensors.data(), result_types.data(), mt.tensors.size());
+        quant_compute_types(qs, ft, mt.tensors.data(), result_types.data(), mt.tensors.size());
 
         out << "\n[" << fname << "] " << ggml_type_name(default_type) << "\n";
         for (size_t j = 0; j < mt.tensors.size(); j++) {
@@ -351,8 +364,9 @@ static int run_generate(const std::string & snapshot_dir) {
 
         const auto &                remote  = result.value();
         llama_model *               model   = build_mock_model_from_remote(remote);
-        llama_model_quantize_params qparams = llama_model_quantize_default_params();
-        quantize_state_impl *       qs      = llama_quant_init(model, &qparams);
+        quant_model_attributes      attr    = attributes_from_remote(remote, model);
+        llama_model_quantize_params qparams = model_quantize_default_params();
+        quantize_state_impl *       qs      = quant_init(&attr, &qparams);
         auto                        mt      = build_mock_tensors(qs, remote);
 
         std::string content = generate_snapshot(name, remote, qs, mt);
@@ -361,14 +375,14 @@ static int run_generate(const std::string & snapshot_dir) {
         std::ofstream f(path);
         if (!f.good()) {
             fprintf(stderr, "ERROR: could not write %s\n", path.c_str());
-            llama_quant_free(qs);
+            quant_free(qs);
             llama_model_free(model);
             return 1;
         }
         f << content;
         n_written++;
         fprintf(stderr, "  wrote %s\n", path.c_str());
-        llama_quant_free(qs);
+        quant_free(qs);
         llama_model_free(model);
     }
 
@@ -381,8 +395,8 @@ static int run_generate(const std::string & snapshot_dir) {
 // ---------------------------------------------------------------------------
 
 static bool run_test_section(quantize_state_impl * qs, mock_tensors & mt, const snapshot_section & section) {
-    // verify default_type matches what llama_ftype_get_default_type returns
-    ggml_type computed_default = llama_ftype_get_default_type(section.ftype);
+    // verify default_type matches what ftype_get_default_type returns
+    ggml_type computed_default = ftype_get_default_type(section.ftype);
     if (computed_default != section.default_type) {
         printf("  FAIL  [%s] default type mismatch: file says %s, code says %s\n", llama_ftype_to_name(section.ftype),
                ggml_type_name(section.default_type), ggml_type_name(computed_default));
@@ -390,7 +404,7 @@ static bool run_test_section(quantize_state_impl * qs, mock_tensors & mt, const 
     }
 
     std::vector<ggml_type> result_types(mt.tensors.size());
-    llama_quant_compute_types(qs, section.ftype, mt.tensors.data(), result_types.data(), mt.tensors.size());
+    quant_compute_types(qs, section.ftype, mt.tensors.data(), result_types.data(), mt.tensors.size());
 
     std::map<std::string, ggml_type> override_map(section.overrides.begin(), section.overrides.end());
 
@@ -443,15 +457,16 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
 
         const auto &                remote  = result.value();
         llama_model *               model   = build_mock_model_from_remote(remote);
-        llama_model_quantize_params qparams = llama_model_quantize_default_params();
-        quantize_state_impl *       qs      = llama_quant_init(model, &qparams);
+        quant_model_attributes      attr    = attributes_from_remote(remote, model);
+        llama_model_quantize_params qparams = model_quantize_default_params();
+        quantize_state_impl *       qs      = quant_init(&attr, &qparams);
         auto                        mt      = build_mock_tensors(qs, remote);
 
         std::string                   snapshot_path = snapshot_dir + "/" + snapshot_file_from_name(name) + ".schema";
         std::vector<snapshot_section> sections;
         if (!parse_snapshot_file(snapshot_path, sections)) {
             printf("  SKIP  (could not read snapshot file: %s)\n\n", snapshot_path.c_str());
-            llama_quant_free(qs);
+            quant_free(qs);
             llama_model_free(model);
             total_skip++;
             continue;
@@ -479,7 +494,7 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
             total_fail++;
         }
 
-        llama_quant_free(qs);
+        quant_free(qs);
         llama_model_free(model);
     }
 
@@ -513,8 +528,9 @@ int main(int argc, char ** argv) {
         return run_generate(snapshot_dir);
     }
 
-    // suppress llama log warnings during test (e.g. tensor type fallback messages)
+    // suppress log warnings during test (e.g. tensor type fallback messages)
     llama_log_set([](enum ggml_log_level, const char *, void *) {}, nullptr);
+    common_log_set_stdo(common_log_main(), false);
 
     return run_remote_tests(snapshot_dir, argv[0]);
 }

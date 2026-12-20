@@ -4,7 +4,9 @@
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "llama-cpp.h"
+#include "llama-quant.h"
 #include "llama.h"
+#include "log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +146,11 @@ static std::vector<llama_model_imatrix_data> imatrix_list(const imatrix_data & i
     return list;
 }
 
+static std::string read_file(const std::string & fname) {
+    std::ifstream file(fname, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
 struct quant_run {
     uint32_t rc = 1; // 0 when quantization succeeds and output is processed
     std::string log;
@@ -173,9 +180,13 @@ static quant_run quantize(const std::string & fname_inp, const std::string & fna
     quant_run run;
     // clear previous run's output
     std::filesystem::remove(fname_out);
+    const std::string fname_log = fname_out + ".log";
     llama_log_set(log_callback, &run.log);
-    run.rc = llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params);
+    common_log_set_file(common_log_main(), fname_log.c_str());
+    run.rc = model_quantize(fname_inp.c_str(), fname_out.c_str(), &params);
+    common_log_set_file(common_log_main(), nullptr);
     llama_log_set(log_callback, nullptr);
+    run.log += read_file(fname_log);
     if (run.rc != 0) { return run; }
 
     ggml_context * ctx_meta = nullptr;
@@ -256,11 +267,6 @@ static size_t count_row_changes(const quant_run & a, const quant_run & b) {
     return n;
 }
 
-static std::string read_file(const std::string & fname) {
-    std::ifstream file(fname, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-}
-
 static void write_file(const std::string & fname, const std::string & data) {
     std::ofstream file(fname, std::ios::binary);
     file << data;
@@ -290,7 +296,7 @@ struct fixture {
 
 // first run parameters
 static llama_model_quantize_params base_params(const fixture & f) {
-    llama_model_quantize_params params = llama_model_quantize_default_params();
+    llama_model_quantize_params params = model_quantize_default_params();
     params.nthread    = 4;
     params.target_bpw = target_bpw;
     params.state_file = f.fname_state.c_str();
@@ -824,7 +830,7 @@ static void test_abort_callback(testing & t, const fixture & f) {
     // without a target, the main loop calls it once per tensor
     terminate_probe loop_stopper;
     loop_stopper.stop_at = 2;
-    llama_model_quantize_params plain = llama_model_quantize_default_params();
+    llama_model_quantize_params plain = model_quantize_default_params();
     plain.nthread             = 4;
     plain.abort_callback      = terminate_at;
     plain.abort_callback_data = &loop_stopper;
@@ -1486,6 +1492,8 @@ int main(int argc, char ** argv) {
     verbose = env && std::string(env) == "1";
     t.verbose = verbose;
     llama_log_set(log_callback, nullptr);
+    common_log_set_stdo(common_log_main(), verbose);
+    common_log_set_colors(common_log_main(), LOG_COLORS_DISABLED);
 
     if (argc > 1) { t.set_filter(argv[1]); }
 
