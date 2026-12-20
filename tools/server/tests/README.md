@@ -18,7 +18,7 @@ To mitigate it, you can increase values in `n_predict`, `kv_size`.
 ```shell
 cd ../../..
 cmake -B build
-cmake --build build --target llama-server
+cmake --build build --target llama-server llama-app
 ```
 
 2. Start the test: `./tests.sh`
@@ -29,6 +29,7 @@ It's possible to override some scenario steps values with environment variables:
 |--------------------------|------------------------------------------------------------------------------------------------|
 | `PORT`                   | `context.server_port` to set the listening port of the server during scenario, default: `8080` |
 | `LLAMA_SERVER_BIN_PATH`  | to change the server binary path, default: `../../../build/bin/llama-server`                         |
+| `LLAMA_BIN_PATH`         | path to `llama` for the `llama serve` tests, default: `../../../build/bin/llama` or `../../../build/bin/Release/llama.exe` on Windows |
 | `DEBUG`                  | to enable steps and server verbose mode `--verbose`                                       |
 | `N_GPU_LAYERS`           | number of model layers to offload to VRAM `-ngl --n-gpu-layers`                                |
 | `LLAMA_CACHE`            | by default server tests re-download models to the `tmp` subfolder. Set this to your cache (e.g. `$HOME/Library/Caches/llama.cpp` on Mac or `$HOME/.cache/llama.cpp` on Unix) to avoid this |
@@ -62,10 +63,11 @@ Use `SPEC_METHODS=nightly` for DFlash2 and LiLiCorr, or a comma-separated subset
 verified compact DFlash2 GGUF or compact LiLiCorr checkpoint is available. `SPEC_METHODS=all` runs both
 tiers and downloads about 47.693 GiB.
 
-The `Server (speculative decoding)` workflow runs only by explicit manual dispatch on the dedicated
-DGX Spark runner. It does not use the GitHub Actions cache. Set the `SPEC_METHOD_MODEL_DIR` repository
-variable to the runner's persistent model directory when its mount path is confirmed. Heavyweight
-DFlash2 and LiLiCorr measurements belong in the internal nightly performance/quality runs.
+The `Server (speculative decoding)` workflow runs the compact suite on the dedicated DGX Spark runner for pull requests and pushes to master that change the speculative decoding code, the model files of the speculative methods, the test or the workflow.
+A manual dispatch runs the suite selected by its `spec_methods` input: `compact` (default), `nightly` or `all`.
+It does not use the GitHub Actions cache: the models are kept in the directory of the `SPEC_METHOD_MODEL_DIR` repository variable.
+Pull requests from forks do not get repository variables, so their runs use `/mnt/cache/spec-models`, the persistent model directory of the runner.
+Heavyweight DFlash2 and LiLiCorr measurements belong in the internal nightly performance/quality runs.
 
 The acceptance floors use one-sided regression checks: improvements do not fail. Three identical
 runs on the GB10 runner against the PR merged with current master produced MTP `0.6640 / 2.9766`,

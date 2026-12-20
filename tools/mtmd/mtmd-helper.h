@@ -29,6 +29,8 @@ struct mtmd_helper_video_stream_info {
     float    fps;
     int32_t  n_frames; // -1 if unknown
     float    duration; // in seconds, -1 if unknown
+    uint32_t stored_width;  // as stored (rotation applied, pixel aspect ratio not), 0 if unknown
+    uint32_t stored_height;
 };
 
 // Video decoder: the built-in one runs ffmpeg/ffprobe (MTMD_VIDEO), an application can provide its own.
@@ -57,6 +59,7 @@ struct mtmd_helper_video_init_params {
     int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
     bool no_soundtrack;          // frames only, also for models that hear the soundtrack of a video (LFM3-Omni)
     const struct mtmd_helper_video_decoder * decoder; // NULL means ffmpeg (requires MTMD_VIDEO)
+    bool no_pixel_aspect;        // size the frames from the stored size, without the pixel aspect ratio (as torchcodec decodes them)
     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 };
 
@@ -65,6 +68,8 @@ MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_defa
 // opt for mtmd_helper_bitmap_init_from_*()
 struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
+    // audio: decode at the source rate, then resample with a windowed sinc as torchaudio.functional.resample (default: false, miniaudio linear)
+    bool audio_resample_sinc;
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 
@@ -92,7 +97,7 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
 
 // helper function to construct a mtmd_bitmap from a buffer containing a file
 // supported formats:
-//     image: formats supported by stb_image: jpg, png, bmp, gif, etc.
+//     image: jpg, png, gif, bmp, tga, pnm (decoded by Wuffs)
 //            webp is decoded via ffmpeg (MTMD_VIDEO build with ffmpeg in PATH), or via opt.video_params.decoder if ffmpeg is not built in
 //     audio: formats supported by miniaudio: wav, mp3, flac
 // note:
@@ -106,6 +111,32 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(
                     const unsigned char * buf, size_t len,
                     bool placeholder,
                     struct mtmd_helper_init_opt opt);
+
+enum mtmd_helper_media_type {
+    MTMD_HELPER_MEDIA_TYPE_UNKNOWN,
+    MTMD_HELPER_MEDIA_TYPE_IMAGE,
+    MTMD_HELPER_MEDIA_TYPE_AUDIO,
+    MTMD_HELPER_MEDIA_TYPE_VIDEO,
+};
+
+struct mtmd_helper_media_meta {
+    enum mtmd_helper_media_type type;
+    uint32_t width;       // image, video (frame size)
+    uint32_t height;
+    int32_t  sample_rate; // audio, at the source rate
+    float    duration;    // audio, video: in seconds, -1 if unknown
+    int32_t  n_frames;    // video: -1 if unknown
+};
+typedef struct mtmd_helper_media_meta mtmd_helper_media_meta;
+
+// metadata of a media file in a buffer, the same formats as mtmd_helper_bitmap_init_from_buf()
+// only the headers are read (ffprobe or opt.video_params.decoder for video), nothing is decoded
+// returns 0 on success, 1 if the format is not recognized
+// this function is thread-safe
+MTMD_API int32_t mtmd_helper_get_media_meta(
+                    const unsigned char * buf, size_t len,
+                    struct mtmd_helper_init_opt opt,
+                    struct mtmd_helper_media_meta * out);
 
 // streaming resampler for raw mono F32 PCM (e.g. realtime input), to match mtmd_get_audio_sample_rate()
 // it keeps state between calls, use one per stream
@@ -133,8 +164,8 @@ MTMD_API void mtmd_helper_image_get_decoder_pos(const mtmd_image_tokens * image,
 
 // helper function that automatically:
 // 1. decode text chunks
-// 2. run mtmd_encode_chunk() on image chunks, then mtmd_get_output_embd() and then decode the embeddings
-// if any of the mtmd_encode_chunk() or decode calls return non-zero, stop and forward the error
+// 2. encode media chunks, then decode the embeddings
+// if any encode or decode call returns non-zero, stop and forward the error
 // otherwise, returns 0 on success
 // this function is NOT thread-safe
 MTMD_API int32_t mtmd_helper_eval_chunks(mtmd_context * ctx,
@@ -168,6 +199,19 @@ struct mtmd_helper_embd_batch {
 };
 
 typedef int32_t (*mtmd_helper_post_decode_callback)(const struct mtmd_helper_embd_batch * batch, void * user_data);
+typedef int32_t (*mtmd_helper_post_decode_range_callback)(int32_t offset, int32_t n_tokens, void * user_data);
+
+// decode one chunk from an encoded mtmd batch
+MTMD_API int32_t mtmd_helper_decode_batch_chunk(mtmd_context * ctx,
+                                                struct llama_context * lctx,
+                                                const mtmd_input_chunk * chunk,
+                                                mtmd_batch * batch,
+                                                llama_pos n_past,
+                                                llama_seq_id seq_id,
+                                                int32_t n_batch,
+                                                llama_pos * new_n_past,
+                                                mtmd_helper_post_decode_range_callback callback,
+                                                void * user_data);
 
 // helper function to decode an image whose embeddings have already been calculated
 // this helper will handle batching and pre/post decoding setup (for ex. gemma 3 requires non-causal attention)
@@ -234,6 +278,7 @@ struct mtmd_helper_cap {
 
     // realtime capabilities
     bool audio_stream; // realtime transcription, see mtmd_audio_stream_init()
+    bool audio_duplex; // full duplex (e.g. Hibiki): the model speaks while it listens, see the moshi pipeline of mtmd_helper_gen_audio
 
     // output capabilities
     bool text_gen; // false for an audio-only model (tts-only, no chat template)
@@ -261,8 +306,8 @@ struct mtmd_helper_gen_audio;
 typedef struct mtmd_helper_gen_audio mtmd_helper_gen_audio;
 
 enum mtmd_helper_gen_audio_outtype {
-    MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM, // raw PCM
-    MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV, // WAV PCM 16-bit LE, mono
+    MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM, // raw F32 PCM, channels interleaved
+    MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV, // WAV PCM 16-bit LE
 };
 // what a response that continues a sequence (n_past > 0) outputs
 enum mtmd_helper_gen_audio_out_mode {
@@ -284,6 +329,7 @@ struct mtmd_helper_gen_audio_inp {
     enum mtmd_helper_gen_audio_out_mode out_mode; // n_past > 0 only (default: auto)
 
     mtmd_bitmap * speaker_ref; // optional, can be NULL: audio to clone, or a voice bitmap
+    const char * speaker_ref_text; // optional, can be NULL: transcript of speaker_ref, for models that use it to clone the voice (e.g. Fish S2, Qwen3-TTS)
     const char * lang; // optional, can be NULL
 
     int32_t  top_k;
@@ -291,11 +337,24 @@ struct mtmd_helper_gen_audio_inp {
     float    temp; // audio frame temperature if the model supports it, < 0 = model default, 0 = greedy
     uint32_t seed; // UINT32_MAX for random (default: random)
 
+    // delivery (only for models that support it); other models reject non-default values
+    float speed;    // speaking speed relative to a typical pace, > 0 (default: 1.0 = the model's own pace)
+    float loudness; // target loudness in LUFS, < 0 (default: 0.0 = the model's own loudness)
+
+    // classifier-free guidance scale of the audio codes, > 0, 1.0 = no guidance (only for models that support it)
+    // default: 0.0 = the model's own; other models reject non-default values
+    float cfg_scale;
+
+    // steps of the flow-matching ODE solver, fewer is faster with less accurate audio (only for models that support it)
+    // default: 0 = the model's own; other models reject non-default values
+    int32_t flow_steps;
+
     enum mtmd_helper_gen_audio_outtype out_type;
 };
 
 MTMD_API struct mtmd_helper_gen_audio_inp mtmd_helper_gen_audio_inp_default(void);
 
+// returns nullptr if the context cannot run the pipeline of the model (e.g. a context too small)
 MTMD_API mtmd_helper_gen_audio * mtmd_helper_gen_audio_init(
                                     struct llama_context * lctx,
                                     struct mtmd_context * mctx);
@@ -304,11 +363,15 @@ MTMD_API void mtmd_helper_gen_audio_free(mtmd_helper_gen_audio * ctx);
 
 MTMD_API void mtmd_helper_gen_audio_reset(mtmd_helper_gen_audio * ctx);
 
+// frame limit for a caller that has none of its own (e.g. no -n); 0 = step_gen() stops by itself
+MTMD_API int32_t mtmd_helper_gen_audio_max_frames(const mtmd_helper_gen_audio * ctx);
+
+// returns 0 on success, 2 if the input is invalid for the model (e.g. unsupported speed or loudness), 1 on other errors
 MTMD_API int32_t mtmd_helper_gen_audio_set_input(
                         mtmd_helper_gen_audio * ctx,
                         const struct mtmd_helper_gen_audio_inp * inp);
 
-// processes at most n_batch prompt tokens per call
+// processes at most n_batch prompt tokens per call, n_batch must not exceed llama_n_batch() of the context
 // returns: >0 = number of prompt tokens remaining, 0 = done, <0 = error
 MTMD_API int32_t mtmd_helper_gen_audio_step_prompt(
                         mtmd_helper_gen_audio * ctx,
@@ -338,7 +401,7 @@ MTMD_API int32_t mtmd_helper_audio_stream_get_logit_bias(const mtmd_context * mc
                                                          llama_logit_bias * out, int32_t n_max);
 
 // out_data valid until next get_output() or reset() call
-// out_n_samples (optional, can be NULL) receives the number of generated PCM samples
+// out_n_samples (optional, can be NULL) receives the number of generated PCM samples per channel (see mtmd_gen_audio_info::n_channels)
 // if inp->stream is true: returns only audio produced since the previous call, and
 // *out_data_len == 0 whenever a full window_frames batch hasn't accumulated yet
 MTMD_API int32_t mtmd_helper_gen_audio_get_output(
@@ -392,6 +455,7 @@ struct gen_audio {
         mtmd_helper_gen_audio_inp data = mtmd_helper_gen_audio_inp_default();
         std::string prompt_str;
         std::string lang_str;
+        std::string speaker_ref_text_str;
         mtmd::bitmap_ptr speaker_ref_ptr;
 
         inp()                             = default;
@@ -403,6 +467,7 @@ struct gen_audio {
         void set_prompt     (std::string p)        { prompt_str = std::move(p); }
         void set_lang       (std::string l)        { lang_str   = std::move(l); }
         void set_speaker_ref(mtmd::bitmap_ptr bmp) { speaker_ref_ptr = std::move(bmp); }
+        void set_speaker_ref_text(std::string t)   { speaker_ref_text_str = std::move(t); }
 
         // pointers are only valid as long as *this is alive
         const mtmd_helper_gen_audio_inp * get() {
@@ -410,6 +475,7 @@ struct gen_audio {
             data.prompt_len  = prompt_str.size();
             data.lang        = lang_str.empty() ? nullptr : lang_str.c_str();
             data.speaker_ref = speaker_ref_ptr.get();
+            data.speaker_ref_text = speaker_ref_text_str.empty() ? nullptr : speaker_ref_text_str.c_str();
             return &data;
         }
     };
@@ -420,6 +486,11 @@ struct gen_audio {
     }
     bool valid() const {
         return ctx.get() != nullptr;
+    }
+    // caller's limit if > 0, else the limit of the model
+    int32_t max_frames(int32_t n_predict) const {
+        const int32_t n_model = mtmd_helper_gen_audio_max_frames(ctx.get());
+        return n_predict > 0 ? n_predict : n_model > 0 ? n_model : INT32_MAX;
     }
     void reset() {
         mtmd_helper_gen_audio_reset(ctx.get());

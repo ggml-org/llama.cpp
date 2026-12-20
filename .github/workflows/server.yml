@@ -59,7 +59,7 @@ concurrency:
 
 jobs:
   ubuntu:
-    runs-on: ubuntu-26.04-arm
+    runs-on: hf-jobs-cpu-performance
 
     steps:
       - name: Dependencies
@@ -74,7 +74,8 @@ jobs:
             curl \
             wget \
             language-pack-en \
-            libssl-dev
+            libssl-dev \
+            python3-full
 
       - name: Clone
         id: checkout
@@ -84,7 +85,7 @@ jobs:
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -94,7 +95,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: server-ubuntu-26.04-arm
+          key: server-cpu-performance
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -103,7 +104,7 @@ jobs:
         run: |
           cmake -B build \
             -DGGML_SCHED_NO_REALLOC=ON
-          cmake --build build --config Release -j $(nproc) --target llama-server
+          cmake --build build --config Release -j $(nproc) --target llama-server llama-app
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -111,7 +112,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: server-ubuntu-26.04-arm
+          key: server-cpu-performance
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
@@ -126,6 +127,8 @@ jobs:
 
       - name: Tests
         id: server_integration_tests
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           ./tests.sh
@@ -133,12 +136,16 @@ jobs:
       - name: Slow tests
         id: server_integration_tests_slow
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           SLOW_TESTS=1 ./tests.sh
 
       - name: Tests (Backend sampling)
         id: server_integration_tests_backend_sampling
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export LLAMA_ARG_BACKEND_SAMPLING=1
@@ -147,13 +154,15 @@ jobs:
       - name: Slow tests (Backend sampling)
         id: server_integration_tests_slow_backend_sampling
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export LLAMA_ARG_BACKEND_SAMPLING=1
           SLOW_TESTS=1 ./tests.sh
 
   windows:
-    runs-on: windows-2025
+    runs-on: [self-hosted, Windows, ARM64]
 
     cache-mode: write
     permissions:
@@ -169,34 +178,50 @@ jobs:
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: server-windows-2025-x64
+          key: server-windows-arm64
           evict-old-files: 1d
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+
+      - name: Install Ninja
+        run: |
+          choco install ninja -y
+
+      - name: Install 7-Zip
+        run: |
+          choco install 7zip -y
+
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8 -y
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: Build
         id: cmake_build
         shell: cmd
         run: |
           cmake -B build -G "Ninja Multi-Config" ^
-            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DGGML_SCHED_NO_REALLOC=ON
+            -DGGML_SCHED_NO_REALLOC=ON ^
+            -DGGML_OPENMP_FETCH=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server
+          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server llama-app
 
       - name: Python setup
         id: setup_python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.14'
           pip-install: -r tools/server/tests/requirements.txt
 
       - name: Tests
         id: server_integration_tests
         shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export PYTHONIOENCODING=":replace"
@@ -206,6 +231,8 @@ jobs:
         id: server_integration_tests_slow
         if: ${{ github.event.schedule || github.event.inputs.slow_tests == 'true' }}
         shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         run: |
           cd tools/server/tests
           export SLOW_TESTS="1"
@@ -216,7 +243,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          key: server-windows-2025-x64
+          key: server-windows-arm64
           older: 5m
           min: 1
           dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}

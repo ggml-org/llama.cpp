@@ -137,6 +137,10 @@ uint32_t llama_hparams::n_embd_out() const {
     return n_embd_out_impl > 0 ? n_embd_out_impl : n_embd;
 }
 
+uint32_t llama_hparams::n_embd_nextn() const {
+    return n_embd_nextn_impl > 0 ? n_embd_nextn_impl : n_embd_out();
+}
+
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
     if (il < n_layer_all) {
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
@@ -221,11 +225,21 @@ uint32_t llama_hparams::n_embd_r() const {
         return n_embd * (n_shortconv_l_cache - 1);
     }
 
+    if (n_cca_qk != 0) {
+        // for ZAYA1 CCA layers: depthwise + grouped conv, each with d_conv - 1 columns of history
+        return 2 * (ssm_d_conv - 1) * n_cca_qk;
+    }
+
     if (n_embd_head_kda != 0) {
         // for Kimi KDA layers
         // Conv state for Q, K, V: 3 * (d_conv - 1) * n_head * head_dim
         const uint32_t d_inner = n_head() * n_embd_head_kda;  // 32 * 128 = 4096
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
+    }
+
+    if (ssm_householder_count) {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
     }
 
     // TODO: maybe support other convolution strides than 1
@@ -244,6 +258,11 @@ uint32_t llama_hparams::n_embd_s() const {
         return n_embd * wkv_head_size;
     }
 
+    if (n_cca_qk != 0) {
+        // for ZAYA CCA layers: the delayed value of the previous token
+        return n_embd_v_gqa() / 2;
+    }
+
     if (n_embd_head_kda != 0) {
         // for Kimi KDA layers
         // Full recurrent state: head_dim * head_dim * n_head
@@ -256,6 +275,10 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // tensor shape for linear attention: [head_dim, head_dim, n_head]
         return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
+    }
+
+    if (ssm_householder_count) {
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size

@@ -58,12 +58,12 @@ static inline void htp_glu_vtcm_layout_build(
     const size_t row_size_aligned = hex_round_up(dst_row_size, 128);
 
     L->row_size_aligned      = row_size_aligned;
-    L->vtcm_row_per_hvx      = vtcm_row_per_hvx;
     L->block                 = vtcm_row_per_hvx >> 1;
+    L->vtcm_row_per_hvx      = 2 * L->block;
 
-    L->src0_bytes_per_hvx = row_size_aligned * vtcm_row_per_hvx;
-    L->src1_bytes_per_hvx = row_size_aligned * vtcm_row_per_hvx;
-    L->dst_bytes_per_hvx  = row_size_aligned * vtcm_row_per_hvx;
+    L->src0_bytes_per_hvx = 2 * L->block * row_size_aligned;
+    L->src1_bytes_per_hvx = 2 * L->block * row_size_aligned;
+    L->dst_bytes_per_hvx  = 2 * L->block * row_size_aligned;
 
     size_t off = 0;
     VTCM_LAYOUT_ALLOC(off, off_src0, L->src0_bytes_per_hvx * n_hvx);

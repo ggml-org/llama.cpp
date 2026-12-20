@@ -11,6 +11,10 @@ void llama_model_t5::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.dec_n_layer = hparams.n_layer();
     ml.get_key(LLM_KV_DECODER_BLOCK_COUNT, hparams.dec_n_layer, false);
+    // 0 decoder layers is valid (encoder-only T5 models)
+    if (hparams.dec_n_layer > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("t5: decoder_block_count must be at most %d, got %u", LLAMA_MAX_LAYERS, hparams.dec_n_layer));
+    }
 
     switch (hparams.n_layer()) {
         case 6:  type = LLM_TYPE_60M;  break; // t5-small
@@ -147,7 +151,7 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
             ggml_tensor * kq_b = build_pos_bias(pos_bucket_dec, attn_rel_b);
 
             cur = build_attn(inp_attn_self,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, kq_b, nullptr, nullptr, 1.0f, il);
             cb(cur, "kqv_out", il);
         }
@@ -178,7 +182,7 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_outputs_enc);
 
             cur = build_attn(inp_attn_cross,
-                    model.layers[il].wo_cross, nullptr, nullptr,
+                    model.layers[il].wo_cross, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
             cb(cur, "kqv_out", il);
 
@@ -224,9 +228,9 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
 
             // T5 uses relu, flan-T5 uses gelu-gated
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    model.layers[il].ffn_gate, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    model.layers[il].ffn_up,   NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    model.layers[il].ffn_down, NULL,
                     NULL,
                     model.layers[il].ffn_gate ? LLM_FFN_GELU : LLM_FFN_RELU,
                     model.layers[il].ffn_gate ? LLM_FFN_PAR : LLM_FFN_SEQ,
@@ -253,7 +257,7 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -304,7 +308,7 @@ llama_model_t5::graph<true>::graph(const llm_graph_params & params) : llm_graph_
             ggml_tensor * kq_b = build_pos_bias(pos_bucket_enc, attn_rel_b);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo_enc, nullptr, nullptr,
+                    model.layers[il].wo_enc, nullptr,
                     Qcur, Kcur, Vcur, kq_b, nullptr, nullptr, 1.0f, il);
             cb(cur, "kqv_out", il);
         }
@@ -324,9 +328,9 @@ llama_model_t5::graph<true>::graph(const llm_graph_params & params) : llm_graph_
 
             // T5 uses relu, flan-T5 uses gelu-gated
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up_enc,   NULL, NULL,
-                    model.layers[il].ffn_gate_enc, NULL, NULL,
-                    model.layers[il].ffn_down_enc, NULL, NULL,
+                    model.layers[il].ffn_up_enc,   NULL,
+                    model.layers[il].ffn_gate_enc, NULL,
+                    model.layers[il].ffn_down_enc, NULL,
                     NULL,
                     model.layers[il].ffn_gate_enc ? LLM_FFN_GELU : LLM_FFN_RELU,
                     model.layers[il].ffn_gate_enc ? LLM_FFN_PAR  : LLM_FFN_SEQ,

@@ -8,7 +8,9 @@
 #define GGML_COMMON_DECL_C
 #include "../ggml/src/ggml-common.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -169,6 +171,72 @@ static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
         }
 
         ggml_backend_tensor_get_n(tensors.data(), out, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        if (memcmp(out, expected, sizeof(out)) != 0) {
+            return false;
+        }
+    }
+
+    {
+        uint8_t expected[24], out[24] = {};
+        memset(expected, 0x11, sizeof(expected));
+        ggml_backend_tensor_set(t_big, expected, 0, sizeof(expected));
+
+        // Verify memset of unaligned ranges, such as single F16 elements.
+        const size_t ranges[][2] = { { 2, 2 }, { 1, 1 }, { 5, 2 }, { 9, 13 }, { 22, 2 } };
+        for (const auto & range : ranges) {
+            const uint8_t value = (uint8_t) (0xA0 + range[0]);
+            memset(expected + range[0], value, range[1]);
+            ggml_backend_tensor_memset(t_big, value, range[0], range[1]);
+        }
+
+        ggml_backend_tensor_get(t_big, out, 0, sizeof(out));
+        if (memcmp(out, expected, sizeof(out)) != 0) {
+            return false;
+        }
+    }
+
+    {
+        std::vector<ggml_tensor *> batch;
+        ggml_backend_buffer_ptr scatter_buf = alloc_tensors(ctx.get(), buft, { 64 }, batch);
+        if (!scatter_buf) {
+            return false;
+        }
+        batch.resize(128, batch[0]);
+        uint8_t input[32], expected[256], out[256];
+        for (size_t i = 0; i < sizeof(input); i++) {
+            input[i] = (uint8_t) (i + 1);
+        }
+        std::vector<size_t> offsets(batch.size()), sizes(batch.size(), 1), data_offsets(batch.size());
+        for (bool overlap : { false, true }) {
+            memset(expected, 0, sizeof(expected));
+            ggml_backend_tensor_set(batch[0], expected, 0, sizeof(expected));
+            for (size_t i = 0; i < batch.size(); i++) {
+                offsets[i] = 2*((i*5) % batch.size()) + 1;
+                data_offsets[i] = i % sizeof(input);
+            }
+            // Repeated sources are valid; overlapping destinations must retain copy order.
+            if (overlap) {
+                offsets.back() = offsets.front();
+            }
+            for (size_t i = 0; i < batch.size(); i++) {
+                expected[offsets[i]] = input[data_offsets[i]];
+            }
+            ggml_backend_tensor_set_n(batch.data(), input, offsets.data(), sizes.data(), data_offsets.data(), batch.size());
+            ggml_backend_tensor_get(batch[0], out, 0, sizeof(out));
+            if (memcmp(out, expected, sizeof(out)) != 0) {
+                return false;
+            }
+        }
+    }
+
+    {
+        uint8_t expected[24], out[24] = {};
+        memset(expected, 0x5A, sizeof(expected));
+
+        // Verify that clear fills every byte with a nonzero value.
+        ggml_backend_buffer_clear(buf.get(), 0x5A);
+
+        ggml_backend_tensor_get(t_big, out, 0, sizeof(out));
         if (memcmp(out, expected, sizeof(out)) != 0) {
             return false;
         }
@@ -598,9 +666,50 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify buffer-type metadata queries and planner allocation before device init
+static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        return false;
+    }
+
+    const size_t max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size == 0) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * tensors[] = {
+        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 64, 64),
+    };
+    for (const ggml_tensor * t : tensors) {
+        if (ggml_backend_buft_get_alloc_size(buft, t) < ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) == 0) {
+        return false;
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_tensor_n(buft) &&
+    return test_buft_queries_and_alloc(buft) &&
+           test_tensor_n(buft) &&
            test_tensor_n_mixed_buft(buft) &&
            test_quant_roundtrip_and_copy(buft) &&
            test_kquant_edge_cases(buft);
@@ -610,14 +719,17 @@ static bool test_buft(ggml_backend_buffer_type_t buft) {
 // Mock buffer type
 //
 // Ad-hoc host-backed buffer type used to exercise the dispatch logic in
-// ggml_backend_tensor_{set,get,copy}_n without relying on real backend hooks.
+// ggml_backend_tensor_{set,get,copy}_n and ggml_backend_tensor_memset
+// without relying on real backend hooks.
 //
 
 struct mock_config {
+    bool memset;
     bool set_n;
     bool get_n;
     bool cpy_n;
     bool cpy_n_result;
+    int  set_calls;
     int  set_n_calls;
     int  get_n_calls;
     int  cpy_n_calls;
@@ -626,10 +738,12 @@ struct mock_config {
 static mock_config g_mock = {};
 
 static void mock_config_reset(bool set_n, bool get_n, bool cpy_n, bool cpy_n_result) {
+    g_mock.memset = true;
     g_mock.set_n = set_n;
     g_mock.get_n = get_n;
     g_mock.cpy_n = cpy_n;
     g_mock.cpy_n_result = cpy_n_result;
+    g_mock.set_calls = 0;
     g_mock.set_n_calls = 0;
     g_mock.get_n_calls = 0;
     g_mock.cpy_n_calls = 0;
@@ -650,6 +764,7 @@ static void mock_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_
 }
 
 static void mock_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    g_mock.set_calls++;
     memcpy((char *) tensor->data + offset, data, size);
 
     GGML_UNUSED(buffer);
@@ -719,7 +834,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
         /* .free_buffer     = */ mock_buffer_free_buffer,
         /* .get_base        = */ mock_buffer_get_base,
         /* .init_tensor     = */ NULL,
-        /* .memset_tensor   = */ mock_buffer_memset_tensor,
+        /* .memset_tensor   = */ NULL,
         /* .set_tensor      = */ mock_buffer_set_tensor,
         /* .get_tensor      = */ mock_buffer_get_tensor,
         /* .set_tensor_2d   = */ NULL,
@@ -731,6 +846,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
         /* .get_tensor_n    = */ NULL,
         /* .cpy_tensor_n    = */ NULL,
     };
+    if (g_mock.memset) iface.memset_tensor = mock_buffer_memset_tensor;
     if (g_mock.set_n) iface.set_tensor_n = mock_buffer_set_tensor_n;
     if (g_mock.get_n) iface.get_tensor_n = mock_buffer_get_tensor_n;
     if (g_mock.cpy_n) iface.cpy_tensor_n = mock_buffer_cpy_tensor_n;
@@ -739,7 +855,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
 }
 
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    return alignof(std::max_align_t);
 
     GGML_UNUSED(buft);
 }
@@ -918,13 +1034,127 @@ static bool test_mock_grouping() {
     return true;
 }
 
+// verify that memset routes to memset_tensor when the buffer has it and to set_tensor otherwise
+static bool test_mock_memset(bool with_hook) {
+    mock_config_reset(false, false, false, true);
+    g_mock.memset = with_hook;
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead();
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    // the fallback writes in chunks of this size, see ggml_backend_tensor_memset
+    const size_t chunk_size = 1024*1024;
+    const int n_chunks = 2;
+
+    std::vector<ggml_tensor *> tensors;
+    ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), mock_buft(), { n_chunks*chunk_size/sizeof(float) }, tensors);
+    if (!buf) {
+        return false;
+    }
+
+    const size_t n_bytes = ggml_nbytes(tensors[0]);
+
+    // leaves untouched bytes at both ends
+    const size_t offset  = 3;
+    const size_t size    = n_bytes - 2*offset;
+
+    std::vector<uint8_t> expected(n_bytes, 0), out(n_bytes, 0);
+    memset(expected.data() + offset, 0xA5, size);
+
+    ggml_backend_tensor_set(tensors[0], out.data(), 0, n_bytes);
+
+    g_mock.set_calls = 0;
+    ggml_backend_tensor_memset(tensors[0], 0xA5, offset, size);
+    ggml_backend_tensor_get(tensors[0], out.data(), 0, n_bytes);
+
+    if (out != expected) {
+        return false;
+    }
+
+    // the hook writes without set_tensor, the fallback with one set_tensor call per chunk
+    const int expected_calls = with_hook ? 0 : n_chunks;
+    if (g_mock.set_calls != expected_calls) {
+        return false;
+    }
+
+    return true;
+}
+
 static bool test_mock() {
     return
         test_mock_set_get_n(true)  &&
         test_mock_set_get_n(false) &&
         test_mock_copy_n(true)     &&
         test_mock_copy_n(false)    &&
-        test_mock_grouping();
+        test_mock_grouping()       &&
+        test_mock_memset(true)     &&
+        test_mock_memset(false);
+}
+
+static bool test_async_copy(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*8 + ggml_graph_overhead() + 1024;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n = 1024*1024;
+    ggml_tensor * src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * dst = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * out = ggml_scale(ctx.get(), dst, 2.0f);
+    if (!ggml_backend_supports_op(backend.get(), out)) {
+        return true;
+    }
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+
+    // Unpinned uploads can synchronize internally and hide missing queue dependencies.
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr host_buffer(host_buft ? ggml_backend_buft_alloc_buffer(host_buft, n*sizeof(float)) : nullptr);
+    if (host_buft && !host_buffer) {
+        return false;
+    }
+    std::vector<float> input_storage(host_buft ? 0 : n), output(n);
+    float * input = host_buffer ? (float *) ggml_backend_buffer_get_base(host_buffer.get()) : input_storage.data();
+    for (bool compute : {false, true}) {
+        for (int run = 0; run < 8; ++run) {
+            for (int64_t i = 0; i < n; ++i) {
+                input[i] = float(1 + run + i % 127);
+            }
+            // The upload uses the transfer queue on some backends, while the copy uses the compute queue.
+            ggml_backend_tensor_set_async(backend.get(), src, input, 0, ggml_nbytes(src));
+            ggml_backend_tensor_copy_async(backend.get(), backend.get(), src, dst);
+            if (compute && ggml_backend_graph_compute_async(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_synchronize(backend.get());
+            ggml_backend_tensor_get(compute ? out : dst, output.data(), 0, ggml_nbytes(dst));
+            const float scale = compute ? 2.0f : 1.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                if (output[i] != scale*input[i]) {
+                    fprintf(stderr, "async copy: compute=%d run=%d index=%lld got=%g expected=%g\n", compute, run, (long long) i, output[i], scale*input[i]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 static bool test_quant_cross_dev_copy(ggml_backend_buffer_type_t src_buft, ggml_backend_buffer_type_t dst_buft) {
@@ -996,7 +1226,7 @@ int main() {
             dev_bufts.push_back(buft);
         }
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_async_copy(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
