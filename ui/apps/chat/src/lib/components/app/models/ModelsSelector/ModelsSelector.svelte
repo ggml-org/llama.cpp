@@ -17,10 +17,11 @@
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
 		MODEL_TRIGGER_CONTENT_CLASS,
+		MODEL_TRIGGER_PADDING_CLASS,
 		MODELS_SHEET_QUICK_COUNT,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
+	import { KeyboardKey, ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
 	import { useModelsSelector } from '#lib/hooks/use-models-selector.svelte.ts';
 	import {
@@ -66,6 +67,7 @@
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
+				MODEL_TRIGGER_PADDING_CLASS,
 				triggerVariant !== 'ghost'
 					? undefined
 					: isMobile
@@ -77,21 +79,17 @@
 		})
 	);
 
-	// one setting for every model id in the selector: the trigger, the dropdown's rows and the
-	// sheet's. A phone, where the selector is narrow, needs its own setting too; raw model names
-	// already carry the org, so the name stays out of their way
-	let showOrgName = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES] !== true &&
-			(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] ?? false) &&
-			(!isMobile || settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE] === true)
+	// detailed names carry the organization everywhere in the selector: the trigger, the dropdown's
+	// rows and the sheet's; raw names already have it
+	let isDetailed = $derived(
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
+	let showOrgName = $derived(isDetailed);
 	let isOffline = $derived(!!serverStore.error);
 
-	// the button carries the model's name alone unless asked for more: quantization and draft
-	// badges as a pair, the list keeps them regardless
-	let showTriggerBadges = $derived(
-		(settingsStore.config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] ?? false) === true
-	);
+	// the button carries the model's name alone unless names are detailed: then quantization and
+	// draft badges as a pair too, the list keeps them regardless
+	let showTriggerBadges = $derived(isDetailed);
 
 	/** A phone's trigger: a finger's size, and the body text a phone reads. */
 	const MODEL_TRIGGER_PHONE_CLASS = $derived([

@@ -104,6 +104,86 @@ kernel void kernel_gemv_noshuffle_q6_K_f32_tiled(
     }
 }
 
+// Same layout, K split over half superblocks (128 codes) so the 4 subgroups stay
+// balanced when the superblock count is not a multiple of 4 (K = 2560 is 10), and
+// each scale applied once per 16 codes.
+#if defined(ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_gemv_noshuffle_q6_K_f32_tiled_h(
+    __global uint4 * src0_ql,
+    __global uint4 * src0_qh,
+    __global char  * src0_s,
+    __global half  * src0_d,
+    read_only image1d_buffer_t src1,
+    global float * dst,
+    ulong offsetd,
+    int ne00,
+    int ne01
+) {
+    int grp = get_local_id(1);
+    int row = get_global_id(0);
+    int rt  = row / TILE_ROWS;
+    int rit = row % TILE_ROWS;
+
+    int nb = ne00 / 256;
+
+    float acc = 0.0f;
+
+    for (int hb = grp; hb < 2 * nb; hb += NSUBGROUPS) {
+        int sb = hb >> 1;
+        int h  = hb & 1;
+        int tile_blk = rt * nb + sb;
+
+        float dval = (float)src0_d[tile_blk * TILE_ROWS + rit];
+        __global char * sc = src0_s + (tile_blk * TILE_ROWS + rit) * 16 + h * 8;
+
+        // this half: ql granules 4h..4h+3, qh granules 2h..2h+1
+        uint ql[16];
+        uint qh[8];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 v = src0_ql[(tile_blk * 8 + h * 4 + g) * TILE_ROWS + rit];
+            ql[g*4+0] = v.x; ql[g*4+1] = v.y; ql[g*4+2] = v.z; ql[g*4+3] = v.w;
+        }
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            uint4 v = src0_qh[(tile_blk * 4 + h * 2 + g) * TILE_ROWS + rit];
+            qh[g*4+0] = v.x; qh[g*4+1] = v.y; qh[g*4+2] = v.z; qh[g*4+3] = v.w;
+        }
+
+        int act_base = sb * 64 + h * 32;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float p = 0.0f;
+            #pragma unroll
+            for (int t4 = 0; t4 < 4; ++t4) {
+                float4 a = read_imagef(src1, act_base + j * 4 + t4);
+                uint l = ql[j * 2 + (t4 >> 1)] >> ((t4 & 1) * 16);
+                uint q = qh[j] >> (t4 * 8);
+                p += (float)((int)(((l      ) & 0xF) | (((q     ) & 3) << 4)) - 32) * a.x;
+                p += (float)((int)(((l >>  4) & 0xF) | (((q >> 2) & 3) << 4)) - 32) * a.y;
+                p += (float)((int)(((l >>  8) & 0xF) | (((q >> 4) & 3) << 4)) - 32) * a.z;
+                p += (float)((int)(((l >> 12) & 0xF) | (((q >> 6) & 3) << 4)) - 32) * a.w;
+            }
+            acc += (float)sc[j] * dval * p;
+        }
+    }
+
+    local float reduce_lm[NSUBGROUPS * TILE_ROWS];
+    reduce_lm[grp * TILE_ROWS + rit] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (grp == 0) {
+        float total = reduce_lm[0 * TILE_ROWS + rit]
+                    + reduce_lm[1 * TILE_ROWS + rit]
+                    + reduce_lm[2 * TILE_ROWS + rit]
+                    + reduce_lm[3 * TILE_ROWS + rit];
+        dst = (global float*)((global char*)dst + offsetd);
+        dst[row] = total;
+    }
+}
+
 // Multi-column (ne1 in [2..4]) variant of the tiled q6_K decode GEMV, for the
 // speculative/MTP VERIFY lm_head/embed (drafts + 1 bonus). Identical tiled weight
 // layout + unpack as the ne1=1 kernel above; each WI computes up to 4 output columns,

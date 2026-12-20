@@ -2,6 +2,8 @@
 #include "mmf.hpp"
 #include "utils.hpp"
 
+#include <algorithm>
+
 void ggml_zdnn_mul_mat_f(
           ggml_backend_zdnn_context * ctx,
     const               ggml_tensor * src0,
@@ -34,11 +36,6 @@ void ggml_zdnn_mul_mat_f(
     ggml_backend_zdnn_buffer * output_extra  = (ggml_backend_zdnn_buffer *)output->extra;
     ggml_backend_zdnn_buffer * bias_extra    = (ggml_backend_zdnn_buffer *)output_extra->extra;
 
-    zdnn_tensor_desc              inputs_pre_tfm_desc;
-    zdnn_tensor_desc              inputs_tfm_desc;
-    zdnn_ztensor                  inputs_ztensor;
-    ggml_zdnn_pool_alloc<uint8_t> inputs_ztensor_alloc;
-
     const int64_t weights_rows = ne01;
     const int64_t weights_cols = ne00;
     const int64_t inputs_rows  = ne11;
@@ -63,18 +60,58 @@ void ggml_zdnn_mul_mat_f(
     // weights read straight into a host buffer skip set_tensor, so transform them on first use
     ggml_zdnn_load_weights(weights_extra, weights);
 
-    // the inputs can be in any host buffer or be a view, so transform them from their data on every call
-    {
-        zdnn_init_pre_transformed_desc(ZDNN_2D, ggml_zdnn_type_mapping(inputs->type), &inputs_pre_tfm_desc, inputs_rows, inputs_cols);
-        ZDNN_CHECK(zdnn_generate_transformed_desc(&inputs_pre_tfm_desc, &inputs_tfm_desc));
-        ggml_zdnn_init_scratch_ztensor_dlf16(ctx, &inputs_pre_tfm_desc, &inputs_tfm_desc, &inputs_ztensor, inputs_ztensor_alloc);
-        ggml_zdnn_load_tensor(inputs_ztensor, inputs->data);
-    }
+    // each NNPA call reads all the weights, so split the rows of the inputs only down to 64 per call
+    // starting threads costs more than it saves below the same limit as in ggml_zdnn_mul_mat_q
+    constexpr int64_t min_chunk_rows = 64;
 
-    ZDNN_CHECK(zdnn_matmul_transpose_op(&inputs_ztensor, &weights_extra->ztensor, &bias_extra->ztensor,
-                                        false, true, MATMUL_OP_ADDITION, &output_extra->ztensor));
-    // TODO: Remove in the future as we are currently DLF16 -> FP32 then in the next op, FP32 -> DLF16 again. Inefficient.
-    ZDNN_CHECK(zdnn_transform_origtensor(&output_extra->ztensor, output->data));
+    const int32_t n_threads_calls = ne10*ne0*(min_chunk_rows + ne11) >= 256*1024*1024 ? ctx->n_threads : 1;
+    const int64_t n_chunks        = std::max<int64_t>(1, std::min<int64_t>(n_threads_calls, ne11 / min_chunk_rows));
+    const int64_t max_rows        = (ne11 + n_chunks - 1) / n_chunks;
+
+    zdnn_tensor_desc max_pre_tfm_desc;
+    zdnn_tensor_desc max_tfm_desc;
+
+    zdnn_init_pre_transformed_desc(ZDNN_2D, ggml_zdnn_type_mapping(inputs->type), &max_pre_tfm_desc, max_rows, inputs_cols);
+    ZDNN_CHECK(zdnn_generate_transformed_desc(&max_pre_tfm_desc, &max_tfm_desc));
+    const uint64_t inputs_bytes = zdnn_getsize_ztensor(&max_tfm_desc);
+
+    zdnn_init_pre_transformed_desc(ZDNN_2D, ggml_zdnn_type_mapping(output->type), &max_pre_tfm_desc, max_rows, output_cols);
+    ZDNN_CHECK(zdnn_generate_transformed_desc(&max_pre_tfm_desc, &max_tfm_desc));
+    const uint64_t outputs_bytes = zdnn_getsize_ztensor(&max_tfm_desc);
+
+    // the pool is not thread safe, so take the memory of every chunk before the workers start
+    ggml_zdnn_pool_alloc<uint8_t> chunks_alloc(ctx->pool, n_chunks * (inputs_bytes + outputs_bytes));
+
+    ggml_zdnn_parallel_for(n_chunks, n_chunks, [&](int64_t c_start, int64_t c_end) {
+        for (int64_t c = c_start; c < c_end; c++) {
+            const int64_t r0  = (c + 0)*inputs_rows / n_chunks;
+            const int64_t nr  = (c + 1)*inputs_rows / n_chunks - r0;
+            uint8_t     * mem = chunks_alloc.get() + c*(inputs_bytes + outputs_bytes);
+
+            // the inputs can be in any host buffer or be a view, so transform them from their data on every call
+            zdnn_tensor_desc inputs_pre_tfm_desc;
+            zdnn_tensor_desc inputs_tfm_desc;
+            zdnn_ztensor     inputs_ztensor;
+
+            zdnn_init_pre_transformed_desc(ZDNN_2D, ggml_zdnn_type_mapping(inputs->type), &inputs_pre_tfm_desc, nr, inputs_cols);
+            ZDNN_CHECK(zdnn_generate_transformed_desc(&inputs_pre_tfm_desc, &inputs_tfm_desc));
+            ggml_zdnn_init_scratch_ztensor_dlf16(&inputs_pre_tfm_desc, &inputs_tfm_desc, &inputs_ztensor, mem);
+            ggml_zdnn_load_tensor(inputs_ztensor, (char *)inputs->data + r0*nb11);
+
+            zdnn_tensor_desc chunk_pre_tfm_desc;
+            zdnn_tensor_desc chunk_tfm_desc;
+            zdnn_ztensor     chunk_ztensor;
+
+            zdnn_init_pre_transformed_desc(ZDNN_2D, ggml_zdnn_type_mapping(output->type), &chunk_pre_tfm_desc, nr, output_cols);
+            ZDNN_CHECK(zdnn_generate_transformed_desc(&chunk_pre_tfm_desc, &chunk_tfm_desc));
+            ggml_zdnn_init_scratch_ztensor_dlf16(&chunk_pre_tfm_desc, &chunk_tfm_desc, &chunk_ztensor, mem + inputs_bytes);
+
+            ZDNN_CHECK(zdnn_matmul_transpose_op(&inputs_ztensor, &weights_extra->ztensor, &bias_extra->ztensor,
+                                                false, true, MATMUL_OP_ADDITION, &chunk_ztensor));
+            // TODO: Remove in the future as we are currently DLF16 -> FP32 then in the next op, FP32 -> DLF16 again. Inefficient.
+            ZDNN_CHECK(zdnn_transform_origtensor(&chunk_ztensor, (char *)output->data + r0*nb1));
+        }
+    });
 
     GGML_UNUSED(weights_rows);
     GGML_UNUSED(weights_cols);
