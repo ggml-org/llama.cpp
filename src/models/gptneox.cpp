@@ -4,6 +4,20 @@ void llama_model_gptneox::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
     ml.get_key(LLM_KV_USE_PARALLEL_RESIDUAL,   hparams.use_par_res);
 
+    // Default to exact erf GELU (what HF "gelu" means for GPT-NeoX / Pythia)
+    hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+    std::string hidden_act;
+    if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
+        if (hidden_act == "gelu_fast" || hidden_act == "gelu_new" || hidden_act == "gelu_pytorch_tanh") {
+            hparams.llm_ffn_op = LLM_FFN_GELU;
+        } else if (hidden_act == "gelu" || hidden_act.empty()) {
+            hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+        } else {
+            LLAMA_LOG_WARN("%s: unknown hidden_act '%s' for GPT-NeoX, falling back to GELU_ERF\n", __func__, hidden_act.c_str());
+            hparams.llm_ffn_op = LLM_FFN_GELU_ERF;
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 6:
             switch (hparams.n_ff()) {
@@ -157,7 +171,7 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
                     NULL,                      NULL,                        NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
+                    hparams.llm_ffn_op, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
             cur = ggml_add(ctx0, cur, inpL);
@@ -189,7 +203,7 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
                     NULL,                      NULL,                        NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_SEQ, il);
+                    hparams.llm_ffn_op, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
             cur = ggml_add(ctx0, cur, ffn_inp);

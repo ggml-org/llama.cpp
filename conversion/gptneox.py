@@ -29,6 +29,9 @@ class GPTNeoXModel(TextModel):
         self.gguf_writer.add_parallel_residual(self.hparams.get("use_parallel_residual", True))
         self.gguf_writer.add_layer_norm_eps(self.hparams["layer_norm_eps"])
 
+        hidden_act = self.hparams.get("hidden_act", "gelu")
+        self.gguf_writer.add_string(f"{self.gguf_writer.arch}.hidden_activation", hidden_act)
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         n_head = self.hparams.get("n_head", self.hparams.get("num_attention_heads"))
         n_embed = self.hparams.get("hidden_size", self.hparams.get("n_embed"))
