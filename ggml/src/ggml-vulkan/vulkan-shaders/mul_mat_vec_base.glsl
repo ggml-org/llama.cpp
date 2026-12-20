@@ -31,6 +31,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint expert_i1;
     uint ids_row_offset;
+    uint expert_lo;
+    uint expert_hi;
 #else
     uint base_work_group_y;
     uint ne02;
@@ -50,7 +52,17 @@ layout (push_constant) uniform parameter
 
 #ifdef MUL_MAT_ID
 uint expert_id;
+uint expert_global_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+
+// Skip workgroups whose expert id is outside the bound expert slice.
+bool mul_mat_id_window_skip() {
+    const int expert = data_ids[p.ids_row_offset + gl_WorkGroupID.y];
+    if (expert < 0) {
+        return p.expert_lo != 0;
+    }
+    return uint(expert) < p.expert_lo || uint(expert) >= p.expert_hi;
+}
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -74,7 +86,8 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #else
     const int expert = data_ids[p.ids_row_offset + expert_i0];
     expert_skip = expert == -1;
-    expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+    expert_global_id = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
+    expert_id = expert_global_id - p.expert_lo;
 #endif
 
     a_offset =
@@ -102,7 +115,7 @@ layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef MUL_MAT_ID
-#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
+#define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_global_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_global_id : 0u))
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
 #endif
@@ -116,7 +129,7 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        value += FLOAT_TYPE(FUSE_READ(data_fuse0[expert_id*p.stride_d + first_row + n]));
+        value += FLOAT_TYPE(FUSE_READ(data_fuse0[expert_global_id*p.stride_d + first_row + n]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
         const uint expert_i0 = gl_GlobalInvocationID.y;

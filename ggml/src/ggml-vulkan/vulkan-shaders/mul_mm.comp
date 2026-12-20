@@ -167,6 +167,8 @@ layout (push_constant) uniform parameter
     uint row_ids_offset;
     uint scale_per_expert;
     uint scale_ne0;
+    uint expert_lo;
+    uint expert_hi;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -256,6 +258,9 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+    if (expert_idx < p.expert_lo || expert_idx >= p.expert_hi) {
+        return;
+    }
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
@@ -385,7 +390,7 @@ void main() {
 
     uint pos_a =
 #ifdef MUL_MAT_ID
-        expert_idx * (p.batch_stride_a / LOAD_VEC_A_EFF) +
+        (expert_idx - p.expert_lo) * (p.batch_stride_a / LOAD_VEC_A_EFF) +
 #else
         batch_idx_a * (p.batch_stride_a / LOAD_VEC_A_EFF) +
 #endif

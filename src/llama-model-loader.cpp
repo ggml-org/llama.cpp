@@ -1018,6 +1018,31 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
+static bool is_mtt_device(const ggml_backend_dev_props & props) {
+    return props.description != nullptr &&
+           (strstr(props.description, "MTT") != nullptr || strstr(props.description, "Moore Threads") != nullptr);
+}
+
+// Clamp the synthetic token count on MTT devices so the test op fits their tensor limit.
+static int64_t weight_buft_test_tokens(ggml_backend_dev_t dev, const ggml_tensor * w, int64_t n_tokens, int64_t n_routes, bool indexed) {
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (props.max_tensor_size == 0 || !is_mtt_device(props)) {
+        return n_tokens;
+    }
+    const uint64_t rows = std::max<uint64_t>((uint64_t) w->ne[0], (uint64_t) w->ne[1]);
+    uint64_t per_token = rows * sizeof(float);
+    if (indexed) {
+        per_token *= (uint64_t) n_routes;
+    } else {
+        per_token *= (uint64_t) w->ne[2] * (uint64_t) w->ne[3];
+    }
+    if (per_token == 0 || (uint64_t) n_tokens * per_token <= props.max_tensor_size) {
+        return n_tokens;
+    }
+    return (int64_t) std::max<uint64_t>(1, props.max_tensor_size / per_token);
+}
+
 // checks if the weight tensor can be used with the specified buffer type and device
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, const ggml_tensor * scale_meta, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
@@ -1054,7 +1079,8 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             } break;
         case GGML_OP_MUL_MAT:
             {
-                ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
+                const int64_t n_tokens = weight_buft_test_tokens(dev, w, 512, 1, false);
+                ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], n_tokens, w->ne[2], w->ne[3]);
                 ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
                 op_tensor = ggml_mul_mat_ext(ctx, w, b, s, nullptr);
             } break;
@@ -1063,8 +1089,9 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 // Used for either MoE expert routing or embedded adapter routing
                 const int n_ids_used = hparams.router_layer >= 0 ? 1 : hparams.n_expert_used_max();
                 GGML_ASSERT(n_ids_used > 0);
-                ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
-                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                const int64_t n_tokens = weight_buft_test_tokens(dev, w, 512, n_ids_used, true);
+                ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, n_tokens);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, n_tokens);
                 ggml_tensor * s = scale_meta ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, scale_meta->ne) : nullptr;
                 op_tensor = ggml_mul_mat_id_ext(ctx, w, b, ids, s, nullptr);
             } break;

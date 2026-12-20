@@ -131,6 +131,9 @@ struct vk_mat_mat_id_push_constants {
     // bf16-dst ID variants only, see vk_mat_mat_push_constants
     uint32_t scale_per_expert;
     uint32_t scale_ne0;
+    // expert slice bound to the descriptor, see ggml_vk_mul_mat_id_can_split
+    uint32_t expert_lo = 0;
+    uint32_t expert_hi = ~0u;
     uint32_t stride_a_k = 0;
     uint32_t stride_scale = 0;
     uint32_t stride_scale_expert = 0;
@@ -169,6 +172,9 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t ids_row_offset;
+    // expert slice bound to the descriptor, see ggml_vk_mul_mat_id_can_split
+    uint32_t expert_lo = 0;
+    uint32_t expert_hi = ~0u;
 };
 
 struct vk_flash_attn_push_constants {

@@ -51,6 +51,8 @@ layout(push_constant) uniform parameter {
     uint row_ids_offset;
     uint scale_per_expert;
     uint scale_ne0;
+    uint expert_lo;
+    uint expert_hi;
     uint stride_a_k;
     uint stride_scale;
     uint stride_scale_expert;
@@ -242,9 +244,12 @@ void main() {
         return;
     }
     const uint expert = data_row_map[1 + 2 * tile];
+    if (expert < p.expert_lo || expert >= p.expert_hi) {
+        return;
+    }
     const uint n_end = data_row_map[2 + 2 * tile];
     const uint n_base = 0;
-    const uint a_offset = expert * p.batch_stride_a;
+    const uint a_offset = (expert - p.expert_lo) * p.batch_stride_a;
     const uint b_offset = 0;
     const uint k_begin = 0;
     const uint k_end = p.K;
