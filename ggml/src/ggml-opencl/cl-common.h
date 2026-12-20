@@ -914,9 +914,13 @@ struct ggml_backend_opencl_context {
     ~ggml_backend_opencl_context() {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         for (cl_kernel kernel : {
+                mul_mat.kernel_gemm_coopk_q4_0_q8_1_dp4a_bin_c8,
+                mul_mat.kernel_quant_a_q8_1_eo,
                 mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c8,
+                mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8,
                 mul_mat.kernel_quant_a_q8_1_k4,
                 mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8,
+                mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8,
                 mul_mat.kernel_quant_a_q8_1_k4h
             }
         ) {
@@ -948,6 +952,11 @@ struct ggml_backend_opencl_context {
                 fa.kernel_mul_mm_q8_kq_p8,
                 fa.kernel_mul_mm_q8_kq_p8_dk512
         }) {
+            if (kernel != nullptr) {
+                CL_CHECK(clReleaseKernel(kernel));
+            }
+        }
+        for (cl_kernel kernel : mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img) {
             if (kernel != nullptr) {
                 CL_CHECK(clReleaseKernel(kernel));
             }

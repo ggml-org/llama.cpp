@@ -284,3 +284,120 @@ kernel void kernel_gemv_noshuffle_q6_K_f32_tiled_mc3(
         if (ne1 > 3) dst[3*ne01 + row] = total.w;
     }
 }
+
+// Eight-column variant of tiled_mc3 for verify widths 5..8 (MTP n_max 7 sends
+// up to 8 columns). The same superblock is dequantized once and MAC'd into 8
+// accumulators, so the 262144-row lm_head streams once per verify step instead
+// of falling through to the BN=16 tiled GEMM. Multiply order per column is the
+// same as the ne1=1 kernel.
+#if defined(ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_gemv_noshuffle_q6_K_f32_tiled_mc8(
+    __global uint4 * src0_ql,
+    __global uint4 * src0_qh,
+    __global char  * src0_s,
+    __global half  * src0_d,
+    read_only image1d_buffer_t src1,
+    global float * dst,
+    ulong offsetd,
+    int ne00,
+    int ne01,
+    int ne1
+) {
+    int grp = get_local_id(1);
+    int row = get_global_id(0);
+    int rt  = row / TILE_ROWS;
+    int rit = row % TILE_ROWS;
+
+    int nb = ne00 / 256;
+    int col_stride = ne00 / 4;
+
+    // columns past ne1 re-read the last column and are not stored
+    int col1 = min(1, ne1 - 1) * col_stride;
+    int col2 = min(2, ne1 - 1) * col_stride;
+    int col3 = min(3, ne1 - 1) * col_stride;
+    int col4 = min(4, ne1 - 1) * col_stride;
+    int col5 = min(5, ne1 - 1) * col_stride;
+    int col6 = min(6, ne1 - 1) * col_stride;
+    int col7 = min(7, ne1 - 1) * col_stride;
+
+    float4 accA = (float4)(0.0f);   // columns 0..3
+    float4 accB = (float4)(0.0f);   // columns 4..7
+
+    for (int sb = grp; sb < nb; sb += NSUBGROUPS) {
+        int tile_blk = rt * nb + sb;
+
+        float dval = (float)src0_d[tile_blk * TILE_ROWS + rit];
+        __global char * sc = src0_s + (tile_blk * TILE_ROWS + rit) * 16;
+
+        uint ql[32];
+        uint qh[16];
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint4 v = src0_ql[(tile_blk * 8 + g) * TILE_ROWS + rit];
+            ql[g*4+0] = v.x; ql[g*4+1] = v.y; ql[g*4+2] = v.z; ql[g*4+3] = v.w;
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 v = src0_qh[(tile_blk * 4 + g) * TILE_ROWS + rit];
+            qh[g*4+0] = v.x; qh[g*4+1] = v.y; qh[g*4+2] = v.z; qh[g*4+3] = v.w;
+        }
+
+        int act_base = sb * 64;
+        #pragma unroll 4
+        for (int e4 = 0; e4 < 64; ++e4) {
+            int p = act_base + e4;
+            float4 a0 = read_imagef(src1, p);
+            float4 a1 = read_imagef(src1, col1 + p);
+            float4 a2 = read_imagef(src1, col2 + p);
+            float4 a3 = read_imagef(src1, col3 + p);
+            float4 a4 = read_imagef(src1, col4 + p);
+            float4 a5 = read_imagef(src1, col5 + p);
+            float4 a6 = read_imagef(src1, col6 + p);
+            float4 a7 = read_imagef(src1, col7 + p);
+            float4 w4;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                int  e    = e4 * 4 + t;
+                uint low4 = (ql[e >> 3] >> ((e & 7) * 4)) & 0xF;
+                uint hi2  = (qh[e >> 4] >> ((e & 15) * 2)) & 0x3;
+                int  code = (int)(low4 | (hi2 << 4)) - 32;
+                int  sidx = ((e >> 7) << 3) + (((e >> 5) & 3) << 1) + ((e >> 4) & 1);
+                float w   = (float)code * ((float)sc[sidx] * dval);
+                if (t == 0) w4.x = w; else if (t == 1) w4.y = w; else if (t == 2) w4.z = w; else w4.w = w;
+            }
+            // same per-column accumulation order as the scalar kernels: x, y, z, w
+            accA.s0 += w4.x * a0.x; accA.s0 += w4.y * a0.y; accA.s0 += w4.z * a0.z; accA.s0 += w4.w * a0.w;
+            accA.s1 += w4.x * a1.x; accA.s1 += w4.y * a1.y; accA.s1 += w4.z * a1.z; accA.s1 += w4.w * a1.w;
+            accA.s2 += w4.x * a2.x; accA.s2 += w4.y * a2.y; accA.s2 += w4.z * a2.z; accA.s2 += w4.w * a2.w;
+            accA.s3 += w4.x * a3.x; accA.s3 += w4.y * a3.y; accA.s3 += w4.z * a3.z; accA.s3 += w4.w * a3.w;
+            accB.s0 += w4.x * a4.x; accB.s0 += w4.y * a4.y; accB.s0 += w4.z * a4.z; accB.s0 += w4.w * a4.w;
+            accB.s1 += w4.x * a5.x; accB.s1 += w4.y * a5.y; accB.s1 += w4.z * a5.z; accB.s1 += w4.w * a5.w;
+            accB.s2 += w4.x * a6.x; accB.s2 += w4.y * a6.y; accB.s2 += w4.z * a6.z; accB.s2 += w4.w * a6.w;
+            accB.s3 += w4.x * a7.x; accB.s3 += w4.y * a7.y; accB.s3 += w4.z * a7.z; accB.s3 += w4.w * a7.w;
+        }
+    }
+
+    local float4 reduce_a[NSUBGROUPS * TILE_ROWS];
+    local float4 reduce_b[NSUBGROUPS * TILE_ROWS];
+    reduce_a[grp * TILE_ROWS + rit] = accA;
+    reduce_b[grp * TILE_ROWS + rit] = accB;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (grp == 0) {
+        float4 ta = reduce_a[0 * TILE_ROWS + rit] + reduce_a[1 * TILE_ROWS + rit]
+                  + reduce_a[2 * TILE_ROWS + rit] + reduce_a[3 * TILE_ROWS + rit];
+        float4 tb = reduce_b[0 * TILE_ROWS + rit] + reduce_b[1 * TILE_ROWS + rit]
+                  + reduce_b[2 * TILE_ROWS + rit] + reduce_b[3 * TILE_ROWS + rit];
+        dst = (global float*)((global char*)dst + offsetd);
+        dst[0*ne01 + row] = ta.x;
+        dst[1*ne01 + row] = ta.y;
+        dst[2*ne01 + row] = ta.z;
+        dst[3*ne01 + row] = ta.w;
+        dst[4*ne01 + row] = tb.x;
+        if (ne1 > 5) dst[5*ne01 + row] = tb.y;
+        if (ne1 > 6) dst[6*ne01 + row] = tb.z;
+        if (ne1 > 7) dst[7*ne01 + row] = tb.w;
+    }
+}

@@ -639,6 +639,15 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_f32_f32_mcr = nullptr;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm_n8;
+    cl_kernel kernel_mul_mm_f16_f32_skinny_direct_img[11] = {}; // by N, 2..10
+    cl_kernel kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = nullptr;
+    cl_kernel kernel_mul_mm_f16_f32_skinny = nullptr;
+    // skinny tile: rows per cluster, columns per lane, lanes per cluster (K step 8*kl), clusters per group
+    int mm_skinny_tr = 2;
+    int mm_skinny_tc = 16;
+    int mm_skinny_kl = 4;
+    int mm_skinny_cr = 16;
+    int mm_skinny_bn_max = 64;
     cl_kernel kernel_mul_mm_q1_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_q2_k_f32_l4_lm;
     cl_kernel kernel_mul_mm_q3_k_f32_l4_lm;
@@ -797,6 +806,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_tiled;
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_tiled_h = nullptr;
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_tiled_mc3;  // tiled multi-column (N 2..4) verify lm_head
+    cl_kernel kernel_gemv_noshuffle_q6_K_f32_tiled_mc8;  // tiled multi-column (N 5..8) verify lm_head
     cl_kernel kernel_gemm_noshuffle_q6_K_f32_tiled;
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_mc3;
     cl_kernel kernel_gemm_noshuffle_q6_K_f32;
@@ -838,6 +848,10 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_coopk_q4_0_q8_1_dp4a_c2;
     int       nsg_coopk_dp4a_q4_0  = 8;
     int       rows_coopk_dp4a_q4_0 = 4;
+    cl_kernel kernel_gemm_coopk_q4_0_q8_1_dp4a_bin_c8 = nullptr;
+    cl_kernel kernel_quant_a_q8_1_eo = nullptr;
+    int       nsg_coopk_dp4a_q4_0_bin_c8  = 6;
+    int       rows_coopk_dp4a_q4_0_bin_c8 = 4;
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_c4;
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_c2;
     int       nsg_coopk_dp4a_q4_k  = 8;
@@ -847,6 +861,7 @@ struct ggml_opencl_mul_mat_kernels {
     int       nsg_coopk_dp4a_q4_k_bin_c4 = 8;
     int       nsg_coopk_dp4a_q4_k_bin_c2 = 8;
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c8 = nullptr;
+    cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4 = nullptr;
     int       nsg_coopk_dp4a_q4_k_bin_c8 = 4;
     cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_c4;
@@ -854,6 +869,7 @@ struct ggml_opencl_mul_mat_kernels {
     int       nsg_coopk_dp4a_q6_k  = 8;
     int       rows_coopk_dp4a_q6_k = 4;
     cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8 = nullptr;
+    cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4h = nullptr;
     int       nsg_coopk_dp4a_q6_k_bin_c8 = 4;
 #endif
