@@ -793,6 +793,17 @@ static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restr
 
     uint32_t i = 0;
 
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69: native halfword ceil (the f16->f32->f16 path is not exact there)
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_ceil_f16(vsrc[i]);
+    }
+    if (nloe) {
+        HVX_Vector v = hvx_vec_ceil_f16(vsrc[i]);
+        hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, v);
+    }
+#else
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
         HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
@@ -803,6 +814,7 @@ static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restr
         HVX_Vector v = hvx_vec_f32_to_f16(hvx_vec_ceil_f32(Q6_V_lo_W(p)), hvx_vec_ceil_f32(Q6_V_hi_W(p)));
         hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, v);
     }
+#endif
 }
 
 //

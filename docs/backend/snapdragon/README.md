@@ -81,6 +81,7 @@ To generate an installable "package" simply use cmake --install:
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-cpu.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-opencl.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-hexagon.so
+-- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v69.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v73.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v75.so
 -- Installing: /workspace/pkg-android/llama.cpp/lib/libggml-htp-v79.so
@@ -328,6 +329,11 @@ Notes:
 - `FWHT`: `GGML_HEXAGON_MM_FWHT` (`--hex-mm-fwht` in `run.py`)
 - `OPLWR`: `GGML_HEXAGON_OPLOWER` (`--hex-oplower` in `run.py`)
 - Under `MMSEL=3`, projections tagged with `GGML_PREC_F32` automatically use `FP16` HMX.
+- On **Hexagon v69** (Snapdragon 8 Gen 1 / SM8450), W8A8 integer HMX instructions (`v73+`) are unavailable and HMX ignores per-column output scales, so the backend applies these limits:
+  - `MM_SELECT` and `FA_SELECT` are capped to `2` (`FP16` HMX), and `LI_SELECT` is capped to `1` (HVX lightning indexer).
+  - `CONV_2D`/`CONV_3D` HMX kernels are disabled below `v73`, so these ops fall back to the CPU.
+  - The dynamic and static buffer limits default to 256 MiB each (the FastRPC driver fails to map larger chunks); override with `GGML_HEXAGON_MBUF`.
+  - On Android, multi-device mode is disabled below `v75` (a single session is used).
 
 ## Environment variables
 

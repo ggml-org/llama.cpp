@@ -590,6 +590,22 @@ static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
 }
 #endif
 
+// Make the online-softmax rescale factor exactly 1.0 when the running max is unchanged (x_src == +/-0).
+// The polynomial hvx_vec_exp2_neg_f16 used below v81 returns 1 + 2^-10 for +0 and 1 - 2^-10 for -0
+// (measured on hexagon-sim for v69 and v73). The factor is applied to the O and l accumulators once
+// per KV block, so the error compounds as (1 +/- 2^-10)^n_blocks and over-weights early keys on long
+// contexts (relative weight ~1.65x after 512 blocks of 64 keys). The correction is only enabled for
+// v69 (__HVX_ARCH__ < 73); on v73 and newer this helper is a no-op and the generated code is unchanged.
+static inline HVX_Vector fa_exp2_rescale_unity(HVX_Vector x_src, HVX_Vector e) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    const HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(x_src, Q6_Vh_vsplat_R(0x7FFF)), Q6_V_vzero());
+    return Q6_V_vmux_QVV(q_zero, Q6_Vh_vsplat_R(0x3C00), e);
+#else
+    (void) x_src;
+    return e;
+#endif
+}
+
 static __attribute__((noinline)) void fa_hvx_zero_acc(float * dst, uint32_t n) {
     hvx_splat_f32_a((uint8_t *) dst, 0, n);
 }
@@ -1437,7 +1453,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
     const HVX_Vector m_new    = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
     const HVX_Vector diff_vec = HVX_OP_SUB_F32(m_prev, m_new);
     const HVX_Vector diff_f16 = hvx_vec_f32_to_f16(diff_vec, diff_vec);
-    const HVX_Vector ms_f16   = hvx_vec_exp2_neg_f16(hvx_vec_mul_f16_f16(diff_f16, v_log2e));
+    const HVX_Vector ms_f16   = fa_exp2_rescale_unity(diff_f16, hvx_vec_exp2_neg_f16(hvx_vec_mul_f16_f16(diff_f16, v_log2e)));
     const HVX_Vector ms_vec   = Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16));
 
     const HVX_Vector v_m_f16 = hvx_vec_f32_to_f16(m_new, m_new);
@@ -2627,6 +2643,30 @@ static void fa_q_load_thread(const htp_thread_t * th, unsigned int n, unsigned i
         const uint32_t d_limit  = factx->is_q_fp32 ? DK / 32 : DK / 64;
 
         uint8_t * q_flat = (uint8_t *) factx->vtcm_q_dma;
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+        // v69 HMX has fixed-function identity output scaling (HMX_SET_BIAS is a no-op).
+        // When Q is FP32, fold QK scale in FP32 BEFORE FP16 conversion to preserve full
+        // dynamic range and avoid double-rounding at long context.
+        if (factx->is_q_fp32 && factx->scale_f32 != 1.0f) {
+            union { float f; uint32_t u; } sc = { .f = factx->scale_f32 };
+            const HVX_Vector v_scale = Q6_V_vsplat_R(sc.u);
+            const uint32_t   n_vec   = (uint32_t) (DK / 32);
+            const uint32_t   n_rem   = (uint32_t) (DK % 32);
+            for (size_t r = start; r < g_rows_end; ++r) {
+                const size_t q_idx = fastdiv(r, &factx->div_G);
+                const size_t h_idx = fastmodulo(r, G, &factx->div_G);
+                const size_t off   = args->q_transposed ? (h_idx * args->n_rows_q + q_idx) : (q_idx * G + h_idx);
+                float *      row   = (float *) (q_flat + off * DK * sizeof(float));
+                HVX_UVector * pv   = (HVX_UVector *) row;
+                for (uint32_t d = 0; d < n_vec; ++d) {
+                    pv[d] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(pv[d], v_scale));
+                }
+                for (uint32_t k = n_vec * 32; k < n_vec * 32 + n_rem; ++k) {
+                    row[k] *= factx->scale_f32;
+                }
+            }
+        }
+#endif
         if (DK_pad != DK) {
             if (factx->is_q_fp32) {
                 hmx_fa_q_prep_fp32_pad(q_tiles, q_flat, start, end, g_rows_end, DK, DK_pad, G, args->n_rows_q, &factx->div_G, args->q_transposed);
@@ -2646,6 +2686,23 @@ static void fa_q_load_thread(const htp_thread_t * th, unsigned int n, unsigned i
             default: hmx_fa_q_prep_fp16(   q_tiles, q_flat, start, end, g_rows_end, DK, G, args->n_rows_q, &factx->div_G, d_limit, args->q_transposed); break;
             }
         }
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+        // When Q is already FP16, fold QK scale into packed FP16 Q tiles in HVX.
+        if (!factx->is_q_fp32 && factx->scale_f32 != 1.0f) {
+            union { __fp16 f; uint16_t u; } sc = { .f = factx->scale };
+            const HVX_Vector v_scale   = Q6_Vh_vsplat_R(sc.u);
+            const uint32_t   n_tiles_d = (uint32_t) (DK_pad / 32);
+            for (size_t r = start; r < g_rows_end; r += 2) {
+                const size_t r0       = r / HMX_FP16_TILE_N_ROWS;
+                const size_t r1       = r % HMX_FP16_TILE_N_ROWS;
+                __fp16 *     out_base = q_tiles + r0 * HMX_FP16_TILE_N_ROWS * DK_pad;
+                for (uint32_t d = 0; d < n_tiles_d; ++d) {
+                    HVX_Vector * pv = &((HVX_Vector *) (out_base + d * HMX_FP16_TILE_N_ELMS))[r1 / 2];
+                    *pv             = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(*pv, v_scale));
+                }
+            }
+        }
+#endif
     }
 
     // Synchronize threads before zeroing out vtcm_o_tiles[0] to prevent race condition
@@ -3588,7 +3645,8 @@ static __attribute__((noinline)) void fa_softmax_update_mld(
     const HVX_Vector     v_m_curr1       = Q6_Vsf_vmax_VsfVsf(m_prev_v1, Q6_V_hi_W(rowmax_acc_pair));
     const HVX_Vector     v_m_diff0       = HVX_OP_SUB_F32(m_prev_v0, v_m_curr0);
     const HVX_Vector     v_m_diff1       = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
-    const HVX_Vector     exp_m_diff_f16  = fa_exp2_neg_f16(hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1));
+    const HVX_Vector     v_m_diff_f16    = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
+    const HVX_Vector     exp_m_diff_f16  = fa_exp2_rescale_unity(v_m_diff_f16, fa_exp2_neg_f16(v_m_diff_f16));
     const HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
     const HVX_Vector     l_prev_v0       = vtcm_l_vec[t0];
     const HVX_Vector     l_prev_v1       = vtcm_l_vec[t1];
@@ -4025,7 +4083,7 @@ static inline void fa_softmax_impl(
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
         HVX_Vector v_m_diff_f16   = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
-        HVX_Vector exp_m_diff_f16 = fa_exp2_neg_f16(v_m_diff_f16);
+        HVX_Vector exp_m_diff_f16 = fa_exp2_rescale_unity(v_m_diff_f16, fa_exp2_neg_f16(v_m_diff_f16));
 
         HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
         HVX_Vector exp_m_diff0 = Q6_V_lo_W(exp_m_diff_pair);
@@ -4623,7 +4681,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
         HVX_Vector     v_m_diff_f16    = hvx_vec_f32_to_f16(v_m_diff0, v_m_diff1);
-        HVX_Vector     exp_m_diff_f16  = hvx_vec_exp2_neg_f16(v_m_diff_f16);
+        HVX_Vector     exp_m_diff_f16  = fa_exp2_rescale_unity(v_m_diff_f16, hvx_vec_exp2_neg_f16(v_m_diff_f16));
         HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
         HVX_Vector     exp_m_diff0     = Q6_V_lo_W(exp_m_diff_pair);
         HVX_Vector     exp_m_diff1     = Q6_V_hi_W(exp_m_diff_pair);
@@ -5007,7 +5065,7 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)job->hmx_scales));
     const size_t   dot_stride = n_dot_tiles * HMX_FP16_TILE_N_ELMS;
     const uint32_t dot_range  = (uint32_t) (n_dot_tiles * HMX_FP16_TILE_SIZE - 1u);
-    const bool     use_deep   = (n_dot_tiles <= 32u);
+    const bool     use_deep   = (n_dot_tiles <= HMX_DEEP_F16_MAX_TILES);
     const uint32_t full_mask  = (n_col_tiles < 32u) ? ((1u << n_col_tiles) - 1u) : ~0u;
     for (size_t r = 0; r < n_row_tiles; ++r) {
         const uint32_t cmask = tile_cmask ? (tile_cmask[r] & full_mask) : full_mask;
@@ -5021,6 +5079,16 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
         if (use_deep) {
             if (cmask == full_mask) {
                 for (size_t c = 0; c < n_col_tiles; ++c) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+                    (void) dot_range;
+                    hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, (uint32_t) n_dot_tiles);
+                    asm volatile(
+                        HMX_STORE_AFTER_F16("%0", "%1")
+                        :
+                        : "r"(out_tile), "r"(0)
+                        : "memory"
+                    );
+#else
                     asm volatile(
                         HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
                         HMX_STORE_AFTER_F16("%3", "%4")
@@ -5028,12 +5096,23 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
                         : "r"(dot_range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
                         : "memory"
                     );
+#endif
                     col_tiles += dot_stride;
                     out_tile  += HMX_FP16_TILE_N_ELMS;
                 }
             } else {
                 for (size_t c = 0; c < n_col_tiles; ++c) {
                     if (cmask & (1u << c)) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+                        (void) dot_range;
+                        hmx_load_mpy_deep_f16_v69(row_tiles, col_tiles, (uint32_t) n_dot_tiles);
+                        asm volatile(
+                            HMX_STORE_AFTER_F16("%0", "%1")
+                            :
+                            : "r"(out_tile), "r"(0)
+                            : "memory"
+                        );
+#else
                         asm volatile(
                             HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
                             HMX_STORE_AFTER_F16("%3", "%4")
@@ -5041,6 +5120,7 @@ static void hmx_fa_qk_dot_worker(const htp_thread_t * th, void * data) {
                             : "r"(dot_range), "r"(row_tiles), "r"(col_tiles), "r"(out_tile), "r"(0)
                             : "memory"
                         );
+#endif
                     }
                     col_tiles += dot_stride;
                     out_tile  += HMX_FP16_TILE_N_ELMS;
@@ -5103,7 +5183,7 @@ static void hmx_fa_o_update_worker(const htp_thread_t * th, void * data) {
         __fp16       * o_tile_out = o_curr + r * HMX_FP16_TILE_N_ELMS;
 
         if (cmask == full_mask) {
-            if (n_col_tiles <= 32u) {
+            if (n_col_tiles <= HMX_DEEP_F16_MAX_TILES) {
                 const uint32_t pv_range = (uint32_t) (n_col_tiles * HMX_FP16_TILE_SIZE - 1u);
                 for (size_t c = 0; c < DV_tiles; ++c) {
                     hmx_fa_o_update_tile_deep(d_diag, o_rc, p_tile_in, v_tile_in, o_tile_out, pv_range);
