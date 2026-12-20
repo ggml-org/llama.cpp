@@ -5,6 +5,7 @@
 // one sub-group of 4 x WARP_SIZE work-items per row: the most rows one launch can take
 static constexpr int64_t LI_F32_MAX_ROWS = INT32_MAX / (4 * WARP_SIZE) * 4;
 
+template <bool use_fp16>
 static void lightning_indexer_f32_sycl(
         const char * q, const char * k, const char * w, const char * m, float * dst,
         int64_t n_embd, int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
@@ -80,15 +81,15 @@ static void lightning_indexer_f32_sycl(
                             const int64_t idx = lane_base + j;
                             const int64_t ib  = idx / QK4_0;
                             const int iqs     = idx % (QK4_0/2);
-                            dfloat2 kv;
+                            dfloat2_t<use_fp16> kv;
                             if (k_type == GGML_TYPE_Q4_0) {
-                                dequantize_q4_0(k_base, ib, iqs, kv);
+                                dequantize_q4_0<use_fp16>(k_base, ib, iqs, kv);
                             } else if (k_type == GGML_TYPE_Q4_1) {
-                                dequantize_q4_1(k_base, ib, iqs, kv);
+                                dequantize_q4_1<use_fp16>(k_base, ib, iqs, kv);
                             } else if (k_type == GGML_TYPE_Q5_0) {
-                                dequantize_q5_0(k_base, ib, iqs, kv);
+                                dequantize_q5_0<use_fp16>(k_base, ib, iqs, kv);
                             } else {
-                                dequantize_q5_1(k_base, ib, iqs, kv);
+                                dequantize_q5_1<use_fp16>(k_base, ib, iqs, kv);
                             }
                             k_local[j] = (idx % QK4_0) < (QK4_0/2) ? static_cast<float>(kv.x()) : static_cast<float>(kv.y());
                         }
@@ -97,8 +98,8 @@ static void lightning_indexer_f32_sycl(
 #pragma unroll
                         for (int64_t pair = 0; pair < ELEMS_PER_LANE / 2; ++pair) {
                             const int64_t elem0 = lane_base + 2 * pair;
-                            dfloat2 kv;
-                            dequantize_q8_0(k_base, elem0 / QK8_0, elem0 % QK8_0, kv);
+                            dfloat2_t<use_fp16> kv;
+                            dequantize_q8_0<use_fp16>(k_base, elem0 / QK8_0, elem0 % QK8_0, kv);
                             k_local[2 * pair + 0] = static_cast<float>(kv.x());
                             k_local[2 * pair + 1] = static_cast<float>(kv.y());
                         }
@@ -107,8 +108,8 @@ static void lightning_indexer_f32_sycl(
 #pragma unroll
                         for (int64_t pair = 0; pair < ELEMS_PER_LANE / 2; ++pair) {
                             const int64_t elem0 = lane_base + 2 * pair;
-                            dfloat2 kv;
-                            dequantize_iq4_nl(k_base, elem0 / QK4_NL, elem0 % QK4_NL, kv);
+                            dfloat2_t<use_fp16> kv;
+                            dequantize_iq4_nl<use_fp16>(k_base, elem0 / QK4_NL, elem0 % QK4_NL, kv);
                             k_local[2 * pair + 0] = static_cast<float>(kv.x());
                             k_local[2 * pair + 1] = static_cast<float>(kv.y());
                         }
@@ -587,17 +588,32 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     }
 
     for (int64_t row0 = 0; row0 < n_batch * n_stream * n_kv; row0 += LI_F32_MAX_ROWS) {
-        lightning_indexer_f32_sycl(
-                (const char *) q->data, (const char *) k->data,
-                (const char *) w->data, (const char *) m->data, (float *) dst->data,
-                n_embd, n_head, n_batch, n_stream, n_kv, nem3,
-                nbq1, nbq2, nbq3,
-                nbk2, nbk3,
-                nbw1, nbw3,
-                nbm1, nbm3,
-                nb1, nb3,
-                k->type,
-                row0,
-                ctx.stream());
+        if (g_ggml_sycl_fp16) {
+            lightning_indexer_f32_sycl<true>(
+                    (const char *) q->data, (const char *) k->data,
+                    (const char *) w->data, (const char *) m->data, (float *) dst->data,
+                    n_embd, n_head, n_batch, n_stream, n_kv, nem3,
+                    nbq1, nbq2, nbq3,
+                    nbk2, nbk3,
+                    nbw1, nbw3,
+                    nbm1, nbm3,
+                    nb1, nb3,
+                    k->type,
+                    row0,
+                    ctx.stream());
+        } else {
+            lightning_indexer_f32_sycl<false>(
+                    (const char *) q->data, (const char *) k->data,
+                    (const char *) w->data, (const char *) m->data, (float *) dst->data,
+                    n_embd, n_head, n_batch, n_stream, n_kv, nem3,
+                    nbq1, nbq2, nbq3,
+                    nbk2, nbk3,
+                    nbw1, nbw3,
+                    nbm1, nbm3,
+                    nb1, nb3,
+                    k->type,
+                    row0,
+                    ctx.stream());
+        }
     }
 }

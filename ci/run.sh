@@ -122,7 +122,8 @@ if [ ! -z ${GG_BUILD_SYCL} ]; then
     export ZES_ENABLE_SYSMAN=1
     # to circumvent precision issues on CPY operations
     export SYCL_PROGRAM_COMPILE_OPTIONS="-cl-fp32-correctly-rounded-divide-sqrt"
-    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_F16=ON"
+    export GGML_SYCL_OPT_BY_F16=1 # Enable optimization by using f16 operations in SYCL running time
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx"
 fi
 
 if [ ! -z ${GG_BUILD_VULKAN} ]; then

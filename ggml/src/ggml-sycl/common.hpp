@@ -138,11 +138,8 @@ enum ggml_sycl_dynamic_precision {
     GGML_SYCL_DYNAMIC_PRECISION_TF32,
     GGML_SYCL_DYNAMIC_PRECISION_F32,
 };
-#ifdef GGML_SYCL_F16
-static constexpr int GGML_SYCL_DYNAMIC_PRECISION_DEFAULT = GGML_SYCL_DYNAMIC_PRECISION_F16;
-#else
-static constexpr int GGML_SYCL_DYNAMIC_PRECISION_DEFAULT = GGML_SYCL_DYNAMIC_PRECISION_F32;
-#endif
+
+extern int g_ggml_sycl_fp16;
 extern int g_ggml_sycl_dynamic_precision;
 // GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: the XMX type an F32 src1 request may run on instead of f32
 // (TF32, or BF16 which also allows tf32). F32 (default): none. F16: src1 requests are ignored.
@@ -258,13 +255,10 @@ static void crash() {
 #define GGML_SYCL_ASSUME(x)
 #endif // DPCT_COMPAT_RT_VERSION >= 11100
 
-#ifdef GGML_SYCL_F16
-typedef sycl::half dfloat; // dequantize float
-typedef sycl::half2 dfloat2;
-#else
-typedef float dfloat; // dequantize float
-typedef sycl::float2 dfloat2;
-#endif // GGML_SYCL_F16
+template <bool use_fp16>
+using dfloat_t = std::conditional_t<use_fp16, sycl::half, float>;
+template <bool use_fp16>
+using dfloat2_t = std::conditional_t<use_fp16, sycl::half2, sycl::float2>;
 
 #define MMVQ_MAX_BATCH_SIZE  8
 
@@ -1054,22 +1048,24 @@ static __dpct_inline__ void ggml_sycl_mad(float & acc, const sycl::float2 v, con
     acc += v.y() * u.y();
 }
 
+template <bool use_fp16>
 static __dpct_inline__ void ggml_sycl_mad(float & acc, const sycl::half2 v, const sycl::half2 u) {
-#ifdef GGML_SYCL_F16
+    if constexpr (use_fp16) {
     const sycl::float2 tmp = (v * u).template convert<float, sycl::rounding_mode::automatic>();
     acc += tmp.x() + tmp.y();
-#else
+    } else {
     const sycl::float2 tmpv = __half22float2(v);
     const sycl::float2 tmpu = __half22float2(u);
     acc += tmpv.x() * tmpu.x();
     acc += tmpv.y() * tmpu.y();
-#endif // GGML_SYCL_F16
+    }
 }
 
+template <bool use_fp16>
 static __dpct_inline__ void ggml_sycl_mad(sycl::half2 & acc, const sycl::half2 v, const sycl::half2 u) {
-#ifdef GGML_SYCL_F16
-    acc += v*u;
-#else
+    if constexpr (use_fp16) {
+        acc += v*u;
+    } else {
     const sycl::float2 tmpv = __half22float2(v);
     const sycl::float2 tmpu = __half22float2(u);
     sycl::float2 tmpacc = __half22float2(acc);
@@ -1077,7 +1073,7 @@ static __dpct_inline__ void ggml_sycl_mad(sycl::half2 & acc, const sycl::half2 v
     // tmpacc.y += tmpv.y() * tmpu.y();
     sycl::float2 tmp1(tmpacc.x() + tmpv.x() * tmpu.x(), tmpacc.y() + tmpv.y() * tmpu.y());
     acc = make_half2(tmp1.x(), tmp1.y());
-#endif // GGML_SYCL_F16
+    }
 }
 
 template <int n>

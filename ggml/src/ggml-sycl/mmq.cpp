@@ -182,6 +182,7 @@ load_tiles_q4_1(const void *__restrict__ vx, int *__restrict__ x_ql,
     }
 }
 
+template <bool use_fp16>
 static __dpct_inline__ float vec_dot_q4_1_q8_1_mul_mat(
     const int *__restrict__ x_ql, const sycl::half2 *__restrict__ x_dm,
     const int *__restrict__ x_qh, const int *__restrict__ x_sc,
@@ -199,9 +200,15 @@ static __dpct_inline__ float vec_dot_q4_1_q8_1_mul_mat(
         u[2*l+1] = y_qs[j * WARP_SIZE + (kyqs + l + QI4_1) % WARP_SIZE];
     }
 
-    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMQ>
-        (&x_ql[i * (WARP_SIZE + 1) + k], u, x_dm[i * (WARP_SIZE/QI4_1) + i/QI4_1 + k/QI4_1],
-         y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    if constexpr (use_fp16) {
+        return vec_dot_q4_1_q8_1_impl<true, VDR_Q4_1_Q8_1_MMQ>
+            (&x_ql[i * (WARP_SIZE + 1) + k], u, x_dm[i * (WARP_SIZE/QI4_1) + i/QI4_1 + k/QI4_1],
+             y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    } else {
+        return vec_dot_q4_1_q8_1_impl<false, VDR_Q4_1_Q8_1_MMQ>
+            (&x_ql[i * (WARP_SIZE + 1) + k], u, x_dm[i * (WARP_SIZE/QI4_1) + i/QI4_1 + k/QI4_1],
+             y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    }
 }
 
 template <int mmq_y>
@@ -383,6 +390,7 @@ load_tiles_q5_1(const void *__restrict__ vx, int *__restrict__ x_ql,
     }
 }
 
+template <bool use_fp16>
 static __dpct_inline__ float vec_dot_q5_1_q8_1_mul_mat(
     const int *__restrict__ x_ql, const sycl::half2 *__restrict__ x_dm,
     const int *__restrict__ x_qh, const int *__restrict__ x_sc,
@@ -401,8 +409,15 @@ static __dpct_inline__ float vec_dot_q5_1_q8_1_mul_mat(
         u[2*l+1] = y_qs[j * WARP_SIZE + (kyqs + l + QI5_1) % WARP_SIZE];
     }
 
-    return vec_dot_q8_1_q8_1_impl<QR5_1*VDR_Q5_1_Q8_1_MMQ>
-        (&x_ql[i * (2*WARP_SIZE + 1) + 2 * k], u, x_dm[index_bx], y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    if constexpr (use_fp16) {
+        return vec_dot_q8_1_q8_1_impl<true, QR5_1*VDR_Q5_1_Q8_1_MMQ>
+            (&x_ql[i * (2*WARP_SIZE + 1) + 2 * k], u, x_dm[index_bx],
+             y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    } else {
+        return vec_dot_q8_1_q8_1_impl<false, QR5_1*VDR_Q5_1_Q8_1_MMQ>
+            (&x_ql[i * (2*WARP_SIZE + 1) + 2 * k], u, x_dm[index_bx],
+             y_ds[j * (WARP_SIZE/QI8_1) + (2*k/QI8_1) % (WARP_SIZE/QI8_1)]);
+    }
 }
 
 template <int mmq_y>
@@ -1379,7 +1394,7 @@ template <bool need_check> static void
 #define  MMQ_Y_Q4_1_PASCAL 64
 #define NWARPS_Q4_1_PASCAL 8
 
-template <bool need_check> static void
+template <bool need_check, bool use_fp16> static void
     mul_mat_q4_1(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst,
@@ -1398,7 +1413,7 @@ template <bool need_check> static void
                                tile_x_qs_q4_1, tile_x_dm_q4_1);
     mul_mat_q<QK4_1, QR4_1, QI4_1, true, block_q4_1, mmq_x, mmq_y, nwarps,
               load_tiles_q4_1<mmq_y, nwarps, need_check>, VDR_Q4_1_Q8_1_MMQ,
-              vec_dot_q4_1_q8_1_mul_mat>(
+              vec_dot_q4_1_q8_1_mul_mat<use_fp16>>(
         vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, tile_x_ql,
         tile_x_dm, tile_x_qh, tile_x_sc, item_ct1, tile_y_qs, tile_y_ds);
 }
@@ -1465,7 +1480,7 @@ template <bool need_check> static void
 #define  MMQ_Y_Q5_1_PASCAL 64
 #define NWARPS_Q5_1_PASCAL 8
 
-template <bool need_check> static void
+template <bool need_check, bool use_fp16> static void
 mul_mat_q5_1(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int ncols_y, const int nrows_y, const int nrows_dst,
@@ -1484,7 +1499,7 @@ mul_mat_q5_1(
                                tile_x_ql_q5_1, tile_x_dm_q5_1);
     mul_mat_q<QK5_1, QR5_1, QI5_1, true, block_q5_1, mmq_x, mmq_y, nwarps,
               load_tiles_q5_1<mmq_y, nwarps, need_check>, VDR_Q5_1_Q8_1_MMQ,
-              vec_dot_q5_1_q8_1_mul_mat>(
+              vec_dot_q5_1_q8_1_mul_mat<use_fp16>>(
         vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, tile_x_ql,
         tile_x_dm, tile_x_qh, tile_x_sc, item_ct1, tile_y_qs, tile_y_ds);
 }
@@ -1872,7 +1887,7 @@ static void ggml_mul_mat_q4_1_q8_1_sycl(const void *vx, const void *vy,
     const sycl::range<3> block_nums(1, block_num_y, block_num_x);
     const sycl::range<3> block_dims(1, nwarps, WARP_SIZE);
 
-    const auto launch = [&](auto need_check) {
+    const auto launch = [&](auto need_check, auto use_fp16_tag) {
         /*
         DPCT1049:22: The work-group size passed to the SYCL kernel may exceed
         the limit. To get the device limit, query
@@ -1895,7 +1910,7 @@ static void ggml_mul_mat_q4_1_q8_1_sycl(const void *vx, const void *vy,
             cgh.parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
-                    mul_mat_q4_1<decltype(need_check)::value>(
+                    mul_mat_q4_1<decltype(need_check)::value, decltype(use_fp16_tag)::value>(
                         vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y,
                         nrows_dst, item_ct1,
                         get_pointer(tile_x_qs_q4_1_acc_ct1),
@@ -1907,9 +1922,11 @@ static void ggml_mul_mat_q4_1_q8_1_sycl(const void *vx, const void *vy,
     };
 
     if (nrows_x % mmq_y == 0) {
-        launch(std::false_type{});
+        if (g_ggml_sycl_fp16) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
     } else {
-        launch(std::true_type{});
+        if (g_ggml_sycl_fp16) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
     }
 }
 catch (sycl::exception const &exc) {
@@ -2038,7 +2055,7 @@ static void ggml_mul_mat_q5_1_q8_1_sycl(const void *vx, const void *vy,
     const sycl::range<3> block_nums(1, block_num_y, block_num_x);
     const sycl::range<3> block_dims(1, nwarps, WARP_SIZE);
 
-    const auto launch = [&](auto need_check) {
+    const auto launch = [&](auto need_check, auto use_fp16_tag) {
         /*
         DPCT1049:26: The work-group size passed to the SYCL kernel may exceed
         the limit. To get the device limit, query
@@ -2061,7 +2078,7 @@ static void ggml_mul_mat_q5_1_q8_1_sycl(const void *vx, const void *vy,
             cgh.parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
-                    mul_mat_q5_1<decltype(need_check)::value>(
+                    mul_mat_q5_1<decltype(need_check)::value, decltype(use_fp16_tag)::value>(
                         vx, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y,
                         nrows_dst, item_ct1,
                         get_pointer(tile_x_ql_q5_1_acc_ct1),
@@ -2073,9 +2090,11 @@ static void ggml_mul_mat_q5_1_q8_1_sycl(const void *vx, const void *vy,
     };
 
     if (nrows_x % mmq_y == 0) {
-        launch(std::false_type{});
+        if (g_ggml_sycl_fp16) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
     } else {
-        launch(std::true_type{});
+        if (g_ggml_sycl_fp16) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
     }
 }
 catch (sycl::exception const &exc) {

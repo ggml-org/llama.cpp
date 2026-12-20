@@ -84,7 +84,7 @@ typedef void (*fattn_kernel_t)(
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
 
-template <int D, int nthreads>
+template <bool use_fp16, int D, int nthreads>
 static __dpct_inline__ float vec_dot_fattn_vec_KQ_f16(const char * __restrict__ K_c,
                                                       const void * __restrict__ Q_v,
                                                       const int * __restrict__ Q_q8,
@@ -106,11 +106,12 @@ static __dpct_inline__ float vec_dot_fattn_vec_KQ_f16(const char * __restrict__ 
             K_h2 + k_KQ_0 + (sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_local_id(2) % nthreads) * cpy_ne);
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-#ifdef GGML_SYCL_F16
-            ggml_sycl_mad(sum,                tmp[k_KQ_1] , ((const sycl::half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#else
-            ggml_sycl_mad(sum, __half22float2(tmp[k_KQ_1]), ((const sycl::float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#endif // GGML_SYCL_F16
+            if constexpr (use_fp16) {
+                ggml_sycl_mad<true>(sum, tmp[k_KQ_1], ((const sycl::half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+            } else {
+                ggml_sycl_mad(sum, __half22float2(tmp[k_KQ_1]),
+                              ((const sycl::float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+            }
         }
     }
 
@@ -402,7 +403,6 @@ static __dpct_inline__ void dequantize_V_q4_0(const void * __restrict__ vx, void
 
     const int8_t * q8 = (const int8_t *) &q;
 
-#ifdef GGML_SYCL_F16
     if constexpr (std::is_same_v<T, sycl::half>) {
         const sycl::half2 d = sycl::half2(x[ib].d);
 
@@ -411,7 +411,6 @@ static __dpct_inline__ void dequantize_V_q4_0(const void * __restrict__ vx, void
             ((sycl::half2 *) dst)[l0 / 2] = d * sycl::half2(q8[l0 + 0], q8[l0 + 1]);
         }
     } else
-#endif // GGML_SYCL_F16
     if constexpr (std::is_same_v<T, float>) {
         const float d = x[ib].d;
 
@@ -440,7 +439,6 @@ static __dpct_inline__ void dequantize_V_q4_1(const void * __restrict__ vx, void
 
     const int8_t * q8 = (const int8_t *) &q;
 
-#ifdef GGML_SYCL_F16
     if constexpr (std::is_same_v<T, sycl::half>) {
         const sycl::half2 dm = x[ib].dm;
         const sycl::half2 d  = sycl::half2(dm[0]);
@@ -451,7 +449,6 @@ static __dpct_inline__ void dequantize_V_q4_1(const void * __restrict__ vx, void
             ((sycl::half2 *) dst)[l0 / 2] = d * sycl::half2(q8[l0 + 0], q8[l0 + 1]) + m;
         }
     } else
-#endif // GGML_SYCL_F16
     if constexpr (std::is_same_v<T, float>) {
         const sycl::float2 dm = (x[ib].dm).template convert<float, sycl::rounding_mode::automatic>();
 
@@ -492,7 +489,6 @@ static __dpct_inline__ void dequantize_V_q5_0(const void * __restrict__ vx, void
 
     const int8_t * q8 = (const int8_t *) &q;
 
-#ifdef GGML_SYCL_F16
     if constexpr (std::is_same_v<T, sycl::half>) {
         const sycl::half2 d = sycl::half2(x[ib].d);
 
@@ -501,7 +497,6 @@ static __dpct_inline__ void dequantize_V_q5_0(const void * __restrict__ vx, void
             ((sycl::half2 *) dst)[l0 / 2] = d * sycl::half2(q8[l0 + 0], q8[l0 + 1]);
         }
     } else
-#endif // GGML_SYCL_F16
     if constexpr (std::is_same_v<T, float>) {
         const float d = x[ib].d;
 
@@ -540,7 +535,6 @@ static __dpct_inline__ void dequantize_V_q5_1(const void * __restrict__ vx, void
 
     const int8_t * q8 = (const int8_t *) &q;
 
-#ifdef GGML_SYCL_F16
     if constexpr (std::is_same_v<T, sycl::half>) {
         const sycl::half2 dm = x[ib].dm;
         const sycl::half2 d  = sycl::half2(dm[0]);
@@ -551,7 +545,6 @@ static __dpct_inline__ void dequantize_V_q5_1(const void * __restrict__ vx, void
             ((sycl::half2 *) dst)[l0 / 2] = d * sycl::half2(q8[l0 + 0], q8[l0 + 1]) + m;
         }
     } else
-#endif // GGML_SYCL_F16
     if constexpr (std::is_same_v<T, float>) {
         const sycl::float2 dm = (x[ib].dm).template convert<float, sycl::rounding_mode::automatic>();
 
@@ -575,7 +568,6 @@ static __dpct_inline__ void dequantize_V_q8_0(const void * __restrict__ vx, void
     int8_t qs[ne];
     ggml_sycl_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
-#ifdef GGML_SYCL_F16
     if constexpr (std::is_same<T, sycl::half>::value) {
         const sycl::half2 d = sycl::half2(x[ib].d);
 
@@ -584,7 +576,6 @@ static __dpct_inline__ void dequantize_V_q8_0(const void * __restrict__ vx, void
             ((sycl::half2 *) dst)[l0 / 2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
         }
     } else
-#endif // GGML_SYCL_F16
     if constexpr (std::is_same<T, float>::value) {
         const float d = x[ib].d;
 
@@ -597,10 +588,10 @@ static __dpct_inline__ void dequantize_V_q8_0(const void * __restrict__ vx, void
     }
 }
 
-template <int type_K, int D, int nthreads, int warp_size>
+template <bool use_fp16, int type_K, int D, int nthreads, int warp_size>
 constexpr vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
-        return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
+        return vec_dot_fattn_vec_KQ_f16<use_fp16, D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q4_0) {
         return vec_dot_fattn_vec_KQ_q4_0<D, nthreads, warp_size>;
     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
