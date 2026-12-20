@@ -2584,9 +2584,6 @@ class TextModel(ModelBase):
         if chkhsh == "01afdd8ef5978ceb978175f65f846c9773537eeb4ae45ab9c5242bd8bf2224a6":
             # ref: https://huggingface.co/BILGEM-AI/Bilge-9B-base
             res = "bilge"
-        if chkhsh == "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6":
-            # ref: https://huggingface.co/empero-ai/Quark-150M-32K-Base
-            res = "gpt-2"
 
         if res is None:
             logger.warning("\n")
