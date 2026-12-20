@@ -20,6 +20,7 @@ struct unicode_cpt_flags {
         LOWERCASE       = 0x0200,  // regex: \p{Ll}
         UPPERCASE       = 0x0400,  // regex: \p{Lu}
         NFD             = 0x0800,
+        TITLECASE       = 0x1000,  // regex: \p{Lt}
     };
 
     // codepoint type
@@ -36,6 +37,7 @@ struct unicode_cpt_flags {
     uint16_t is_lowercase   : 1;  // regex: \p{Ll}
     uint16_t is_uppercase   : 1;  // regex: \p{Lu}
     uint16_t is_nfd         : 1;
+    uint16_t is_titlecase   : 1;  // regex: \p{Lt}
 
     // decode from uint16
     inline unicode_cpt_flags(const uint16_t flags = 0) {
@@ -54,6 +56,7 @@ struct unicode_cpt_flags {
         is_lowercase   = (flags & LOWERCASE)   ? 1 : 0;
         is_uppercase   = (flags & UPPERCASE)   ? 1 : 0;
         is_nfd         = (flags & NFD)         ? 1 : 0;
+        is_titlecase   = (flags & TITLECASE)   ? 1 : 0;
 #else
 #error Unexpected or undefined __BYTE_ORDER__
 #endif
@@ -76,6 +79,7 @@ struct unicode_cpt_flags {
             + is_lowercase   * LOWERCASE
             + is_uppercase   * UPPERCASE
             + is_nfd         * NFD
+            + is_titlecase   * TITLECASE
             ;
 
         return result;
@@ -92,6 +96,7 @@ struct unicode_cpt_flags {
 size_t unicode_len_utf8(char src);
 
 std::string unicode_cpt_to_utf8  (uint32_t cpt);
+void        unicode_cpt_to_utf8  (uint32_t cpt, std::string & out); // append to out
 uint32_t    unicode_cpt_from_utf8(const std::string & utf8, size_t & offset);
 
 std::vector<uint32_t> unicode_cpts_from_utf8(const std::string & utf8);
@@ -110,4 +115,20 @@ uint32_t unicode_tolower(uint32_t cpt);
 
 bool unicode_cpt_is_han(uint32_t cpt);
 
-std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode = true);
+// hand-written splitters, used as fast paths of llama_vocab_regex
+std::vector<size_t> unicode_split_gpt2       (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_llama3     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_llama3_nc  (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_k2_horizon (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_qwen2      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_qwen35     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_kimi_k2    (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_afmoe      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_newlines   (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_raon       (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_digits     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_digit      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_digit_run  (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_cjk        (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_youtu      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
+std::vector<size_t> unicode_split_flint_words(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
