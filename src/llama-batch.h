@@ -19,11 +19,13 @@ struct llama_solo_layout {
     int32_t depth = 0;
     llama_adapter_lora * adapter = nullptr;
 
-    static bool valid(int32_t d) { return d >= 1 && d <= 10; }
-    int32_t rows() const { return 3*depth + 2; }
-    int32_t logical(int32_t row) const { return row > depth ? row - depth : row; }
+    bool draft_only = false;
+
+    static bool valid(int32_t d) { return d >= 1 && d <= UINT16_MAX; }
+    int32_t rows() const { return draft_only ? depth+1 : 3*depth + 2; }
+    int32_t logical(int32_t row) const { return !draft_only && row > depth ? row - depth : row; }
     bool visible(int32_t query, int32_t key, int32_t window) const {
-        if (query <= depth && key > query) {
+        if (!draft_only && query <= depth && key > query) {
             return false;
         }
         return !window || logical(query) - logical(key) < window;

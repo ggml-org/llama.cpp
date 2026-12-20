@@ -1125,13 +1125,15 @@ extern "C" {
 
     // Experimental single-sequence Glimmer verification. The first depth+1
     // tokens are causal. The remaining 2*depth+1 tokens share draft attention.
-    // Requires explicit contiguous positions, all logits, and depth in [1,10].
+    // In draft-only mode all depth+1 rows receive the adapter and share attention.
+    // Requires explicit contiguous positions and all logits in one microbatch.
     // The caller must discard provisional KV entries before the next decode.
     LLAMA_API int32_t llama_decode_solospec(
                   struct llama_context * ctx,
                 struct llama_batch_ext * batch,
              struct llama_adapter_lora * adapter,
-                               int32_t   depth);
+                               int32_t   depth,
+                                  bool   draft_only);
 
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)

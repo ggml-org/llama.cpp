@@ -2475,6 +2475,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout s
             !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
             !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
             batch_inp.tokens.size() != size_t(solo.rows()) || batch_inp.tokens.size() > cparams.n_ubatch ||
+            batch_inp.tokens.size() > cparams.n_batch ||
             !sampling.samplers.empty()) {
             return -1;
         }
@@ -5654,11 +5655,11 @@ void llama_opt_epoch(
         callback_eval);
 }
 
-int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth) {
+int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
     if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
         return -1;
     }
-    return ctx->decode(*batch, {depth, adapter});
+    return ctx->decode(*batch, {depth, adapter, draft_only});
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

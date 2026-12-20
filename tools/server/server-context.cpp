@@ -62,10 +62,8 @@ static common_speculative_output_limits server_output_limits(const common_params
     }
 
     if (params.speculative.use_solo()) {
-        const int d = params.speculative.draft.n_max;
-        if (d >= 1 && d <= 10) {
-            return {3*d+2, 3*d+2};
-        }
+        const int rows = params.speculative.solo_rows();
+        return {rows, rows};
     }
 
     auto result = common_speculative_get_output_limits(
@@ -1338,6 +1336,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (params_base.speculative.use_solo()) {
+            const int rows = params_base.speculative.solo_rows();
+            if (!rows || rows > params_base.n_batch || rows > params_base.n_ubatch) {
+                SRV_ERR("invalid SoloSpec depth or insufficient batch capacity (required rows: %d)\n", rows);
+                return false;
+            }
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;

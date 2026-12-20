@@ -1939,6 +1939,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     if (auto * adapter = ubatch.solo.adapter) {
         if (auto * lw = adapter->get_weight(w)) {
+            if (ubatch.solo.draft_only) {
+                auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur));
+                return ggml_add(ctx0, res, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            }
             const int v = ubatch.solo.depth + 1;
             const int d = ubatch.solo.rows() - v;
             GGML_ASSERT(cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res));

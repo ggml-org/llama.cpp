@@ -225,16 +225,19 @@ struct common_speculative_solo final : common_speculative_impl {
     static constexpr llama_token mask = 201818;
     llama_context * ctx;
     llama_adapter_lora_ptr adapter;
+    const bool two_pass;
+    const int32_t rows;
     llama_tokens next;
     llama_pos pending = -1;
     bool ready = false;
 
     common_speculative_solo(const common_params_speculative & p, uint32_t count)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SOLOSPEC, count, p.draft.n_max),
-          ctx(p.draft.ctx_tgt) {
-        if (!ctx || count != 1 || n_max < 1 || n_max > 10 || p.solo_adapter.empty() ||
-                llama_n_ubatch(ctx) < uint32_t(3*n_max+2) || llama_n_batch(ctx) < uint32_t(3*n_max+2)) {
-            throw std::invalid_argument("SoloSpec needs -np 1, depth 1..10, room for 3*depth+2 rows and --spec-solospec-adapter");
+          ctx(p.draft.ctx_tgt), two_pass(p.solo_two_pass), rows(p.solo_rows()) {
+        if (!ctx || count != 1 || !rows || p.solo_adapter.empty() ||
+                llama_n_ubatch(ctx) < uint32_t(rows) || llama_n_batch(ctx) < uint32_t(rows) ||
+                llama_n_ctx_seq(ctx) < uint32_t(rows)) {
+            throw std::invalid_argument("SoloSpec needs -np 1, a positive depth fitting one microbatch and --spec-solospec-adapter");
         }
         auto * model = llama_get_model(ctx);
         auto * vocab = llama_model_get_vocab(model);
@@ -263,8 +266,28 @@ struct common_speculative_solo final : common_speculative_impl {
         pending = -1;
         ready = false;
         if (!p.drafting || (p.n_max >= 0 && p.n_max < n_max) ||
-                int64_t(p.pos0) + 3*n_max + 2 > llama_n_ctx_seq(ctx)) {
+                int64_t(p.pos0) + rows > llama_n_ctx_seq(ctx)) {
             next.clear();
+            return;
+        }
+        if (two_pass) {
+            // Discard the entire draft, including the adapter-conditioned anchor.
+            // The server then verifies these proposals using ordinary causal decode.
+            common_batch batch(ctx);
+            batch.add(p.id_last, p.pos0, 0, true);
+            for (int i = 1; i <= n_max; ++i) {
+                batch.add(mask, p.pos0+i, 0, true);
+            }
+            const int ret = llama_decode_solospec(ctx, batch.get(), adapter.get(), n_max, true);
+            llama_synchronize(ctx);
+            if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, p.pos0, -1)) {
+                throw std::runtime_error("SoloSpec draft rollback failed");
+            }
+            if (ret == 0) {
+                propose(*p.result, 1);
+            } else {
+                LOG_WRN("SoloSpec draft failed (%d), falling back to target decode\n", ret);
+            }
             return;
         }
         pending = p.pos0;
@@ -291,7 +314,7 @@ struct common_speculative_solo final : common_speculative_impl {
         for (int i = 0; i < 2*n_max+1; ++i) {
             packed.add(mask, base+n_max+1+i, 0, true);
         }
-        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max);
+        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false);
         if (ret != 0) {
             return ret == 1 ? -2 : ret;
         }
@@ -308,17 +331,20 @@ struct common_speculative_solo final : common_speculative_impl {
             return;
         }
         ready = false;
+        propose(next, n_max+2+accepted);
+    }
+
+    void propose(llama_tokens & result, int first) {
         const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
         for (int i = 0; i < n_max; ++i) {
-            // Skip the committed verifier prefix (accepted proposals plus the anchor).
-            const float * logits = llama_get_logits_ith(ctx, n_max+2+accepted+i);
-            if (!logits) {
-                next.clear();
+            const float * logits = llama_get_logits_ith(ctx, first+i);
+            if (!logits || !std::all_of(logits, logits+n, [](float x) { return std::isfinite(x); })) {
+                result.clear();
                 return;
             }
             auto * a = std::max_element(logits, logits+mask);
             auto * b = std::max_element(logits+mask+1, logits+n);
-            next.push_back(llama_token((*a >= *b ? a : b) - logits));
+            result.push_back(llama_token((*a >= *b ? a : b) - logits));
         }
     }
 };

@@ -11,10 +11,16 @@ static void check(bool result) {
 }
 
 int main() {
-    for (int d : { INT_MIN, -1, 0, 11, INT_MAX }) {
+    for (int d : { INT_MIN, -1, 0, 65536, INT_MAX }) {
         check(!llama_solo_layout::valid(d));
     }
-    for (int d = 1; d <= 10; ++d) {
+    for (int d = 1; d <= 16; ++d) {
+        llama_solo_layout draft{d, nullptr, true};
+        check(draft.rows() == d+1);
+        for (int i = 0; i <= d; ++i) {
+            check(draft.logical(i) == i && draft.visible(i, d, 0));
+            check(!draft.visible(i, i-2048, 2048));
+        }
         llama_solo_layout layout{d, nullptr};
         check(layout.valid(d));
         check(layout.rows() == 3*d+2);
@@ -34,6 +40,12 @@ int main() {
     }
     common_params_speculative p;
     p.types = common_speculative_types_from_names({"draft-solospec"});
+    p.draft.n_max = 12;
+    check(p.solo_rows() == 38);
+    p.solo_two_pass = true;
+    check(p.solo_rows() == 13);
+    p.draft.n_max = INT_MAX;
+    check(p.solo_rows() == 0);
     p.draft.n_max = 5;
     check(p.use_solo() && common_speculative_n_max(&p) == 5);
     check(common_speculative_type_to_str(p.types.back()) == "draft-solospec");

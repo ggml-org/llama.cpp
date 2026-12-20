@@ -4310,6 +4310,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
 
     add_opt(common_arg(
+        {"--spec-solospec-mode"}, "one-pass|two-pass",
+        "Glimmer SoloSpec mode (default: one-pass). Depth is set by --spec-draft-n-max. Wider drafts may exceed training width.",
+        [](common_params & params, const std::string & mode) {
+            if (mode != "one-pass" && mode != "two-pass") {
+                throw std::invalid_argument("expected one-pass or two-pass");
+            }
+            params.speculative.solo_two_pass = mode == "two-pass";
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spec-solospec-adapter"}, "FNAME",
         "Glimmer SoloSpec draft-only GGUF LoRA (use --spec-type draft-solospec, -np 1)",
         [](common_params & params, const std::string & path) {
