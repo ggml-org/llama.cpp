@@ -9,7 +9,7 @@
 
 namespace spacemit_kernels {
 
-constexpr auto div_round_up(auto up, auto down) {
+template <typename T, typename U> constexpr auto div_round_up(T up, U down) {
     return (up + down - 1) / down;
 }
 
@@ -61,6 +61,8 @@ void forward_flash_attn_ext_f16_tiled_vlen1024_vf16(const ggml_compute_params * 
 void forward_rms_norm_f32(ggml_compute_params * params, ggml_tensor * op);
 
 void forward_norm_f32(ggml_compute_params * params, ggml_tensor * op);
+
+void forward_gated_delta_net_f32(ggml_compute_params * params, ggml_tensor * op);
 
 void forward_cont_with_permute(ggml_compute_params * params, ggml_tensor * op);
 

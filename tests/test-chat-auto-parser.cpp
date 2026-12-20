@@ -86,6 +86,7 @@ static void test_smollm3_analysis(testing & t);
 static void test_marker_separation(testing & t);
 
 // standard_json_tools format tests
+static void test_string_only_arguments_analysis(testing & t);
 static void test_standard_json_tools_formats(testing & t);
 static void test_standard_json_tools_openai(testing & t);
 static void test_standard_json_tools_cohere(testing & t);
@@ -361,7 +362,7 @@ static void render_scenario(const common_chat_template & tmpl,
             inputs.tools = tools;
         }
 
-        std::string output = common_chat_template_direct_apply(tmpl, inputs);
+        std::string output = common_chat_template_direct_apply(tmpl, inputs).str();
 
         LOG_ERR("\n--- Rendered Output ---\n");
         LOG_ERR("%s\n", output.c_str());
@@ -450,7 +451,7 @@ static int debug_single_template(const debug_options & opts) {
         generation_params params = prepare_debug_params(opts, tools);
         common_chat_params            parser_data;
         if (std::optional<common_chat_params> spec_tmpl =
-                common_chat_try_specialized_template(chat_template, template_source, params)) {
+                common_chat_try_specialized_template(chat_template, params)) {
             LOG_ERR("\n");
             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
             parser_data = *spec_tmpl;
@@ -484,8 +485,7 @@ static int debug_single_template(const debug_options & opts) {
 
         if (!std::empty(parser_data.parser)) {
             LOG_ERR("\n=== Generated Parser ===\n");
-            common_peg_arena arena;
-            arena.load(parser_data.parser);
+            const common_peg_arena & arena = parser_data.parser;
             LOG_ERR("%s\n", arena.dump(arena.root()).c_str());
 
             LOG_ERR("\n=== Generated Grammar ===\n");
@@ -559,6 +559,7 @@ int main(int argc, char * argv[]) {
     t.test("laguna-s", test_laguna_s_analysis);
     t.test("laguna-xs2", test_laguna_xs2_analysis);
     t.test("smollm3", test_smollm3_analysis);
+    t.test("string_only_arguments", test_string_only_arguments_analysis);
     t.test("standard_json_tools", test_standard_json_tools_formats);
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
@@ -2079,6 +2080,25 @@ static json build_test_tools() {
     });
 }
 
+static void test_string_only_arguments_analysis(testing & t) {
+    // Apertus-8B-Instruct-2509 concatenates the JSON arguments directly.
+    common_chat_template tmpl(R"(
+        {%- for message in messages -%}
+            {{- message.role + ':' + message.content -}}
+            {%- for call in message.tool_calls -%}
+                {{- '<|tools_prefix|>[{"' + call.function.name + '": ' + call.function.arguments + '}]<|tools_suffix|>' -}}
+            {%- endfor -%}
+        {%- endfor -%}
+    )", "", "");
+
+    if (t.assert_true("template analysis succeeded", tmpl.analysis != nullptr)) {
+        const auto & format = tmpl.analysis->tools.format;
+        t.assert_true("function name is the key", format.fun_name_is_key);
+        t.assert_equal("per call start", "<|tools_prefix|>", format.per_call_start);
+        t.assert_equal("per call end", "<|tools_suffix|>", format.per_call_end);
+    }
+}
+
 static void test_standard_json_tools_formats(testing & t) {
     t.test("OpenAI format", test_standard_json_tools_openai);
     t.test("Cohere format", test_standard_json_tools_cohere);
@@ -2480,6 +2500,7 @@ static void test_role_markers_all_templates(testing & t) {
         // Apertus uses <|user_start|> / <|assistant_start|> but the user diff
         // carries the preceding <|assistant_end|> from the previous turn.
         { "Apertus-8B-Instruct.jinja",                       "<|user_start|>", "<|assistant_start|>" },
+        { "swiss-ai-Apertus-v1.5.jinja",                     "<|user_start|>", "<|assistant_start|>" },
 
         // Apriel 1.6 wraps the assistant body with <|begin_assistant|>, but
         // <|begin_assistant|> is also the detected reasoning start, so the

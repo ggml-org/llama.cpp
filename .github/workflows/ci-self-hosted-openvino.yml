@@ -21,12 +21,18 @@ on:
     paths: [
       '.github/workflows/ci-self-hosted-openvino.yml',
       'ci/run.sh',
-      '**/CMakeLists.txt',
+      'CMakeLists.txt',
+      'ggml/CMakeLists.txt',
+      'tests/CMakeLists.txt',
       '**/.cmake',
       'ggml/src/*',
       'ggml/src/ggml-cpu/**',
       'ggml/src/ggml-openvino/**'
     ]
+
+cache-mode: none
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
@@ -43,12 +49,13 @@ env:
 
 jobs:
   gpu-openvino-low-perf:
-    runs-on: [self-hosted, Linux, Intel, OpenVINO]
+    runs-on: [self-hosted, Linux, OpenVINO, PTL]
+    timeout-minutes: 120
 
     env:
-      # Sync versions in build.yml, build-self-hosted.yml, release.yml, build-cache.yml, .devops/openvino.Dockerfile
-      OPENVINO_VERSION_MAJOR: "2026.4"
-      OPENVINO_VERSION_FULL: "2026.4.0.22959.99c81491cc3"
+      # Sync versions in build-openvino.yml, ci-self-hosted-openvino.yml, release.yml, release-publish.yml, build-cache.yml, .devops/openvino.Dockerfile
+      OPENVINO_VERSION_MAJOR: "2026.5.1"
+      OPENVINO_VERSION_FULL: "2026.5.1.23908.ab249a03430"
 
     steps:
       - name: Clone
@@ -61,6 +68,7 @@ jobs:
           path: ./openvino_toolkit
           version_major: ${{ env.OPENVINO_VERSION_MAJOR }}
           version_full: ${{ env.OPENVINO_VERSION_FULL }}
+          ubuntu_version: "26"
 
       - name: Install OpenVINO dependencies
         run: |

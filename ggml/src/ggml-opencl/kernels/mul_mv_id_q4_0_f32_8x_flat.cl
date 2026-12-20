@@ -112,6 +112,8 @@ inline void mul_vec_q_n_f32_8x_flat(
     int im = 0;
 
     int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
+    // keep the padded tail subgroups inside src0
+    first_row = min(first_row, max(ne01 - N_DST, 0));
 
     int i12 = im%ne12;
     int i13 = im/ne12;
@@ -267,6 +269,9 @@ kernel void kernel_mul_mv_id_q4_0_f32_8x_flat(
     const int idx  = get_group_id(2)%ne20;
 
     const int i02 = ((global int *)(src2 + iid1*nb21))[idx];
+    if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+        return;
+    }
 
     const int i11 = idx%ne11;
     const int i12 = iid1;

@@ -35,8 +35,8 @@ static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n
             const int s_off = r * nb_stride + slab * NB;
             const block_q4_K & x = rows[r * row_stride + slab];
 
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.dmin);
+            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
+            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
 
             uint32_t utmp[4];
             memcpy(utmp, x.scales, 12);
@@ -80,8 +80,8 @@ static void tiled_unpack_src0(const block_q5_K * rows, int64_t row_stride, int n
             const int s_off = r * nb_stride + slab * NB;
             const block_q5_K & x = rows[r * row_stride + slab];
 
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.dmin);
+            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
+            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
 
             uint32_t utmp[4];
             memcpy(utmp, x.scales, 12);
@@ -207,8 +207,8 @@ static void tiled_unpack_src0(const block_q2_K * rows, int64_t row_stride, int n
             const int q_off = r * qk_stride + slab * TILED_TILE_K;
             const int s_off = r * nb_stride + slab * NB;
             const block_q2_K & x = rows[r * row_stride + slab];
-            tile->d[d_off]    = ggml_fp16_to_fp32(x.d);
-            tile->dmin[d_off] = ggml_fp16_to_fp32(x.dmin);
+            tile->d[d_off]    = ggml_fp16_to_fp32(x.data.data.d);
+            tile->dmin[d_off] = ggml_fp16_to_fp32(x.data.data.dmin);
 
             // 2-bit code: element e -> half=e>>7, el=e&127
             //   byte = half*32 + (el & 31), shift = 2*(el >> 5)
@@ -595,16 +595,20 @@ static bool ggml_tiled_matmul_forced(void) {
 // entries' type switch
 
 #if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)
-static bool ggml_tiled_supported(const struct ggml_tensor * src0,
-                                 const struct ggml_tensor * src1) {
-    UNUSED(src0);
-    UNUSED(src1);
+static bool ggml_tiled_supported(const ggml_tensor * dst) {
+    UNUSED(dst);
     return false;
 }
 #else
-static bool ggml_tiled_supported(const struct ggml_tensor * src0,
-                                 const struct ggml_tensor * src1) {
+static bool ggml_tiled_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
     if (!ggml_tiled_matmul_enabled()) {
+        return false;
+    }
+    // the tiles are written back as F32
+    if (dst->type != GGML_TYPE_F32) {
         return false;
     }
 
@@ -627,7 +631,7 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
-            return true;
+            break;
         default:
             return false;
     }
@@ -652,7 +656,7 @@ static size_t ggml_tiled_ws_size(void) {
 }
 
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
-    if (! ggml_tiled_supported(dst->src[0], dst->src[1])) {
+    if (! ggml_tiled_supported(dst)) {
         return 0; // unsupported, don't allocate
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
@@ -1213,7 +1217,7 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (params->use_ref) {
         return false;
     }
-    if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
+    if (!ggml_tiled_supported(dst)) {
         return false;
     }
     if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
@@ -1234,7 +1238,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (params->use_ref) {
         return false;
     }
-    if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
+    if (!ggml_tiled_supported(dst)) {
         return false;
     }
     // profitability is per expert: the rows routed to this expert

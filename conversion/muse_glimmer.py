@@ -37,7 +37,8 @@ class MuseGlimmerModel(TextModel):
 
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(self.dir_model)
-        eot_id = tok.convert_tokens_to_ids("<|eot|>")  # ty: ignore[unresolved-attribute]
+        assert tok is not None
+        eot_id = tok.convert_tokens_to_ids("<|eot|>")
         if isinstance(eot_id, int) and eot_id >= 0:
             self.gguf_writer.add_eot_token_id(eot_id)
 
@@ -94,7 +95,12 @@ class MuseGlimmerVisionModel(MmprojModel):
         assert self.hparams_vision is not None
         c = self.hparams_vision  # enriched vision_config from get_vision_config()
 
-        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.MUSE_GLIMMER)
+        is_1_5 = c.get("use_ij_pos_encoding", False)
+        ratio = 4 if is_1_5 else 1
+        if int(c.get("video_compression_ratio", ratio)) != ratio:
+            raise ValueError(f"Expected video_compression_ratio={ratio}, got {c['video_compression_ratio']}")
+        proj = gguf.VisionProjectorType.MUSE_GLIMMER_1_5 if is_1_5 else gguf.VisionProjectorType.MUSE_GLIMMER
+        self.gguf_writer.add_clip_vision_projector_type(proj)
         self.gguf_writer.add_vision_attention_layernorm_eps(float(c["layer_norm_eps"]))
         self.gguf_writer.add_vision_spatial_merge_size(int(c["merge_size"]))
 
@@ -118,12 +124,20 @@ class MuseGlimmerVisionModel(MmprojModel):
         if ".attn.q_proj." in name or ".attn.k_proj." in name:
             n_heads = int(self.hparams_vision["num_attention_heads"])
             data_torch = _unpermute_for_rope(data_torch, n_heads)
-        # Lay out the pt=2 temporal slabs of the patch embedding as a conv2d for build_inp()
+        # Split the pt=2 temporal slabs of the patch embedding into v.patch_embd.weight (.0) and
+        # v.patch_embd.weight.1 for exact Conv3d(kt=2) temporal merging on video frame pairs
+        # (for still images, build_inp_temporal_merge() sums both conv2d slices identically).
         if name.endswith("patch_embedder.patch_embedding.weight"):
             n_embd = data_torch.shape[0]
             pt = int(self.hparams_vision["patch_temporal"])
             ps = int(self.hparams_vision["patch_size"])
-            data_torch = data_torch.view(n_embd, pt, 3, ps, ps).sum(dim=1)  # (n_embd, 3, ps, ps)
+            slabs = data_torch.view(n_embd, pt, 3, ps, ps)
+            base_name = self.map_tensor_name(name)
+            if pt == 2:
+                yield (base_name, slabs[:, 0].contiguous())
+                yield (base_name + ".1", slabs[:, 1].contiguous())
+                return
+            data_torch = slabs.sum(dim=1)  # fallback for pt != 2
         stem, _, suffix = name.rpartition(".")
         if stem in self._MM_MLP_MAP:
             tensor_key, idx = self._MM_MLP_MAP[stem]
@@ -152,7 +166,7 @@ class MuseGlimmerAssistantModel(TextModel):
             target_arch = json.load(f)["architectures"][0]
         target_cls = get_model_class(target_arch)
         if target_cls is not type(self):
-            target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
+            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
 

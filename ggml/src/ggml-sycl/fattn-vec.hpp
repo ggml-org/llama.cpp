@@ -72,7 +72,9 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const int32_t ne33,
                         const int32_t nb31,
                         const int32_t nb32,
-                        const int64_t nb33) {
+                        const int64_t nb33,
+                        const fattn_bias_indexed bias) {
+    GGML_UNUSED(bias);
 
 #ifdef SYCL_FLASH_ATTN
     // Skip unused kernel variants for faster compilation:
@@ -219,7 +221,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
 
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
@@ -236,7 +238,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             }
         }
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
     } else {
 #ifdef GGML_SYCL_F16
@@ -461,7 +463,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
@@ -470,7 +472,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
     for (int j_VKQ = 0; j_VKQ < ncols; ++j_VKQ) {
@@ -524,7 +526,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             KQ_sum_shared[j_VKQ*warp_size+item_ct1.get_local_id(1)] = KQ_sum[j_VKQ];
         }
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
 
         if (nthreads <= D || tid < D) {
@@ -552,7 +554,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
 
         if (j_VKQ < ncols-1) {
-            item_ct1.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(item_ct1.get_group());
         }
 
     }
@@ -589,7 +591,10 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
 
-    const auto arch = ggml_sycl_info().devices[ctx.device].hw_info.arch;
+    const auto arch = ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch;
+    // D=512 does not fit the default register file; it spills up to 343 bytes per thread, against at most 57 for D <= 256. This kernel is decode only, so thread occupancy is not the limit. It is 1.9x faster at every KV depth on Battlemage.
+    constexpr bool use_large_grf = D >= 512;
+
     const int nthreads = ggml_sycl_fattn_vec_get_nthreads_device(arch);
     if constexpr (D <= 256) {
         if (nthreads == 256) {
@@ -597,7 +602,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
             constexpr int nwarps = nthreads_hw / warp_size;
             launch_fattn<D, cols_per_block, 1,
                          flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                            use_logit_softcap, warp_size, nthreads_hw>, warp_size>(
+                                            use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
                 ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
             return;
         }
@@ -607,7 +612,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr int nwarps = nthreads_hw / warp_size;
     launch_fattn<D, cols_per_block, 1,
                  flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    use_logit_softcap, warp_size, nthreads_hw>, warp_size>(
+                                    use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
         ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
 }
 

@@ -82,7 +82,6 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 
-
 // VNNI microkernel
 // 8x16 band pass: 8 src0 rows (i0, i0+8) x 16 src1 cols (j0, j0+16)
 // Math: s1_acc += scales_s*raw_s, s2_acc += mins_s*bsums_s per subblock; the row result
@@ -139,17 +138,22 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
         __m512i acc16[NUM_ROWS];
         for (int t = 0; t < NUM_ROWS; t++) { acc16[t] = _mm512_setzero_si512(); }
 
+        // in-place interleave layout: [kg%16 @ TILED_TILE_K][kg/16 @ 64][row @ 4]
+        // NG divides 16, so within one subblock kg%16 is contiguous and kg/16 is fixed: hoist the address
+        static_assert(TILED_MICRO % NG == 0, "subblock groups must not wrap the 16-row interleave");
+        const int kg0 = s * NG;
+        const int8_t * cbase = &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride) + qk_off
+            + (kg0 % TILED_MICRO) * qk_stride + (kg0 / TILED_MICRO) * (TILED_MICRO * 4)];
+
 #ifdef __GNUC__
         #pragma GCC unroll 8 // pragma unrolled justified by measuing with/without
 #endif
         for (int g = 0; g < NG; g++) {
-            const int kg = s * NG + g;
-            // in-place interleave layout: [kg%16 @ TILED_TILE_K][kg/16 @ 64][row @ 4]
-            const __m512i codes = _mm512_load_si512((const __m512i *) &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride)
-                + qk_off + (kg % TILED_MICRO) * qk_stride + (kg / TILED_MICRO) * (TILED_MICRO * 4)]);
+            const int kg = kg0 + g;
+            const __m512i codes = _mm512_load_si512((const __m512i *) (cbase + g * qk_stride));
             for (int t = 0; t < NUM_ROWS; t++) {
-                const uint32_t u4 = *(const uint32_t *) &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4];
-                const __m512i u4b = _mm512_set1_epi32((int) u4);
+                // broadcast from memory: MSVC lowers _mm512_set1_epi32(*p) through a GPR
+                const __m512i u4b = _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]));
                 acc16[t] = _mm512_dpbusd_epi32(acc16[t], u4b, codes);
             }
         }
@@ -162,7 +166,7 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
                 rawi = _mm512_sub_epi32(rawi, bias32);
             }
             s1_acc[t] = _mm512_add_epi32(s1_acc[t],
-                _mm512_mullo_epi32(rawi, _mm512_set1_epi32(src0.scales[ar * nb_stride + nb_off + s])));
+                _mm512_mullo_epi32(rawi, _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.scales[ar * nb_stride + nb_off + s]))));
         }
     }
 
@@ -243,16 +247,6 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
     const int nb_off = seff * NB;
     const int bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
     const int bs_off = seff * TILED_MICRO;
-
-    // Horizontal sum helper: converts 8x32-bit int lane inside a YMM register to scalar int32
-    auto hsum256_epi32 = [](const __m256i v) -> int32_t {
-        __m128i low = _mm256_castsi256_si128(v);
-        __m128i high = _mm256_extracti128_si256(v, 1);
-        __m128i sum128 = _mm_add_epi32(low, high);
-        sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, _MM_SHUFFLE(2, 3, 0, 1)));
-        sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, _MM_SHUFFLE(1, 0, 3, 2)));
-        return _mm_cvtsi128_si32(sum128);
-    };
 
     for (int i = 0; i < TILED_MICRO; i++) {
         const int ar = i0 + i;
@@ -362,15 +356,20 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
                 }
             }
 
-            // OPTIMIZATION 2: Vectorized Epilogue with FMA3 gating
-            // Reduce accumulators into a 256-bit vector across 8 columns
-            alignas(32) int32_t s1_vals[GROUP];
-            #pragma GCC unroll 8
-            for (int t = 0; t < GROUP; t++) {
-                s1_vals[t] = hsum256_epi32(acc[t]);
-            }
-            __m256i s1_vec = _mm256_load_si256((const __m256i *) s1_vals);
+            // Reduce the eight accumulators to column sums in acc[0]..acc[7] order, with additions modulo 2^32.
+            const __m256i ab = _mm256_hadd_epi32(acc[0], acc[1]);
+            const __m256i cd = _mm256_hadd_epi32(acc[2], acc[3]);
+            const __m256i ef = _mm256_hadd_epi32(acc[4], acc[5]);
+            const __m256i gh = _mm256_hadd_epi32(acc[6], acc[7]);
 
+            // Each 128-bit half now holds four column sums over input lanes 0..3 or 4..7.
+            const __m256i abcd = _mm256_hadd_epi32(ab, cd);
+            const __m256i efgh = _mm256_hadd_epi32(ef, gh);
+            const __m256i lo = _mm256_permute2x128_si256(abcd, efgh, 0x20);
+            const __m256i hi = _mm256_permute2x128_si256(abcd, efgh, 0x31);
+            __m256i s1_vec = _mm256_add_epi32(lo, hi);
+
+            // OPTIMIZATION 2: Vectorized Epilogue with FMA3 gating
             if constexpr (BIAS != 0 && ACTBIAS) {
                 // act-bias correction: raw = desired + 128*sum_s scales[s]*w_bsum[s]; corr precomputed in repack_src0
                 s1_vec = _mm256_sub_epi32(s1_vec, _mm256_set1_epi32(mins_row[0]));

@@ -27,7 +27,7 @@ const char * mem_api_int2str(int mem_api) {
 /*
 * Depend on to call zesInit(0) before any other Level Zero API calls, otherwise the Level Zero API calls may fail.
 */
-bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_t & total_bytes) {
+static bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_t & total_bytes) {
     GGML_SYCL_DEBUG("[SYCL] call %s: Querying free memory using Level Zero API.\n", __func__);
 
     free_bytes  = 0;
@@ -67,7 +67,25 @@ bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_t & tot
             return false;
         }
 
+        // Sysman lists the memory modules of all tiles of a multi-tile card (PVC) for each tile device.
+        // Count only the modules of this tile.
+        ze_device_properties_t dev_props = {};
+        dev_props.stype                  = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+        uint32_t sub_device_count        = 0;
+        const bool is_leaf_device = zeDeviceGetProperties(ze_dev, &dev_props) == ZE_RESULT_SUCCESS &&
+                                    zeDeviceGetSubDevices(ze_dev, &sub_device_count, nullptr) == ZE_RESULT_SUCCESS &&
+                                    sub_device_count == 0;
+
         for (uint32_t i = 0; i < module_count; ++i) {
+            if (is_leaf_device) {
+                zes_mem_properties_t mem_props = {};
+                mem_props.stype                = ZES_STRUCTURE_TYPE_MEM_PROPERTIES;
+                if (zesMemoryGetProperties(modules[i], &mem_props) == ZE_RESULT_SUCCESS && mem_props.onSubdevice &&
+                    mem_props.subdeviceId != dev_props.subdeviceId) {
+                    continue;
+                }
+            }
+
             zes_mem_state_t state = {};
             state.stype           = ZES_STRUCTURE_TYPE_MEM_STATE;
             state.pNext           = nullptr;
@@ -94,7 +112,7 @@ bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_t & tot
 }
 #endif
 
-bool get_memory_size_by_sycl_api(sycl::device dev, size_t & free_bytes, size_t & total_bytes) {
+static bool get_memory_size_by_sycl_api(sycl::device dev, size_t & free_bytes, size_t & total_bytes) {
     GGML_SYCL_DEBUG("[SYCL] call %s: Querying free memory using SYCL API.\n", __func__);
     total_bytes = dev.get_info<sycl::info::device::global_mem_size>();
 

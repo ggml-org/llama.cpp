@@ -101,6 +101,9 @@ kernel void kernel_mul_mv_id_mxfp4_f32_flat(
     const int idx  = get_group_id(2) % ne20;
 
     uint i02 = ((global uint *) (src2 + offset2 + iid1 * nb21))[idx];
+    if ((int)i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+        return;
+    }
 
     int i11 = idx % ne11;
 
@@ -117,6 +120,8 @@ kernel void kernel_mul_mv_id_mxfp4_f32_flat(
     int r1 = get_group_id(1);
 
     int first_row = (r0 * N_SG_MXFP4 + get_sub_group_id()) * N_R0_MXFP4;
+    // keep the padded tail subgroups inside src0
+    first_row = min(first_row, max(ne0 - N_R0_MXFP4, 0));
 
     uint offset_src0 = first_row*nb01;
     offset_src0 /= 17; // 17 = sizeof(block_mxfp4)

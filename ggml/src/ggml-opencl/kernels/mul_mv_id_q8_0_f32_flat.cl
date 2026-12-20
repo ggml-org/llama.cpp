@@ -72,6 +72,9 @@ kernel void kernel_mul_mv_id_q8_0_f32_flat(
     int idx  = (int)get_group_id(2)%ne20;
 
     int i02 = ((global int *) (src2 + iid1*nb21))[idx];
+    if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+        return;
+    }
 
     int i11_ = idx % ne11;
     int i12_ = iid1;
@@ -95,6 +98,8 @@ kernel void kernel_mul_mv_id_q8_0_f32_flat(
     int r1 = get_group_id(1);
 
     int first_row = (r0*N_SG_Q8_0 + get_sub_group_id()) * N_R0_Q8_0;
+    // keep the padded tail subgroups inside src0
+    first_row = min(first_row, max(ne01 - N_R0_Q8_0, 0));
 
     ulong offset_src1 = r1*nb11;
     global float * y  = (global float *) (src1_cur + offset_src1);

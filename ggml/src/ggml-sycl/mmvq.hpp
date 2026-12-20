@@ -15,6 +15,12 @@
 
 #include "common.hpp"
 
+// q5_K multi-column MMVQ shares weights across columns, pairs rows and fuses gate/up in the reorder
+// layout: faster on Xe2 (BMG), so untested archs keep the per-column kernel
+inline bool ggml_sycl_q5_k_mmvq_reuse(int device) {
+    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
+    return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31;
+}
 
 void ggml_sycl_op_mul_mat_vec_q(
     ggml_backend_sycl_context & ctx,
@@ -30,14 +36,18 @@ bool ggml_sycl_mul_mat_vec_q_id(
     enum ggml_type     src0_type,
     const void *       vx_base,             // start of stacked expert weights
     const void *       vy,                  // pre-quantized src1 (Q8_1)
-    const int32_t *    ids_dev,             // device-side int32, length n_experts_used
+    const int32_t *    ids_dev,             // device-side int32, [n_experts_used, n_tokens]
     float *            dst_base,
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride, // bytes between experts in vx_base
-    size_t             dst_row_stride,       // bytes between dst rows
+    size_t             dst_row_stride,       // bytes between dst rows (nb1)
+    size_t             dst_token_stride,     // bytes between dst tokens (nb2)
     size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
+    size_t             src1_token_stride,    // bytes between tokens in quantized vy
+    size_t             ids_token_stride,     // bytes between tokens in ids_dev (ids->nb[1])
     dpct::queue_ptr    stream);
 
 // Reorder (SoA) variant of the fused MoE expert GEMV.
@@ -52,9 +62,13 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride,
     size_t             dst_row_stride,
+    size_t             dst_token_stride,
     size_t             src1_row_stride,
+    size_t             src1_token_stride,
+    size_t             ids_token_stride,
     dpct::queue_ptr    stream);
 
 // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
@@ -74,6 +88,24 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(
     dpct::queue_ptr    stream);
 
 
+// Fused dense-FFN GEMV on the XMX engines for reordered weights of one type, up * act(gate) for up to
+// GGML_SYCL_XMX_GLU_MAX_COLS (at most) activation columns. Returns false if it does not apply, the caller falls back.
+// vy: src1 quantized with quantize_and_reorder_q8_1_soa.
+bool ggml_sycl_mul_mat_vec_q_glu_xmx(
+    int                device,
+    enum ggml_type     src0_type,
+    enum ggml_glu_op   glu_op,
+    const void *       vx,                   // up weights
+    const void *       vgate,                // gate weights
+    const void *       vy,
+    float *            dst,
+    int                ncols,                // K, shared by both weights
+    int                nrows,                // output rows, i.e. weight ne[1]
+    int                ncols_dst,            // activation columns
+    int                stride_col_y_bytes,   // bytes between activation columns in vy
+    int                stride_col_dst,       // floats between output columns in dst
+    dpct::queue_ptr    stream);
+
 // Fused dense-FFN GEMV + GLU over the standard (non-reorder) layout; the gate and up
 // weights may carry different block types (q5_K / iq4_xs, mixed included).
 // vy: src1 quantized with plain quantize_q8_1 (padded rows). stride_col_y is in
@@ -92,5 +124,8 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_y,         // block_q8_1 units between activation columns
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
+bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 
 #endif // GGML_SYCL_MMVQ_HPP
