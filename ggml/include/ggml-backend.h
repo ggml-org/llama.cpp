@@ -183,6 +183,8 @@ extern "C" {
         const char * device_id;
         // device capabilities
         struct ggml_backend_dev_caps caps;
+        // maximum size in bytes of a single tensor, 0 if unlimited
+        size_t max_tensor_size;
     };
 
     GGML_API const char *                  ggml_backend_dev_name(ggml_backend_dev_t device);

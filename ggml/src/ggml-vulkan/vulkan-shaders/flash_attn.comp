@@ -60,7 +60,10 @@ shared float tmpsh[tmpsh_size];
 shared FLOAT_TYPEV4 tmpshv4[tmpsh_size];
 
 const uint32_t masksh_stride = Br + 1;
+#ifndef FA_MASK_DIRECT
+// FA_MASK_DIRECT reads the mask from global memory and skips this shared tile
 shared FLOAT_TYPE masksh[Bc * masksh_stride];
+#endif
 
 #ifndef MMQ
 const uint32_t qf_stride = HSK / 4 + 1;
@@ -233,6 +236,7 @@ void main() {
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
         if (MASK_ENABLE) {
+#ifndef FA_MASK_DIRECT
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
                 mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
@@ -310,6 +314,7 @@ void main() {
                     continue;
                 }
             }
+#endif
         }
 
         fa_kv_rows_load(j);
@@ -534,8 +539,28 @@ void main() {
         if (MASK_ENABLE && (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS)) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+#ifdef FA_MASK_DIRECT
+                    // read the mask element directly from global memory
+                    const uint32_t row_idx = tile_row(r);
+                    const uint32_t lin = j * Bc + c * cols_per_iter + col_tid;
+                    uint32_t mcol;
+                    // mask rows past nem1 are out of range
+                    const bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
+                    const bool m_ok = fa_mask_index(lin, mcol) && (!nem1_bounds_check || i * Br + row_idx < p.nem1);
+                    const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(row_idx), p.nem1 - 1) * KV : (i * Br + row_idx) * m_stride;
+                    FLOAT_TYPE mvf = m_ok ? FLOAT_TYPE(data_m[m_offset + m_row + mcol])
+                                          : (USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0));
+                    if (USE_BIAS && m_ok) {
+                        uint32_t bq, bh;
+                        if (fa_bias_row(row_idx, bq, bh)) {
+                            const uint32_t bin = uint32_t(data_bias_idx[bq * p.KV + mcol]);
+                            mvf = FLOAT_TYPE(float(mvf) + data_bias_table[(bq * p.neq2 + bh) * BiasBins + bin]);
+                        }
+                    }
+#else
                     FLOAT_TYPE mvf = masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];
 
+#endif
                     Sf[r][c] += (USE_EXP2 ? (slope[r] * ACC_TYPE(LOG2E)) : slope[r]) * mvf;
                 }
             }

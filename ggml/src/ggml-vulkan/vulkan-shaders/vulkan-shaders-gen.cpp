@@ -434,6 +434,11 @@ void process_shaders() {
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
                 merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, false, f16acc);
 
+            if (fp16 || !f16acc) {
+                // variant that reads the mask directly from global memory (MTT)
+                string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
+                    merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_MASK_DIRECT", "1"}}), fp16, false, false, f16acc, "_dmask");
+            }
             if (fp16) {
                 string_to_spv("flash_attn_f32_f16_dot2", "flash_attn.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DOT2_F16", "1"}}), fp16, false, false, f16acc);
@@ -911,6 +916,10 @@ void process_shaders() {
             li_dict.insert({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}});
         }
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
+        // direct path for MTT, and smaller key tiles for devices with small shared memory
+        string_to_spv("lightning_indexer_f32_direct", "lightning_indexer.comp", merge_maps(li_dict, {{"LI_DIRECT", "1"}}), fp16);
+        string_to_spv("lightning_indexer_f32_bk32", "lightning_indexer.comp", merge_maps(li_dict, {{"BK", "32"}}), fp16);
+        string_to_spv("lightning_indexer_f32_bk16", "lightning_indexer.comp", merge_maps(li_dict, {{"BK", "16"}, {"WG_SIZE", "128"}}), fp16);
     }
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));

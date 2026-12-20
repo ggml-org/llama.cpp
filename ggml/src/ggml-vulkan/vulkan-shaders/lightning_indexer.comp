@@ -20,8 +20,13 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 // one workgroup scores a tile of BK keys against BT tokens: the keys are staged once,
 // the queries one head at a time, and each invocation owns one key for TPI tokens
 #define HEAD_SIZE 128
+// BK and WG_SIZE can be overridden to use smaller tiles
+#ifndef WG_SIZE
 #define WG_SIZE   256
+#endif
+#ifndef BK
 #define BK        64
+#endif
 #define BT        8
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
@@ -54,14 +59,90 @@ layout(push_constant) uniform PushConstants {
     uint d_nb3;
 };
 
+#ifndef LI_DIRECT
 // the row padding keeps the keys of consecutive invocations in distinct banks
 // 1D array: with k_tile[BK][K_STRIDE] the kernel is 2-3x slower on RADV
 #define K_STRIDE (HEAD_SIZE / 4 + 1)
 shared FLOAT_TYPEV4 k_tile[BK * K_STRIDE];
 shared FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4];
 shared float        w_tile[BT];
+#endif
 
 void main() {
+#ifdef LI_DIRECT
+    // MTT gives wrong results with the shared tile path
+    // read K from global memory instead
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
+
+    const uint kl = tid % BK;
+    const uint tl = tid / BK;
+    const uint ik = ik0 + kl;
+    if (ik >= n_kv) {
+        return;
+    }
+
+    const uint k_offset = ik * k_nb2 + s * k_nb3;
+
+    float score[TPI];
+    [[unroll]] for (uint j = 0; j < TPI; ++j) {
+        score[j] = 0.0;
+    }
+
+    for (uint h = 0; h < n_heads; ++h) {
+        float qk[TPI];
+        [[unroll]] for (uint j = 0; j < TPI; ++j) {
+            qk[j] = 0.0;
+        }
+
+        [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+            vec4 kv = vec4(0.0);
+            const uint e = k_offset / k_elem_bytes + c4 * 4;
+            if (FaTypeK == GGML_TYPE_F16) {
+                kv = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_F32) {
+                kv = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_BF16) {
+                kv = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+            } else {
+                kv = vec4(dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K));
+            }
+            [[unroll]] for (uint j = 0; j < TPI; ++j) {
+                const uint t = t0 + tl + j * TS;
+                if (t < n_tokens) {
+                    const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                    const vec4 qv = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+                    qk[j] += dot(kv, qv);
+                }
+            }
+        }
+
+        [[unroll]] for (uint j = 0; j < TPI; ++j) {
+            const uint t = t0 + tl + j * TS;
+            if (t < n_tokens) {
+                const float wv = weights[h + t * w_nb1 + s * w_nb3];
+                score[j] += max(qk[j], 0.0) * wv;
+            }
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < TPI; ++j) {
+        const uint t = t0 + tl + j * TS;
+        if (t < n_tokens) {
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
+        }
+    }
+#else
     const uint tid = gl_LocalInvocationID.x;
     const uint ik0 = gl_WorkGroupID.x * BK;
     const uint t0  = gl_WorkGroupID.y * BT;
@@ -161,4 +242,5 @@ void main() {
             dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
         }
     }
+#endif
 }

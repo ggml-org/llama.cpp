@@ -244,6 +244,7 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 #define VK_VENDOR_ID_INTEL 0x8086
 
 #define VK_VENDOR_ID_IMAGINATION 0x1010
+#define VK_VENDOR_ID_MOORE_THREADS 0x1ed5
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
 

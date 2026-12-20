@@ -233,6 +233,49 @@ llama_context::llama_context(
     cparams.pooling_type      = params.pooling_type;
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
+
+    // clamp n_ctx so each KV cache tensor fits the backend tensor size limit
+    if (!hparams.vocab_only && cparams.offload_kqv) {
+        size_t max_tensor_size = 0;
+        for (const auto & dev : model.devices) {
+            if (dev.is_meta) {
+                continue;
+            }
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev.dev, &props);
+            if (props.max_tensor_size > 0 && (max_tensor_size == 0 || props.max_tensor_size < max_tensor_size)) {
+                max_tensor_size = props.max_tensor_size;
+            }
+        }
+        if (max_tensor_size > 0) {
+            // a non-unified KV cache uses one tensor per sequence stream
+            const uint32_t n_stream = params.kv_unified ? 1 : std::max(1u, cparams.n_seq_max);
+            size_t max_row = 0;
+            const uint32_t n_embd_k = hparams.n_embd_k_gqa_max();
+            const uint32_t n_embd_v = hparams.n_embd_v_gqa_max();
+            if (n_embd_k > 0) {
+                max_row = std::max(max_row, ggml_row_size(params.type_k, n_embd_k));
+            }
+            if (!hparams.is_mla() && n_embd_v > 0) {
+                max_row = std::max(max_row, ggml_row_size(params.type_v, n_embd_v));
+            }
+            if (max_row > 0) {
+                // rows per KV tensor that fit in the limit
+                const uint64_t max_kv = max_tensor_size / ((uint64_t) max_row * n_stream);
+                if (max_kv < 256) {
+                    throw std::runtime_error("KV cache tensor exceeds the backend max tensor size");
+                }
+                // round down to a multiple of 256, the KV cache padding size
+                const uint64_t max_ctx = (max_kv & ~uint64_t(255)) * (params.kv_unified ? 1 : n_stream);
+                if (cparams.n_ctx > max_ctx) {
+                    LLAMA_LOG_WARN("%s: n_ctx = %u exceeds the backend tensor limit, reducing to %" PRIu64 "\n",
+                            __func__, cparams.n_ctx, max_ctx);
+                    cparams.n_ctx = (uint32_t) max_ctx;
+                }
+            }
+        }
+    }
+
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
     cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
 
