@@ -2596,7 +2596,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                 } else { // for gemm
                     kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns;
-                    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                    // the prebuilt kernel mishandles a partial last row tile (ne01 % 64 != 0)
+                    const bool q4k_ila_bin = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin != nullptr && (ne01 % 64) == 0;
+                    if (q4k_ila_bin) {
                         kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin;
                     }
 
@@ -2629,7 +2631,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool q4k_dp4a_bin_ok = (q4k_dp4a_bin_env || !q4k_rb2_fits) && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin != nullptr;
                     const bool q4k_rb2_ok      = !q4k_dp4a_bin_ok && q4k_rb2_fits;
                     if (q4k_moe_dp4a_env == nullptr && !q4k_dp4a_bin_ok) {
-                        use_moe_dp4a = use_moe_dp4a && (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin == nullptr || q4k_rb2_ok);
+                        use_moe_dp4a = use_moe_dp4a && (!q4k_ila_bin || q4k_rb2_ok);
                     }
 
                     static const char * q4k_dispatch_log_env = getenv("GGML_OPENCL_MOE_DISPATCH_LOG");
@@ -2641,7 +2643,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             GGML_LOG_INFO("ggml_opencl: mul_mat_id q4_K gemm ne01=%d routings=%d -> %s\n",
                                           (int)ne01, (int)(ne20 * ne21),
                                           use_moe_dp4a ? (q4k_dp4a_bin_ok ? "dp4a-bin" : q4k_rb2_ok ? "dp4a-rb2" : "dp4a")
-                                                       : (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin ? "ila-bin" : "source-ns"));
+                                                       : (q4k_ila_bin ? "ila-bin" : "source-ns"));
                         }
                     }
 
@@ -2715,7 +2717,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(status);
                         cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
                         cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
-                        if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                        if (q4k_ila_bin) {
                             // bin kernel uses slightly different image format
                             image_format_buf_src1 = {CL_R, CL_FLOAT};
                             image_desc_buf_src1.image_width = static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size);
