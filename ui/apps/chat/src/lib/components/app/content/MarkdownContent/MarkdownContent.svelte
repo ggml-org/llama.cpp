@@ -27,12 +27,11 @@
 		MARKDOWN_DATA_ATTRS,
 		MERMAID_BLOCK_CLASS,
 		MERMAID_LANGUAGE,
-		SETTINGS_KEYS,
 		SVG
 	} from '#lib/constants/index.ts';
 	import { AttachmentType, BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
-	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
+	import { mediaGalleryStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 	import {
 		copyCodeToClipboard,
@@ -658,13 +657,7 @@
 	});
 </script>
 
-<MarkdownSurface
-	bind:ref={containerRef}
-	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS]
-		? ' full-height-code-blocks'
-		: ''}"
-	onclick={handleContentClick}
->
+<MarkdownSurface bind:ref={containerRef} class={className} onclick={handleContentClick}>
 	{#each renderedBlocks as block (block.id)}
 		<div class="markdown-block" {...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: block.id }}>
 			{@html block.html}

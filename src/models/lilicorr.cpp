@@ -237,7 +237,7 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
 
 llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         // Expose context features for retrieval by LiliCorr
         res->t_h_nextn = build_inject();
         return;

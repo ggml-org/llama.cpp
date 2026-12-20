@@ -79,8 +79,8 @@
 		</span>
 	{:else}
 		<div class="rounded-md">
-			<!-- the server serves the app under COEP require-corp, so a cross-origin
-			     image has to be fetched in CORS mode to be allowed -->
+			<!-- fetched in CORS mode, so it loads under any cross-origin isolation the app is
+			     served with -->
 			<img
 				alt=""
 				class="{size} rounded-md {invertAvatar ? 'dark:invert' : ''} {baseImageClass}"

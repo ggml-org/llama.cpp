@@ -1649,6 +1649,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         gdn_dma_push_tile_inputs(dma_q, q_spad[0], k_spad[0], v_spad[0], g_spad[0], beta_spad[0],
                                  q, k, v, g, beta, iq3, iq1, ik3, ik1, iv3, iv1,
                                  0, first_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
+        dma_queue_push(dma_q, dma_make_data(0, o_spad[0]), 0, 0, 0, 0);
 
         for (uint32_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
             const uint32_t curr_buf    = tile_idx & 1;
@@ -1659,9 +1660,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
             for (int d = 0; d < 5; ++d) {
                 dma_queue_pop(dma_q);
             }
-            if (tile_idx > 0) {
-                dma_queue_pop(dma_q);
-            }
+            dma_queue_pop(dma_q);
 
             if (K <= 1 && tile_idx + 1 < n_tiles) {
                 const uint32_t next_t_base = (tile_idx + 1) * HTP_GDN_TOKEN_TILE;
@@ -3465,6 +3464,16 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
             gdn_barrier_worker_sync(barrier, &seq);
         }
 
+        // Prime dummy O(A) / O(B) slots so Step 2 pops unconditionally on c == 0
+        if (sub == 0u) {
+            if (active_a) {
+                dma_queue_push(dma_q, dma_make_data(0, head_a->o_buf[0]), 0, 0, 0, 0);
+            }
+            if (active_b) {
+                dma_queue_push(dma_q, dma_make_data(0, head_b->o_buf[0]), 0, 0, 0, 0);
+            }
+        }
+
         // 2-group ping-pong chunk loop: 6 barriers across both groups (3 per group)
         for (uint32_t c = 0u; c < n_chunks; ++c) {
             const uint32_t curr_buf     = c & 1u;
@@ -3581,7 +3590,7 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_V_PREP, info);
                 }
             }
-            if (c > 0u && sub == 0u) {
+            if (sub == 0u) {
                 if (active_a) {
                     dma_queue_pop(dma_q); // O(A, c-1)
                 }
@@ -3804,9 +3813,6 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
                     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_PREP, (uint16_t) (c + 1u));
                 }
             }
-            if (!has_next && sub == 0u && (active_a || active_b)) {
-                dma_queue_flush(dma_q);
-            }
             if (i == 0u) {
                 gdn_barrier_wait_workers(barrier, n_workers);
                 if (has_next) {
@@ -3819,6 +3825,9 @@ static void gdn_hvx_persistent_worker(const htp_thread_t * th, unsigned int n, u
             } else {
                 gdn_barrier_worker_sync(barrier, &seq);
             }
+        }
+        if (sub == 0u && (active_a || active_b)) {
+            dma_queue_flush(dma_q);
         }
     }
 }

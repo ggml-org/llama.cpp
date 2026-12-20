@@ -12,11 +12,10 @@
 	import ModelId from '../ModelId.svelte';
 	import ModelLoadControl from '../ModelLoadControl.svelte';
 	import ModelRowActions from '../ModelRowActions.svelte';
-	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { MODELS_SELECTOR_NAME_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
-	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
+	import { KeyboardKey, ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 	import { badgedDraftSidecars, quantOf } from '#lib/utils/index.ts';
@@ -72,7 +71,7 @@
 	);
 	// the parameters, the quant and the drafts by default; the tags and aliases on request
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 
 	function handleKeydown(event: KeyboardEvent): void {
@@ -84,7 +83,7 @@
 
 <!-- the line picks the model, in the file it wears folded; its chevron lets the other files out -->
 <div
-	class="group relative flex w-full cursor-pointer items-center gap-2 rounded-md p-2 text-left text-body-sm transition hover:bg-accent/40 focus:outline-none max-md:gap-2.5 max-md:px-2.5"
+	class="group relative flex w-full cursor-pointer items-center gap-2 rounded-md p-2 text-left text-body-sm hover:bg-accent/40 focus:outline-none max-md:gap-2.5 max-md:px-2.5"
 	onclick={onSelect}
 	onkeydown={handleKeydown}
 	role="button"
@@ -119,9 +118,7 @@
 		{#if !expanded && badgeFile}
 			<!-- folded, the line is an ordinary option again: the quant and the drafts of the one file
 			     the conversation is using, or the one of them that is up -->
-			<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">
-				{quantOf(badgeFile)}
-			</Badge>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quantOf(badgeFile)}</span>
 
 			<ModelDraftSidecars draftSidecars={badgedDraftSidecars(badgeFile)} showQuant />
 		{/if}

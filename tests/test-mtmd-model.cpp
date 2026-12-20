@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "mtmd.h"
+#include "mtmd-helper.h"
 #include "mtmd-impl.h"
 
 #include <cinttypes>
@@ -243,6 +244,8 @@ struct test_model {
     bool     audio      = false; // encode audio clips
     bool     stream     = false; // run an mtmd_audio_stream
     bool     text_mrope = false; // the text model uses M-RoPE
+    bool     test_decode = false;
+    bool     test_batch = false;
 
     // optional overrides of the inputs, see make_inputs()
     std::vector<std::pair<int, int>> image_sizes;
@@ -618,7 +621,9 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.vision = true;
                 if (proj != PROJECTOR_TYPE_KIMIVL) {
-                    tm.todo = "REALLOC: kimik25 preprocessor scales with floor(w/ps), then aligns up, 4000x4000 gives one merged row/col more than the warmup (k25 65x65 vs 64x64, k31 47x47 vs 46x46)";
+                    // wide and tall images with the most tokens after the align up: 248x18 for k25, 247x10 for k31
+                    const std::pair<int, int> worst = is_k31 ? std::make_pair(7209, 265) : std::make_pair(7083, 489);
+                    tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}, worst, {worst.second, worst.first}};
                 }
             } break;
         case PROJECTOR_TYPE_DOTS_OCR:
@@ -717,6 +722,7 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 tm.vision = true;
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 // the pos embd grid side (8) is also the sparse window size; layer 0 sparse, layer 1 global
                 const uint32_t patch_size = 16;
@@ -904,6 +910,8 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 g2_add_tower(w, hp, patch_size, n_patches, true, {});
                 w.tensor(fmt(TN_MM_PROJECTOR, "weight"), {n_merge * n_merge * hp.n_embd, hp.n_proj});
                 tm.vision = true;
+                // a very thin strip is rejected by the preprocessor
+                tm.image_sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
             } break;
         case PROJECTOR_TYPE_COHERE2V:
             {
@@ -1301,7 +1309,6 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 }
                 tm.n_embd_out = n_blocks * hp.n_proj;
                 tm.vision = true;
-                tm.todo = "REALLOC: warmup reserves one 128x128 tile, the anyres image stacks overview + up to 4 grid tiles in one graph (1.88 MiB vs 0.28 MiB on CPU)";
             } break;
         default:
             return false;
@@ -1440,7 +1447,7 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 // no transformer: im2col + norm + linear on 48x48 patches (16 x pooling 3), pos tables, norm
                 const uint32_t patch_size = 16;
                 const int64_t  p          = patch_size * 3;
-                const int64_t  pos_size   = 256;
+                const int64_t  pos_size   = 1120; // max image tokens
                 hp.n_head  = 0;
                 hp.n_ff    = 0;
                 hp.n_layer = 0;
@@ -1559,7 +1566,6 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(TN_IMAGE_NEWLINE,   {hp.n_proj});
                 w.tensor(TN_IMAGE_SEPERATOR, {hp.n_proj});
                 tm.vision = true;
-                tm.todo   = "REALLOC: warmup reserves the 1024x1024 global view, a fused row of 9 640px tiles (4000x300 input, 640x5760) grows the SAM graph";
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
@@ -1820,6 +1826,7 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 tm.stream = true;
             } break;
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
         case PROJECTOR_TYPE_DOTS3NOTE_A:
             {
                 // 3x conv2d stride 2 over (frames, mel): 128 mel -> 16 rows
@@ -1831,8 +1838,14 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_CONV2D, i, "bias"),   {n_ch});
                 }
                 w.tensor(fmt(TN_CONV_OUT, "weight"), {(n_mel / 8) * n_ch, hp.n_embd});
-                if (proj == PROJECTOR_TYPE_QWEN3A) {
-                    w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 64});
+                if (proj == PROJECTOR_TYPE_QWEN3A || proj == PROJECTOR_TYPE_FISH_RT_A) {
+                    if (proj == PROJECTOR_TYPE_QWEN3A) {
+                        w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 64});
+                    } else {
+                        // small window, so that the mask cuts inside a clip; 45 s is encoded in 2 pieces
+                        w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(8));
+                        tm.stream = true;
+                    }
                     add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, {});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {hp.n_embd, hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "bias"),   {hp.n_proj});
@@ -3574,13 +3587,14 @@ static bool g6_voxcpm2_run(mtmd_context * ctx, std::vector<float> & out) {
     return true;
 }
 
-static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope);
+static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope, ggml_backend_dev_t dev = nullptr);
 
 // snake VAE decoder (a.gen.vae.*), one block per stride
 static void g6_snake_vae(mmproj_writer & w, int64_t n_latent, int64_t n_out, const std::vector<int> & strides) {
     const std::string p = "a.gen.vae";
-    const int64_t ch[5] = { 32, 16, 16, 8, 8 };
+    const int64_t ch[6] = { 32, 16, 16, 8, 8, 8 };
     const int n_blk = (int) strides.size();
+    GGML_ASSERT(n_blk <= 5);
     auto snake = [&](const std::string & q, int64_t c) {
         w.norm(q + ".alpha", c);
         w.norm(q + ".beta", c);
@@ -3604,6 +3618,68 @@ static void g6_snake_vae(mmproj_writer & w, int64_t n_latent, int64_t n_out, con
     }
     snake(p + ".post_snake", ch[n_blk]);
     w.tensor(p + ".conv_out.weight", {7, ch[n_blk], n_out});
+}
+
+// reverb: 8 code tables and heads, one voice, RVQ table, codec decoder (960 samples per frame)
+static void g6_reverb_gen(mmproj_writer & w, const enc_hparams & hp0, bool mixed) {
+    const int64_t n_embd = hp0.n_proj;
+    const int64_t n_lat  = 16;
+    enc_hparams hp = hp0;
+    hp.n_embd  = n_embd;
+    hp.n_layer = 0;
+    add_gen_audio_kv(w, PROJECTOR_TYPE_REVERB_GEN, hp, mixed);
+    w.tensor(fmt(TN_A_GEN_CODE_EMBD, "weight"), {n_embd, 1025, 8});
+    w.tensor(fmt(TN_A_GEN_CODE_HEAD, "weight"), {n_embd, 1025, 8});
+    w.tensor("a.gen.rvq.weight", {n_lat, 8 * 1024});
+    w.tensor("a.gen.rvq.bias", {n_lat});
+    w.tensor("voice.test", {n_embd, 3});
+    w.tensor("voice.test.text", {4}, 1.0f);
+    w.tensor("voice.test.speech", {1}, 3.0f);
+    g6_snake_vae(w, n_lat, 1, {8, 5, 4, 2, 3});
+}
+
+static bool g6_reverb_run(mtmd_context * ctx, std::vector<float> & out) {
+    auto st = g6_gen_state(ctx);
+    if (!st) {
+        return false;
+    }
+    const size_t n_embd = 128;
+    mtmd_gen_out o{};
+    auto run = [&](mtmd_gen_process_type type, const std::vector<int32_t> * codes, const std::vector<float> * feats) {
+        mtmd_gen_inp inp = mtmd_gen_inp_default(ctx);
+        inp.type    = type;
+        inp.codes   = codes ? const_cast<int32_t *>(codes->data()) : nullptr;
+        inp.n_codes = codes ? codes->size() : 0;
+        inp.feats   = feats ? feats->data() : nullptr;
+        inp.n_feats = feats ? feats->size() : 0;
+        o = {};
+        return mtmd_gen_audio_process(ctx, st.get(), &inp, &o) == 0;
+    };
+    // backbone rows of 3 frames, some codes masked (1024)
+    std::vector<int32_t> codes(3 * 8);
+    for (size_t i = 0; i < codes.size(); i++) {
+        codes[i] = i % 5 == 0 ? 1024 : (int32_t) (i * 37 % 1024);
+    }
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_CODE, &codes, nullptr) || o.n_feats != 3 * n_embd) {
+        return false;
+    }
+    out.insert(out.end(), o.feats, o.feats + o.n_feats);
+    // head logits of 3 hidden states
+    const std::vector<float> h = g6_normal(3 * n_embd, "reverb.h");
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_CODE, nullptr, &h) || o.n_feats != 3 * 8 * 1025) {
+        return false;
+    }
+    out.insert(out.end(), o.feats, o.feats + o.n_feats);
+    // codec decoder: 5 frames
+    std::vector<int32_t> wav_codes(5 * 8);
+    for (size_t i = 0; i < wav_codes.size(); i++) {
+        wav_codes[i] = (int32_t) (i * 101 % 1024);
+    }
+    if (!run(MTMD_GEN_PROCESS_TYPE_GEN_WAV, &wav_codes, nullptr) || o.n_samples != 5 * 960) {
+        return false;
+    }
+    out.insert(out.end(), o.audio, o.audio + o.n_samples);
+    return true;
 }
 
 // backbone keys/values of a few prompt tokens, from a text model with the same KV layout as the stage
@@ -3810,11 +3886,11 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
         case PROJECTOR_TYPE_ZONOS3_GEN:
             {
                 // codebook heads + ZAC codec decoder, 5 stages upsampled x2 between them
-                const int64_t n_vocab = 16;    // per codebook, the codec tables have 4096 rows
-                const int64_t n_cb    = 10;
-                const int64_t n_sem   = 16;
-                const int64_t n_lat   = 16;
-                const int64_t d       = 64;    // one head of 64
+                static constexpr int64_t n_vocab = 16;    // per codebook, the codec tables have 4096 rows
+                static constexpr int64_t n_cb    = 10;
+                static constexpr int64_t n_sem   = 16;
+                static constexpr int64_t n_lat   = 16;
+                static constexpr int64_t d       = 64;    // one head of 64
                 hp.n_embd  = hp.n_proj;
                 hp.n_layer = 0;
                 add_gen_audio_kv(w, proj, hp);
@@ -4112,6 +4188,98 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(p + ".fc_mu.bias", {64});
                 tm.audio = true;
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                g6_reverb_gen(w, hp, false);
+                tm.gen = g6_reverb_run;
+            } break;
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            {
+                // Higgs Audio v2 codec encoder: DAC encoder, HuBERT (1 layer), semantic encoder, RVQ
+                // convs are taps-major [IC, OC, K]
+                g6_reverb_gen(w, hp, true);
+                enc_hparams ha = hp;
+                ha.n_embd  = 64;
+                ha.n_layer = 1;
+                add_audio_kv(w, proj, ha, 1, true);
+                const int64_t dim = ha.n_embd;
+                auto snake = [&](const std::string & q, int64_t c) {
+                    w.norm(q + ".alpha", c);
+                    w.norm(q + ".beta", c);
+                };
+                const std::string p = "a.vae.enc";
+                const int     strides[5] = { 8, 5, 4, 2, 3 };
+                const int64_t ch[6]      = { 4, 8, 8, 8, 8, 8 };
+                const int64_t n_acoustic = 16;
+                w.tensor(p + ".conv_in.weight", {1, ch[0], 7});
+                w.tensor(p + ".conv_in.bias", {ch[0]});
+                for (int b = 0; b < 5; b++) {
+                    const std::string q = fmt("%s.blk.%d", p.c_str(), b);
+                    for (int r = 0; r < 3; r++) {
+                        const std::string rq = fmt("%s.res.%d", q.c_str(), r);
+                        snake(rq + ".snake1", ch[b]);
+                        w.tensor(rq + ".conv1.weight", {ch[b], ch[b], 7});
+                        w.tensor(rq + ".conv1.bias", {ch[b]});
+                        snake(rq + ".snake2", ch[b]);
+                        w.tensor(rq + ".conv2.weight", {ch[b], ch[b], 1});
+                        w.tensor(rq + ".conv2.bias", {ch[b]});
+                    }
+                    snake(q + ".snake", ch[b]);
+                    w.tensor(q + ".down.weight", {ch[b], ch[b + 1], 2 * strides[b]});
+                    w.tensor(q + ".down.bias", {ch[b + 1]});
+                }
+                snake(p + ".post_snake", ch[5]);
+                w.tensor(p + ".conv_out.weight", {ch[5], n_acoustic, 3});
+                w.tensor(p + ".conv_out.bias", {n_acoustic});
+
+                // HuBERT: the real kernels and strides, a grouped positional conv of 4 groups
+                const int64_t n_fe = 32;
+                const int     fe_k[7] = { 10, 3, 3, 3, 3, 2, 2 };
+                w.tensor("a.hub.resample.weight", {1, 2, 23});
+                for (int i = 0; i < 7; i++) {
+                    w.tensor(fmt("a.hub.fe.%d.weight", i), {i == 0 ? 1 : n_fe, n_fe, fe_k[i]});
+                }
+                w.norm("a.hub.fe.0.norm.weight", n_fe);
+                w.tensor("a.hub.fe.0.norm.bias", {n_fe});
+                w.norm("a.hub.fp.norm.weight", n_fe);
+                w.tensor("a.hub.fp.norm.bias", {n_fe});
+                w.tensor("a.hub.fp.proj.weight", {n_fe, dim});
+                w.tensor("a.hub.fp.proj.bias", {dim});
+                w.tensor("a.hub.pos_conv.weight", {dim / 4, dim / 4, 4, 8});
+                w.tensor("a.hub.pos_conv.bias", {dim});
+                w.norm("a.hub.norm.weight", dim);
+                w.tensor("a.hub.norm.bias", {dim});
+                for (const char * t : { TN_ATTN_Q, TN_ATTN_K, TN_ATTN_V, TN_ATTN_OUTPUT }) {
+                    w.tensor(fmt(t, "a", 0, "weight"), {dim, dim});
+                    w.tensor(fmt(t, "a", 0, "bias"), {dim});
+                }
+                for (const char * t : { TN_LN_1, TN_LN_2 }) {
+                    w.norm(fmt(t, "a", 0, "weight"), dim);
+                    w.tensor(fmt(t, "a", 0, "bias"), {dim});
+                }
+                w.tensor(fmt(TN_FFN_UP, "a", 0, "weight"), {dim, ha.n_ff});
+                w.tensor(fmt(TN_FFN_UP, "a", 0, "bias"), {ha.n_ff});
+                w.tensor(fmt(TN_FFN_DOWN, "a", 0, "weight"), {ha.n_ff, dim});
+                w.tensor(fmt(TN_FFN_DOWN, "a", 0, "bias"), {dim});
+
+                // semantic encoder: one block, one residual unit
+                w.tensor("a.sem.conv_in.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.res.0.conv1.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.res.0.conv2.weight", {dim, dim, 1});
+                w.tensor("a.sem.blk.0.conv.weight", {dim, dim, 3});
+                w.tensor("a.sem.blk.0.conv.bias", {dim});
+
+                const int64_t n_lat = 32;
+                w.tensor("a.fc.weight", {n_acoustic + dim, n_lat});
+                w.tensor("a.fc.bias", {n_lat});
+                for (int c = 0; c < 8; c++) {
+                    w.tensor(fmt("a.rvq.%d.in.weight", c), {n_lat, 8});
+                    w.tensor(fmt("a.rvq.%d.in.bias", c), {8});
+                    w.tensor(fmt("a.rvq.%d.codebook", c), {8, 1024});
+                    w.tensor(fmt("a.rvq.%d.out", c), {n_lat, 1024});
+                }
+                tm.audio = true;
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 // latent projections + time embedder around the NAR (qwen3 layers, a.gen.nar.*), then the VAE
@@ -4270,8 +4438,8 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
         case PROJECTOR_TYPE_CHATTERBOX:
             {
                 // flow decoder + vocoder from a predefined voice, the meanflow variant (2 steps, time embed mixer)
-                const int64_t n_codes = 64;
-                const int     n_tok   = 4;
+                static constexpr int64_t n_codes = 64;
+                static constexpr int     n_tok   = 4;
                 g6_chatterbox_gen(w, hp, n_codes, 0, true, false);
                 std::vector<int32_t> ids = g6_codes(n_tok, (int32_t) n_codes, 7);
                 g6_tensor_data(w, "voice.v0", {hp.n_proj, 2}, g6_normal(2 * hp.n_proj, "cbx.voice.rows"));
@@ -4464,7 +4632,7 @@ static bool make_mmproj(projector_type proj, mmproj_writer & w, test_model & tm)
 }
 
 //
-// text model, only used for the tokenizer and the n_embd check of mtmd
+// text model for tokenization and decoder input tests
 //
 
 static void text_set_tensor_data(ggml_tensor * t, void * /*userdata*/) {
@@ -4474,7 +4642,7 @@ static void text_set_tensor_data(ggml_tensor * t, void * /*userdata*/) {
     ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
 }
 
-static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope) {
+static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope, ggml_backend_dev_t dev) {
     gguf_context_ptr g(gguf_init_empty());
     const uint32_t n_vocab = 64;
     // qwen2vl: a text model with M-RoPE, 2 heads -> 4 sections over n_rot/2
@@ -4494,7 +4662,7 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope) {
     }
     gguf_set_val_str(g.get(), "tokenizer.ggml.model", "test");
     // control tokens looked up by name, e.g. by the audio streams
-    const std::vector<std::string> specials = { "<s>", "[STREAMING_PAD]", "<|text_start|>" };
+    const std::vector<std::string> specials = { "<s>", "[STREAMING_PAD]", "<|text_start|>", "<|audio_start|>", "<|audio_end|>" };
     std::vector<std::string> list(n_vocab);
     std::vector<const char *> ptrs(n_vocab);
     std::vector<float> scores(n_vocab, 0.0f);
@@ -4513,7 +4681,9 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope) {
     gguf_set_val_u32 (g.get(), "tokenizer.ggml.bos_token_id", 0);
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    mparams.devices = devices;
+    mparams.n_gpu_layers = dev ? -1 : 0;
     llama_model_ptr model(llama_model_init_from_user(g.get(), text_set_tensor_data, nullptr, mparams));
     if (!model) {
         throw std::runtime_error("failed to create the text model");
@@ -4551,6 +4721,8 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
         std::vector<std::pair<int, int>> sizes = tm.image_sizes;
         if (sizes.empty()) {
             sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
+            // thin strips: the short edge rounds up, so they can need more tokens than a square
+            sizes.insert(sizes.end(), {{12557, 279}, {279, 12557}, {16000, 8}, {8, 16000}});
         }
         for (const auto & [nx, ny] : sizes) {
             add_image(nx, ny);
@@ -4656,9 +4828,102 @@ struct run_ctx {
     }
 };
 
+static bool check_decode(run_ctx & rc, const test_model & tm, const mtmd_input_chunk * chunk) {
+    auto model = make_text_model(tm.n_embd_out, tm.text_mrope, rc.bc.dev);
+    auto params = llama_context_default_params();
+    params.n_ctx = std::max<size_t>(256, mtmd_input_chunk_get_n_tokens(chunk) + 2);
+    params.n_batch = 128;
+    params.n_ubatch = 64;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), params));
+    if (!lctx) {
+        return false;
+    }
+
+    const int32_t n_batch = std::min<int32_t>(128, mtmd_input_chunk_get_n_tokens(chunk)/2 + 1);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    mtmd::input_chunks prefix(mtmd_input_chunks_init());
+    mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+    const mtmd_input_chunk * black_chunk = nullptr;
+    if (tm.test_batch) {
+        std::vector<uint8_t> rgb(32*32*3, 0);
+        mtmd::bitmap black(32, 32, rgb.data());
+        const mtmd_bitmap * bmp = black.ptr.get();
+        const std::string marker = mtmd_default_marker();
+        mtmd_input_text txt = { marker.c_str(), marker.size(), false, true };
+        if (mtmd_tokenize(rc.ctx, prefix.ptr.get(), &txt, &bmp, 1) != 0) {
+            return false;
+        }
+        size_t i = 0;
+        while (i < prefix.size() && mtmd_input_chunk_get_type(prefix[i]) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            ++i;
+        }
+        if (i == prefix.size() || mtmd_batch_add_chunk(batch.get(), prefix[i]) != 0) {
+            return false;
+        }
+        black_chunk = prefix[i];
+    }
+    if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+        return false;
+    }
+    if (black_chunk) {
+        mtmd::input_chunk_ptr copy(mtmd_input_chunk_copy(black_chunk));
+        mtmd::batch_ptr other(mtmd_batch_init(rc.ctx));
+        if (mtmd_batch_add_chunk(other.get(), black_chunk) != 0 || mtmd_batch_add_chunk(other.get(), copy.get()) != 0 ||
+                mtmd_batch_encode(other.get()) != 0 || !mtmd_batch_get_output_embd(other.get(), copy.get())) {
+            return false;
+        }
+    }
+    llama_batch_ext_ptr dst(llama_batch_ext_init(lctx.get()));
+    if (llama_batch_ext_add_token(dst.get(), 0, 1) != 0 ||
+            mtmd_batch_transfer_output(batch.get(), chunk, dst.get(), 0, 1, mtmd_input_chunk_get_n_tokens(chunk), 1) >= 0 ||
+            mtmd_batch_transfer_output(batch.get(), chunk, dst.get(), 0, 1, 0, 1) != 1) {
+        return false;
+    }
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; ++i) {
+        llama_memory_clear(llama_get_memory(lctx.get()), true);
+        llama_pos next = 0;
+        const int ret = i == 0
+            ? mtmd_helper_decode_batch_chunk(rc.ctx, lctx.get(), chunk, batch.get(), 1, 0, n_batch, &next, nullptr, nullptr)
+            : mtmd_helper_decode_image_chunk(rc.ctx, lctx.get(), chunk, mtmd_batch_get_output_embd(batch.get(), chunk), 1, 0, n_batch, &next, nullptr, nullptr);
+        if (ret != 0 || next != 1 + mtmd_input_chunk_get_n_pos(chunk)) {
+            return false;
+        }
+        llama_batch_ext_ptr probe(llama_batch_ext_init(lctx.get()));
+        const int32_t idx = llama_batch_ext_add_token(probe.get(), 0, 1);
+        llama_batch_ext_set_pos(probe.get(), idx, &next);
+        llama_batch_ext_set_output_logits(probe.get(), idx, true);
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) {
+            return false;
+        }
+        const float * last = llama_get_logits_ith(lctx.get(), -1);
+        logits[i].assign(last, last + n_vocab);
+    }
+    const float * rows = mtmd_batch_get_output_embd(batch.get(), chunk);
+    const size_t n = mtmd_input_chunk_get_n_tokens(chunk)*tm.n_embd_out;
+    if (!rows || rc.outputs.front().size() < n) {
+        return false;
+    }
+    const std::vector<float> ref(rc.outputs.front().begin(), rc.outputs.front().begin() + n);
+    if (!(nmse(ref, std::vector<float>(rows, rows + n)) < 1e-5)) {
+        return false;
+    }
+    mtmd_batch_clear(batch.get());
+    if (!(nmse(logits[1], logits[0]) < 1e-5) || mtmd_batch_get_output_embd(batch.get(), chunk) ||
+            mtmd_batch_transfer_output(batch.get(), chunk, dst.get(), 0, 1, 0, 1) >= 0) {
+        return false;
+    }
+    if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+        return false;
+    }
+    rows = mtmd_batch_get_output_embd(batch.get(), chunk);
+    return rows && nmse(ref, std::vector<float>(rows, rows + n)) < 1e-5;
+}
+
 // encode every media chunk of every input, concatenated
 static void run_encode(run_ctx & rc, const test_model & tm) {
     auto inputs = make_inputs(tm);
+    mtmd::input_chunk_ptr first;
     for (auto & inp : inputs) {
         mtmd::input_chunks chunks(mtmd_input_chunks_init());
         const std::string text = mtmd_default_marker();
@@ -4679,12 +4944,18 @@ static void run_encode(run_ctx & rc, const test_model & tm) {
                 rc.fail(inp.name, "failed to encode");
                 return;
             }
+            if (tm.test_decode && !first) {
+                first.reset(mtmd_input_chunk_copy(chunk));
+            }
             const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * (size_t) tm.n_embd_out;
             const float * embd = mtmd_get_output_embd(rc.ctx);
             out.insert(out.end(), embd, embd + n);
         }
         const size_t n_rows = out.size() / tm.n_embd_out;
         rc.check(inp.name, std::move(out), n_rows);
+    }
+    if (tm.test_decode && (!first || !check_decode(rc, tm, first.get()))) {
+        rc.fail(inputs.front().name, "tensor and host decode mismatch");
     }
 }
 
@@ -4840,6 +5111,8 @@ int main(int argc, char ** argv) {
             n_skip++;
             continue;
         }
+        tm.test_batch = proj == PROJECTOR_TYPE_INTERNVL;
+        tm.test_decode = tm.test_batch || proj == PROJECTOR_TYPE_MLP || proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN2A;
         printf("%s\n", name.c_str());
         if (!tm.todo.empty() && !run_todo) {
             printf("  TODO: %s\n", tm.todo.c_str());
