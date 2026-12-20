@@ -128,13 +128,18 @@ static common_chat_params common_chat_params_init_minicpm5(
     return data;
 }
 
+static const common_chat_dialect dialect_minicpm5 = {
+    /* .name = */ "MiniCPM5",
+    /* .init = */ common_chat_params_init_minicpm5,
+};
+
 common_chat_dialect common_chat_dialect_minicpm5(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
     if (src.find("Tool usage guidelines:") != std::string::npos &&
         src.find("<function name=\"") != std::string::npos &&
         src.find("<param name=\"") != std::string::npos) {
-        return { "MiniCPM5", common_chat_params_init_minicpm5 };
+        return dialect_minicpm5;
     }
     return {};
 }

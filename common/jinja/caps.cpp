@@ -38,6 +38,24 @@ void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effor
     ctx.set_val("reasoning_strength", var);
 }
 
+void caps_set_reasoning_effort_levels(caps & c, const std::vector<std::string> & levels) {
+    c.supports_reasoning_effort = !levels.empty();
+    c.reasoning_effort_levels   = levels;
+    c.reasoning_effort_rejected.clear();
+    if (levels.empty()) {
+        return;
+    }
+    for (const std::string level : reasoning_effort_candidates) {
+        // "none" also turns thinking off, so the server does not answer it with an error
+        if (level == "none") {
+            continue;
+        }
+        if (std::find(levels.begin(), levels.end(), level) == levels.end()) {
+            c.reasoning_effort_rejected.push_back(level);
+        }
+    }
+}
+
 static void caps_try_execute(jinja::program & prog,
                              const caps_json_fn & messages_fn,
                              const caps_ctx_fn & ctx_fn,
@@ -660,24 +678,6 @@ caps caps_get(jinja::program & prog) {
     JJ_DEBUG("%s\n", result.to_string().c_str());
 
     return result;
-}
-
-void caps_set_reasoning_effort_levels(caps & c, const std::vector<std::string> & levels) {
-    c.supports_reasoning_effort = !levels.empty();
-    c.reasoning_effort_levels   = levels;
-    c.reasoning_effort_rejected.clear();
-    if (levels.empty()) {
-        return;
-    }
-    for (const std::string level : reasoning_effort_candidates) {
-        // "none" also turns thinking off, so the server does not answer it with an error
-        if (level == "none") {
-            continue;
-        }
-        if (std::find(levels.begin(), levels.end(), level) == levels.end()) {
-            c.reasoning_effort_rejected.push_back(level);
-        }
-    }
 }
 
 } // namespace jinja

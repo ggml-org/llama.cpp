@@ -210,12 +210,17 @@ static common_chat_params common_chat_params_init_harmony_xml(
     return data;
 }
 
+static const common_chat_dialect dialect_harmony_xml = {
+    /* .name = */ "Harmony XML",
+    /* .init = */ common_chat_params_init_harmony_xml,
+};
+
 common_chat_dialect common_chat_dialect_harmony_xml(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Harmony XML tool calls, checked before the GPT-OSS JSON calls
     if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
         src.find("rfl:parameter") != std::string::npos) {
-        return { "Harmony XML", common_chat_params_init_harmony_xml };
+        return dialect_harmony_xml;
     }
     return {};
 }

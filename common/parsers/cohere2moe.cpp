@@ -139,6 +139,11 @@ static common_chat_params common_chat_params_init_cohere2moe(
     return data;
 }
 
+static const common_chat_dialect dialect_cohere2moe = {
+    /* .name = */ "Cohere2 MoE",
+    /* .init = */ common_chat_params_init_cohere2moe,
+};
+
 common_chat_dialect common_chat_dialect_cohere2moe(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Cohere2 MoE / North Code - marker-wrapped format with <|START_TEXT|> content and
@@ -146,7 +151,7 @@ common_chat_dialect common_chat_dialect_cohere2moe(const common_chat_template & 
     // Command-R templates use <|START_RESPONSE|>).
     if (src.find("<|START_TEXT|>") != std::string::npos &&
         src.find("<|START_ACTION|>") != std::string::npos) {
-        return { "Cohere2 MoE", common_chat_params_init_cohere2moe };
+        return dialect_cohere2moe;
     }
     return {};
 }

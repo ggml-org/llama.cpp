@@ -228,6 +228,11 @@ static common_chat_params common_chat_params_init_minimax_m3(
     return data;
 }
 
+static const common_chat_dialect dialect_minimax_m3 = {
+    /* .name = */ "MiniMax-M3",
+    /* .init = */ common_chat_params_init_minimax_m3,
+};
+
 common_chat_dialect common_chat_dialect_minimax_m3(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
@@ -235,7 +240,7 @@ common_chat_dialect common_chat_dialect_minimax_m3(const common_chat_template & 
     if (src.find("]<]minimax[>[") != std::string::npos &&
         src.find("<tool_call>") != std::string::npos &&
         src.find("<invoke name=") != std::string::npos) {
-        return { "MiniMax-M3", common_chat_params_init_minimax_m3 };
+        return dialect_minimax_m3;
     }
     return {};
 }

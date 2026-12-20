@@ -124,13 +124,18 @@ static common_chat_params common_chat_params_init_ministral_3(
     return data;
 }
 
+static const common_chat_dialect dialect_ministral_3 = {
+    /* .name = */ "Ministral/Magistral Large 3",
+    /* .init = */ common_chat_params_init_ministral_3,
+};
+
 common_chat_dialect common_chat_dialect_ministral_3(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
     // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
     if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
         src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
-        return { "Ministral/Magistral Large 3", common_chat_params_init_ministral_3 };
+        return dialect_ministral_3;
     }
     return {};
 }

@@ -159,10 +159,15 @@ static common_chat_params common_chat_params_init_llm_jp_harmony(
     return data;
 }
 
+static const common_chat_dialect dialect_llm_jp_harmony = {
+    /* .name = */ "LLM-jp Harmony v1",
+    /* .init = */ common_chat_params_init_llm_jp_harmony,
+};
+
 common_chat_dialect common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl) {
     // LLM-jp-4.1 - GPT-OSS dialect (spaces after special tokens, <|end|>-separated parallel calls)
     if (tmpl.source().find("chat_format=llm-jp-harmony-v1") != std::string::npos) {
-        return { "LLM-jp Harmony v1", common_chat_params_init_llm_jp_harmony };
+        return dialect_llm_jp_harmony;
     }
     return {};
 }

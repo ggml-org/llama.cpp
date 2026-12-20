@@ -170,12 +170,17 @@ static common_chat_params common_chat_params_init_apertus_1_5(
     return data;
 }
 
+static const common_chat_dialect dialect_apertus_1_5 = {
+    /* .name = */ "Apertus 1.5",
+    /* .init = */ common_chat_params_init_apertus_1_5,
+};
+
 common_chat_dialect common_chat_dialect_apertus_1_5(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
         src.find("<|inner_prefix|>") != std::string::npos &&
         src.find("<|tools_prefix|>") != std::string::npos) {
-        return { "Apertus 1.5", common_chat_params_init_apertus_1_5 };
+        return dialect_apertus_1_5;
     }
     return {};
 }

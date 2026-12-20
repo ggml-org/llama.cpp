@@ -201,13 +201,18 @@ static common_chat_params common_chat_params_init_k2_horizon(
     return data;
 }
 
+static const common_chat_dialect dialect_k2_horizon = {
+    /* .name = */ "K2 Horizon",
+    /* .init = */ common_chat_params_init_k2_horizon,
+};
+
 common_chat_dialect common_chat_dialect_k2_horizon(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
     // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
     if (src.find("<|ifm|im_start|>") != std::string::npos &&
         src.find("<ifm|tool_calls>") != std::string::npos) {
-        return { "K2 Horizon", common_chat_params_init_k2_horizon };
+        return dialect_k2_horizon;
     }
     return {};
 }

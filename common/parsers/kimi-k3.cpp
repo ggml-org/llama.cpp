@@ -166,12 +166,17 @@ static common_chat_params common_chat_params_init_kimi_k3(
     return data;
 }
 
+static const common_chat_dialect dialect_kimi_k3 = {
+    /* .name = */ "Kimi K3",
+    /* .init = */ common_chat_params_init_kimi_k3,
+};
+
 common_chat_dialect common_chat_dialect_kimi_k3(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Kimi K3 - the <|open|>/<|close|>/<|end_of_msg|> markers are unique to it
     if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
         src.find("<|end_of_msg|>") != std::string::npos) {
-        return { "Kimi K3", common_chat_params_init_kimi_k3 };
+        return dialect_kimi_k3;
     }
     return {};
 }

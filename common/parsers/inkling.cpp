@@ -181,12 +181,17 @@ static common_chat_params common_chat_params_init_inkling(
     return data;
 }
 
+static const common_chat_dialect dialect_inkling = {
+    /* .name = */ "Inkling",
+    /* .init = */ common_chat_params_init_inkling,
+};
+
 common_chat_dialect common_chat_dialect_inkling(const common_chat_template & tmpl) {
     // Inkling 1 and 2
     const auto & src = tmpl.source();
     if (src.find("<|message_user|>") != std::string::npos &&
         src.find("<|content_image|>") != std::string::npos) {
-        return { "Inkling", common_chat_params_init_inkling };
+        return dialect_inkling;
     }
     return {};
 }

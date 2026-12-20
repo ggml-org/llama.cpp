@@ -108,11 +108,16 @@ static common_chat_params common_chat_params_init_olala(
     return data;
 }
 
+static const common_chat_dialect dialect_olala = {
+    /* .name = */ "Olala",
+    /* .init = */ common_chat_params_init_olala,
+};
+
 common_chat_dialect common_chat_dialect_olala(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
     if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
-        return { "Olala", common_chat_params_init_olala };
+        return dialect_olala;
     }
     return {};
 }

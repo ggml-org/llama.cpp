@@ -420,9 +420,14 @@ static common_chat_params common_chat_params_init_gemma4(
     return data;
 }
 
+static const common_chat_dialect dialect_gemma4 = {
+    /* .name = */ "Gemma4",
+    /* .init = */ common_chat_params_init_gemma4,
+};
+
 common_chat_dialect common_chat_dialect_gemma4(const common_chat_template & tmpl) {
     if (tmpl.source().find("'<|tool_call>call:'") != std::string::npos) {
-        return { "Gemma4", common_chat_params_init_gemma4 };
+        return dialect_gemma4;
     }
     return {};
 }

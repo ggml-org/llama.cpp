@@ -156,15 +156,27 @@ static void common_chat_caps_init_muse_glimmer(chat_template_caps & caps) {
     }
 }
 
+static const common_chat_dialect dialect_muse = {
+    /* .name = */ "Muse",
+    /* .init = */ common_chat_params_init_muse,
+    /* .caps = */ nullptr,
+};
+
+static const common_chat_dialect dialect_muse_glimmer = {
+    /* .name = */ "Muse",
+    /* .init = */ common_chat_params_init_muse,
+    /* .caps = */ common_chat_caps_init_muse_glimmer,
+};
+
 common_chat_dialect common_chat_dialect_muse(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
     if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
-        auto caps_fn = src.find("reasoning_strength") != std::string::npos &&
-                       src.find("reasoning_effort_map") == std::string::npos
-            ? common_chat_caps_init_muse_glimmer
-            : nullptr;
-        return { "Muse", common_chat_params_init_muse, caps_fn };
+        if (src.find("reasoning_strength") != std::string::npos &&
+            src.find("reasoning_effort_map") == std::string::npos) {
+            return dialect_muse_glimmer;
+        }
+        return dialect_muse;
     }
     return {};
 }

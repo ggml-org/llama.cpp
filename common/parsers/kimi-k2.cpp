@@ -126,13 +126,18 @@ static common_chat_params common_chat_params_init_kimi_k2(
     return data;
 }
 
+static const common_chat_dialect dialect_kimi_k2 = {
+    /* .name = */ "Kimi K2 Thinking",
+    /* .init = */ common_chat_params_init_kimi_k2,
+};
+
 common_chat_dialect common_chat_dialect_kimi_k2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
     // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
     if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
         src.find("<|tool_call_begin|>") != std::string::npos) {
-        return { "Kimi K2 Thinking", common_chat_params_init_kimi_k2 };
+        return dialect_kimi_k2;
     }
     return {};
 }

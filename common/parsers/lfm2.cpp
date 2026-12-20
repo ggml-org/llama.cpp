@@ -121,15 +121,25 @@ static common_chat_params common_chat_params_init_lfm2_5(
     return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ false);
 }
 
+static const common_chat_dialect dialect_lfm2 = {
+    /* .name = */ "LFM2",
+    /* .init = */ common_chat_params_init_lfm2_tokens,
+};
+
+static const common_chat_dialect dialect_lfm2_5 = {
+    /* .name = */ "LFM2.5",
+    /* .init = */ common_chat_params_init_lfm2_5,
+};
+
 common_chat_dialect common_chat_dialect_lfm2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     if (is_lfm2_template(src)) {
-        return { "LFM2", common_chat_params_init_lfm2_tokens };
+        return dialect_lfm2;
     }
     // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
     if (src.find("List of tools: ") != std::string::npos &&
         src.find("<|tool_list_start|>") == std::string::npos) {
-        return { "LFM2.5", common_chat_params_init_lfm2_5 };
+        return dialect_lfm2_5;
     }
     return {};
 }

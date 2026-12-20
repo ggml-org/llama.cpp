@@ -200,13 +200,18 @@ static common_chat_params common_chat_params_init_ling3(
     return data;
 }
 
+static const common_chat_dialect dialect_ling3 = {
+    /* .name = */ "Ling 3.0 (Bailing V3)",
+    /* .init = */ common_chat_params_init_ling3,
+};
+
 common_chat_dialect common_chat_dialect_ling3(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Ling 3.0 / Bailing V3 - <role>X</role> sections with <arg_key>/<arg_value> tagged
     // tool calls. <role> sections are unique to this family among the tagged-arg templates.
     if (src.find("<role>ASSISTANT</role>") != std::string::npos &&
         src.find("<arg_key>") != std::string::npos) {
-        return { "Ling 3.0 (Bailing V3)", common_chat_params_init_ling3 };
+        return dialect_ling3;
     }
     return {};
 }

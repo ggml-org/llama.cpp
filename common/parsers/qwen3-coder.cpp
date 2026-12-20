@@ -212,6 +212,11 @@ static common_chat_params common_chat_params_init_qwen3_coder(
     return data;
 }
 
+static const common_chat_dialect dialect_qwen3_coder = {
+    /* .name = */ "Qwen3-Coder",
+    /* .init = */ common_chat_params_init_qwen3_coder,
+};
+
 common_chat_dialect common_chat_dialect_qwen3_coder(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
@@ -220,7 +225,7 @@ common_chat_dialect common_chat_dialect_qwen3_coder(const common_chat_template &
         src.find("<parameter=") != std::string::npos &&
         // Exclude models that don't use \n between tags
         src.find("'<tool_call><function=' ~ tool_call.name ~ '>'") == std::string::npos) {
-        return { "Qwen3-Coder", common_chat_params_init_qwen3_coder };
+        return dialect_qwen3_coder;
     }
     return {};
 }

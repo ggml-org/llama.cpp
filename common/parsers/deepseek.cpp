@@ -314,6 +314,11 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(
     return data;
 }
 
+static const common_chat_dialect dialect_deepseek_v3_2 = {
+    /* .name = */ "DeepSeek V3.2/V4/V4.1",
+    /* .init = */ common_chat_params_init_deepseek_v3_2,
+};
+
 common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
@@ -325,7 +330,7 @@ common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template
          (src.find("function_calls") != std::string::npos ||
           src.find("tool_calls") != std::string::npos)) ||
         src.find("｜DSML｜ calls>") != std::string::npos) {
-        return { "DeepSeek V3.2/V4/V4.1", common_chat_params_init_deepseek_v3_2 };
+        return dialect_deepseek_v3_2;
     }
     return {};
 }
