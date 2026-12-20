@@ -10,9 +10,7 @@ struct olala_dialect final : common_chat_dialect {
     const char * name() const override { return "Olala"; }
 
     void adjust_caps(chat_template_caps & caps) const override {
-        if (caps.supports_reasoning_effort) {
-            jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
-        }
+        jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
     }
 
     common_chat_params init(

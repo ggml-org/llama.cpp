@@ -12,7 +12,9 @@ struct muse_dialect final : common_chat_dialect {
     const char * name() const override { return "Muse"; }
 
     void adjust_caps(chat_template_caps & caps) const override {
-        if (is_freeform_reasoning && caps.supports_reasoning_effort) {
+        // Muse Glimmer interpolates reasoning_strength verbatim without validating it;
+        // Muse Spark and Muse Glimmer 1.5 define reasoning_effort_map, which caps_get infers directly.
+        if (is_freeform_reasoning) {
             jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high", "xhigh" });
         }
     }
