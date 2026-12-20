@@ -169,6 +169,17 @@ struct llama_test_moe_cache_borrow_info {
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// host RAM tier state and counters of the MoE cache
+// Useful for testing purposes.
+struct llama_test_moe_cache_host_info {
+    int32_t n_groups; // groups with a host RAM cache, 0 if disabled
+    int32_t n_slots;  // total host slots across cached groups
+    size_t  hits;
+    size_t  misses;
+};
+
+LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
