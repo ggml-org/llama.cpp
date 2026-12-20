@@ -14,12 +14,14 @@ static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_t
 // returns whether the write (out) nodes overwrite the read nodes in operation
 // may_alias is a src that the fused kernel reads completely before it writes over it,
 // a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
+// check_inputs: also check inputs (sources without an op): an out node can reuse the memory of an input that only the fused nodes read
 bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const int           node_idx,
                                           const int           node_count,
                                           const int *         out_nodes,
                                           const int           out_count,
-                                          const ggml_tensor * may_alias = nullptr);
+                                          const ggml_tensor * may_alias    = nullptr,
+                                          const bool          check_inputs = false);
 
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);

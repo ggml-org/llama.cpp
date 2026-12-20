@@ -16,6 +16,19 @@ import type { SearchResult } from '#lib/types/search.js';
  * The model is content-driven (any tool emitting `Title:` / `URL:` lines
  * separated by `---` qualifies), so it adapts to other web-search MCP
  * servers without hardcoding tool names.
+ *
+ * Also read: the numbered list the DuckDuckGo MCP server writes, each
+ * result a title under its number with indented `URL:` and `Summary:`
+ * lines, the summary taken as the result's highlights:
+ *
+ *     Found 10 search results:
+ *
+ *     1. <title>
+ *        URL: <https url>
+ *        Summary: <excerpt>
+ *
+ *     2. <next title>
+ *     ...
  */
 
 const SEPARATOR_LINE_RE = /^\s*---\s*$/;
@@ -55,6 +68,10 @@ enum FieldKey {
 	TITLE = 'title',
 	URL = 'url'
 }
+// The numbered list's lines: a result's number and title, then its fields.
+const NUMBERED_TITLE_RE = /^\d+\.\s+(.+)$/;
+const NUMBERED_URL_PREFIX = 'URL:';
+const NUMBERED_SUMMARY_PREFIX = 'Summary:';
 const FIELD_PREFIXES: ReadonlyArray<{ key: FieldKey; prefix: string }> = [
 	{ key: FieldKey.TITLE, prefix: 'Title:' },
 	{ key: FieldKey.URL, prefix: 'URL:' },
@@ -156,18 +173,73 @@ function parseChunk(chunk: string): SearchResult | null {
 	return result;
 }
 
+/**
+ * Parse the numbered list: a result starts at its number and title, and
+ * takes the `URL:` and `Summary:` lines under it, a summary going on over
+ * any further indented lines. A result without an http(s) URL is left out,
+ * as in the format above: the server writes a `ref://` token for a long one.
+ */
+function parseNumberedList(text: string): SearchResult[] {
+	const results: SearchResult[] = [];
+
+	let current: SearchResult | null = null;
+	let summaryLines: string[] | null = null;
+
+	const finish = () => {
+		if (!current) return;
+
+		const summary = summaryLines?.join(' ').trim();
+
+		if (summary) current.highlights = summary;
+
+		if (URL_SCHEME_RE.test(current.url)) results.push(current);
+
+		current = null;
+		summaryLines = null;
+	};
+
+	for (const line of text.split(LINE_BREAK_RE)) {
+		const title = NUMBERED_TITLE_RE.exec(line);
+
+		if (title) {
+			finish();
+			current = { title: title[1].trim(), url: '' };
+
+			continue;
+		}
+
+		if (!current) continue;
+
+		const field = line.trim();
+
+		if (field.startsWith(NUMBERED_URL_PREFIX)) {
+			current.url = field.slice(NUMBERED_URL_PREFIX.length).trim();
+			summaryLines = null;
+		} else if (field.startsWith(NUMBERED_SUMMARY_PREFIX)) {
+			summaryLines = [field.slice(NUMBERED_SUMMARY_PREFIX.length).trim()];
+		} else if (summaryLines && field) {
+			summaryLines.push(field);
+		}
+	}
+
+	finish();
+
+	return results;
+}
+
 const EMPTY_SEARCH_RESULTS: SearchResult[] = [];
 
 /**
- * Cheap prefilter for the wire format: a parseable result needs both a
- * `Title:` and a `URL:` field line, so a blob missing either substring can
- * never yield a result. Two substring scans cost far less than the
- * line-split parse for the megabyte tool results exec and file tools emit.
+ * Cheap prefilter for the wire formats: a parseable result needs a `URL:`
+ * line and either a `Title:` line or a `Summary:` one (the numbered list),
+ * so a blob missing those substrings can never yield a result. A few
+ * substring scans cost far less than the line-split parse for the megabyte
+ * tool results exec and file tools emit.
  */
 export function looksLikeSearchResult(text: string | undefined | null): boolean {
-	if (!text) return false;
+	if (!text || !text.includes('URL:')) return false;
 
-	return text.includes('Title:') && text.includes('URL:');
+	return text.includes('Title:') || text.includes(NUMBERED_SUMMARY_PREFIX);
 }
 
 /** Bounded cache for extractSearchResults results. */
@@ -188,13 +260,16 @@ export function extractSearchResults(text: string | undefined | null): SearchRes
 
 	if (cached) return cached;
 
-	const results: SearchResult[] = [];
+	let results: SearchResult[] = [];
 
 	for (const chunk of splitChunks(text)) {
 		const parsed = parseChunk(chunk);
 
 		if (parsed) results.push(parsed);
 	}
+
+	// not the `Title:` blocks: the numbered list
+	if (results.length === 0) results = parseNumberedList(text);
 
 	if (searchResultsCache.size >= SEARCH_RESULTS_CACHE_MAX_SIZE) {
 		searchResultsCache.delete(searchResultsCache.keys().next().value!);
@@ -271,7 +346,12 @@ export function faviconForUrl(url: string): string | null {
 // is a deliberate signal that the renderer is known to handle its output.
 // Continued maintenance note: when broadening this list, verify both the
 // tool schema and the response format against the supported spec above.
-export const SUPPORTED_WEB_SEARCH_TOOL_NAMES: readonly string[] = ['web_search_exa'];
+// `duckduckgo_search` is the DuckDuckGo MCP server's `search`, as llama-server names it after
+// the server in its config file.
+export const SUPPORTED_WEB_SEARCH_TOOL_NAMES: readonly string[] = [
+	'web_search_exa',
+	'duckduckgo_search'
+];
 
 /**
  * True when the tool's name is in the explicit allow-list of web-search
@@ -282,5 +362,6 @@ export const SUPPORTED_WEB_SEARCH_TOOL_NAMES: readonly string[] = ['web_search_e
 export function isWebSearchToolName(toolName: string | undefined | null): boolean {
 	if (!toolName) return false;
 
-	return SUPPORTED_WEB_SEARCH_TOOL_NAMES.includes(toolName);
+	// llama-server names a tool after its server's key in mcp.json, whatever its case
+	return SUPPORTED_WEB_SEARCH_TOOL_NAMES.includes(toolName.toLowerCase());
 }

@@ -19,6 +19,7 @@ __all__ = [
 TEXT_MODEL_MAP: dict[str, str] = {
     "NEOChatModel": "sensenova_u1",
     "AfmoeForCausalLM": "afmoe",
+    "AionInstructForCausalLM": "aion",
     "LagunaForCausalLM": "laguna",
     "RicursiveForCausalLM": "ricursive",
     "FlintForCausalLM": "flint",
@@ -106,6 +107,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "FalconH1ForCausalLM": "falcon_h1",
     "FalconMambaForCausalLM": "mamba",
     "FishOmniModel": "drama3",
+    "FishRealtimeThinkerModel": "fish_realtime",
     "GPT2LMHeadModel": "gpt2",
     "GPTBigCodeForCausalLM": "starcoder",
     "GPTNeoXForCausalLM": "gptneox",
@@ -392,6 +394,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "EmbeddingGemma2Model": "gemma",
     "Exaone4_5_ForConditionalGeneration": "exaone",
     "FishOmniModel": "drama3",
+    "FishRealtimeThinkerModel": "fish_realtime",
     "Zonos3Model": "zonos3",
     "YuE2ForCausalLM": "yue2",
     "VoxCPM2Model": "voxcpm",
