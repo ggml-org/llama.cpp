@@ -886,6 +886,20 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
     });
+
+    t.test("swa, prompt shorter than n_swa", [&](testing & t) {
+        // n_swa is 128: nothing was evicted, the live state starts at 0
+        const auto prompt = make_prompt({{0, 50}});
+        const llama_pos pos_min = 0;
+
+        auto res = prompt.get_reuse(110, false, 128, pos_min);
+        t.assert_true("same prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("same prompt, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(104, true, 128, pos_min);
+        t.assert_true("cut at 104, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("cut at 104, n_past", 104, res.n_past);
+    });
 }
 
 static void test_lora_helpers(testing & t) {
