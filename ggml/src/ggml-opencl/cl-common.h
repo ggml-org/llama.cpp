@@ -354,6 +354,8 @@ struct ggml_opencl_fa_kernels {
         cl_kernel prefill = nullptr;   // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         cl_kernel vec     = nullptr;   // single-token decode without the matrix unit (head <= 128)
         cl_kernel deq     = nullptr;   // q8_0 / q4_0: K/V to f16 for the f16 prefill build
+        cl_kernel i8      = nullptr;   // prefill with int8 Q K^T (FA_QK_I8)
+        cl_kernel i8_pre[5] = {};      // its pre-pass
         int       ndv     = 1;         // waves per 64 rows of plain / sb (DV = 512 splits O over them)
         bool      shared_s = false;    // those waves form one work group and share S (FA_SHARED_S)
     } fa_coopmat[3][11];
@@ -362,6 +364,11 @@ struct ggml_opencl_fa_kernels {
     ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
     ggml_cl_buffer prealloc_fa_cm_k16;         // q8_0 / q4_0 prefill: K and V dequantized to f16
     ggml_cl_buffer prealloc_fa_cm_v16;
+    ggml_cl_buffer prealloc_fa_cm_i8_pk;       // int8 FA: max |K| per dim and split
+    ggml_cl_buffer prealloc_fa_cm_i8_pq;       // max |Q| per dim and split
+    ggml_cl_buffer prealloc_fa_cm_i8_gain;     // gain per kv head and dim
+    ggml_cl_buffer prealloc_fa_cm_i8_k8;       // K as int8
+    ggml_cl_buffer prealloc_fa_cm_i8_qg;       // scaled Q, f32
     // kv-head-coalesced vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec_mq;
     // kv-head-coalesced + flash-decoding split

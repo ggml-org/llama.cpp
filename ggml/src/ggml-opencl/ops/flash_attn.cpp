@@ -3970,8 +3970,103 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         kn = fk.prefill;
         dv_waves = 2;
     }
+    // int8 Q K^T for head 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
+    // and 128 / 256 (head 256); GGML_OPENCL_FA_COOPMAT_I8_MIN_KV overrides the bounds.
+    cl_mem buf_q = eq->data_device;
+    const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
+    static const int i8_min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
+    const bool i8 = f8.i8 != nullptr && !use_vec && F == 1 && softcap == 0.0f &&
+                    (k->type == GGML_TYPE_F16 || qdeq) && (dv != 256 || split256) &&
+                    n_q >= (i8_min_kv >= 0 ? 64 : dv == 256 ? 128 : 256) &&
+                    n_kv >= (i8_min_kv >= 0 ? i8_min_kv : dv == 256 ? 256 : 2048);
+    if (i8) {
+        const int dk = (int) q->ne[0];
+        static bool i8_logged = false;
+        if (!i8_logged) {
+            i8_logged = true;
+            GGML_LOG_INFO("ggml_opencl: coopmat FA with int8 scores (head %d, n_q %d, n_kv %d)\n", dk, n_q, n_kv);
+        }
+        const cl_int ns_k = (n_kv + 63) / 64, ns_q = (n_q + 63) / 64;
+        auto & pk = backend_ctx->fa.prealloc_fa_cm_i8_pk;
+        auto & pq = backend_ctx->fa.prealloc_fa_cm_i8_pq;
+        auto & gn = backend_ctx->fa.prealloc_fa_cm_i8_gain;
+        auto & k8 = backend_ctx->fa.prealloc_fa_cm_i8_k8;
+        auto & qg = backend_ctx->fa.prealloc_fa_cm_i8_qg;
+        pk.allocate(backend_ctx->context, (size_t) ns_k * n_head_kv * dk * sizeof(float));
+        pq.allocate(backend_ctx->context, (size_t) ns_q * n_head * dk * sizeof(float));
+        gn.allocate(backend_ctx->context, (size_t) n_head_kv * (dk + 32) * sizeof(float));
+        k8.allocate(backend_ctx->context, (size_t) n_head_kv * n_kv * dk);
+        qg.allocate(backend_ctx->context, (size_t) n_head * n_q * dk * sizeof(float));
+        const size_t nc = dk / 16;
+        auto r64 = [](size_t x) { return (x + 63) / 64 * 64; };
+        auto run = [&](cl_kernel kp, size_t g0, size_t g1) {
+            size_t g[3] = { r64(g0), g1, 1 }, l[3] = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kp, 2, g, l, dst);
+        };
+        cl_uint ai = 0;
+        cl_kernel kp = f8.i8_pre[0];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pk.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_k));
+        run(kp, ns_k * nc, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[1];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offq));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pq.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_q));
+        run(kp, ns_q * nc, n_head);
+        ai = 0;
+        kp = f8.i8_pre[2];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pk.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pq.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_q));
+        run(kp, 64, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[3];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &k8.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
+        run(kp, n_kv * nc, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[4];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offq));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &qg.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        run(kp, n_q * nc, n_head);
+        // FA reads the scaled Q
+        kn    = f8.i8;
+        buf_q = qg.buffer;
+        offq  = 0;
+        nbq1  = (cl_ulong) dk * sizeof(float);
+        nbq2  = nbq1 * n_q;
+        dv_waves = dv == 256 ? 2 : 1;
+    }
     cl_uint a = 0;
-    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &eq->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_q));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offq));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq2));
@@ -4005,6 +4100,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_log2));
+    if (i8) {
+        CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->fa.prealloc_fa_cm_i8_k8.buffer));
+    }
 
     size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
