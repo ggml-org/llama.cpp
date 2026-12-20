@@ -21,9 +21,16 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
 - CUDA/HIP (shared ggml-cuda sources): dequantize_tq1_58 for the
   conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and a lazy device-side
   TQ1_58 -> TQ1_0 shadow conversion. The shadow preserves the exact ternary
-  values and fp16 scales (54-byte TQ1_0 blocks) and lets the optimized TQ1_0
-  ternary MMVQ kernel and dequantization kernels run at full speed. The GGUF
-  file itself remains TQ1_58.
+  values and fp16 scales (54-byte TQ1_0 blocks). The optimized TQ1_0 ternary
+  MMVQ and MMQ kernels and the dequantization kernels consume the shadow. The
+  GGUF file itself remains TQ1_58.
+- RDNA3.5 MMQ: added TQ1_0 MMQ tile configs for gfx1150-gfx1153 and RDNA4_M,
+  and routed TQ1_58 through the TQ1_0 MMQ path for prompt processing. This
+  avoids expanding the 4.4 GB FFN weights to F16 for hipBLAS. The WMMA path
+  keeps I = 16 * nwarps (64 rows for 128 threads, 128 rows for 256 threads);
+  the J=16/32/64/128 configs use the 128-thread/I=64 tile after measurement.
+- RDNA3.5 MMVQ: single-token Q4_1 and TQ1_0 decode uses two output rows per
+  block to share activation loads and increase memory-level parallelism.
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
 
@@ -80,12 +87,17 @@ A separate official-compatible mmproj GGUF also works with the text-only model.
 ## Measured on this machine
 
 AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads, -ngl 99,
-all 53/53 layers on ROCm0 (llama-bench, 2 repetitions):
+all 53/53 layers on ROCm0 (llama-bench, 3 repetitions):
 
-- default F16 KV: pp128 = 151.39 +- 1.67 t/s, tg64 = 19.86 +- 0.03 t/s
-- Q4_0 4-bit KV + FlashAttention: pp128 = 153.69 +- 1.78 t/s, tg64 = 19.59 +- 0.02 t/s
+- default F16 KV: pp128 = 283.12 +- 8.31 t/s, tg64 = 21.15 +- 0.11 t/s
+- Q4_0 4-bit KV + FlashAttention: pp128 = 279.61 +- 9.14 t/s, tg64 = 20.79 +- 0.06 t/s
+- short-prompt reference (default KV): pp16 = 98.43 +- 3.49 t/s, pp64 = 222.49 +- 5.73 t/s
 - CPU direct ternary-state LUT (32 threads): about 1.84 s/token (0.54 tok/s)
 - CPU dequantizing path before the LUT change: about 2.0 s/token
+
+The previous build measured pp128 = 151.39 +- 1.67 t/s and tg64 = 19.86 +- 0.03 t/s.
+The prompt-processing gain comes from keeping the ternary FFN in the MMQ kernel
+and tuning the RDNA3.5 tile; the decode gain comes from two-row MMVQ blocks.
 
 Measured device copy bandwidth on this machine is about 209 GB/s total
 (read+write), consistent with the LPDDR5 quad-channel integrated memory.
@@ -93,11 +105,8 @@ The model reads about 8 GB of weights per generated token, so the practical
 bandwidth ceiling is roughly 25 tok/s; the remaining gap is attention/Q4_1
 layer overhead and kernel efficiency.
 
-## MTP / DFlash
+## MTP / drafter
 
-Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The official
-companion is a separate DFlash-2 drafter checkpoint
-(dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf). It can be enabled with
---spec-draft-model and --spec-type draft-dflash; in a quick test with the
-ternary target it ran at about 16.1 tok/s, slightly below target-only
-generation because the drafter was trained for the INT4 target.
+Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The separate
+DFlash-2 drafter checkpoint and its local files have been removed; inference
+uses the target model alone.
