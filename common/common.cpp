@@ -26,7 +26,6 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1019,30 +1018,8 @@ std::filesystem::path fs_get_legacy_config_directory() {
     return fs_get_config_root() / "llama.cpp";
 }
 
-// one-time move of config.ini out of the old config directory
-// its service files stay: a service of an older build may still use them, a new one writes its own
-static void fs_migrate_legacy_config(const std::filesystem::path & config_directory) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path from = fs_get_legacy_config_directory() / "config.ini";
-    const fs::path to = config_directory / "config.ini";
-    if (!fs::exists(from, ec) || fs::exists(to, ec)) {
-        return;
-    }
-    common_create_directories(config_directory, ec);
-    fs::rename(from, to, ec);
-    if (ec) {
-        LOG_WRN("failed to move %s to %s: %s\n", from.string().c_str(), to.string().c_str(), ec.message().c_str());
-    } else {
-        LOG_INF("moved %s to %s\n", from.string().c_str(), to.string().c_str());
-    }
-}
-
 std::filesystem::path fs_get_config_directory() {
-    const std::filesystem::path config_directory = fs_get_config_root() / "llama";
-    static std::once_flag migrated;
-    std::call_once(migrated, [&]() { fs_migrate_legacy_config(config_directory); });
-    return config_directory;
+    return fs_get_config_root() / "llama";
 }
 
 std::filesystem::path fs_get_data_directory() {
