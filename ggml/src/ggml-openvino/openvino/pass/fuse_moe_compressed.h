@@ -26,6 +26,15 @@ public:
     FuseMoeCompressedFusedGateUp();
 };
 
+// Folds the gpt-oss MoE expert block (3 GatherMatmul with ADD_ID biases, SWIGLU_OAI, routing weighting
+// and expert reduction) into a single ov::op::internal::MOECompressed, GEMM2_BIAS_SWIGLU_CLAMP. The gate
+// and up weights, scales and biases are interleaved row by row into the one gate_up weight the op takes.
+class FuseMoeCompressedGptOss : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::frontend::ggml::pass::FuseMoeCompressedGptOss")
+    FuseMoeCompressedGptOss();
+};
+
 }  // namespace pass
 }  // namespace ggml
 }  // namespace frontend
