@@ -72,6 +72,7 @@ static void spec_retune(
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+    {"draft-solospec", COMMON_SPECULATIVE_TYPE_SOLOSPEC},
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
@@ -216,6 +217,110 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+};
+
+// One round verifies the previous proposals and produces the next block.
+// Keep the provisional tail out of server prompt accounting and cache snapshots.
+struct common_speculative_solo final : common_speculative_impl {
+    static constexpr llama_token mask = 201818;
+    llama_context * ctx;
+    llama_adapter_lora_ptr adapter;
+    llama_tokens next;
+    llama_pos pending = -1;
+    bool ready = false;
+
+    common_speculative_solo(const common_params_speculative & p, uint32_t count)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SOLOSPEC, count, p.draft.n_max),
+          ctx(p.draft.ctx_tgt) {
+        if (!ctx || count != 1 || n_max < 1 || n_max > 10 || p.solo_adapter.empty() ||
+                llama_n_ubatch(ctx) < uint32_t(3*n_max+2) || llama_n_batch(ctx) < uint32_t(3*n_max+2)) {
+            throw std::invalid_argument("SoloSpec needs -np 1, depth 1..10, room for 3*depth+2 rows and --spec-solospec-adapter");
+        }
+        auto * model = llama_get_model(ctx);
+        auto * vocab = llama_model_get_vocab(model);
+        char arch[64] = {};
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0 ||
+                std::strcmp(arch, "muse-glimmer") || llama_vocab_n_tokens(vocab) <= mask ||
+                std::strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>")) {
+            throw std::invalid_argument("SoloSpec requires the matching Muse Glimmer tokenizer");
+        }
+        adapter.reset(llama_adapter_lora_init(const_cast<llama_model *>(model), p.solo_adapter.c_str()));
+        if (!adapter) {
+            throw std::runtime_error("cannot load SoloSpec adapter");
+        }
+    }
+
+    void begin(llama_seq_id, const llama_tokens &) override {
+        next.clear();
+        pending = -1;
+        ready = false;
+    }
+
+    bool process(const common_batch &) override { return true; }
+
+    void draft(common_speculative_draft_params_vec & ps) override {
+        auto & p = ps[0];
+        pending = -1;
+        ready = false;
+        if (!p.drafting || (p.n_max >= 0 && p.n_max < n_max) ||
+                int64_t(p.pos0) + 3*n_max + 2 > llama_n_ctx_seq(ctx)) {
+            next.clear();
+            return;
+        }
+        pending = p.pos0;
+        if (next.empty()) {
+            next.assign(n_max, mask);
+        }
+        *p.result = next;
+        next.clear();
+    }
+
+    int decode(common_batch & b) {
+        if (pending < 0) {
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+        }
+        const llama_pos base = pending;
+        pending = -1;
+        if (b.size() != n_max+1 || b.tokens.front().pos[0] != base || !b.has_token() || b.has_embd()) {
+            return -1;
+        }
+        common_batch packed(ctx);
+        for (const auto & t : b.tokens) {
+            packed.add(t.id, t.pos[0], t.seq_id, true);
+        }
+        for (int i = 0; i < 2*n_max+1; ++i) {
+            packed.add(mask, base+n_max+1+i, 0, true);
+        }
+        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max);
+        if (ret != 0) {
+            return ret == 1 ? -2 : ret;
+        }
+        llama_synchronize(ctx);
+        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, base+n_max+1, -1)) {
+            return -2;
+        }
+        ready = true;
+        return 0;
+    }
+
+    void accept(llama_seq_id, uint16_t accepted, bool) override {
+        if (!ready) {
+            return;
+        }
+        ready = false;
+        const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        for (int i = 0; i < n_max; ++i) {
+            // Skip the committed verifier prefix (accepted proposals plus the anchor).
+            const float * logits = llama_get_logits_ith(ctx, n_max+2+accepted+i);
+            if (!logits) {
+                next.clear();
+                return;
+            }
+            auto * a = std::max_element(logits, logits+mask);
+            auto * b = std::max_element(logits+mask+1, logits+n);
+            next.push_back(llama_token((*a >= *b ? a : b) - logits));
+        }
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2992,6 +3097,7 @@ const char * common_speculative_all_types_str() {
 std::string common_speculative_type_to_str(common_speculative_type type) {
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_NONE:           return "none";
+        case COMMON_SPECULATIVE_TYPE_SOLOSPEC:       return "draft-solospec";
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
@@ -3083,6 +3189,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
 
     for (const auto type : spec->types) {
         switch (type) {
+            case COMMON_SPECULATIVE_TYPE_SOLOSPEC:
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
@@ -3396,7 +3503,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3406,6 +3513,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
 
+        if (params.use_solo()) {
+            const uint32_t allowed = (1u << COMMON_SPECULATIVE_TYPE_SOLOSPEC) | (1u << COMMON_SPECULATIVE_TYPE_NONE);
+            if ((enabled_configs & ~allowed) || params.has_synth() || params.has_dft() || params.draft.probabilistic) {
+                throw std::invalid_argument("SoloSpec requires standalone target verification");
+            }
+            add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SOLOSPEC);
+        }
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
@@ -3420,6 +3534,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     for (const common_speculative_config & config : configs) {
         switch (config.type) {
             case COMMON_SPECULATIVE_TYPE_NONE:
+                break;
+            case COMMON_SPECULATIVE_TYPE_SOLOSPEC:
+                impls.push_back(std::make_unique<common_speculative_solo>(config.params, n_seq));
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_simple>(config.params, n_seq));
@@ -3574,6 +3691,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     return result.release();
+}
+
+int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch) {
+    if (spec && spec->impls.size() == 1 && spec->impls[0]->type == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {
+        return static_cast<common_speculative_solo *>(spec->impls[0].get())->decode(batch);
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 }
 
 void common_speculative_free(common_speculative * spec) {

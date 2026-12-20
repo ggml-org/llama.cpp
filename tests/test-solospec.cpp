@@ -1,0 +1,49 @@
+#include "../src/llama-batch.h"
+#include "speculative.h"
+
+#include <climits>
+#include <stdexcept>
+
+static void check(bool result) {
+    if (!result) {
+        throw std::runtime_error("SoloSpec regression");
+    }
+}
+
+int main() {
+    for (int d : { INT_MIN, -1, 0, 11, INT_MAX }) {
+        check(!llama_solo_layout::valid(d));
+    }
+    for (int d = 1; d <= 10; ++d) {
+        llama_solo_layout layout{d, nullptr};
+        check(layout.valid(d));
+        check(layout.rows() == 3*d+2);
+        for (int q = 0; q < layout.rows(); ++q) {
+            const int pos = q <= d ? q : q-d;
+            check(layout.logical(q) == pos);
+            for (int k = -2050; k < layout.rows(); ++k) {
+                const bool allowed = q > d || k <= q;
+                check(layout.visible(q, k, 0) == allowed);
+                check(layout.visible(q, k, 2048) == (allowed && (k > d ? k-d : k) > pos-2048));
+            }
+        }
+        // Every possible accepted length must leave d usable draft logits.
+        for (int a = 0; a <= d; ++a) {
+            check(d+2+a > d && d+2+a+d-1 < layout.rows());
+        }
+    }
+    common_params_speculative p;
+    p.types = common_speculative_types_from_names({"draft-solospec"});
+    p.draft.n_max = 5;
+    check(p.use_solo() && common_speculative_n_max(&p) == 5);
+    check(common_speculative_type_to_str(p.types.back()) == "draft-solospec");
+    for (int n : { 1, 2 }) {
+        bool rejected = false;
+        try {
+            common_speculative_free(common_speculative_init(p, n));
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected);
+    }
+}

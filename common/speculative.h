@@ -5,6 +5,9 @@
 
 struct common_speculative;
 
+// Decode a server batch, optionally fusing speculative proposal generation.
+int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 

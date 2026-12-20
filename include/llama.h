@@ -1123,6 +1123,16 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Experimental single-sequence Glimmer verification. The first depth+1
+    // tokens are causal. The remaining 2*depth+1 tokens share draft attention.
+    // Requires explicit contiguous positions, all logits, and depth in [1,10].
+    // The caller must discard provisional KV entries before the next decode.
+    LLAMA_API int32_t llama_decode_solospec(
+                  struct llama_context * ctx,
+                struct llama_batch_ext * batch,
+             struct llama_adapter_lora * adapter,
+                               int32_t   depth);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
