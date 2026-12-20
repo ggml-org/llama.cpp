@@ -1348,10 +1348,41 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 knc_yq1_size = yq_need;
             }
         }
+        // KNC (GGML_PHI_PRIVY=0 turns it off): every thread gets a private copy of the whole Q8_K column (d, qs, bsums),
+        // so the kernel reads no line that the other cores also hold. Shared lines are taken back from all
+        // cores when the tag directory evicts them, and the stream of weights keeps the directory full.
+        static int             phi_privy   = -1;
+        static __thread char * knc_y1      = NULL;   // per thread, grown when needed, never freed
+        static __thread size_t knc_y1_size = 0;
+        if (phi_privy < 0) { const char * e = getenv("GGML_PHI_PRIVY"); phi_privy = e ? atoi(e) != 0 : 1; }
+        if (phi_privy && row_size > knc_y1_size) {
+            void * p = NULL;
+            if (posix_memalign(&p, 64, row_size) == 0) {
+                free(knc_y1);
+                knc_y1      = (char *) p;
+                knc_y1_size = row_size;
+            }
+        }
         if (knc_yq1 != NULL && knc_yq1_size >= yq_need) {
             for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
                 const char * src1_col = (const char *) wdata + ir1*row_size;
                 float *      dst_col  = (float *) ((char *) dst->data + ir1*nb1);
+                if (phi_privy && knc_y1 != NULL && knc_y1_size >= row_size) {
+                    memcpy(knc_y1, src1_col, row_size);
+                    src1_col = knc_y1;
+                }
+                {   // TEST: GGML_PHI_ADDR=1 prints the page offsets of the data the 1b kernel reads (threads 0-7)
+                    static int             phi_addr_on   = -1;
+                    static __thread void * phi_addr_last = NULL;
+                    if (phi_addr_on < 0) phi_addr_on = getenv("GGML_PHI_ADDR") != NULL;
+                    if (phi_addr_on && params->ith < 8 && phi_addr_last != (void *) knc_yq1) {
+                        int phi_local;
+                        phi_addr_last = knc_yq1;
+                        fprintf(stderr, "phi-addr ith %d  yq1 %4d (%zu B)  src1 %4d  dst %4d  stack %4d\n", params->ith,
+                                (int) ((uintptr_t) knc_yq1 & 4095), knc_yq1_size, (int) ((uintptr_t) src1_col & 4095),
+                                (int) ((uintptr_t) dst_col & 4095), (int) ((uintptr_t) &phi_local & 4095));
+                    }
+                }
                 ggml_knc_pack_q8_K_qs_1(src1_col, nbk, knc_yq1);
                 for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
                     ggml_vec_dot_q5_K_q8_K_1b(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
@@ -3545,6 +3576,17 @@ static size_t phi_woff(void) {
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
+#if defined(__k1om__)
+    // TEST: GGML_PHI_STACK=n moves the stack of hardware thread k of a core down by k*n bytes (n a multiple
+    // of 64 below 4096), so the 4 threads of a core do not keep their busy stack lines in the same L1 sets
+    static int phi_stack = -1;
+    if (phi_stack < 0) {
+        const char * e = getenv("GGML_PHI_STACK");
+        phi_stack = e ? (atoi(e) & 4032) : 0;
+    }
+    volatile char * phi_pad = (volatile char *) __builtin_alloca(64 + (size_t) phi_stack * (state->ith % 4));
+    phi_pad[0] = 0;
+#endif
 
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
