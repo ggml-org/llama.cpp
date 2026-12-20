@@ -2164,7 +2164,6 @@ extern "C" {
             int64_t               ne3,
             uint32_t              mode); // ggml_scale_mode [ | ggml_scale_flag...]
 
-    // Circular padding cannot expand an empty source dimension.
     // pad each dimension with zeros: [x, ..., x] -> [x, ..., x, 0, ..., 0]
     GGML_API struct ggml_tensor * ggml_pad(
             struct ggml_context * ctx,
@@ -2175,6 +2174,7 @@ extern "C" {
             int                  p3);
 
     // pad each dimension with values on the other side of the torus (looping around)
+    // Circular padding cannot expand an empty source dimension.
     GGML_API struct ggml_tensor * ggml_pad_circular(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2197,6 +2197,7 @@ extern "C" {
             );
 
     // pad each dimension with values on the other side of the torus (looping around)
+    // Circular padding cannot expand an empty source dimension.
     GGML_API struct ggml_tensor * ggml_pad_ext_circular(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
