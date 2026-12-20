@@ -18,6 +18,8 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
+    data.thinking_start_tag = " to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
 
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",

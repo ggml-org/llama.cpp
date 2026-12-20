@@ -8796,6 +8796,24 @@ static void test_template_generation_prompt() {
         assert_ends_with(params.prompt.str(), expected_generation_prompt);
     };
 
+    // Muse reasoning budget delimiters
+    for (const auto * path : {
+            "models/templates/muse-glimmer.jinja",
+            "models/templates/muse-spark.jinja" }) {
+        auto tmpls = read_templates(path);
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { system_msg, message_user };
+        inputs.enable_thinking = true;
+
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+        assert_equals(true, params.supports_thinking);
+        assert_equals(std::string(" to=self<|message|>"), params.thinking_start_tag);
+        assert_equals(size_t(1), params.thinking_end_tags.size());
+        assert_equals(std::string("<|eom|>"), params.thinking_end_tags[0]);
+    }
+
     {
         auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
