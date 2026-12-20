@@ -409,7 +409,6 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -423,7 +422,10 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn(
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "attn_pregate", il);
 
+    // the sigmoid reads the strided gate view in place: gate the attention output per head
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
 
     cur = build_lora_mm(model.layers[il].wo, cur);
     cb(cur, "attn_output", il);

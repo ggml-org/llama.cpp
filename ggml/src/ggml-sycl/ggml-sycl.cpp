@@ -104,6 +104,7 @@ int g_ggml_sycl_debug = 0;
 int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_fa_tile_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
+int g_ggml_sycl_enable_commu_fast = 0;
 int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_fa_onednn = 1;
@@ -445,6 +446,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_dev_debug = ggml_sycl_get_env("GGML_SYCL_DEV_DEBUG", 0);
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
         g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
+        g_ggml_sycl_enable_commu_fast = ggml_sycl_get_env("GGML_SYCL_ENABLE_COMMU_FAST", 0);
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
@@ -598,6 +600,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_shapes);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
+        GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_FAST: %d\n", g_ggml_sycl_enable_commu_fast);
 #ifdef SYCL_FLASH_ATTN
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FLASH_ATTN: %d\n", g_ggml_sycl_enable_flash_attention);
 #else
@@ -2475,9 +2478,50 @@ static void mul_mat_p021_f16_f32(
     }
 }
 
+#ifdef GGML_SYCL_HAS_BF16
+static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
+    const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int ncols_x,
+    const int nrows_x, const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
+    const int channel_stride_y, const int channel_x_divisor, const sycl::nd_item<3> &item_ct1) {
+
+    const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
+
+    const int row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
+    const int channel_x = channel / channel_x_divisor;
+
+    const int nrows_dst = nrows_x;
+    const int row_dst = row_x;
+    const int idst = channel*nrows_dst + row_dst;
+
+    float tmp = 0.0f;
+
+    for (int col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
+        const int col_x = col_x0 + item_ct1.get_local_id(2);
+        if (col_x >= ncols_x) {
+            break;
+        }
+
+        const int ix = channel_x*stride2_x + row_x*stride1_x + col_x*stride0_x;
+        const int iy = channel*channel_stride_y + col_x;
+        tmp += (float) x[ix] * y[iy];
+    }
+
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
+    }
+
+    if (item_ct1.get_local_id(2) == 0) {
+        dst[idst] = tmp;
+    }
+}
+#endif
+
 static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int ncols_x, const int nrows_x,
-    const int row_stride_x, const int channel_stride_x,const int channel_stride_y, const int channel_x_divisor,
+    const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
+    const int channel_stride_y, const int channel_x_divisor,
     const sycl::nd_item<3> &item_ct1) {
 
     const sycl::half *x = (const sycl::half *)vx;
@@ -2505,7 +2549,7 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
 
         const int row_y = col_x;
 
-        const int ix = channel_x*channel_stride_x + row_x*row_stride_x + col_x;
+        const int ix = channel_x*stride2_x + row_x*stride1_x + col_x*stride0_x;
         const int iy = channel * channel_stride_y + row_y;
 
         const float xi =
@@ -2654,10 +2698,28 @@ static void ggml_mul_mat_p021_f16_f32_sycl(const void *vx, const float *y,
     }
 }
 
+#ifdef GGML_SYCL_HAS_BF16
+static void ggml_mul_mat_vec_nc_bf16_f32_sycl(
+    const void *vx, const float *y, float *dst, const int ncols_x,
+    const int nrows_x, const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
+    const int nchannels_x, const int nchannels_y, const int channel_stride_y, queue_ptr stream) {
+
+    const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
+    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    stream->parallel_for(
+        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            mul_mat_vec_nc_bf16_f32(vx, y, dst, ncols_x, nrows_x,
+                                    stride0_x, stride1_x, stride2_x, stride3_x,
+                                    channel_stride_y, nchannels_y / nchannels_x, item_ct1);
+        });
+}
+#endif
+
 static void ggml_mul_mat_vec_nc_f16_f32_sycl(
     const void *vx, const float *y, float *dst, const int ncols_x,
-    const int nrows_x, const int row_stride_x, const int nchannels_x,
-    const int nchannels_y, const int channel_stride_x, const int channel_stride_y, queue_ptr stream) {
+    const int nrows_x, const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
+    const int nchannels_x, const int nchannels_y, const int channel_stride_y, queue_ptr stream) {
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
@@ -2669,8 +2731,8 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x,
-                                       row_stride_x, channel_stride_x, channel_stride_y,
-                                       nchannels_y / nchannels_x, item_ct1);
+                                       stride0_x, stride1_x, stride2_x, stride3_x,
+                                       channel_stride_y, nchannels_y / nchannels_x, item_ct1);
             });
     }
 }
@@ -4153,9 +4215,12 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
                                      ggml_tensor *dst) try {
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
-    GGML_ASSERT(!ggml_is_permuted(src0));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                || src0->type == GGML_TYPE_BF16
+#endif
+    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
     GGML_ASSERT(src1->ne[3] == 1);
@@ -4164,24 +4229,40 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
     const int64_t ne01 = src0->ne[1];
     const int64_t ne02 = src0->ne[2];
 
-    const int64_t nb01 = src0->nb[1];
-    const int64_t nb02 = src0->nb[2];
-
     const int64_t ne12 = src1->ne[2];
-    const int64_t nb11 = src1->nb[1];
+    const int64_t nb12 = src1->nb[2];
 
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     queue_ptr main_stream = ctx.stream();
 
-    void  * src0_ddq = src0->data;
+    const void * src0_ddq = src0->data;
     float * src1_ddf = (float *) src1->data;
     float * dst_ddf  = (float *) dst->data;
 
-    const int64_t row_stride_x = nb01 / sizeof(sycl::half);
-    const int64_t channel_stride_x = nb02 / sizeof(sycl::half);
-    const int64_t channel_stride_y = nb11 / sizeof(float);
+#ifdef GGML_SYCL_HAS_BF16
+    if (src0->type == GGML_TYPE_BF16) {
+        const int64_t stride0_x = src0->nb[0] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t stride1_x = src0->nb[1] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t stride2_x = src0->nb[2] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t stride3_x = src0->nb[3] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t channel_stride_y = nb12 / sizeof(float);
+        ggml_mul_mat_vec_nc_bf16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01,
+                                           stride0_x, stride1_x, stride2_x, stride3_x,
+                                           ne02, ne12, channel_stride_y, main_stream);
+        return;
+    }
+#endif
 
-    ggml_mul_mat_vec_nc_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01, row_stride_x, ne02, ne12, channel_stride_x,channel_stride_y, main_stream);
+    const int64_t stride0_x = src0->nb[0] / sizeof(sycl::half);
+    const int64_t stride1_x = src0->nb[1] / sizeof(sycl::half);
+    const int64_t stride2_x = src0->nb[2] / sizeof(sycl::half);
+    const int64_t stride3_x = src0->nb[3] / sizeof(sycl::half);
+
+    const int64_t channel_stride_y = nb12 / sizeof(float);
+
+    ggml_mul_mat_vec_nc_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01,
+                                     stride0_x, stride1_x, stride2_x, stride3_x,
+                                     ne02, ne12, channel_stride_y, main_stream);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -5409,7 +5490,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             // The kernel from the if path is faster for that specific case, but does not support all mul mats.
             ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
         }
-    } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
+    } else if (!split && (src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                          || src0->type == GGML_TYPE_BF16
+#endif
+                         ) && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
         // KQV single-batch
         ggml_sycl_mul_mat_vec_nc(ctx, src0, src1, dst);
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
@@ -8442,7 +8527,7 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
     ctx->comm_exchange = ggml_sycl_comm_exchange;
 #else
     // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
-    ctx->comm_exchange = (sctx0->stream()->get_context() == sctx1->stream()->get_context())
+    ctx->comm_exchange = (g_ggml_sycl_enable_commu_fast && sctx0->stream()->get_context() == sctx1->stream()->get_context())
                        ? ggml_sycl_comm_exchange_fast
                        : ggml_sycl_comm_exchange;
 #endif
