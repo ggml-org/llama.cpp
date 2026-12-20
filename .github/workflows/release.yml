@@ -1486,7 +1486,8 @@ jobs:
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_NATIVE=OFF \
-            -DLLAMA_CONNECT=ON \
+            -DLLAMA_CONNECT=ON
+
           time cmake --build build --config Release -j $(nproc)
 
       - name: Pack artifacts
