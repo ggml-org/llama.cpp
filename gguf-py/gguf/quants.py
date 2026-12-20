@@ -98,6 +98,7 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
+    GGMLQuantizationType.TQ1_58: ((51,  np.uint16),),                                 # d
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
@@ -716,6 +717,38 @@ class PTQ1_0(__Quant, qtype=GGMLQuantizationType.PTQ1_0):
         qs = ((qs.astype(np.uint16) * 3) >> 8).astype(np.int8) - np.int8(1)
 
         return (d * qs.astype(np.float32))
+
+
+class TQ1_58(__Quant, qtype=GGMLQuantizationType.TQ1_58):
+    """Muse Glimmer 1.58-bit ternary block: 51-byte base-3 trits + fp16 scale."""
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        d = np.abs(blocks).mean(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            id = np.where(d == 0, 0, 1 / d)
+        qs = (np.clip(np_roundf(blocks * id), -1, 1).astype(np.int8) + np.int8(1)).astype(np.uint8)
+        out = np.zeros((n_blocks, 53), dtype=np.uint8)
+        for i in range(n_blocks):
+            x = 0
+            for j in range(255, -1, -1):
+                x = x * 3 + int(qs[i, j])
+            out[i, :51] = np.frombuffer(x.to_bytes(51, "little"), dtype=np.uint8)
+        out[:, 51:53] = d.astype(np.float16).view(np.uint8)
+        return out
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        d = blocks[:, 51:53].copy().view(np.float16).astype(np.float32)
+        out = np.empty((n_blocks, 256), dtype=np.float32)
+        for i in range(n_blocks):
+            x = int.from_bytes(blocks[i, :51].tobytes(), "little")
+            for j in range(256):
+                out[i, j] = float(x % 3 - 1) * d[i, 0]
+                x //= 3
+        return out
 
 
 class TQ2_0(__Quant, qtype=GGMLQuantizationType.TQ2_0):

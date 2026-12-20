@@ -319,6 +319,19 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// 1.58-bit ternary (Muse Glimmer FFN): one fp16 scale per 256 weights.
+// The 256 trits are packed as a 51-byte little-endian base-3 integer:
+//   value = sum_{i=0}^{255} code_i * 3^i, code_i in {0,1,2} -> {-1,0,+1} after -1.
+// On disk: bytes[0:51] = qs, bytes[51:53] = fp16 scale (little-endian).
+#define QK_TQ1_58 256
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t qs[51];
+    ggml_half d;
+} block_tq1_58;
+#pragma pack(pop)
+static_assert(sizeof(block_tq1_58) == 53, "wrong tq1_58 block size/padding");
+
 //
 // Super-block quantization structures
 //

@@ -45,6 +45,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQ2_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_58> {
+    static constexpr int qk = QK_TQ1_58;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_TQ1_58 / QK8_1;
+    static constexpr int bs = sizeof(block_tq1_58);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
     static constexpr int qr = QR4_0;

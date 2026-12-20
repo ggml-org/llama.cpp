@@ -15,6 +15,10 @@
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
 
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
+
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
 #define GROUP_MAX_EPS_IQ2_S 1e-8f
@@ -33,6 +37,10 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 
 void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_ptq1_0_ref(x, y, k);
+}
+
+void quantize_row_tq1_58(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq1_58_ref(x, (block_tq1_58 *) y, k);
 }
 
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
@@ -583,6 +591,125 @@ void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
             sumi += d1 * sumi_block;
         }
 
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+// TQ1_58 x Q8_0. Each 53-byte block holds 256 base-3 packed trits + fp16 scale.
+// Eight Q8_0 blocks cover one 256-wide TQ1_58 block.
+static inline uint64_t tq1_58_mulhi_u64(uint64_t a, uint64_t b) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    uint64_t hi;
+    _umul128(a, b, &hi);
+    return hi;
+#elif defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)a * b) >> 64);
+#else
+    const uint64_t a_lo = (uint32_t)a, a_hi = a >> 32;
+    const uint64_t b_lo = (uint32_t)b, b_hi = b >> 32;
+    const uint64_t p0 = a_lo * b_lo;
+    const uint64_t p1 = a_lo * b_hi;
+    const uint64_t p2 = a_hi * b_lo;
+    const uint64_t p3 = a_hi * b_hi;
+    const uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+#endif
+}
+
+static void tq1_58_decode_block_cpu(const block_tq1_58 * GGML_RESTRICT blk, int8_t * GGML_RESTRICT out) {
+    // 4 base-3 digits packed as a value in [0, 81): digit 0 is least significant.
+    static const int8_t lut4[81][4] = {
+        {-1,-1,-1,-1}, {0,-1,-1,-1}, {1,-1,-1,-1}, {-1,0,-1,-1}, {0,0,-1,-1}, {1,0,-1,-1},
+        {-1,1,-1,-1}, {0,1,-1,-1}, {1,1,-1,-1}, {-1,-1,0,-1}, {0,-1,0,-1}, {1,-1,0,-1},
+        {-1,0,0,-1}, {0,0,0,-1}, {1,0,0,-1}, {-1,1,0,-1}, {0,1,0,-1}, {1,1,0,-1},
+        {-1,-1,1,-1}, {0,-1,1,-1}, {1,-1,1,-1}, {-1,0,1,-1}, {0,0,1,-1}, {1,0,1,-1},
+        {-1,1,1,-1}, {0,1,1,-1}, {1,1,1,-1}, {-1,-1,-1,0}, {0,-1,-1,0}, {1,-1,-1,0},
+        {-1,0,-1,0}, {0,0,-1,0}, {1,0,-1,0}, {-1,1,-1,0}, {0,1,-1,0}, {1,1,-1,0},
+        {-1,-1,0,0}, {0,-1,0,0}, {1,-1,0,0}, {-1,0,0,0}, {0,0,0,0}, {1,0,0,0},
+        {-1,1,0,0}, {0,1,0,0}, {1,1,0,0}, {-1,-1,1,0}, {0,-1,1,0}, {1,-1,1,0},
+        {-1,0,1,0}, {0,0,1,0}, {1,0,1,0}, {-1,1,1,0}, {0,1,1,0}, {1,1,1,0},
+        {-1,-1,-1,1}, {0,-1,-1,1}, {1,-1,-1,1}, {-1,0,-1,1}, {0,0,-1,1}, {1,0,-1,1},
+        {-1,1,-1,1}, {0,1,-1,1}, {1,1,-1,1}, {-1,-1,0,1}, {0,-1,0,1}, {1,-1,0,1},
+        {-1,0,0,1}, {0,0,0,1}, {1,0,0,1}, {-1,1,0,1}, {0,1,0,1}, {1,1,0,1},
+        {-1,-1,1,1}, {0,-1,1,1}, {1,-1,1,1}, {-1,0,1,1}, {0,0,1,1}, {1,0,1,1},
+        {-1,1,1,1}, {0,1,1,1}, {1,1,1,1},
+    };
+
+    uint32_t limbs[13];
+    for (int k = 0; k < 13; ++k) {
+        const uint8_t * p = blk->qs + 4*k;
+        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        if (k < 12) {
+            v |= (uint32_t)p[3] << 24;
+        }
+        limbs[k] = v;
+    }
+
+    // Fast extraction of 16 base-3^16 chunks: q = floor(cur / 3^16) using
+    // a 64-bit reciprocal high-multiply, then split each chunk into 4 base-81 digits.
+    const uint32_t M = 43046721u;       // 3^16
+    const uint64_t R = 428528437130ULL; // floor(2^64 / 3^16)
+    // Number of 32-bit limbs needed for the remaining value after extracting j chunks:
+    // ceil((256 - 16*j) * log2(3) / 32).
+    static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+    for (int j = 0; j < 16; ++j) {
+        uint32_t rem = 0;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const uint64_t cur = ((uint64_t)rem << 32) | limbs[k];
+            uint64_t q = tq1_58_mulhi_u64(cur, R);
+            uint64_t r = cur - q * (uint64_t)M;
+            if (r >= M) {
+                r -= M;
+                q++;
+            }
+            limbs[k] = (uint32_t)q;
+            rem = (uint32_t)r;
+        }
+        int8_t * o = out + 16*j;
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t c = rem % 81u;
+            rem /= 81u;
+            o[4*g + 0] = lut4[c][0];
+            o[4*g + 1] = lut4[c][1];
+            o[4*g + 2] = lut4[c][2];
+            o[4*g + 3] = lut4[c][3];
+        }
+    }
+}
+
+void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_TQ1_58;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq1_58 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        int8_t q[QK_TQ1_58];
+        tq1_58_decode_block_cpu(&x[i], q);
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float sumi = 0.0f;
+        for (int k = 0; k < QK_TQ1_58 / QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i * (QK_TQ1_58 / QK8_0) + k];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+            int sumi_block = 0;
+            for (int b = 0; b < QK8_0; ++b) {
+                sumi_block += (int) q[k*QK8_0 + b] * (int) yb->qs[b];
+            }
+            sumi += d1 * (float) sumi_block;
+        }
         sumf += d0 * sumi;
     }
 

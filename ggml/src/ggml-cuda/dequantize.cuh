@@ -80,6 +80,55 @@ static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const i
     v.y = tq1_0_symbol(x + ib, iqs + 1) * d;
 }
 
+static __device__ __forceinline__ void tq1_58_decode_block_dequant_dev(const block_tq1_58 * GGML_CUDA_RESTRICT blk, int8_t * GGML_CUDA_RESTRICT out) {
+    uint32_t limbs[13];
+#pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const uint8_t * p = blk->qs + 4*k;
+        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        if (k < 12) {
+            v |= (uint32_t)p[3] << 24;
+        }
+        limbs[k] = v;
+    }
+
+    const uint32_t M = 43046721u;
+    const unsigned long long R = 428528437130ULL;
+    const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+
+    for (int j = 0; j < 16; ++j) {
+        uint32_t rem = 0;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const unsigned long long cur = ((unsigned long long)rem << 32) | limbs[k];
+            unsigned long long q = __umul64hi(cur, R);
+            unsigned long long r = cur - q * (unsigned long long)M;
+            if (r >= M) {
+                r -= M;
+                ++q;
+            }
+            limbs[k] = (uint32_t)q;
+            rem = (uint32_t)r;
+        }
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t c = rem % 3u;
+            rem /= 3u;
+            out[16*j + i] = (int8_t)(c - 1);
+        }
+    }
+}
+
+static __device__ __forceinline__ void dequantize_tq1_58(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_tq1_58 * x = (const block_tq1_58 *) vx;
+
+    const float d = x[ib].d;
+
+    int8_t q[QK_TQ1_58];
+    tq1_58_decode_block_dequant_dev(x + ib, q);
+
+    v.x = d * (float) q[iqs + 0];
+    v.y = d * (float) q[iqs + 1];
+}
+
 static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_tq2_0 * x = (const block_tq2_0 *) vx;
 

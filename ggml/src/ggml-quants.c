@@ -2598,6 +2598,139 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+// ====================== Ternary base-3, group 256 (TQ1_58)
+// 256 trits are stored as a 51-byte little-endian base-3 integer plus a fp16 scale.
+// See block_tq1_58 in ggml-common.h and the Muse Glimmer 1.58-bit quantization spec.
+
+static void tq1_58_decode_block(const block_tq1_58 * GGML_RESTRICT blk, int8_t * GGML_RESTRICT out) {
+    uint32_t limbs[13];
+    for (int k = 0; k < 13; ++k) {
+        const uint8_t * p = blk->qs + 4*k;
+        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        if (k < 12) {
+            v |= (uint32_t)p[3] << 24;
+        }
+        limbs[k] = v;
+    }
+
+    const uint32_t M = 43046721u; // 3^16
+    for (int j = 0; j < 16; ++j) {
+        uint32_t rem = 0;
+        for (int k = 12; k >= 0; --k) {
+            const uint64_t cur = ((uint64_t)rem << 32) | limbs[k];
+            const uint32_t q = (uint32_t)(cur / M);
+            limbs[k] = q;
+            rem = (uint32_t)(cur - (uint64_t)q * M);
+        }
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t c = rem % 3u;
+            rem /= 3u;
+            out[16*j + i] = (int8_t)(c - 1);
+        }
+    }
+}
+
+static void tq1_58_encode_block(const uint8_t * GGML_RESTRICT codes, ggml_half d, block_tq1_58 * GGML_RESTRICT blk) {
+    uint32_t limbs[13] = {0};
+    const uint32_t M = 43046721u; // 3^16
+
+    for (int j = 15; j >= 0; --j) {
+        uint32_t v = 0;
+        for (int i = 15; i >= 0; --i) {
+            v = v * 3u + codes[16*j + i];
+        }
+        uint64_t carry = v;
+        for (int k = 0; k < 13; ++k) {
+            const uint64_t cur = (uint64_t)limbs[k] * M + carry;
+            limbs[k] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+    }
+
+    for (int k = 0; k < 13; ++k) {
+        uint32_t v = limbs[k];
+        for (int b = 0; b < 4 && 4*k + b < 51; ++b) {
+            blk->qs[4*k + b] = (uint8_t)(v >> (8*b));
+        }
+    }
+    blk->d = d;
+}
+
+void quantize_row_tq1_58_ref(const float * GGML_RESTRICT x, block_tq1_58 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_58 == 0);
+    const int64_t nb = k / QK_TQ1_58;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        float alpha = 0.0f;
+        for (int j = 0; j < QK_TQ1_58; ++j) {
+            alpha += fabsf(x[j]);
+        }
+        alpha /= (float) QK_TQ1_58;
+
+        int8_t q[QK_TQ1_58];
+        for (int iter = 0; iter < 3 && alpha > 0.0f; ++iter) {
+            const float inv = 1.0f / alpha;
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int j = 0; j < QK_TQ1_58; ++j) {
+                int t = (int) lroundf(x[j] * inv);
+                t = MAX(-1, MIN(1, t));
+                q[j] = (int8_t) t;
+                if (t != 0) {
+                    sum += fabsf(x[j]);
+                    ++cnt;
+                }
+            }
+            alpha = cnt > 0 ? sum / (float) cnt : 0.0f;
+        }
+
+        const ggml_half d16 = GGML_FP32_TO_FP16(alpha);
+        const float d = GGML_FP16_TO_FP32(d16);
+        uint8_t codes[QK_TQ1_58];
+        if (d > 0.0f) {
+            const float inv = 1.0f / d;
+            for (int j = 0; j < QK_TQ1_58; ++j) {
+                int t = (int) lroundf(x[j] * inv);
+                t = MAX(-1, MIN(1, t));
+                codes[j] = (uint8_t)(t + 1);
+            }
+        } else {
+            for (int j = 0; j < QK_TQ1_58; ++j) {
+                codes[j] = 1;
+            }
+        }
+        tq1_58_encode_block(codes, d16, &y[i]);
+        x += QK_TQ1_58;
+    }
+}
+
+void dequantize_row_tq1_58(const block_tq1_58 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_58 == 0);
+    const int64_t nb = k / QK_TQ1_58;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        int8_t q[QK_TQ1_58];
+        tq1_58_decode_block(&x[i], q);
+        for (int j = 0; j < QK_TQ1_58; ++j) {
+            y[j] = d * (float) q[j];
+        }
+        y += QK_TQ1_58;
+    }
+}
+
+size_t quantize_tq1_58(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_58, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_tq1_58_ref(src, (block_tq1_58 *)qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5811,6 +5944,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_TQ1_58:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq1_58, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

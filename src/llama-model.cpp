@@ -2029,7 +2029,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         post_arch_tensors(ml);
     }
 
-    ml.done_getting_tensors();
+    // Muse Glimmer integrated GGUF embeds the vision encoder/projector tensors
+    // (v.* / mm.*) in the same file as the LLM. The LLM loader intentionally
+    // creates only the language-model tensors and ignores the vision ones.
+    const bool has_integrated_vision =
+        arch == LLM_ARCH_MUSE_GLIMMER && ml.get_tensor_meta("v.patch_embd.weight") != nullptr;
+    ml.done_getting_tensors(has_integrated_vision);
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
