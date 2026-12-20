@@ -7323,7 +7323,7 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
-// Shaders that copy a lookup table to shared memory are faster with larger workgroups on Intel
+// On Intel, shaders with a shared memory LUT are faster with larger workgroups
 static bool ggml_vk_mmvq_uses_shmem_lut(ggml_type type) {
     switch (type) {
     case GGML_TYPE_IQ1_S:
