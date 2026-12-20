@@ -477,8 +477,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (hd == 256) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
             }
-            // int8 scores for the f16 K/V prefill at head 128 and 256, GGML_OPENCL_FA_COOPMAT_I8=0 for none
-            // (see ggml_cl_fa_coopmat_run)
+            // int8 Q K^T variant, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
             static const bool i8_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8"); return !(e && e[0] == '0'); }();
             if (i8_env && ti == 0 && dv == hd && (hd == 128 || hd == 256)) {
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),

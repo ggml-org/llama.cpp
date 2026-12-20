@@ -23,12 +23,9 @@
 // scaled by the head's slope (m0, m1, n_head_log2 as on the CPU); -inf entries stay fully masked.
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
 //
-// FA_QK_I8 (f16 K/V prefill, DK = DR <= 256, no softcap): int8 scores. The kernel_fa_i8_* pre-pass moves a
-// per-dim gain from K to Q (g = sqrt(amax |K| / amax |Q|) per kv head and dim, Q.K unchanged), packs K / g as
-// int8 with one scale per kv head (k8 [DK, n_kv, n_head_kv]) and folds that scale into Q, so q is Q * g * ks.
-// Q is quantized here, one scale per row. The score GEMM is two 64x32 int tiles per KV block, DK/32 int8
-// mulAdds each (a 64x64 int accumulator cannot be drained into registers): the same mulAdd count as f16, at
-// about twice the rate.
+// FA_QK_I8: Q K^T in int8. The kernel_fa_i8_* pre-pass moves a per-dim gain g = sqrt(amax|K| / amax|Q|)
+// from K to Q, packs K / g as int8 with one scale ks per kv head and writes Q * g * ks.
+// Here Q gets one int8 scale per row; the scores are two 64x32 int tiles per KV block.
 //
 // FA_KV_Q8_0 / FA_KV_Q4_0: K and V are blocks of 32 (strides still in bytes). K is dequantized into
 // registers (a B operand built from registers is read as lane = column, element = row: lane = KV row,
@@ -255,7 +252,7 @@ kernel void kernel_fa_coopmat(
 
     global const float * qr = (global const float *)(q + (ulong)ic * nbq1 + (ulong)h * nbq2);
 #ifdef FA_QK_I8
-    // Q as int8 in local memory, row = lane; sq = the row's scale times the attention scale
+    // int8 Q in local memory; sq = row scale * attention scale
     local char q8_lds[64 * QI_LD];
     float sq;
     {
@@ -312,7 +309,7 @@ kernel void kernel_fa_coopmat(
         global const char * k8r = k8b + (ulong)j0 * DK;
         local const uint * q8r = (local const uint *)(q8_lds + lane * QI_LD);
         float16 s0, s1, s2, s3;
-        // 32 KV rows: the tile as 32 ints per lane, scaled to f32
+        // 32 KV rows, scaled to f32
 #define QK_I8_TILE(t, sa, sb) { \
             mat_ci_t si = qcom_coop_mat_init(0); \
             for (int kb = 0; kb < DK / 32; kb++) { \
@@ -712,12 +709,12 @@ kernel void kernel_fa_vec_dec(
 #endif
 
 #ifdef FA_QK_I8
-// Pre-pass of the int8 scores: kstat, qstat -> gain -> kpack, qgain.
-// gain buffer: FA_I8_GS floats per kv head: g[0..DK), then max |K / g| of each 16-dim chunk (0 past DK / 16).
+// int8 pre-pass: kstat, qstat -> gain -> kpack, qgain.
+// gain buffer per kv head: g[0..DK), then max |K / g| per 16-dim chunk.
 #define FA_I8_GS (DK + 32)
 #define FA_I8_NC (DK / 16)
 
-// amax |K| per dim over one split of the KV rows. dim 0 = split * FA_I8_NC + chunk, dim 1 = kv head.
+// amax |K| per dim over one split of the KV rows
 kernel void kernel_fa_i8_kstat(
         global const char * k, ulong offk, ulong nbk1, ulong nbk2,
         global float * part_k,
@@ -740,7 +737,7 @@ kernel void kernel_fa_i8_kstat(
     vstore16(convert_float16(m), 0, part_k + ((ulong)(s * n_head_kv + hk) * DK) + c * 16);
 }
 
-// amax |Q| per dim over one split of the rows of a query head. dim 0 = split * FA_I8_NC + chunk, dim 1 = head.
+// amax |Q| per dim over one split of the query rows
 kernel void kernel_fa_i8_qstat(
         global const char * q, ulong offq, ulong nbq1, ulong nbq2,
         global float * part_q,
@@ -763,7 +760,7 @@ kernel void kernel_fa_i8_qstat(
     vstore16(m, 0, part_q + ((ulong)(s * n_head + h) * DK) + c * 16);
 }
 
-// gains of one 16-dim chunk of a kv head, and the largest |K / g| of the chunk. dim 0 = chunk (32 slots), dim 1 = kv head.
+// g for one 16-dim chunk, and the chunk's max |K / g|
 kernel void kernel_fa_i8_gain(
         global const float * part_k,
         global const float * part_q,
@@ -791,7 +788,7 @@ kernel void kernel_fa_i8_gain(
             aq = fmax(aq, vload16(0, part_q + ((ulong)(s * n_head + hk * G + g) * DK) + c * 16));
         }
     }
-    // a dim that is all zero on either side keeps g = 1
+    // all-zero dim: g = 1
     const int16 ok = (ak > 0.0f) & (aq > 0.0f);
     const float16 gv = select((float16)(1.0f), sqrt(ak / select((float16)(1.0f), aq, ok)), ok);
     vstore16(gv, 0, gp + c * 16);
@@ -802,7 +799,7 @@ kernel void kernel_fa_i8_gain(
     gp[DK + c] = fmax(r2.x, r2.y);
 }
 
-// the K scale of a kv head from the chunk maxima
+// K scale of a kv head
 inline float fa_i8_ks(global const float * gp) {
     const float16 m  = fmax(vload16(0, gp + DK), vload16(0, gp + DK + 16));
     const float8  m8 = fmax(m.lo, m.hi);
@@ -811,7 +808,7 @@ inline float fa_i8_ks(global const float * gp) {
     return fmax(m2.x, m2.y) / 127.0f;
 }
 
-// K8 = round(K / g / ks). dim 0 = j * FA_I8_NC + chunk, dim 1 = kv head.
+// K8 = round(K / g / ks)
 kernel void kernel_fa_i8_kpack(
         global const char * k, ulong offk, ulong nbk1, ulong nbk2,
         global const float * gain,
@@ -831,7 +828,7 @@ kernel void kernel_fa_i8_kpack(
     vstore16(convert_char16_sat_rte(kv * ig), 0, k8 + ((ulong)hk * n_kv + j) * DK + c * 16);
 }
 
-// QG = Q * (g * ks), contiguous [DK, n_q, n_head]. dim 0 = i * FA_I8_NC + chunk, dim 1 = head.
+// QG = Q * g * ks, contiguous [DK, n_q, n_head]
 kernel void kernel_fa_i8_qgain(
         global const char * q, ulong offq, ulong nbq1, ulong nbq2,
         global const float * gain,

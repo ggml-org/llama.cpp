@@ -3913,11 +3913,8 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         kn = fk.prefill;
         dv_waves = 2;
     }
-    // int8 scores (head 128 and 256, f16 K/V or K/V dequantized above, no softcap; GGML_OPENCL_FA_COOPMAT_I8=0
-    // turns them off): the score GEMM runs in int8 on the matrix unit, about twice the f16 rate. A pre-pass
-    // moves a per-dim gain from K to Q so one int8 scale per kv head is enough for K, packs K and scales Q; it
-    // reads K twice and Q twice. Head 128 only gains from 256 query rows and 2048 KV rows, head 256 from 128
-    // query rows and 256 KV rows (GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the query one).
+    // int8 Q K^T for head 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
+    // and 128 / 256 (head 256); GGML_OPENCL_FA_COOPMAT_I8_MIN_KV overrides the bounds.
     cl_mem buf_q = eq->data_device;
     const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
     static const int i8_min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
@@ -4003,7 +4000,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
         run(kp, n_q * nc, n_head);
-        // the FA kernel reads Q * g * ks, contiguous
+        // FA reads the scaled Q
         kn    = f8.i8;
         buf_q = qg.buffer;
         offq  = 0;
