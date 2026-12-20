@@ -98,6 +98,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_transpose(ggml_metal_library_t lib, ggml_type tsrc, ggml_type tdst) {
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_cpy_transpose_%s_%s", ggml_type_name(tsrc), ggml_type_name(tdst));
+    snprintf(name, 256, "%s", base);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(ggml_metal_library_t lib) {
     const char * name = "kernel_mul_mat_scale";
 
@@ -1282,6 +1297,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
             } break;
+        case GGML_TYPE_TQ1_0:
+            {
+                nsg = N_SG_TQ1_0;
+                nr0 = N_R0_TQ1_0;
+            } break;
         default:
             {
                 GGML_LOG_ERROR("Asserting on type %d\n", (int) tsrc0);
@@ -1612,6 +1632,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
+            } break;
+        case GGML_TYPE_TQ1_0:
+            {
+                nsg = N_SG_TQ1_0;
+                nr0 = N_R0_TQ1_0;
             } break;
         default:
             {
