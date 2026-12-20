@@ -1,7 +1,7 @@
 #include "parsers.h"
 
 // Muse Glimmer and Muse Spark parser.
-// The assistant turn is a list of messages, joined by <|eom|>:
+// The assistant turn is a list of messages:
 //   <|start|>assistant to=self<|message|>REASONING<|eom|>
 //   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
 //   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
