@@ -16,8 +16,9 @@
 // parser literal therefore only covers the stable <|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|> prefix
 // and the reasoning rule consumes the <|START_THINKING|> ... <|END_THINKING|> markers itself,
 // regardless of whether they came from the generation prompt or the generated text.
-common_chat_params common_chat_params_init_cohere2moe(const common_chat_template &          tmpl,
-                                                              const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_cohere2moe(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";
@@ -136,4 +137,16 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_cohere2moe(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Cohere2 MoE / North Code - marker-wrapped format with <|START_TEXT|> content and
+    // <|START_ACTION|> JSON tool calls. <|START_TEXT|> is unique to this template (the older
+    // Command-R templates use <|START_RESPONSE|>).
+    if (src.find("<|START_TEXT|>") != std::string::npos &&
+        src.find("<|START_ACTION|>") != std::string::npos) {
+        return { "Cohere2 MoE", common_chat_params_init_cohere2moe };
+    }
+    return {};
 }

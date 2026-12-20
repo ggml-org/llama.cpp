@@ -5,8 +5,9 @@
 // - Tool calls: <ifm|tool_calls><ifm|tool_call>...</ifm|tool_call>...</ifm|tool_calls>, one call per <ifm|tool_call>:
 //   xml (default): name <ifm|arg_key>k</ifm|arg_key> [<ifm|arg_type>t</ifm|arg_type>] <ifm|arg_value>v</ifm|arg_value> ...
 //   json:          {"name": "...", "arguments": {...}}
-common_chat_params common_chat_params_init_k2_horizon(const common_chat_template &          tmpl,
-                                                      const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_k2_horizon(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     // The template requires a thinking field on every assistant message
@@ -198,4 +199,15 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_k2_horizon(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
+    // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
+    if (src.find("<|ifm|im_start|>") != std::string::npos &&
+        src.find("<ifm|tool_calls>") != std::string::npos) {
+        return { "K2 Horizon", common_chat_params_init_k2_horizon };
+    }
+    return {};
 }

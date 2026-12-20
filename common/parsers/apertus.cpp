@@ -55,7 +55,7 @@ static json apertus_1_5_adjust_messages(const json & messages) {
 // Apertus 1.5 format:
 // - reasoning: <|inner_prefix|>{reasoning}<|inner_suffix|>
 // - tool calls: <|tools_prefix|>[{"function_name": { ... }}]<|tools_suffix|>
-common_chat_params common_chat_params_init_apertus_1_5(
+static common_chat_params common_chat_params_init_apertus_1_5(
         const common_chat_template &          tmpl,
         const autoparser::generation_params & inputs) {
     static const std::string ASSISTANT_START = "<|assistant_start|>";
@@ -168,4 +168,14 @@ common_chat_params common_chat_params_init_apertus_1_5(
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_apertus_1_5(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
+        src.find("<|inner_prefix|>") != std::string::npos &&
+        src.find("<|tools_prefix|>") != std::string::npos) {
+        return { "Apertus 1.5", common_chat_params_init_apertus_1_5 };
+    }
+    return {};
 }

@@ -3,8 +3,9 @@
 // LLM-jp-4.1: the GPT-OSS (Harmony) format with two differences
 //  - the tokenizer emits a space after every special token: "<|channel|> analysis<|message|> ..."
 //  - parallel tool calls are consecutive assistant messages, all but the last closed by <|end|>
-common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_template &          tmpl,
-                                                          const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_llm_jp_harmony(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the template
@@ -156,4 +157,12 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl) {
+    // LLM-jp-4.1 - GPT-OSS dialect (spaces after special tokens, <|end|>-separated parallel calls)
+    if (tmpl.source().find("chat_format=llm-jp-harmony-v1") != std::string::npos) {
+        return { "LLM-jp Harmony v1", common_chat_params_init_llm_jp_harmony };
+    }
+    return {};
 }

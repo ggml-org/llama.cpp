@@ -3,8 +3,9 @@
 // MiniCPM5 format:
 // - Reasoning: <think>{reasoning}</think> (optional)
 // - Tool calls: <function name="foo"><param name="bar">value</param></function>
-common_chat_params common_chat_params_init_minicpm5(const common_chat_template &          tmpl,
-                                                           const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_minicpm5(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -125,4 +126,15 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_minicpm5(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
+    if (src.find("Tool usage guidelines:") != std::string::npos &&
+        src.find("<function name=\"") != std::string::npos &&
+        src.find("<param name=\"") != std::string::npos) {
+        return { "MiniCPM5", common_chat_params_init_minicpm5 };
+    }
+    return {};
 }

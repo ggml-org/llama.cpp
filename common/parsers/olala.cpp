@@ -4,8 +4,9 @@
 //   analysis (reasoning), final (answer), then tools when the model calls some:
 //   <toolcalls><call id="{id}"><name>{name}</name><arguments>{json}</arguments></call>...</toolcalls>
 // The generation prompt opens the analysis channel, and closes it right away when reasoning is disabled.
-common_chat_params common_chat_params_init_olala(const common_chat_template &          tmpl,
-                                                 const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_olala(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -105,4 +106,13 @@ common_chat_params common_chat_params_init_olala(const common_chat_template &   
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_olala(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
+    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
+        return { "Olala", common_chat_params_init_olala };
+    }
+    return {};
 }

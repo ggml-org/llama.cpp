@@ -1,7 +1,8 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &    tmpl,
-                                                          const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_gpt_oss(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
@@ -150,4 +151,12 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & 
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_gpt_oss(const common_chat_template & tmpl) {
+    // GPT-OSS - has unique channel-based structure that needs dedicated handler
+    if (tmpl.source().find("<|channel|>") != std::string::npos) {
+        return { "GPT-OSS", common_chat_params_init_gpt_oss };
+    }
+    return {};
 }

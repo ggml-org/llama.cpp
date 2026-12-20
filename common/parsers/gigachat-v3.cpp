@@ -1,6 +1,6 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_gigachat_v3(
+static common_chat_params common_chat_params_init_gigachat_v3(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) {
 
@@ -72,4 +72,14 @@ common_chat_params common_chat_params_init_gigachat_v3(
         };
     }
     return data;
+}
+
+common_chat_dialect common_chat_dialect_gigachat_v3(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    if (src.find("<|role_sep|>") != std::string::npos &&
+        src.find("<|message_sep|>") != std::string::npos &&
+        src.find("<|function_call|>") == std::string::npos) {
+        return { "GigaChatV3", common_chat_params_init_gigachat_v3 };
+    }
+    return {};
 }

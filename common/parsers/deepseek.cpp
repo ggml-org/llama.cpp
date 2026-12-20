@@ -67,8 +67,9 @@ static json deepseek_v4_sort_tool_results(const json & messages) {
     return adjusted;
 }
 
-common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template &    tmpl,
-                                                                 const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_deepseek_v3_2(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     // V4 uses the same DSML markup as V3.2, but names the tool call block "tool_calls"
@@ -311,4 +312,20 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
+    // The template source contains the token as a variable assignment, not as a literal in markup.
+    // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
+    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
+    if ((src.find("dsml_token") != std::string::npos &&
+         src.find("DSML") != std::string::npos &&
+         (src.find("function_calls") != std::string::npos ||
+          src.find("tool_calls") != std::string::npos)) ||
+        src.find("｜DSML｜ calls>") != std::string::npos) {
+        return { "DeepSeek V3.2/V4/V4.1", common_chat_params_init_deepseek_v3_2 };
+    }
+    return {};
 }

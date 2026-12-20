@@ -282,8 +282,9 @@ class gemma4_schema_parser {
 
 }  // namespace
 
-common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
-                                                         const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_gemma4(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -417,4 +418,11 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     }
 
     return data;
+}
+
+common_chat_dialect common_chat_dialect_gemma4(const common_chat_template & tmpl) {
+    if (tmpl.source().find("'<|tool_call>call:'") != std::string::npos) {
+        return { "Gemma4", common_chat_params_init_gemma4 };
+    }
+    return {};
 }
