@@ -49,6 +49,59 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
+bool ggml_metal_op_mul_mat_use_mm_tensor_q4_k_4x16(const struct ggml_tensor * op, bool has_tensor) {
+    if (!has_tensor) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    if (src0->type != GGML_TYPE_Q4_K || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // staging src1 into threadgroup half narrows F32; honor F32/BF16 precision requests
+    const ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+    if (prec_src1 == GGML_PREC_F32 || prec_src1 == GGML_PREC_BF16) {
+        return false;
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t qk   = ggml_blck_size(GGML_TYPE_Q4_K);
+
+    // full 256-weight Q4_K blocks in the narrow-B range (NRB in {16, 32, 64}); for N <= 16 require M >= 4096 so smaller projections keep mul_mv_mma occupancy and residual fusion
+    if (ne00 < qk || ne00 % qk != 0 || ne11 <= 8 || ne11 > 64 || (ne11 <= 16 && ne01 < 4096)) {
+        return false;
+    }
+
+    if (ggml_is_transposed(src0) || ggml_is_transposed(src1)) {
+        return false;
+    }
+
+    // vectorized uint4 loads on block_q4_K::qs (sizeof=144, offsetof(qs)=16) and float4 loads on src1
+    if (src0->nb[0] != ggml_type_size(GGML_TYPE_Q4_K) ||
+        ((uintptr_t) src0->data) % 16 != 0 ||
+        src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0 || src0->nb[3] % 16 != 0) {
+        return false;
+    }
+
+    if (src1->nb[0] != sizeof(float) ||
+        ((uintptr_t) src1->data) % 16 != 0 ||
+        src1->nb[1] % 16 != 0 || src1->nb[2] % 16 != 0 || src1->nb[3] % 16 != 0) {
+        return false;
+    }
+
+    // batch dimensions are passed via int16 function constants
+    if (src1->ne[2] > INT16_MAX || src1->ne[3] > INT16_MAX) {
+        return false;
+    }
+
+    return true;
+}
+
 // the most src1 rows of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
 
