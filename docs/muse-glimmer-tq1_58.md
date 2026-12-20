@@ -20,17 +20,21 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   of 4 activations), so no trit array is unpacked.
 - CUDA/HIP (shared ggml-cuda sources): dequantize_tq1_58 for the
   conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and a lazy device-side
-  TQ1_58 -> TQ1_0 shadow conversion. The shadow preserves the exact ternary
-  values and fp16 scales (54-byte TQ1_0 blocks). The optimized TQ1_0 ternary
-  MMVQ and MMQ kernels and the dequantization kernels consume the shadow. The
-  GGUF file itself remains TQ1_58.
-- RDNA3.5 MMQ: added TQ1_0 MMQ tile configs for gfx1150-gfx1153 and RDNA4_M,
-  and routed TQ1_58 through the TQ1_0 MMQ path for prompt processing. This
-  avoids expanding the 4.4 GB FFN weights to F16 for hipBLAS. The WMMA path
-  keeps I = 16 * nwarps (64 rows for 128 threads, 128 rows for 256 threads);
-  the J=16/32/64/128 configs use the 128-thread/I=64 tile after measurement.
-- RDNA3.5 MMVQ: single-token Q4_1 and TQ1_0 decode uses two output rows per
-  block to share activation loads and increase memory-level parallelism.
+  TQ1_58 -> TQ2_0 shadow conversion. TQ2_0 stores the exact ternary values
+  as 2-bit codes in 66-byte blocks (64-byte qs + fp16 scale), so its existing
+  optimized MMVQ/MMQ kernels can consume the shadow without base-3 decoding.
+  The shadow adds about 0.97 GB for the 20.7B FFN weights. The GGUF file itself
+  remains TQ1_58.
+- RDNA3.5 MMQ: added TQ1_0 and TQ2_0 MMQ tile configs for gfx1150-gfx1153 and
+  RDNA4_M, and routed TQ1_58 through the TQ2_0 MMQ path for prompt processing.
+  This avoids expanding the FFN weights to F16 for hipBLAS. The WMMA path keeps
+  I = 16 * nwarps (64 rows for 128 threads, 128 rows for 256 threads); the
+  TQ2_0 J=16/32/64/128 configs and the Q4_1 J=48..128 configs use the
+  128-thread/I=64 tile after measurement.
+- RDNA3.5 MMVQ: single-token Q4_1 uses VDR=4 and two output rows per block;
+  paired dot-product helpers share activation loads across the two rows.
+  TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
+  part after measurement (two-row TQ2_0 helpers are available for other archs).
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
 
@@ -89,21 +93,23 @@ A separate official-compatible mmproj GGUF also works with the text-only model.
 AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads, -ngl 99,
 all 53/53 layers on ROCm0 (llama-bench, 3 repetitions):
 
-- default F16 KV: pp128 = 283.12 +- 8.31 t/s, tg64 = 21.15 +- 0.11 t/s
-- Q4_0 4-bit KV + FlashAttention: pp128 = 279.61 +- 9.14 t/s, tg64 = 20.79 +- 0.06 t/s
-- short-prompt reference (default KV): pp16 = 98.43 +- 3.49 t/s, pp64 = 222.49 +- 5.73 t/s
+- default F16 KV: pp128 = 339.31 +- 14.38 t/s, tg64 = 21.78 +- 0.10 t/s
+- Q4_0 4-bit KV + FlashAttention: pp128 = 335.98 +- 13.05 t/s, tg64 = 21.12 +- 0.38 t/s
+- short-prompt reference (default KV): pp16 = 181.25 +- 3.04 t/s, pp64 = 276.97 +- 7.57 t/s
 - CPU direct ternary-state LUT (32 threads): about 1.84 s/token (0.54 tok/s)
 - CPU dequantizing path before the LUT change: about 2.0 s/token
 
-The previous build measured pp128 = 151.39 +- 1.67 t/s and tg64 = 19.86 +- 0.03 t/s.
+The previous commit measured pp128 = 283.12 +- 8.31 t/s and tg64 = 21.15 +- 0.11 t/s.
+The initial TQ1_58 GPU build measured pp128 = 151.39 +- 1.67 t/s and tg64 = 19.86 +- 0.03 t/s.
 The prompt-processing gain comes from keeping the ternary FFN in the MMQ kernel
-and tuning the RDNA3.5 tile; the decode gain comes from two-row MMVQ blocks.
+and using the faster TQ2_0 shadow layout. The decode gain comes from the paired
+two-row MMVQ dot products and the VDR=4 Q4_1 path.
 
 Measured device copy bandwidth on this machine is about 209 GB/s total
-(read+write), consistent with the LPDDR5 quad-channel integrated memory.
-The model reads about 8 GB of weights per generated token, so the practical
-bandwidth ceiling is roughly 25 tok/s; the remaining gap is attention/Q4_1
-layer overhead and kernel efficiency.
+(read+write), and a read-only kernel reaches about 239 GB/s, consistent with the
+LPDDR5 quad-channel integrated memory. The TQ2_0 shadow makes one decode pass
+read about 9 GB of weights, so the read-bandwidth ceiling is roughly 26.6 tok/s;
+the remaining gap is attention/Q4_1 layer overhead and kernel efficiency.
 
 ## MTP / drafter
 

@@ -721,7 +721,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 if (table_id == MMVQ_PARAMETERS_TURING && (type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0)) {
                     return 4;
                 }
-                if (table_id == MMVQ_PARAMETERS_RDNA3_5 && (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_TQ1_0)) {
+                if (table_id == MMVQ_PARAMETERS_RDNA3_5 &&
+                    (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_TQ1_0)) {
                     return 2;
                 }
                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
@@ -1015,16 +1016,79 @@ static __global__ void mul_mat_vec_q(
         }
 #endif
 
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
-#pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
-                if constexpr (has_fusion && !small_k) {
+        if constexpr (!is_group && ncols_dst == 1 && rows_per_cuda_block == 2 && !small_k &&
+                      (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0)) {
+            const int kbx0 = kbx_offset + kbx;
+            const int kbx1 = kbx0 + stride_row_x;
+            if constexpr (type == GGML_TYPE_Q4_1) {
+                float d0, d1;
+                vec_dot_q4_1_q8_1_2rows(vx, vx, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                tmp[0][0] += d0;
+                tmp[0][1] += d1;
+                if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vec_dot_q4_1_q8_1_2rows(vgate, vgate, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                        tmp_gate[0][0] += d0;
+                        tmp_gate[0][1] += d1;
+                    }
+                }
+            } else if constexpr (type == GGML_TYPE_TQ1_0) {
+                float d0, d1;
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        float g0, g1;
+                        vec_dot_tq1_0_q8_1_2rows_2weights(
+                            vx, vx, vgate, vgate, &y[kby], kbx0, kbx1, kqs,
+                            d0, d1, g0, g1);
+                        tmp[0][0] += d0;
+                        tmp[0][1] += d1;
+                        tmp_gate[0][0] += g0;
+                        tmp_gate[0][1] += g1;
+                    } else {
+                        vec_dot_tq1_0_q8_1_2rows(vx, vx, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                        tmp[0][0] += d0;
+                        tmp[0][1] += d1;
+                    }
+                } else {
+                    vec_dot_tq1_0_q8_1_2rows(vx, vx, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                    tmp[0][0] += d0;
+                    tmp[0][1] += d1;
+                }
+            } else {
+                float d0, d1;
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        float g0, g1;
+                        vec_dot_tq2_0_q8_1_2rows_2weights(
+                            vx, vx, vgate, vgate, &y[kby], kbx0, kbx1, kqs,
+                            d0, d1, g0, g1);
+                        tmp[0][0] += d0;
+                        tmp[0][1] += d1;
+                        tmp_gate[0][0] += g0;
+                        tmp_gate[0][1] += g1;
+                    } else {
+                        vec_dot_tq2_0_q8_1_2rows(vx, vx, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                        tmp[0][0] += d0;
+                        tmp[0][1] += d1;
+                    }
+                } else {
+                    vec_dot_tq2_0_q8_1_2rows(vx, vx, &y[kby], kbx0, kbx1, kqs, d0, d1);
+                    tmp[0][0] += d0;
+                    tmp[0][1] += d1;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                    if constexpr (has_fusion && !small_k) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -1864,46 +1928,34 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-// TQ1_58 -> TQ1_0 device shadow conversion.
+// TQ1_58 -> TQ2_0 device shadow conversion.
 // The ternary values and fp16 scales are identical; only the packing changes
-// from base-3 (53 bytes) to TQ1_0's 5-trits-per-byte layout (54 bytes), which
-// lets the existing optimized TQ1_0 ternary MMVQ kernel consume the weights.
-static __global__ void tq1_58_to_tq1_0_kernel(
-        const block_tq1_58 * __restrict__ src, block_tq1_0 * __restrict__ dst, const int64_t n_blocks) {
+// from base-3 (53 bytes) to TQ2_0's 2-bit layout (66 bytes), which lets the
+// existing optimized TQ2_0 ternary MMVQ/MMQ kernels consume the weights.
+static __global__ void tq1_58_to_tq2_0_kernel(
+        const block_tq1_58 * __restrict__ src, block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
             i += (int64_t) gridDim.x * blockDim.x) {
         int8_t q[QK_TQ1_58];
         tq1_58_decode_block_dev(&src[i], q);
 
-        block_tq1_0 out;
-        for (int m = 0; m < 32; ++m) {
-            uint32_t val = 0;
-            for (int n = 0; n < 5; ++n) {
-                val = val * 3u + (uint32_t) (q[m + n*32] + 1);
+        block_tq2_0 out;
+        for (int c = 0; c < 2; ++c) {
+            for (int m = 0; m < 32; ++m) {
+                uint8_t packed = 0;
+                for (int n = 0; n < 4; ++n) {
+                    const int idx = c*128 + n*32 + m;
+                    packed |= (uint8_t) ((q[idx] + 1) & 3) << (2*n);
+                }
+                out.qs[c*32 + m] = packed;
             }
-            out.qs[m] = (uint8_t) ((val * 256u + 242u) / 243u);
-        }
-        for (int m = 0; m < 16; ++m) {
-            uint32_t val = 0;
-            for (int n = 0; n < 5; ++n) {
-                val = val * 3u + (uint32_t) (q[160 + m + n*16] + 1);
-            }
-            out.qs[32 + m] = (uint8_t) ((val * 256u + 242u) / 243u);
-        }
-        for (int j = 0; j < 4; ++j) {
-            uint32_t val = 0;
-            for (int m = 0; m < 4; ++m) {
-                val = val * 3u + (uint32_t) (q[240 + j + m*4] + 1);
-            }
-            val *= 3u;
-            out.qh[j] = (uint8_t) ((val * 256u + 242u) / 243u);
         }
         out.d = src[i].d;
         dst[i] = out;
     }
 }
 
-const void * ggml_cuda_tq1_58_get_shadow_tq1_0(const ggml_tensor * tensor, cudaStream_t stream) {
+const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream) {
     static std::mutex mutex;
     static std::unordered_map<const void *, void *> cache;
 
@@ -1916,11 +1968,11 @@ const void * ggml_cuda_tq1_58_get_shadow_tq1_0(const ggml_tensor * tensor, cudaS
 
     const int64_t n_blocks = ggml_nelements(tensor) / QK_TQ1_58;
     void * dst = nullptr;
-    CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * sizeof(block_tq1_0)));
+    CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * sizeof(block_tq2_0)));
     const int threads = 256;
     const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
-    tq1_58_to_tq1_0_kernel<<<blocks, threads, 0, stream>>>(
-        (const block_tq1_58 *) tensor->data, (block_tq1_0 *) dst, n_blocks);
+    tq1_58_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+        (const block_tq1_58 *) tensor->data, (block_tq2_0 *) dst, n_blocks);
     CUDA_CHECK(cudaGetLastError());
     cache.emplace(key, dst);
     return dst;
@@ -1938,13 +1990,13 @@ void ggml_cuda_mul_mat_vec_q(
     cudaStream_t stream = ctx.stream();
 
     const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
-    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
-    const void * src0_data = src0_is_tq1_58 ? ggml_cuda_tq1_58_get_shadow_tq1_0(src0, stream) : src0->data;
+    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
+    const void * src0_data = src0_is_tq1_58 ? ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream) : src0->data;
     const auto data_for_type = [&](const ggml_tensor * t) -> const void * {
         if (t == nullptr) {
             return nullptr;
         }
-        return t->type == GGML_TYPE_TQ1_58 ? ggml_cuda_tq1_58_get_shadow_tq1_0(t, stream) : t->data;
+        return t->type == GGML_TYPE_TQ1_58 ? ggml_cuda_tq1_58_get_shadow_tq2_0(t, stream) : t->data;
     };
 
     const size_t ts_src0 = ggml_type_size(src0->type);
@@ -2091,9 +2143,9 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int stride_col_y = src1_padded_row_size / QK8_1;
 
     const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
-    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const void * src0_data = src0_is_tq1_58
-        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq1_0(src0, stream) + (size_t) row_low * stride_row_x * sizeof(block_tq1_0)
+        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream) + (size_t) row_low * stride_row_x * sizeof(block_tq2_0)
         : (const void *) src0_dd_i;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};

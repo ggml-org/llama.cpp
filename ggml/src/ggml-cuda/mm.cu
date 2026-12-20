@@ -114,9 +114,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
     const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
-    const ggml_type src0_convert_type = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const ggml_type src0_convert_type = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const void * src0_data = src0_is_tq1_58
-        ? ggml_cuda_tq1_58_get_shadow_tq1_0(src0, main_stream)
+        ? ggml_cuda_tq1_58_get_shadow_tq2_0(src0, main_stream)
         : src0->data;
 
     const size_t src0_ts = ggml_type_size(src0->type);

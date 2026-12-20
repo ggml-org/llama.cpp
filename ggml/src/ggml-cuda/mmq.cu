@@ -186,9 +186,9 @@ void ggml_cuda_mul_mat_q(
     cudaStream_t stream = ctx.stream();
 
     const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
-    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ1_0 : src0->type;
+    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const char * src0_d = src0_is_tq1_58
-        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq1_0(src0, stream)
+        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream)
         : (const char *) src0->data;
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -206,7 +206,7 @@ void ggml_cuda_mul_mat_q(
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
             fusion_device.gate       = gate->type == GGML_TYPE_TQ1_58
-                ? ggml_cuda_tq1_58_get_shadow_tq1_0(gate, stream)
+                ? ggml_cuda_tq1_58_get_shadow_tq2_0(gate, stream)
                 : gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
             fusion_device.glu_op     = fusion->glu_op;
@@ -423,7 +423,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #endif // GGML_CUDA_FORCE_CUBLAS
 
     if (type == GGML_TYPE_TQ1_58) {
-        type = GGML_TYPE_TQ1_0;
+        type = GGML_TYPE_TQ2_0;
     }
 
     bool mmq_supported;
@@ -460,8 +460,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             mmq_supported = !GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
             break;
         case GGML_TYPE_TQ2_0:
-            // MMQ configs exist for NVIDIA only.
-            mmq_supported = !GGML_CUDA_CC_IS_AMD(cc);
+            mmq_supported = !GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
             break;
         default:
             mmq_supported = false;
@@ -562,7 +561,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 bool ggml_cuda_mmq_fusion_is_efficient(
         const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
-    const ggml_type type_x = type == GGML_TYPE_TQ1_58 ? GGML_TYPE_TQ1_0 : type;
+    const ggml_type type_x = type == GGML_TYPE_TQ1_58 ? GGML_TYPE_TQ2_0 : type;
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const int    nsm   = ggml_cuda_info().devices[device].nsm;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;

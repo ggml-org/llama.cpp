@@ -42,7 +42,11 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
     return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
 }
 
+#if defined(RDNA3_5)
+#define VDR_Q4_1_Q8_1_MMVQ 4
+#else
 #define VDR_Q4_1_Q8_1_MMVQ 2
+#endif
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
     const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
@@ -615,6 +619,131 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     return (float) bq->d * (sumf - 0.125f * sumy);
 }
 
+struct tq1_0_act8 {
+    int    u[8];
+    float2 ds[8];
+};
+
+static __device__ __forceinline__ void tq1_0_load_act8(
+        const block_q8_1 * __restrict__ bq8_1, const int iqs, tq1_0_act8 & act) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        act.u[k]  = get_int_b4(bq8_1[k].qs, iqs);
+        act.ds[k] = __half22float2(bq8_1[k].ds);
+    }
+}
+
+static __device__ __forceinline__ float tq1_0_weight_dot8(
+        const block_tq1_0 * __restrict__ bq, const int iqs, const tq1_0_act8 & act) {
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
+    const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
+
+    const int w_04 = ggml_cuda_tq_load_u32(p, iqs, odd);
+    const int w_56 = ggml_cuda_tq_load_u32(p, 8 + (iqs & 3), odd);
+    const int w_7  = (iqs < 4) ? w_56 : ggml_cuda_tq_load_u32(p, 12, odd);
+
+    int v_lo = w_04 & 0x00FF00FF;
+    int v_hi = (w_04 >> 8) & 0x00FF00FF;
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int dlo = v_lo * 3;
+        const int dhi = v_hi * 3;
+        if (k < 4) {
+            v_lo = dlo & 0x00FF00FF;
+            v_hi = dhi & 0x00FF00FF;
+        }
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo, dhi);
+        const int sumi = ggml_cuda_dp4a(s4, act.u[k], 0);
+        sumf += act.ds[k].x * sumi;
+    }
+
+    {
+        const int p3_5 = (iqs < 4) ? 1 : 3;
+        const int wlo5 = (w_56 & 0x00FF00FF) * p3_5;
+        const int whi5 = ((w_56 >> 8) & 0x00FF00FF) * p3_5;
+        const int dlo5 = (wlo5 & 0x00FF00FF) * 3;
+        const int dhi5 = (whi5 & 0x00FF00FF) * 3;
+        v_lo = dlo5 & 0x00FF00FF;
+        v_hi = dhi5 & 0x00FF00FF;
+
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo5, dhi5);
+        const int sumi = ggml_cuda_dp4a(s4, act.u[5], 0);
+        sumf += act.ds[5].x * sumi;
+    }
+
+    {
+        const int v_lo6 = v_lo * 3;
+        const int v_hi6 = v_hi * 3;
+        const int dlo6 = (v_lo6 & 0x00FF00FF) * 3;
+        const int dhi6 = (v_hi6 & 0x00FF00FF) * 3;
+
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo6, dhi6);
+        const int sumi = ggml_cuda_dp4a(s4, act.u[6], 0);
+        sumf += act.ds[6].x * sumi;
+    }
+
+    {
+        static constexpr int p3_7_table[8] = {81, 81, 81, 81, 1, 3, 9, 27};
+        const int s4 = ggml_cuda_tq1_0_digits4(w_7, p3_7_table[iqs]);
+        const int sumi = ggml_cuda_dp4a(s4, act.u[7], 0);
+        sumf += act.ds[7].x * sumi;
+    }
+
+    return sumf;
+}
+
+static __device__ __forceinline__ void vec_dot_tq1_0_q8_1_2rows(
+        const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0, float & out1) {
+    const block_tq1_0 * bq0 = (const block_tq1_0 *) vbq0 + kbx0;
+    const block_tq1_0 * bq1 = (const block_tq1_0 *) vbq1 + kbx1;
+
+    tq1_0_act8 act;
+    tq1_0_load_act8(bq8_1, iqs, act);
+
+    float sumy = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumy += act.ds[k].y;
+    }
+
+    const float sumf0 = tq1_0_weight_dot8(bq0, iqs, act);
+    const float sumf1 = tq1_0_weight_dot8(bq1, iqs, act);
+    const float y_bias = 0.125f * sumy;
+    out0 = (float) bq0->d * (sumf0 - y_bias);
+    out1 = (float) bq1->d * (sumf1 - y_bias);
+}
+
+static __device__ __forceinline__ void vec_dot_tq1_0_q8_1_2rows_2weights(
+        const void * __restrict__ vbq0a, const void * __restrict__ vbq1a,
+        const void * __restrict__ vbq0b, const void * __restrict__ vbq1b,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0a, float & out1a, float & out0b, float & out1b) {
+    const block_tq1_0 * bq0a = (const block_tq1_0 *) vbq0a + kbx0;
+    const block_tq1_0 * bq1a = (const block_tq1_0 *) vbq1a + kbx1;
+    const block_tq1_0 * bq0b = (const block_tq1_0 *) vbq0b + kbx0;
+    const block_tq1_0 * bq1b = (const block_tq1_0 *) vbq1b + kbx1;
+
+    tq1_0_act8 act;
+    tq1_0_load_act8(bq8_1, iqs, act);
+
+    float sumy = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumy += act.ds[k].y;
+    }
+    const float y_bias = 0.125f * sumy;
+
+    out0a = (float) bq0a->d * (tq1_0_weight_dot8(bq0a, iqs, act) - y_bias);
+    out1a = (float) bq1a->d * (tq1_0_weight_dot8(bq1a, iqs, act) - y_bias);
+    out0b = (float) bq0b->d * (tq1_0_weight_dot8(bq0b, iqs, act) - y_bias);
+    out1b = (float) bq1b->d * (tq1_0_weight_dot8(bq1b, iqs, act) - y_bias);
+}
+
 // TQ1_58: 256 trits packed as a 51-byte little-endian base-3 integer + fp16 scale.
 // Decode one 53-byte block into 256 signed trits in {-1, 0, +1}.
 static __device__ __forceinline__ void tq1_58_decode_block_dev(const block_tq1_58 * GGML_CUDA_RESTRICT blk, int8_t * GGML_CUDA_RESTRICT out) {
@@ -764,6 +893,111 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     return (float) bq->d * sumf;
 }
 
+static __device__ __forceinline__ void vec_dot_tq2_0_q8_1_2rows(
+        const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0, float & out1) {
+    const int c    = iqs >> 2;
+    const int lane = iqs & 3;
+    const int j    = 2 * iqs;
+    const block_q8_1 * bq8_half = bq8_1 + 4 * c;
+
+    const block_tq2_0 * bq0 = (const block_tq2_0 *) vbq0 + kbx0;
+    const block_tq2_0 * bq1 = (const block_tq2_0 *) vbq1 + kbx1;
+
+    const int odd0 = ((uintptr_t) bq0->qs >> 1) & 1;
+    const int odd1 = ((uintptr_t) bq1->qs >> 1) & 1;
+    const uint32_t * p0 = (const uint32_t *)((const char *) bq0->qs - 2 * odd0);
+    const uint32_t * p1 = (const uint32_t *)((const char *) bq1->qs - 2 * odd1);
+
+    const int w00 = ggml_cuda_tq_funnelshift_r(p0[j + 0], p0[j + 1], odd0);
+    const int w01 = ggml_cuda_tq_funnelshift_r(p0[j + 1], odd0 ? p0[j + 2] : 0u, odd0);
+    const int w10 = ggml_cuda_tq_funnelshift_r(p1[j + 0], p1[j + 1], odd1);
+    const int w11 = ggml_cuda_tq_funnelshift_r(p1[j + 1], odd1 ? p1[j + 2] : 0u, odd1);
+
+    float sumf0 = 0.0f;
+    float sumf1 = 0.0f;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(bq8_half[l].qs, 2 * lane + 0);
+        const int u1 = get_int_b4(bq8_half[l].qs, 2 * lane + 1);
+        const float d8 = __low2float(bq8_half[l].ds);
+
+        int sumi0 = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w00, 2 * l), u0, 0);
+        sumi0     = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w01, 2 * l), u1, sumi0);
+        sumf0    += d8 * sumi0;
+
+        int sumi1 = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w10, 2 * l), u0, 0);
+        sumi1     = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w11, 2 * l), u1, sumi1);
+        sumf1    += d8 * sumi1;
+    }
+
+    out0 = (float) bq0->d * sumf0;
+    out1 = (float) bq1->d * sumf1;
+}
+
+static __device__ __forceinline__ void vec_dot_tq2_0_q8_1_2rows_2weights(
+        const void * __restrict__ vbq0a, const void * __restrict__ vbq1a,
+        const void * __restrict__ vbq0b, const void * __restrict__ vbq1b,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0a, float & out1a, float & out0b, float & out1b) {
+    const int c    = iqs >> 2;
+    const int lane = iqs & 3;
+    const int j    = 2 * iqs;
+    const block_q8_1 * bq8_half = bq8_1 + 4 * c;
+
+    const block_tq2_0 * bq0a = (const block_tq2_0 *) vbq0a + kbx0;
+    const block_tq2_0 * bq1a = (const block_tq2_0 *) vbq1a + kbx1;
+    const block_tq2_0 * bq0b = (const block_tq2_0 *) vbq0b + kbx0;
+    const block_tq2_0 * bq1b = (const block_tq2_0 *) vbq1b + kbx1;
+
+    const int odd0a = ((uintptr_t) bq0a->qs >> 1) & 1;
+    const int odd1a = ((uintptr_t) bq1a->qs >> 1) & 1;
+    const int odd0b = ((uintptr_t) bq0b->qs >> 1) & 1;
+    const int odd1b = ((uintptr_t) bq1b->qs >> 1) & 1;
+    const uint32_t * p0a = (const uint32_t *)((const char *) bq0a->qs - 2 * odd0a);
+    const uint32_t * p1a = (const uint32_t *)((const char *) bq1a->qs - 2 * odd1a);
+    const uint32_t * p0b = (const uint32_t *)((const char *) bq0b->qs - 2 * odd0b);
+    const uint32_t * p1b = (const uint32_t *)((const char *) bq1b->qs - 2 * odd1b);
+
+    const int w00a = ggml_cuda_tq_funnelshift_r(p0a[j + 0], p0a[j + 1], odd0a);
+    const int w01a = ggml_cuda_tq_funnelshift_r(p0a[j + 1], odd0a ? p0a[j + 2] : 0u, odd0a);
+    const int w10a = ggml_cuda_tq_funnelshift_r(p1a[j + 0], p1a[j + 1], odd1a);
+    const int w11a = ggml_cuda_tq_funnelshift_r(p1a[j + 1], odd1a ? p1a[j + 2] : 0u, odd1a);
+    const int w00b = ggml_cuda_tq_funnelshift_r(p0b[j + 0], p0b[j + 1], odd0b);
+    const int w01b = ggml_cuda_tq_funnelshift_r(p0b[j + 1], odd0b ? p0b[j + 2] : 0u, odd0b);
+    const int w10b = ggml_cuda_tq_funnelshift_r(p1b[j + 0], p1b[j + 1], odd1b);
+    const int w11b = ggml_cuda_tq_funnelshift_r(p1b[j + 1], odd1b ? p1b[j + 2] : 0u, odd1b);
+
+    float sumf0a = 0.0f, sumf1a = 0.0f, sumf0b = 0.0f, sumf1b = 0.0f;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(bq8_half[l].qs, 2 * lane + 0);
+        const int u1 = get_int_b4(bq8_half[l].qs, 2 * lane + 1);
+        const float d8 = __low2float(bq8_half[l].ds);
+
+        int s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w00a, 2 * l), u0, 0);
+        s     = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w01a, 2 * l), u1, s);
+        sumf0a += d8 * s;
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w10a, 2 * l), u0, 0);
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w11a, 2 * l), u1, s);
+        sumf1a += d8 * s;
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w00b, 2 * l), u0, 0);
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w01b, 2 * l), u1, s);
+        sumf0b += d8 * s;
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w10b, 2 * l), u0, 0);
+        s = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w11b, 2 * l), u1, s);
+        sumf1b += d8 * s;
+    }
+
+    out0a = (float) bq0a->d * sumf0a;
+    out1a = (float) bq1a->d * sumf1a;
+    out0b = (float) bq0b->d * sumf0b;
+    out1b = (float) bq1b->d * sumf1b;
+}
+
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -800,6 +1034,30 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
 
     return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
 }
+
+static __device__ __forceinline__ void vec_dot_q4_1_q8_1_2rows(
+        const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0, float & out1) {
+    const block_q4_1 * bq0 = (const block_q4_1 *) vbq0 + kbx0;
+    const block_q4_1 * bq1 = (const block_q4_1 *) vbq1 + kbx1;
+
+    int v0[VDR_Q4_1_Q8_1_MMVQ];
+    int v1[VDR_Q4_1_Q8_1_MMVQ];
+    int u[2*VDR_Q4_1_Q8_1_MMVQ];
+
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
+        v0[i]    = get_int_b4(bq0->qs, iqs + i);
+        v1[i]    = get_int_b4(bq1->qs, iqs + i);
+        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+    }
+
+    out0 = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v0, u, bq0->dm, bq8_1->ds);
+    out1 = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v1, u, bq1->dm, bq8_1->ds);
+}
+
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
