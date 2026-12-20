@@ -1428,7 +1428,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             {
                 static const char * q5dp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                 const bool q5dp4a = q5dp4a_env ? (atoi(q5dp4a_env) != 0)
-                                               : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                               : (backend_ctx->adreno_dp4a_moe());
                 if (q5dp4a && ne02 > 1 && (ne00 % 32 == 0)) {
                     size_t nb32 = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -1858,7 +1858,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         {
             static const char * q8dp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
             const bool q8dp4a = q8dp4a_env ? (atoi(q8dp4a_env) != 0)
-                                           : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                           : (backend_ctx->adreno_dp4a_moe());
             if (q8dp4a && tensor->ne[2] > 1 && (tensor->ne[0] % 32 == 0)) {
                 int ne00 = (int)tensor->ne[0];
                 int ne01 = (int)tensor->ne[1];
@@ -2370,7 +2370,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             {
                 static const char * q5kdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                 const bool q5kdp4a = q5kdp4a_env ? (atoi(q5kdp4a_env) != 0)
-                                                 : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                 : (backend_ctx->adreno_dp4a_moe());
                 if (q5kdp4a && ne02 > 1 && (ne00 % 256 == 0)) {
                     size_t nb32     = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -2757,6 +2757,28 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
     CL_CHECK(clEnqueueWriteBuffer(
         queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
         size, data, 0, NULL, NULL));
-
-    GGML_UNUSED(buffer);
+    // X2E: keep an f16 copy of whole 2-D f32 weights for the single-token GEMV, which is
+    // memory bound and reads half the bytes from it (gemma-4 E4B/E2B per-layer inp_gate
+    // and proj). GGML_OPENCL_F32W_F16=0/1 forces either way.
+    {
+        static const int env = [] {
+            const char * e = getenv("GGML_OPENCL_F32W_F16");
+            return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+        }();
+        const bool on = env >= 0 ? env == 1 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+        if (on && tensor->type == GGML_TYPE_F32 && tensor->view_src == nullptr && offset == 0 &&
+            size == ggml_nbytes(tensor) && ggml_n_dims(tensor) == 2 && ggml_is_contiguous(tensor) &&
+            tensor->ne[0] % 8 == 0 && tensor->ne[1] >= 64 &&
+            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            const size_t n = (size_t) ggml_nelements(tensor);
+            std::vector<ggml_fp16_t> h16(n);
+            ggml_fp32_to_fp16_row((const float *) data, h16.data(), (int64_t) n);
+            cl_int err;
+            cl_mem sh = clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                       n * sizeof(ggml_fp16_t), h16.data(), &err);
+            CL_CHECK(err);
+            if (extra->f16_shadow) { CL_CHECK(clReleaseMemObject(extra->f16_shadow)); }
+            extra->f16_shadow = sh;
+        }
+    }
 }

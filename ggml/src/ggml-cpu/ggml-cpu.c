@@ -1839,7 +1839,7 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
@@ -3037,6 +3037,11 @@ struct ggml_cplan ggml_graph_plan(
     // thread scheduling for the different operations + work buffer size estimation
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
+
+        // skipped nodes should not wake threads or grow the work buffer
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
 
         const int n_tasks = ggml_get_n_tasks(node, n_threads);
 

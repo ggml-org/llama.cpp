@@ -205,7 +205,7 @@ static __global__ void rms_norm_f32(const T *     x,
 
             if constexpr (do_vec) {
                 const int      ncols4 = ncols / 4;
-                const float4 * mul4   = (const float4 *) mulc;
+                [[maybe_unused]] const float4 * mul4 = (const float4 *) mulc;
 
                 float4 xs[vpt];
                 float  tmp = 0.0f;
