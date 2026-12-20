@@ -1121,6 +1121,12 @@ void llama_context::sched_reserve() {
         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
     }
 
+    // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+    if (sched_created && !sched_child && moe_cache && memory &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+        moe_cache->warmup();
+    }
+
     // reserve with tg (token generation) graph to get the number of splits and nodes
     if (cparams.training) {
         // no tg graph for training
