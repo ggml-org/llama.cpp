@@ -410,9 +410,10 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
         }
 
         auto gelu_node = ov::as_type_ptr<ov::op::v7::Gelu>(pm.at(gelu_m).get_node_shared_ptr());
-        if (!gelu_node || gelu_node->get_approximation_mode() != ov::op::GeluApproximationMode::ERF) {
+        if (!gelu_node) {
             return false;
         }
+        const bool gelu_tanh = gelu_node->get_approximation_mode() == ov::op::GeluApproximationMode::TANH;
 
         // Read the actual gate/up split point from the matched Slice nodes instead of assuming
         // inter_size/2, so this stays correct if the model's ffn_dim convention ever changes.
@@ -490,7 +491,8 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
 
         ov::op::internal::MOECompressed::Config config;
         config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
-        config.activation_type = ov::op::internal::MOE::Activation_type::GEGLU_ERF;
+        config.activation_type = gelu_tanh ? ov::op::internal::MOE::Activation_type::GEGLU_TANH :
+                                             ov::op::internal::MOE::Activation_type::GEGLU_ERF;
         config.expert_alpha = 0.0f;
         config.expert_beta = 1.0f;
         config.gate_idx = 0;

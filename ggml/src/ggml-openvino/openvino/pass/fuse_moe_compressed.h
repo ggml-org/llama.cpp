@@ -17,7 +17,7 @@ public:
 
 // Folds the MoE expert block emitted for a model whose gate and up projections share one
 // fused MUL_MAT_ID weight (gemma-4: one GatherMatmul + Slice/Slice split, GEGLU activation)
-// into a single ov::op::internal::MOECompressed, GEMM3_SWIGLU/GEGLU_ERF. Splits the fused
+// into a single ov::op::internal::MOECompressed, GEMM3_SWIGLU/GEGLU_TANH. Splits the fused
 // weight/scale/zp into gate/up halves so it lands on the same 3-GEMM expert-grouped kernel
 // FuseMoeCompressed uses for models with separate gate/up weights.
 class FuseMoeCompressedFusedGateUp : public ov::pass::MatcherPass {

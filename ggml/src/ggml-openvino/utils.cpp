@@ -1800,6 +1800,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 }
                 if (!model_cache_dir.empty() && !model_is_splitted && model_fp != 0 && blob_importable) {
                     try {
+                        ggml_openvino_model_cache_remove_stale_temps(model_cache_dir);
                         const std::string blob_tmp = ggml_openvino_model_cache_temp_path(blob_path);
                         const std::string manifest_tmp = ggml_openvino_model_cache_temp_path(manifest_path);
                         if (ggml_openvino_model_cache_write_manifest(manifest_tmp, cgraph, model_fp, ov_input_names,
@@ -2274,9 +2275,10 @@ static void build_static_model(const static_build_args & a,
 
     if (!imported && !model_cache_dir.empty() && model_fp != 0) {
         try {
+            ggml_openvino_model_cache_remove_stale_temps(model_cache_dir);
             const std::string blob_tmp = ggml_openvino_model_cache_temp_path(blob_path);
             const std::string manifest_tmp = ggml_openvino_model_cache_temp_path(manifest_path);
-            const std::string source_manifest_tmp = manifest_path + ".source.tmp";
+            const std::string source_manifest_tmp = ggml_openvino_model_cache_source_manifest_path(manifest_path);
             const bool manifest_ready = a.weightless_bank ? std::ifstream(source_manifest_tmp).good() :
                                                             ggml_openvino_model_cache_write_manifest(
                                                                 manifest_tmp, cgraph, model_fp, names_in, names_out);
@@ -2687,7 +2689,9 @@ static void static_load_variants(const static_graph_args & a,
         }
         if (!p.import && a.weightless_bank && fp != 0) {
             ggml_openvino_model_cache_write_manifest(
-                ggml_openvino_model_cache_manifest_path(a.model_cache_dir, fp) + ".source.tmp", a.cgraph, fp, {}, {});
+                ggml_openvino_model_cache_source_manifest_path(
+                    ggml_openvino_model_cache_manifest_path(a.model_cache_dir, fp)),
+                a.cgraph, fp, {}, {});
         }
         const int64_t t0 = ggml_time_us();
         ov_static_variant v;

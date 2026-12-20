@@ -12,6 +12,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -371,13 +372,41 @@ std::string ggml_openvino_model_cache_temp_path(const std::string & path) {
     return path + ".tmp." + std::to_string(pid) + "." + std::to_string(ggml_time_us());
 }
 
+std::string ggml_openvino_model_cache_source_manifest_path(const std::string & manifest_path) {
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = getpid();
+#endif
+    return manifest_path + ".source.tmp." + std::to_string(pid);
+}
+
+void ggml_openvino_model_cache_remove_stale_temps(const std::string & dir) {
+    // A live writer keeps its file's write time current, so only files older than an hour are left over.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".tmp.") == std::string::npos) {
+            continue;
+        }
+        std::error_code ec2;
+        const auto t = fs::last_write_time(it->path(), ec2);
+        if (!ec2 && now - t > std::chrono::hours(1)) {
+            fs::remove(it->path(), ec2);
+        }
+    }
+}
+
 bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
                                        const std::string & blob_path,
                                        const std::string & manifest_tmp,
                                        const std::string & manifest_path) {
+#ifdef _WIN32
     // std::rename does not replace an existing file on Windows, which would keep a stale blob.
     std::remove(manifest_path.c_str());
     std::remove(blob_path.c_str());
+#endif
     if (std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
         std::rename(manifest_tmp.c_str(), manifest_path.c_str()) == 0) {
         return true;
@@ -683,6 +712,7 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
     }
 
     // Publish the data file first and its size record last, so a valid record always describes a complete file.
+    ggml_openvino_model_cache_remove_stale_temps(std::filesystem::path(path).parent_path().string());
     const std::string data_tmp = ggml_openvino_model_cache_temp_path(path);
     const std::string meta_path = path + ".meta";
     const std::string meta_tmp = ggml_openvino_model_cache_temp_path(meta_path);
@@ -715,8 +745,10 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
             return nullptr;
         }
     }
+#ifdef _WIN32
     // std::rename does not replace an existing file on Windows.
     ggml_openvino_model_cache_remove_weights(path);
+#endif
     if (std::rename(data_tmp.c_str(), path.c_str()) != 0 || std::rename(meta_tmp.c_str(), meta_path.c_str()) != 0) {
         std::remove(data_tmp.c_str());
         std::remove(meta_tmp.c_str());

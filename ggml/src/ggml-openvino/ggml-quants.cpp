@@ -202,7 +202,8 @@ void extract_q4_1_data(const ggml_tensor * tensor,
                     static_cast<float>(ov::float16::from_bits(*((uint16_t *) (data + i * bytes_per_block + 2))));
                 scales[i] = ov::float16(scale);
                 // zp = -min / scale (bias = min, so zp = -bias/scale), in the u4 range
-                const uint8_t zp_val = (scale != 0.0f) ? (uint8_t) std::clamp(std::lround(-min / scale), 0L, 15L) : 0;
+                const uint8_t zp_val =
+                    (scale != 0.0f) ? (uint8_t) std::lround(std::clamp(-min / scale, 0.0f, 15.0f)) : 0;
                 packed |= (i % 2 == 0) ? zp_val : (uint8_t) (zp_val << 4);
                 unpack_32_4(data + i * bytes_per_block + 4, weights + i * 16);
             }
@@ -299,7 +300,7 @@ void extract_q5_1_data(const ggml_tensor * tensor,
             float min = static_cast<float>(ov::float16::from_bits(read_u16(block + 2)));
             scales[i] = ov::float16(scale);
             // zp = -min / scale (dequant: (w - zp) * s == w*s + min)
-            zp[i] = (scale != 0.0f) ? (uint8_t) std::clamp(std::lround(-min / scale), 0L, 255L) : 0;
+            zp[i] = (scale != 0.0f) ? (uint8_t) std::lround(std::clamp(-min / scale, 0.0f, 255.0f)) : 0;
             unpack_block(block, weights + i * qk);
         });
     }
@@ -400,7 +401,7 @@ void extract_q4_k_data(const ggml_tensor * tensor,
             } else {
                 // zp = min / scale (since bias = -min and zp = -bias/scale)
                 uint8_t zp_val = (scale_vals[j] != 0.0f) ?
-                                     (uint8_t) std::clamp(std::lround(min_vals[j] / scale_vals[j]), 0L, 15L) :
+                                     (uint8_t) std::lround(std::clamp(min_vals[j] / scale_vals[j], 0.0f, 15.0f)) :
                                      0;
                 // Pack two 4-bit zero points per byte
                 size_t idx = i * 8 + j;
@@ -515,8 +516,8 @@ void extract_q5_k_data(const ggml_tensor * tensor,
                 bias_f16[i * 8 + is + 1] = ov::float16(-m2);
             } else {
                 // zp = min / scale (since bias = -min and zp = -bias/scale)
-                zp_u8[i * 8 + is] = (d1 != 0.0f) ? (uint8_t) std::clamp(std::lround(m1 / d1), 0L, 255L) : 0;
-                zp_u8[i * 8 + is + 1] = (d2 != 0.0f) ? (uint8_t) std::clamp(std::lround(m2 / d2), 0L, 255L) : 0;
+                zp_u8[i * 8 + is] = (d1 != 0.0f) ? (uint8_t) std::lround(std::clamp(m1 / d1, 0.0f, 255.0f)) : 0;
+                zp_u8[i * 8 + is + 1] = (d2 != 0.0f) ? (uint8_t) std::lround(std::clamp(m2 / d2, 0.0f, 255.0f)) : 0;
             }
 
             // Extract weights for first 32 elements (matching deq formula exactly)
@@ -1071,7 +1072,8 @@ static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor s
         for (size_t i = 2 * pair; i < std::min(2 * pair + 2, n); i++) {
             const float scale = static_cast<float>(s[i]);
             const float bias_i = static_cast<float>(b[i]);
-            const long zp_val = scale != 0.0f ? std::clamp(std::lround(-bias_i / scale), 0L, zp_max) : 0;
+            const long zp_val =
+                scale != 0.0f ? std::lround(std::clamp(-bias_i / scale, 0.0f, static_cast<float>(zp_max))) : 0;
             e[i] = bias_i + static_cast<float>(zp_val) * scale;
             if (is_u4) {
                 packed |= (i % 2 == 0) ? (uint8_t) zp_val : (uint8_t) (zp_val << 4);

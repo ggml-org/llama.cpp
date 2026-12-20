@@ -59,6 +59,10 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor);
 // Returns the compiled-model cache directory, or empty if unset.
 std::string ggml_openvino_model_cache_dir();
 std::string ggml_openvino_model_cache_temp_path(const std::string & path);
+// The source manifest that an NPU weightless-bank compile publishes. Unique per process.
+std::string ggml_openvino_model_cache_source_manifest_path(const std::string & manifest_path);
+// Removes temporary files that an interrupted write left in the cache directory.
+void ggml_openvino_model_cache_remove_stale_temps(const std::string & dir);
 
 // Moves a written blob and its manifest to their final names, the manifest last, so a manifest always describes a
 // complete blob. Removes the temporary files on failure.
