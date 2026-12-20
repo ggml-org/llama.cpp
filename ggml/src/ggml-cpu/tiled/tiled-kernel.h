@@ -1,23 +1,19 @@
 #pragma once
 
-// Tiled matmul kernel API: tile structs, kernel definitions
+// Tiled matmul kernel API: tile structs and kernel declarations
 
-// Currently only optimized for x86, new architectures should implement:
-// tiled_run_microtile:  16x16 microkernel
-// tiled_repack_src0: Optional repack/recalculation of src0, per macrotile
-// tiled_repack_src1: Optional repack/recalculation of src1, per microtile-band
-// bit unpacking routines: tiled_unpk_nib4, tiled_unpk_2bit, tiled_unpk_or
-// LUT value expansion routines: tiled_lut8, tiled_unpk_sign32, tiled_unpk_tern8
+// Native (x86) kernels live in ggml-cpu/arch/x86/tiled-kernel.cpp; the scalar reference
+// implementations live in tiled-kernel-generic.cpp. arch-fallback.h selects between them:
+// on an architecture without a native kernel it renames the _generic definitions to the
+// plain names, so callers always use the plain names without any #ifdef
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
+#include "ggml-quants.h"  // block_q8_K for the layout static_assert below
+#include "../arch-fallback.h"  // GGML_CPU_TILED_NATIVE
 
 #include <stddef.h>
 #include <stdint.h>
-
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
 
 #define TILED_TILE_K    256 // one QK_K block
 #define TILED_TILE_ROWS 256 // max window rows, ragged at edges
@@ -61,9 +57,17 @@ static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the w
 static_assert(offsetof(tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
 static_assert(offsetof(tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
 
-// unpack primitives for reading quants, defined as inline here to keep arch-specific code in kernel.h/.cpp
-// If this section gets too hairy later, we can break up into separate includes.
-#if defined(__AVX2__)
+// block_q8_K in 4-byte words, for the int32 gather indices
+static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
+              "block_q8_K layout changed, fix the src1 repack");
+
+// unpack primitives for reading quants. On native (x86) builds the bodies are inline here so
+// the driver's unpack loop takes no cross-TU call per 16-32 bytes of weights; on the other
+// arches only the declarations remain and arch-fallback.h routes the calls to the _generic
+// twins in tiled-kernel-generic.cpp
+#if GGML_CPU_TILED_NATIVE && defined(__AVX2__)
+#include <immintrin.h>
+
 // packed 4-bit codes -> low nibbles (lo) + high nibbles (hi)
 inline void tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     const __m256i v = _mm256_loadu_si256((const __m256i *) src);
@@ -72,7 +76,8 @@ inline void tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     _mm256_storeu_si256((__m256i *) hi, _mm256_srli_epi32(_mm256_and_si256(v, _mm256_set1_epi8((int8_t) 0xF0)), 4));
 }
 // 2-bit values at bit offset S
-template <int S> inline void tiled_unpk_2bit(const uint8_t * src, uint8_t * dst) {
+template <int S>
+inline void tiled_unpk_2bit(const uint8_t * src, uint8_t * dst) {
     _mm256_storeu_si256((__m256i *) dst, _mm256_and_si256(
         _mm256_srli_epi32(_mm256_loadu_si256((const __m256i *) src), S), _mm256_set1_epi8(0x03)));
 }
@@ -83,10 +88,6 @@ inline void tiled_unpk_or(uint8_t * dst, const uint8_t * src) {
         _mm256_srli_epi32(_mm256_loadu_si256((const __m256i *) src), S), _mm256_set1_epi8((uint8_t) M)), D);
     _mm256_storeu_si256((__m256i *) dst, _mm256_or_si256(_mm256_loadu_si256((const __m256i *) dst), v));
 }
-
-
-// Unpacking kernels for IQ quants
-
 // LUT value expansion for the LUT-based formats (iq4_xs, iq grids): the bit unpackers
 // above give the indices, these expand 8/16 of them to widened codes in one pass
 // 16-entry byte LUT: dst[j] = lut[src[j]] (16 bytes)
@@ -94,8 +95,6 @@ inline void tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst) 
     _mm_storeu_si128((__m128i *) dst, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) lut),
                                                        _mm_loadu_si128((const __m128i *) src)));
 }
-
-
 // 32 grid magnitudes (4 x 64-bit groups g0..g3, 8 values each) + 4 sign bytes
 // (byte l signs values 8*l .. 8*l+7) -> codes stored as (value + 128)
 inline void tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
@@ -121,11 +120,8 @@ inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
     const __m128i p = _mm_add_epi16(_mm_slli_epi16(v, 3), _mm_set1_epi16(128 + (int) delta));
     _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
 }
-#else
-
-// Scalar definitions for unpackers.
-
-
+#elif GGML_CPU_TILED_NATIVE
+// AVX-only x86 builds have no vector unpackers; the scalar bodies serve those builds
 inline void tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
@@ -155,6 +151,18 @@ inline void tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3
 inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
     for (int j = 0; j < 8; j++) { dst[j] = (uint8_t) (128 + (int) delta + 8 * (int8_t) src[j]); }
 }
+#else
+void tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
+template <int S>
+void tiled_unpk_2bit(const uint8_t * src, uint8_t * dst);
+template <int S, int D, int M>
+void tiled_unpk_or(uint8_t * dst, const uint8_t * src);
+
+// LUT value expansion for the LUT-based formats (iq4_xs, iq grids)
+void tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
+void tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+                       const uint8_t signs[4], uint8_t * dst32);
+void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst);
 #endif
 
 // Accumulate one 16x16 microtile (src0 rows [i0, i0+16), src1 cols [j0, j0+16))
@@ -177,4 +185,24 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 template <int SUBBLK>
 void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
+// Scalar reference implementations; arch-fallback.h renames these to the plain names on
+// architectures without a native kernel (see tiled-kernel-generic.cpp)
+template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+void tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                 int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
+void tiled_repack_src1_generic(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
+
+template <int SUBBLK>
+void tiled_repack_src0_generic(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+
+void tiled_unpk_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
+template <int S>
+void tiled_unpk_2bit_generic(const uint8_t * src, uint8_t * dst);
+template <int S, int D, int M>
+void tiled_unpk_or_generic(uint8_t * dst, const uint8_t * src);
+
+void tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
+void tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+                               const uint8_t signs[4], uint8_t * dst32);
+void tiled_unpk_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst);

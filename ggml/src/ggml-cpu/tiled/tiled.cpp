@@ -15,6 +15,9 @@
 
 #include <mutex>
 
+// provides GGML_CPU_TILED_NATIVE; on arches without a native kernel set it also renames the
+// _generic tokens used by the GENERIC dispatch below to the plain names, so both link
+#include "arch-fallback.h"
 #define UNUSED GGML_UNUSED
 
 // unpack routines for various quant types src0
@@ -594,7 +597,7 @@ static bool ggml_tiled_matmul_forced(void) {
 // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
 // entries' type switch
 
-#if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)
+#if !GGML_CPU_TILED_NATIVE
 static bool ggml_tiled_supported(const ggml_tensor * dst) {
     UNUSED(dst);
     return false;
