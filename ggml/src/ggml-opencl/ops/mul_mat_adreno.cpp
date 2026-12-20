@@ -569,9 +569,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             const int ti = i / 11, hi = i % 11;
             const int hd = hds[hi][0], dv = hds[hi][1];
             auto & fk = backend_ctx->fa.fa_coopmat[ti][hi];
-            if (ti == 0 && hd == 512) {
-                continue; // f16 DK 512 goes to the generic kernels
-            }
+            // f16 DK 512: only the int8 prefill build below, the rest goes to the generic kernels
+            const bool i8_only = ti == 0 && hd == 512;
             if (ti != 0 && (hi == 4 || hi == 6)) {
                 continue; // 80, 112: f16 K/V only (not a whole number of q8_0 / q4_0 blocks)
             }
@@ -580,6 +579,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             const std::string hd_opts = opts + " -cl-fast-relaxed-math" + kv_defs[ti] + " -DDK=" + std::to_string(dk) +
                 (dk != hd ? " -DDR=" + std::to_string(hd) : "") + (dv != hd ? " -DDVO=" + std::to_string(dv) : "");
             auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr, cl_kernel * kv = nullptr, cl_kernel * kd = nullptr) {
+                if (i8_only) {
+                    return;
+                }
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hd_opts + defs, false);
                 if (prog) {
                     CL_CHECK((*kn = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
@@ -607,13 +609,13 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
             }
             // int8 Q K^T variant, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
-            static const bool i8_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8"); return !(e && e[0] == '0'); }();
-            if (i8_env && ti == 0 && dv == hd && (hd == 128 || hd == 256)) {
+            if (ggml_cl_fa_coopmat_i8_enabled() && ti == 0 && dv == hd && (hd == 128 || hd == 256 || hd == 512)) {
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
                     hd_opts + " -DFA_QK_I8" + (hd == 256 ? " -DFA_DV_SPLIT" : ""), false);
                 if (prog) {
-                    static const char * pre_names[5] = { "kernel_fa_i8_kstat", "kernel_fa_i8_qstat", "kernel_fa_i8_gain",
-                                                         "kernel_fa_i8_kpack", "kernel_fa_i8_qgain" };
+                    // DK 512 reads Q as int8 rows
+                    const char * pre_names[5] = { "kernel_fa_i8_kstat", "kernel_fa_i8_qstat", "kernel_fa_i8_gain",
+                                                  "kernel_fa_i8_kpack", hd == 512 ? "kernel_fa_i8_qpack" : "kernel_fa_i8_qgain" };
                     CL_CHECK((fk.i8 = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
                     for (int pi = 0; pi < 5; pi++) {
                         CL_CHECK((fk.i8_pre[pi] = clCreateKernel(prog, pre_names[pi], &err), err));

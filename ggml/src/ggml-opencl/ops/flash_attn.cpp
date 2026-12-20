@@ -3773,13 +3773,29 @@ static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
     return t == GGML_TYPE_F16 ? 0 : t == GGML_TYPE_Q8_0 ? 1 : t == GGML_TYPE_Q4_0 ? 2 : -1;
 }
 
+// int8 Q K^T, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
+bool ggml_cl_fa_coopmat_i8_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// Query and KV rows from which the int8 scores pay: 256 / 2048 at head 128, 64 / 256 at head 256 and 512
+// (128 KV rows per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the
+// query bound to 64.
+static bool ggml_cl_fa_coopmat_i8_rows(int dk, int n_q, int n_kv) {
+    static const int min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
+    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : 256) &&
+           n_kv >= (min_kv >= 0 ? min_kv : dk == 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
+}
+
 bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
     const int hi = ggml_cl_fa_coopmat_hd_idx(op->src[0]->ne[0], op->src[2]->ne[0]);
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
     if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (ti != 0 && (hi == 4 || hi == 6)) ||
-        (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
+        (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr &&
+         !(ti == 0 && hi == 3 && backend_ctx->fa.fa_coopmat[ti][hi].i8 != nullptr))) {
         return false;
     }
     const ggml_tensor * q    = op->src[0];
@@ -3787,8 +3803,17 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
     const ggml_tensor * sinks = op->src[4];
-    // f16 K/V: the generic kernels are faster at DK 512 and for DK 256 decode (gemma-4 E4B on the 850)
-    if (k->type == GGML_TYPE_F16 && (q->ne[0] == 512 || (q->ne[0] == 256 && q->ne[1] < 64))) {
+    // f16 K/V: the generic kernels are faster for DK 256 decode and at DK 512 (gemma-4 E4B on the 850), except
+    // for the DK 512 prefill that the int8 kernel takes
+    if (k->type == GGML_TYPE_F16 && q->ne[0] == 512) {
+        float softcap;
+        memcpy(&softcap, (const float *) op->op_params + 2, sizeof(float));
+        if (hi != 3 || !ggml_cl_fa_coopmat_i8_enabled() || softcap != 0.0f ||
+            !ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1])) {
+            return false;
+        }
+    }
+    if (k->type == GGML_TYPE_F16 && q->ne[0] == 256 && q->ne[1] < 64) {
         return false;
     }
     if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
@@ -3833,11 +3858,15 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     // layer's K and V in f16. Qwen3-4B pp512 @ d4096 on the 850: q8_0 K/V 468 -> 596 t/s, q4_0 479 -> 594
     // (f16 K/V 594). GGML_OPENCL_FA_COOPMAT_QDEQ=0 keeps the quantized build.
     static const bool qdeq_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_QDEQ"); return !(e && e[0] == '0'); }();
-    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 && q->ne[0] != 512 &&
-                      backend_ctx->fa.fa_coopmat[0][hd_idx].plain != nullptr &&
+    // DK 512 has no f16 build, only the int8 prefill one
+    const auto & f0 = backend_ctx->fa.fa_coopmat[0][hd_idx];
+    const bool f16_512 = q->ne[0] == 512 && dv == 512 && f0.i8 != nullptr && ((const float *) dst->op_params)[2] == 0.0f &&
+                         ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1]);
+    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 &&
+                      (q->ne[0] != 512 ? f0.plain != nullptr : f16_512) &&
                       backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
     const auto & fk = backend_ctx->fa.fa_coopmat[qdeq ? 0 : ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
-    if (fk.plain == nullptr) {
+    if (fk.plain == nullptr && (fk.i8 == nullptr || q->ne[0] != 512)) {
         GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
                    "set GGML_OPENCL_FA_COOPMAT=0");
     }
@@ -3877,6 +3906,12 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     if (use_vec) {
         n_split = std::max(1, std::min(n_kv / 128, (512 + n_head_kv - 1) / n_head_kv));
         kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    }
+
+    // f16 DK 512 is only here for the int8 kernel, which takes the whole KV
+    if (fk.plain == nullptr) {
+        n_split = 1;
+        kv_per_split = n_kv;
     }
 
     auto * eq = (ggml_tensor_extra_cl *) q->extra;
@@ -3970,22 +4005,23 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         kn = fk.prefill;
         dv_waves = 2;
     }
-    // int8 Q K^T for head 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
-    // and 128 / 256 (head 256); GGML_OPENCL_FA_COOPMAT_I8_MIN_KV overrides the bounds.
+    // int8 Q K^T for head 128, 256 and 512 without softcap, see ggml_cl_fa_coopmat_i8_rows
     cl_mem buf_q = eq->data_device;
     const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
-    static const int i8_min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
     const bool i8 = f8.i8 != nullptr && !use_vec && F == 1 && softcap == 0.0f &&
                     (k->type == GGML_TYPE_F16 || qdeq) && (dv != 256 || split256) &&
-                    n_q >= (i8_min_kv >= 0 ? 64 : dv == 256 ? 128 : 256) &&
-                    n_kv >= (i8_min_kv >= 0 ? i8_min_kv : dv == 256 ? 256 : 2048);
+                    ggml_cl_fa_coopmat_i8_rows((int) q->ne[0], n_q, n_kv);
+    GGML_ASSERT(i8 || kn != nullptr);
     if (i8) {
         const int dk = (int) q->ne[0];
-        static bool i8_logged = false;
-        if (!i8_logged) {
-            i8_logged = true;
+        // once per head size
+        static int i8_logged = 0;
+        if (!(i8_logged & dk)) {
+            i8_logged |= dk;
             GGML_LOG_INFO("ggml_opencl: coopmat FA with int8 scores (head %d, n_q %d, n_kv %d)\n", dk, n_q, n_kv);
         }
+        // DK 512: Q as int8 rows, each followed by its f32 scale
+        const size_t q_row = dk == 512 ? (size_t) dk + 32 : (size_t) dk * sizeof(float);
         const cl_int ns_k = (n_kv + 63) / 64, ns_q = (n_q + 63) / 64;
         auto & pk = backend_ctx->fa.prealloc_fa_cm_i8_pk;
         auto & pq = backend_ctx->fa.prealloc_fa_cm_i8_pq;
@@ -3996,7 +4032,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         pq.allocate(backend_ctx->context, (size_t) ns_q * n_head * dk * sizeof(float));
         gn.allocate(backend_ctx->context, (size_t) n_head_kv * (dk + 32) * sizeof(float));
         k8.allocate(backend_ctx->context, (size_t) n_head_kv * n_kv * dk);
-        qg.allocate(backend_ctx->context, (size_t) n_head * n_q * dk * sizeof(float));
+        qg.allocate(backend_ctx->context, (size_t) n_head * n_q * q_row);
         const size_t nc = dk / 16;
         auto r64 = [](size_t x) { return (x + 63) / 64 * 64; };
         auto run = [&](cl_kernel kp, size_t g0, size_t g1) {
@@ -4061,9 +4097,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         kn    = f8.i8;
         buf_q = qg.buffer;
         offq  = 0;
-        nbq1  = (cl_ulong) dk * sizeof(float);
+        nbq1  = (cl_ulong) q_row;
         nbq2  = nbq1 * n_q;
-        dv_waves = dv == 256 ? 2 : 1;
+        dv_waves = dv == 512 ? 4 : dv == 256 ? 2 : 1;
     }
     cl_uint a = 0;
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_q));
@@ -4104,7 +4140,8 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->fa.prealloc_fa_cm_i8_k8.buffer));
     }
 
-    size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
+    // the int8 kernel's DV waves (head 256 and 512) form one work group
+    size_t lws[3] = { (size_t) (i8 ? 64 * dv_waves : fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
     if (use_vec) {
         lws[0] = 64;
