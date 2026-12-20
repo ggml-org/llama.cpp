@@ -8,6 +8,8 @@
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <limits>
+#include <list>
 #include <optional>
 #include <string>
 #include <thread>
@@ -123,8 +125,11 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
 // Maximum number of graphs cached per device; client and server must use the same value
-// so that both sides clear their caches at the same point in the message stream
+// and eviction policy (FIFO) so that both sides evict the same entry at the same point in the message stream
 const size_t GRAPH_CACHE_MAX = 1024;
+
+// Upper bound on evicted/untracked server graph descriptors retained awaiting backend sync
+const size_t RETIRED_GRAPH_MAX = GRAPH_CACHE_MAX;
 
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
@@ -307,6 +312,118 @@ struct rpc_msg_graph_compute_req {
 };
 
 #pragma pack(pop)
+
+// Bounded FIFO cache keeping insertion order and map cardinality strictly in lockstep.
+// Defined outside #pragma pack(1) so standard containers retain natural alignment.
+// Evicted or replaced entries are returned to the caller so destruction can be deferred
+// (e.g. until backend synchronization completes).
+template <typename Value>
+class rpc_fifo_graph_cache {
+public:
+    struct rollback_token {
+        uint64_t                                                uid      = 0;
+        bool                                                    replaced = false;
+        bool                                                    evicted  = false;
+        typename std::unordered_map<uint64_t, Value>::node_type evicted_node;
+        std::list<uint64_t>                                     evicted_order_node;
+    };
+
+    explicit rpc_fifo_graph_cache(size_t max_entries = GRAPH_CACHE_MAX) : max_entries(max_entries) {
+        GGML_ASSERT(max_entries > 0);
+    }
+
+    bool contains(uint64_t uid) const {
+        GGML_ASSERT(entries.size() == order.size());
+        return entries.find(uid) != entries.end();
+    }
+
+    Value * find(uint64_t uid) {
+        GGML_ASSERT(entries.size() == order.size());
+        auto it = entries.find(uid);
+        return it != entries.end() ? &it->second : nullptr;
+    }
+
+    size_t size() const {
+        GGML_ASSERT(entries.size() == order.size());
+        return entries.size();
+    }
+
+    void clear() {
+        GGML_ASSERT(entries.size() == order.size());
+        entries.clear();
+        order.clear();
+    }
+
+    // Inserts or replaces uid -> value without changing FIFO order on hits.
+    // On a capacity miss, extracts the oldest entry (returned via *evicted_out / *evicted_uid_out)
+    // and returns a token enabling allocation-free rollback of a new insertion.
+    rollback_token insert_with_rollback(uint64_t uid, Value && value,
+                                        Value * evicted_out = nullptr, uint64_t * evicted_uid_out = nullptr) {
+        GGML_ASSERT(uid != 0);
+        GGML_ASSERT(entries.size() == order.size());
+        rollback_token tok;
+        tok.uid = uid;
+
+        auto existing = entries.find(uid);
+        if (existing != entries.end()) {
+            tok.replaced = true;
+            if (evicted_out != nullptr) {
+                *evicted_out = std::move(existing->second);
+            }
+            if (evicted_uid_out != nullptr) {
+                *evicted_uid_out = uid;
+            }
+            existing->second = std::move(value);
+            return tok;
+        }
+
+        // Allocate list node and map entry before removing the oldest item so allocation
+        // failure leaves the cache untouched.
+        std::list<uint64_t> new_order_node(1, uid);
+        auto [it, inserted] = entries.emplace(uid, std::move(value));
+        GGML_ASSERT(inserted);
+
+        if (entries.size() > max_entries) {
+            GGML_ASSERT(!order.empty());
+            const uint64_t oldest = order.front();
+            tok.evicted = true;
+            tok.evicted_order_node.splice(tok.evicted_order_node.end(), order, order.begin());
+            tok.evicted_node = entries.extract(oldest);
+            GGML_ASSERT(!tok.evicted_node.empty());
+            if (evicted_out != nullptr) {
+                *evicted_out = std::move(tok.evicted_node.mapped());
+            }
+            if (evicted_uid_out != nullptr) {
+                *evicted_uid_out = oldest;
+            }
+        }
+        order.splice(order.end(), new_order_node);
+        GGML_ASSERT(entries.size() == order.size());
+        return tok;
+    }
+
+    // Reverts a newly inserted entry (and restores any evicted oldest entry) without allocating.
+    void rollback(rollback_token & tok) {
+        GGML_ASSERT(!tok.replaced);
+        GGML_ASSERT(entries.size() == order.size());
+        GGML_ASSERT(!order.empty() && order.back() == tok.uid);
+        const size_t erased = entries.erase(tok.uid);
+        GGML_ASSERT(erased == 1);
+        order.pop_back();
+        if (tok.evicted) {
+            GGML_ASSERT(!tok.evicted_node.empty());
+            auto ir = entries.insert(std::move(tok.evicted_node));
+            GGML_ASSERT(ir.inserted);
+            order.splice(order.begin(), tok.evicted_order_node);
+        }
+        GGML_ASSERT(entries.size() == order.size());
+    }
+
+private:
+    size_t                              max_entries;
+    std::unordered_map<uint64_t, Value> entries;
+    std::list<uint64_t>                 order;
+};
 
 // request and response types of the commands with fixed-size requests, void when there is no response
 template <rpc_cmd cmd> struct rpc_msg_types;
@@ -705,7 +822,7 @@ public:
     void synchronize();
     void busy_spin_acquire();
     void busy_spin_release();
-    void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+    bool graph_compute(uint32_t device, const ggml_cgraph * cgraph);
     void free_buffer(uint64_t remote_ptr);
 
     bool start(const std::string & endpoint);
@@ -734,8 +851,21 @@ private:
         std::shared_future<void> sf;
     };
 
+    struct empty_value {};
+
+    static rpc_msg_ptr make_async_msg(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size,
+                                      void * output = nullptr, size_t output_size = 0) {
+        auto msg = std::make_shared<rpc_msg>();
+        msg->cmd = cmd;
+        msg->input = std::move(input);
+        msg->input_size = input_size;
+        msg->output = output;
+        msg->output_size = output_size;
+        return msg;
+    }
+
     std::mutex graph_mutex;
-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+    std::unordered_map<uint32_t, rpc_fifo_graph_cache<empty_value>> graph_uids;
 
     rpc_msg_queue queue;
     socket_ptr    sock;
@@ -767,12 +897,7 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
 }
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
-    auto msg = std::make_shared<rpc_msg>();
-    msg->cmd = cmd;
-    msg->input = std::move(input);
-    msg->input_size = input_size;
-    msg->output = output;
-    msg->output_size = output_size;
+    auto msg = make_async_msg(cmd, std::move(input), input_size, output, output_size);
     GGML_ASSERT(queue.push(msg));
 }
 
@@ -1315,8 +1440,12 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
-// adds the tensor after its sources and view_src, so that the server can build the graph in one pass
-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
+// adds the tensor after its sources and view_src, so that the server can build the graph in one pass.
+// Tensors not in node_set are subgraph boundary inputs (already computed by an earlier split or host/weight leaves):
+// serialize them as leaves without recursing through their src[] chains to avoid O(L^2) cross-subgraph blowup.
+static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
+                       const std::unordered_set<ggml_tensor *> & node_set,
+                       std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
     if (tensor == nullptr) {
         return;
     }
@@ -1324,11 +1453,21 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
         return;
     }
     visited.insert(tensor);
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
+    const bool is_node = node_set.count(tensor) > 0;
+    if (is_node) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            add_tensor(tensor->src[i], cgraph, dispatcher, node_set, tensors, visited);
+        }
     }
-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
+    add_tensor(tensor->view_src, cgraph, dispatcher, node_set, tensors, visited);
     rpc_tensor result = serialize_tensor(tensor, dispatcher);
+    if (!is_node) {
+        // Boundary inputs are materialized before this subgraph runs; drop ancestor links so the server
+        // does not reject dangling src ids or treat prior-subgraph ops as part of this graph.
+        result.op = GGML_OP_NONE;
+        memset(result.op_params, 0, sizeof(result.op_params));
+        memset(result.src, 0, sizeof(result.src));
+    }
     const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
     if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
         result.use_count = cgraph->use_counts[hash_pos];
@@ -1338,44 +1477,80 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
 static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
-    const uint32_t n_nodes = cgraph->n_nodes;
+    GGML_ASSERT(cgraph->n_nodes >= 0);
+    const size_t n_nodes_sz = (size_t) cgraph->n_nodes;
+    GGML_ASSERT(n_nodes_sz <= std::numeric_limits<uint32_t>::max());
+    const uint32_t n_nodes = (uint32_t) n_nodes_sz;
+    std::unordered_set<ggml_tensor *> node_set;
+    if (n_nodes_sz <= std::numeric_limits<size_t>::max() / 2) {
+        node_set.reserve(n_nodes_sz * 2);
+    }
+    for (size_t i = 0; i < n_nodes_sz; i++) {
+        node_set.insert(cgraph->nodes[i]);
+    }
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
-    for (uint32_t i = 0; i < n_nodes; i++) {
-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+    if (n_nodes_sz <= std::numeric_limits<size_t>::max() / 4) {
+        visited.reserve(n_nodes_sz * 4);
     }
-    const uint32_t n_tensors = tensors.size();
-    rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
+    for (size_t i = 0; i < n_nodes_sz; i++) {
+        add_tensor(cgraph->nodes[i], cgraph, dispatcher, node_set, tensors, visited);
+    }
+    GGML_ASSERT(tensors.size() <= std::numeric_limits<uint32_t>::max());
+    const uint32_t n_tensors = (uint32_t) tensors.size();
+    GGML_ASSERT(n_nodes_sz <= std::numeric_limits<size_t>::max() / sizeof(uint64_t));
+    GGML_ASSERT(tensors.size() <= std::numeric_limits<size_t>::max() / sizeof(rpc_tensor));
+    const size_t header_bytes  = sizeof(rpc_msg_graph_compute_req) + sizeof(n_tensors);
+    const size_t nodes_bytes   = n_nodes_sz * sizeof(uint64_t);
+    const size_t tensors_bytes = tensors.size() * sizeof(rpc_tensor);
+    GGML_ASSERT(nodes_bytes <= std::numeric_limits<size_t>::max() - header_bytes);
+    GGML_ASSERT(tensors_bytes <= std::numeric_limits<size_t>::max() - (header_bytes + nodes_bytes));
+    rpc_writer writer(header_bytes + nodes_bytes + tensors_bytes);
     writer.write(rpc_msg_graph_compute_req{ device, cgraph->uid, n_nodes });
-    for (uint32_t i = 0; i < n_nodes; i++) {
+    for (size_t i = 0; i < n_nodes_sz; i++) {
         writer.write(reinterpret_cast<uint64_t>(cgraph->nodes[i]));
     }
     writer.write(n_tensors);
-    writer.write_bytes(tensors.data(), n_tensors*sizeof(rpc_tensor));
+    writer.write_bytes(tensors.data(), tensors_bytes);
     return writer;
 }
 
-void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
+bool rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
     std::lock_guard<std::mutex> lock(graph_mutex);
     GGML_ASSERT(cgraph->n_nodes > 0);
-    auto & device_graph_uids = graph_uids[device];
-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+    auto & device_graph_cache = graph_uids[device];
+    bool reuse = cgraph->uid != 0 && device_graph_cache.contains(cgraph->uid);
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
     if (reuse) {
         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
-    } else {
-        if (cgraph->uid != 0) {
-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                        __func__, device, device_graph_uids.size());
-                device_graph_uids.clear();
-            }
-            device_graph_uids.insert(cgraph->uid);
-        }
-        rpc_writer writer = serialize_graph(device, cgraph, this);
-        LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
-        send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
+        return true;
     }
+    // Prepare serialization and message before mutating cache state so allocation failures
+    // cannot leave client and server caches out of sync.
+    rpc_writer writer = serialize_graph(device, cgraph, this);
+    LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
+    auto msg = make_async_msg(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
+    if (cgraph->uid == 0) {
+        return queue.push(msg);
+    }
+    uint64_t evicted_uid = 0;
+    auto tok = device_graph_cache.insert_with_rollback(cgraph->uid, {}, nullptr, &evicted_uid);
+    bool pushed = false;
+    try {
+        pushed = queue.push(msg);
+    } catch (...) {
+        device_graph_cache.rollback(tok);
+        throw;
+    }
+    if (!pushed) {
+        device_graph_cache.rollback(tok);
+        return false;
+    }
+    if (tok.evicted) {
+        LOG_DBG("[%s] evicting oldest graph uid %" PRIu64 " for device %u (%zu entries)\n",
+                __func__, evicted_uid, device, device_graph_cache.size());
+    }
+    return true;
 }
 
 void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
@@ -1387,8 +1562,7 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
 
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
-    rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
-    return GGML_STATUS_SUCCESS;
+    return rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static void ggml_backend_rpc_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -1620,6 +1794,7 @@ public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
+        retired_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
@@ -1658,7 +1833,7 @@ public:
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
-        ggml_cgraph          * graph;
+        ggml_cgraph          * graph = nullptr;
     };
 
 private:
@@ -1672,7 +1847,9 @@ private:
         ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(remote_ptr);
         return buffers.find(buffer) != buffers.end() ? buffer : nullptr;
     }
+    void sync_device(uint32_t dev_id);
     void sync_all_backends();
+    void retire_graph(uint32_t device, stored_graph && sg);
     void comm_free_device(uint32_t dev_id);
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
@@ -1709,8 +1886,10 @@ private:
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
     std::unordered_set<ggml_backend_buffer_t> buffers;
-    // computed graphs cached per backend, keyed by uid
-    std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+    // computed graphs cached per backend, keyed by uid (FIFO-bounded in lockstep with client)
+    std::vector<rpc_fifo_graph_cache<stored_graph>> stored_graphs;
+    // evicted/replaced/uid=0 descriptors kept alive until backends[device] finishes executing them
+    std::vector<std::vector<stored_graph>> retired_graphs;
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
@@ -2312,22 +2491,27 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                __func__, device, stored_graphs[device].size());
-        stored_graphs[device].clear();
+    const size_t n_nodes_sz   = (size_t) n_nodes;
+    const size_t n_tensors_sz = (size_t) n_tensors;
+    if (n_nodes_sz > std::numeric_limits<size_t>::max() - n_tensors_sz ||
+        n_nodes_sz + n_tensors_sz > std::numeric_limits<size_t>::max() / ggml_tensor_overhead()) {
+        LOG_ERROR("[%s] graph size overflow\n", __func__);
+        return false;
     }
-    stored_graph sg_tmp;
-    stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
+    const size_t tensors_mem = ggml_tensor_overhead() * (n_nodes_sz + n_tensors_sz);
+    const size_t graph_mem   = ggml_graph_overhead_custom(n_nodes_sz, false);
+    if (tensors_mem > std::numeric_limits<size_t>::max() - graph_mem) {
+        LOG_ERROR("[%s] graph size overflow\n", __func__);
+        return false;
+    }
+    const size_t buf_size = tensors_mem + graph_mem;
 
-    size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
-    if (sg.buffer.size() < buf_size) {
-        sg.buffer.resize(buf_size);
-    }
+    // Build and validate the new graph before mutating the FIFO cache or retiring an older entry.
+    stored_graph sg_new;
+    sg_new.buffer.resize(buf_size);
     struct ggml_init_params params = {
         /*.mem_size   =*/ buf_size,
-        /*.mem_buffer =*/ sg.buffer.data(),
+        /*.mem_buffer =*/ sg_new.buffer.data(),
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr { ggml_init(params) };
@@ -2368,10 +2552,29 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         LOG_DBG3("[%s] node %u: id=%" PRIu64 ", %s\n", __func__, i, id, rpc_log_format_tensor(node).c_str());
     }
     const std::chrono::duration<double, std::milli> deserialize_ms = std::chrono::steady_clock::now() - t_deserialize;
+    sg_new.graph = graph;
 
-    ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
-    GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
-    sg.graph = graph;
+    if (uid != 0) {
+        // graphs with uid == 0 are not cached; FIFO eviction stays in lockstep with client graph_uids
+        stored_graph evicted;
+        uint64_t evicted_uid = 0;
+        auto tok = stored_graphs[device].insert_with_rollback(uid, std::move(sg_new), &evicted, &evicted_uid);
+        if (tok.evicted) {
+            LOG_DBG("[%s] evicting oldest graph uid %" PRIu64 " for device %u (%zu entries)\n",
+                    __func__, evicted_uid, device, stored_graphs[device].size());
+            retire_graph(device, std::move(evicted));
+        } else if (tok.replaced) {
+            retire_graph(device, std::move(evicted));
+        }
+        stored_graph * stored = stored_graphs[device].find(uid);
+        GGML_ASSERT(stored != nullptr && stored->graph != nullptr);
+        ggml_status status = ggml_backend_graph_compute_async(backends[device], stored->graph);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    } else {
+        ggml_status status = ggml_backend_graph_compute_async(backends[device], sg_new.graph);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+        retire_graph(device, std::move(sg_new));
+    }
     LOG_DBG3("[%s] device: %u, graph build: %.3f ms\n", __func__, device, deserialize_ms.count());
     return true;
 }
@@ -2381,22 +2584,44 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     if (device >= backends.size()) {
         return false;
     }
-    auto it = stored_graphs[device].find(request.uid);
-    if (it == stored_graphs[device].end() || it->second.graph == nullptr) {
+    stored_graph * stored = stored_graphs[device].find(request.uid);
+    if (stored == nullptr || stored->graph == nullptr) {
         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " not found\n", __func__, device, request.uid);
         return false;
     }
-    ggml_cgraph * graph = it->second.graph;
+    ggml_cgraph * graph = stored->graph;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     return true;
 }
 
+void rpc_server::sync_device(uint32_t dev_id) {
+    ggml_backend_synchronize(backends[dev_id]);
+    retired_graphs[dev_id].clear();
+}
+
+void rpc_server::retire_graph(uint32_t device, stored_graph && sg) {
+    if (sg.buffer.empty() && sg.graph == nullptr) {
+        return;
+    }
+    if (retired_graphs[device].size() >= RETIRED_GRAPH_MAX) {
+        sync_device(device);
+        return;
+    }
+    try {
+        retired_graphs[device].push_back(std::move(sg));
+    } catch (...) {
+        // Ensure async work referencing sg finishes before sg is destroyed on unwind.
+        sync_device(device);
+        throw;
+    }
+}
+
 // graph compute is asynchronous; commands that read or write buffer data synchronize first
 void rpc_server::sync_all_backends() {
-    for (ggml_backend_t backend : backends) {
-        ggml_backend_synchronize(backend);
+    for (uint32_t dev_id = 0; dev_id < backends.size(); dev_id++) {
+        sync_device(dev_id);
     }
 }
 

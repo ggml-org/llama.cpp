@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <set>
 #include <string>
@@ -1144,42 +1145,31 @@ static bool ggml_metal_fusion_check_memory_ranges(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         int                            node_count) {
-    // some fused kernels write through a tensor that also appears as a source (e.g. the gdn
-    // cache cpy), so a source that is the same memory as the output is not an external read
-    // source
-    auto same_memory = [](const ggml_tensor * a, const ggml_tensor * b) {
-        if (a->data && b->data && a->data == b->data) {
-            return true;
+    auto get_base_buffer = [](const ggml_tensor * t) -> ggml_backend_buffer_t {
+        while (t && !t->buffer) {
+            t = t->view_src;
         }
-        for (const ggml_tensor * v = a; v; v = v->view_src) {
-            if (v == b) {
-                return true;
-            }
-        }
-        for (const ggml_tensor * v = b; v; v = v->view_src) {
-            if (v == a) {
-                return true;
-            }
-        }
-        return false;
+        return t ? t->buffer : nullptr;
     };
 
-    auto nodes_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-        if (!a || !b || !a->data || !b->data || !a->buffer || !b->buffer) {
+    auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!a || !b || !a->data || !b->data) {
             return false;
         }
 
-        if (a->buffer != b->buffer) {
+        ggml_backend_buffer_t a_buf = get_base_buffer(a);
+        ggml_backend_buffer_t b_buf = get_base_buffer(b);
+        if (!a_buf || !b_buf || a_buf != b_buf) {
             return false;
         }
 
-        const int64_t a_start = (int64_t) a->data;
-        const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
-        const int64_t b_start = (int64_t) b->data;
-        const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+        const uintptr_t a_start = (uintptr_t) a->data;
+        const size_t    a_size  = ggml_backend_buft_get_alloc_size(a_buf->buft, a);
+        const uintptr_t b_start = (uintptr_t) b->data;
+        const size_t    b_size  = ggml_backend_buft_get_alloc_size(b_buf->buft, b);
 
-        return (b_start <= a_start && a_start < b_end) ||
-               (a_start <= b_start && b_start < a_end);
+        return a_start <= b_start ? (b_start - a_start < a_size)
+                                  : (a_start - b_start < b_size);
     };
 
     auto is_intermediate = [](const ggml_tensor * src, const ggml_tensor * const * nodes, int j) {
@@ -1197,10 +1187,43 @@ static bool ggml_metal_fusion_check_memory_ranges(
     };
 
     auto check_dst = [&](const ggml_tensor * dst) {
+        ggml_backend_buffer_t dst_buf = get_base_buffer(dst);
         for (int j = 0; j < node_count; ++j) {
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 const ggml_tensor * src = nodes[j]->src[s];
-                if (!src || src->op == GGML_OP_NONE || same_memory(src, dst)) {
+                if (!src) {
+                    continue;
+                }
+                ggml_backend_buffer_t src_buf = get_base_buffer(src);
+                // A GGML_OP_NONE src in the same non-weight buffer as dst may be a compute-buffer
+                // leaf (e.g. an RPC subgraph boundary input) and must still be checked for overlap.
+                const bool same_non_weight_buf = src_buf && dst_buf &&
+                    src_buf == dst_buf &&
+                    ggml_backend_buffer_get_usage(src_buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+                // Only exempt explicit safe write-target / in-place patterns:
+                //  1. src[1] of the CPY writing dst (e.g. GDN + cache CPY; ggml_cpy_impl collapses
+                //     nested views to root, so dst->view_src may differ from dst->src[1]).
+                //  2. Non-boundary exact same-shape contiguous in-place operands for elementwise /
+                //     residual fusions (MUL_MAT_ADD requires nodes[j] == dst && GGML_OP_ADD).
+                // External GGML_OP_NONE boundary inputs in the same non-weight buffer are never
+                // exempted for aliasing reads.
+                const bool is_cpy_write_target =
+                    nodes[j]->op == GGML_OP_CPY && s == 1 && nodes[j] == dst;
+                const bool is_exact_inplace_id =
+                    (fusion->id == GGML_METAL_FUSION_MUL_MAT_ADD && nodes[j] == dst && nodes[j]->op == GGML_OP_ADD) ||
+                    fusion->id == GGML_METAL_FUSION_NORM_MUL ||
+                    fusion->id == GGML_METAL_FUSION_NORM_MUL_ADD ||
+                    fusion->id == GGML_METAL_FUSION_SNAKE ||
+                    fusion->id == GGML_METAL_FUSION_ADD_CHAIN;
+                const bool is_exact_inplace =
+                    is_exact_inplace_id &&
+                    !(src->op == GGML_OP_NONE && same_non_weight_buf) &&
+                    src->data && dst->data && src->data == dst->data &&
+                    src->type == dst->type && ggml_are_same_shape(src, dst) &&
+                    ggml_is_contiguous(src) && ggml_is_contiguous(dst);
+
+                if ((src->op == GGML_OP_NONE && !same_non_weight_buf) ||
+                    is_cpy_write_target || is_exact_inplace) {
                     continue;
                 }
 
