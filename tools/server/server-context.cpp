@@ -6533,7 +6533,9 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            /* allow_media_marker_parts */ false,
+            /* allow_implicit_assistant_prefill */ false);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -7730,7 +7732,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            /* allow_media_marker_parts */ false,
+            /* allow_implicit_assistant_prefill */ res_type != TASK_RESPONSE_TYPE_OAI_RESP);
 
     size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
