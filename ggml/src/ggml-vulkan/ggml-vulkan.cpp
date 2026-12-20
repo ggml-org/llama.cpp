@@ -4701,18 +4701,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool li_bk32 = !ggml_vk_lightning_indexer_shmem_support(device, 64);
-    if (!li_bk32 || ggml_vk_lightning_indexer_shmem_support(device, 32)) {
-        const uint32_t bk = li_bk32 ? 32 : 64;
-        const size_t li_len = li_bk32
-            ? (device->fp16 ? lightning_indexer_f32_bk32_len : lightning_indexer_f32_bk32_fp32_len)
-            : (device->fp16 ? lightning_indexer_f32_len : lightning_indexer_f32_fp32_len);
-        const char * li_data = li_bk32
-            ? (device->fp16 ? lightning_indexer_f32_bk32_data : lightning_indexer_f32_bk32_fp32_data)
-            : (device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data);
+    if (ggml_vk_lightning_indexer_shmem_support(device, 32)) {
+        const uint32_t bk = ggml_vk_lightning_indexer_shmem_support(device, 64) ? 64 : 32;
+        const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
+        const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
         for (ggml_type k_type : lightning_indexer_k_types) {
             const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {bk, 8, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {bk, 8, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), bk}, 1, true);
         }
     }
 
@@ -19228,7 +19223,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type)) {
+                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device, 32)) {
                     return false;
                 }
                 const vk_pipeline & pipeline = device->pipeline_lightning_indexer_f32[k->type];
