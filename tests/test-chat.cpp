@@ -10033,6 +10033,8 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
+    assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
+    assert_supports_effort("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", true);
     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
@@ -10043,8 +10045,6 @@ static void test_reasoning_effort_caps() {
         assert_equals(json(expected).dump(), common_chat_templates_get_caps(tmpls.get()).at("reasoning_effort_levels").dump());
     };
 
-    const std::vector<std::string> all_levels = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
-
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4.jinja", { "max" });
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", { "high", "max" });
     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
@@ -10053,7 +10053,9 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
-    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
+    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "none", "low", "medium", "high" });
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
@@ -10066,8 +10068,10 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/IFM-K2-Horizon.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.jinja", {});
-    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", {});
     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
 }
 
