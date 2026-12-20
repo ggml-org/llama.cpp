@@ -1703,6 +1703,15 @@ UseGgmlGemm2:;
         nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
         nchunk1 = nr0 > nr1 ? 1 : nth; // parallelize by src1 rows
     }
+#if defined(__k1om__)
+    // KNC: F16 with fewer rows than threads but several columns: V times the softmax rows during generation
+    // (128 rows x 28 heads). Split by rows only, every thread gets 1 row and all 28 columns, and cannot use the
+    // 8x1 tiles. Chunks of 8 rows (one tile) x a few columns instead.
+    if (src0->type == GGML_TYPE_F16 && nr0 % 8 == 0 && nr0 < nth && nr1 > 1 && nr1 < nth) {
+        nchunk0 = nr0 / 8;
+        nchunk1 = MIN(nr1, MAX(1, nth / nchunk0));
+    }
+#endif
 
     // The number of elements in each chunk
 #if defined(__k1om__)
