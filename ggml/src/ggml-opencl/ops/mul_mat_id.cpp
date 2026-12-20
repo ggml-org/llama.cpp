@@ -640,6 +640,13 @@ static void ggml_cl_moe_gemm_malu_bin(
     clReleaseMemObject(buf_dst_image);
 }
 
+// Whether the register-A / packed-B build of a coopmat MoE GEMM will serve it (see ggml_cl_moe_gemm_coopmat).
+static bool ggml_cl_moe_coopmat_rp_on(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel) {
+    static const bool rp_on = [] { const char * e = getenv("GGML_OPENCL_MOE_COOPMAT_RP"); return !e || atoi(e) != 0; }();
+    return rp_on && kernel != nullptr && backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr &&
+           backend_ctx->mul_mat_id.moe_coopmat_rp.count(kernel) != 0;
+}
+
 // Run a cl_qcom_kernel_cooperative_matrix MoE GEMM: f16 reorder of the activations, then the GEMM.
 // The weight buffers come first in the kernel args, in the order of the ns kernel of the same type.
 static void ggml_cl_moe_gemm_coopmat(
@@ -657,7 +664,13 @@ static void ggml_cl_moe_gemm_coopmat(
     cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
     CL_CHECK(status);
 
-    cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+    // the register-A / packed-B build where there is one; GGML_OPENCL_MOE_COOPMAT_RP=0 keeps the original
+    const bool packed = ggml_cl_moe_coopmat_rp_on(backend_ctx, kernel);
+    if (packed) {
+        kernel = backend_ctx->mul_mat_id.moe_coopmat_rp.at(kernel);
+    }
+
+    cl_kernel rk = packed ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
     unsigned int ne00_u = ne00;
     unsigned int tile_u = n_tile_size;
     CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
@@ -832,9 +845,11 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
     cl_ulong offset2 = extra2->offset + src2->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // The MoE GEMV wraps the ids in a sub-buffer, which needs a base-aligned offset;
     // an unaligned ids view takes the GEMM instead.
     const bool ids_aligned = offset2 % backend_ctx->alignment == 0;
+#endif
 
     GGML_UNUSED(offset0);
 
@@ -2152,7 +2167,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : (backend_ctx->adreno_dp4a_moe());
+                                                        : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat));
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
@@ -2220,6 +2235,20 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         clReleaseMemObject(dp_buf_dst_image);
                         return;
                     }
+                }
+
+                // coopmat GEMM (850)
+                if (backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat != nullptr) {
+                    unsigned short cp_map_ratio = ne20 / ne11;
+                    GGML_ASSERT(((cp_map_ratio == 1) || (cp_map_ratio == ne20)) && "Map ratio not supported\n");
+                    ggml_cl_moe_gemm_coopmat(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat,
+                            { extra0_q8_0->q, extra0_q8_0->d },
+                            sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                            ne00, ne01, cp_map_ratio, max_post_router_tile, n_tile_size);
+                    clReleaseMemObject(sub_buf_src1_pre);
+                    clReleaseMemObject(buf_src2);
+                    clReleaseMemObject(buf_src2_emap);
+                    return;
                 }
 
                 region.origin = 0;
@@ -2569,7 +2598,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                 } else { // for gemm
                     kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns;
-                    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                    // the prebuilt kernel mishandles a partial last row tile (ne01 % 64 != 0)
+                    const bool q4k_ila_bin = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin != nullptr && (ne01 % 64) == 0;
+                    if (q4k_ila_bin) {
                         kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin;
                     }
 
@@ -2602,7 +2633,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool q4k_dp4a_bin_ok = (q4k_dp4a_bin_env || !q4k_rb2_fits) && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin != nullptr;
                     const bool q4k_rb2_ok      = !q4k_dp4a_bin_ok && q4k_rb2_fits;
                     if (q4k_moe_dp4a_env == nullptr && !q4k_dp4a_bin_ok) {
-                        use_moe_dp4a = use_moe_dp4a && (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin == nullptr || q4k_rb2_ok);
+                        use_moe_dp4a = use_moe_dp4a && (!q4k_ila_bin || q4k_rb2_ok);
                     }
 
                     static const char * q4k_dispatch_log_env = getenv("GGML_OPENCL_MOE_DISPATCH_LOG");
@@ -2614,7 +2645,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             GGML_LOG_INFO("ggml_opencl: mul_mat_id q4_K gemm ne01=%d routings=%d -> %s\n",
                                           (int)ne01, (int)(ne20 * ne21),
                                           use_moe_dp4a ? (q4k_dp4a_bin_ok ? "dp4a-bin" : q4k_rb2_ok ? "dp4a-rb2" : "dp4a")
-                                                       : (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin ? "ila-bin" : "source-ns"));
+                                                       : (q4k_ila_bin ? "ila-bin" : "source-ns"));
                         }
                     }
 
@@ -2688,7 +2719,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(status);
                         cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
                         cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
-                        if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                        if (q4k_ila_bin) {
                             // bin kernel uses slightly different image format
                             image_format_buf_src1 = {CL_R, CL_FLOAT};
                             image_desc_buf_src1.image_width = static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size);
@@ -3530,8 +3561,15 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool use_moe_coopmat = !use_moe_dp4a &&
                                                  (mxfp4_moe_coopmat_env ? (atoi(mxfp4_moe_coopmat_env) != 0) : true) &&
                                                  backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat != nullptr;
+                    // register-A / packed-B variant, GGML_OPENCL_MXFP4_MOE_COOPMAT_RP=0 keeps the original
+                    static const char * mxfp4_moe_coopmat_rp_env = getenv("GGML_OPENCL_MXFP4_MOE_COOPMAT_RP");
+                    const bool use_moe_coopmat_rp = use_moe_coopmat &&
+                                                    (mxfp4_moe_coopmat_rp_env ? (atoi(mxfp4_moe_coopmat_rp_env) != 0) : true) &&
+                                                    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp != nullptr &&
+                                                    backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr;
                     if (use_moe_coopmat) {
-                        kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
+                        kernel = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp
+                                                    : backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
                     }
 
                     cl_buffer_region region;
@@ -3587,7 +3625,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             &status);
                         CL_CHECK(status);
 
-                        cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+                        cl_kernel rk = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
                         CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
                         CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),         &buf_src2));
                         CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem),         &buf_src1_reordered));

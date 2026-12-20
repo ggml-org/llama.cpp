@@ -48,6 +48,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/concat.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
+                         ops/flash_attn_gmem.cpp
                          ops/mul_mat.cpp
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
@@ -271,6 +272,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
     mul_mv_f16_f32_l4
+    mul_mv_f16_f32_pl
     mul_mv_f16_f32
     mul_mv_f16_f32_mrow
     mul_mv_f32_f32
@@ -406,17 +408,21 @@ set(GGML_OPENCL_KERNELS
     gemm_noshuffle_iq4_nl_q8_1_dp4a
     gemm_noshuffle_q4_0_q8_1_dp4a
     gemm_coopk_q4_0_q8_1_dp4a
+    gemm_coopk_q4_0_q8_1_dp4a_bin_c8
     gemm_coopk_q4_k_q8_1_dp4a
     gemm_coopk_q4_k_q8_1_dp4a_bin_c8
     gemm_coopk_q6_k_q8_1_dp4a
     gemm_coopk_q6_k_q8_1_dp4a_bin_c8
     pack_b_f16_coopmat
     gemm_noshuffle_q4_0_f32_coopmat
+    gemm_noshuffle_q4_1_f32_coopmat
     gemm_noshuffle_q5_0_f32_coopmat
     gemm_noshuffle_q8_0_f32_coopmat
     gemm_noshuffle_q4_k_f32_coopmat
     gemm_noshuffle_q5_k_f32_coopmat
     gemm_noshuffle_q6_k_f32_coopmat
+    mul_mm_f16_f32_attn_coopmat
+    flash_attn_coopmat
     quant_a_q8_1
     gemv_moe_q4_k_f32_ns
     gemm_moe_q5_k_f32_ns
@@ -433,6 +439,7 @@ set(GGML_OPENCL_KERNELS
     moe_sort_by_expert
     mul_mm_f32_f32_l4_lm
     mul_mm_f16_f32_l4_lm
+    mul_mm_f16_f32_skinny
     mul_mm_q1_0_f32_l4_lm
     mul_mm_q4_0_f32_l4_lm
     mul_mm_q4_1_f32_l4_lm
@@ -534,11 +541,15 @@ set(GGML_OPENCL_KERNELS
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     list(APPEND GGML_OPENCL_KERNELS
+        flash_attn_gmem
+        flash_attn_gmem_decode
         gemm_xmem_f16_f32_os8
         gemm_moe_mxfp4_f32_ns_coopmat
+        gemm_moe_mxfp4_f32_ns_coopmat_rp
         gemm_moe_q4_0_f32_ns_coopmat
         gemm_moe_q4_1_f32_ns_coopmat
         gemm_moe_q4_k_f32_ns_coopmat
+        gemm_moe_f32_ns_coopmat2
         gemm_moe_q5_0_f32_ns_coopmat
         gemm_moe_q5_1_f32_ns_coopmat
         gemm_moe_q5_k_f32_ns_coopmat

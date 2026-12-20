@@ -19,7 +19,7 @@ enum cat : uint32_t {
     CAT_N     = 1u << 0,
     CAT_LU    = 1u << 1,
     CAT_LL    = 1u << 2,
-    CAT_LO    = 1u << 3,  // Lt, Lm and Lo are not told apart
+    CAT_LO    = 1u << 3,  // Lm and Lo are not told apart
     CAT_M     = 1u << 4,
     CAT_P     = 1u << 5,
     CAT_S     = 1u << 6,
@@ -27,6 +27,7 @@ enum cat : uint32_t {
     CAT_DIGIT = 1u << 8,  // ASCII digits only
     CAT_WORD  = 1u << 9,  // letter, mark, number or '_', for \b
     CAT_HAN   = 1u << 10,
+    CAT_LT    = 1u << 11,
 };
 
 uint32_t cats_from_cpt(uint32_t cpt);
@@ -64,7 +65,7 @@ cset none_of(std::initializer_list<cset> sets);
 extern const cset L;
 extern const cset Lu;
 extern const cset Ll;
-extern const cset Lt; // same as Lm and Lo
+extern const cset Lt;
 extern const cset Lm;
 extern const cset Lo;
 extern const cset M;
