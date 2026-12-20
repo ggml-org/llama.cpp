@@ -9832,7 +9832,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+#ifdef __k1om__
+    const int64_t split_min = 64;
+#else
+    const int64_t split_min = 512;
+#endif
+    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= split_min;
 
 #if defined(__k1om__)
     if (use_split_kv_path && neq2 > 1 && nth >= 2*neq2) {
@@ -9959,6 +9964,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+#if defined(__k1om__)
+    // TEST: GGML_PHI_NOFA=1 rechnet FA nicht (Ausgabe 0), um zu sehen, ob FA die Ops danach bremst
+    static int phi_nofa = -1;
+    if (phi_nofa < 0) phi_nofa = getenv("GGML_PHI_NOFA") != NULL;
+    if (phi_nofa) {
+        if (params->ith == 0) memset(dst->data, 0, ggml_nbytes(dst));
+        return;
+    }
+#endif
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:

@@ -1510,6 +1510,16 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#if defined(__k1om__)
+static int     phi_mm1_on = -1;                 // GGML_PHI_OPTIME: MUL_MAT mit 1 Spalte, Zeit bis nach der Umwandlung / nach der Barriere
+static int64_t phi_mm1_us[2];
+static int64_t phi_mm1_n;
+__attribute__((destructor)) static void phi_mm1_report(void) {
+    if (phi_mm1_n) fprintf(stderr, "phi-mm1 %lld x  umwandeln %.1f ms  barriere %.1f ms\n",
+                           (long long) phi_mm1_n, phi_mm1_us[0] / 1000.0, phi_mm1_us[1] / 1000.0);
+}
+#endif
+ 
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1590,6 +1600,10 @@ void ggml_compute_forward_mul_mat(
 UseGgmlGemm1:;
 #endif
 
+#if defined(__k1om__)
+    if (phi_mm1_on < 0) phi_mm1_on = getenv("GGML_PHI_OPTIME") != NULL;
+    const int64_t phi1_t0 = (ith == 0 && ne11 == 1 && ggml_is_quantized(src0->type) && phi_mm1_on) ? ggml_time_us() : 0;
+#endif
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
@@ -1644,7 +1658,17 @@ UseGgmlGemm1:;
         atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
     }
 
+#if defined(__k1om__)
+    const int64_t phi1_t1 = phi1_t0 ? ggml_time_us() : 0;
+#endif
     ggml_barrier(params->threadpool);
+#if defined(__k1om__)
+    if (phi1_t0) {
+        phi_mm1_us[0] += phi1_t1 - phi1_t0;
+        phi_mm1_us[1] += ggml_time_us() - phi1_t1;
+        phi_mm1_n++;
+    }
+#endif
 
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
@@ -3428,6 +3452,9 @@ struct ggml_cplan ggml_graph_plan(
 
     if (work_size > 0) {
         work_size += CACHE_LINE_SIZE*(n_threads);
+#if defined(__k1om__)
+        work_size += 8192; // KNC: room to align wdata to a page (+ GGML_PHI_WOFF), see ggml_graph_compute_thread
+#endif
     }
 
     cplan.threadpool = threadpool;
@@ -3481,6 +3508,17 @@ static int ggml_cpu_try_fuse_ops(
 static int     phi_optime = -1;                 // -1: not checked yet
 static int64_t phi_op_us[GGML_OP_COUNT + 1][2];  // [op][0] work, [op][1] wait; GGML_OP_COUNT = MUL_MAT with F16 weights
 static int64_t phi_op_n[GGML_OP_COUNT + 1];
+static char    phi_mm_name[16][48];             // MUL_MAT (quantisiert) nach Gewichtsname
+static int64_t phi_mm_us[16][2];
+static int64_t phi_mm_n[16];
+
+__attribute__((destructor)) static void phi_mm_report(void) {
+    for (int k = 0; k < 16; k++) {
+        if (phi_mm_n[k] == 0) continue;
+        fprintf(stderr, "phi-mm %-20s %8lld x  work %10.1f ms  wait %10.1f ms\n", phi_mm_name[k],
+                (long long) phi_mm_n[k], phi_mm_us[k][0] / 1000.0, phi_mm_us[k][1] / 1000.0);
+    }
+}
 
 __attribute__((destructor)) static void phi_op_report(void) {
     for (int i = 0; i <= GGML_OP_COUNT; i++) {
@@ -3492,6 +3530,18 @@ __attribute__((destructor)) static void phi_op_report(void) {
 }
 #endif
 
+#if defined(__k1om__)
+// TEST: GGML_PHI_WOFF=n puts wdata n bytes after the page boundary (a multiple of 16 below 4096)
+static size_t phi_woff(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_PHI_WOFF");
+        v = e ? (atoi(e) & 4080) : 2560;
+    }
+    return (size_t) v;
+}
+#endif
+ 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3508,8 +3558,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
+#if defined(__k1om__)
+        // KNC: wdata on a page boundary, new[] only guarantees 16 bytes, the offset can differ from graph to graph
+        /*.wsize      =*/ cplan->work_size ? cplan->work_size - 8192 : 0,
+        /*.wdata      =*/ (void *) ((((uintptr_t) cplan->work_data + 4095) & ~(uintptr_t) 4095) + phi_woff()),
+#else
         /*.wsize      =*/ cplan->work_size,
         /*.wdata      =*/ cplan->work_data,
+#endif
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
     };
@@ -3566,6 +3622,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             phi_op_us[phi_i][0] += phi_t1 - phi_t0;
             phi_op_us[phi_i][1] += ggml_time_us() - phi_t1;
             phi_op_n[phi_i]++;
+            if (phi_i == GGML_OP_MUL_MAT && node->ne[1] == 1) {
+                const char * nm = node->src[0]->name;
+                const char * d  = strchr(nm, '.');
+                d  = d ? strchr(d + 1, '.') : NULL;
+                nm = d ? d + 1 : nm;
+                int k = 0;
+                while (k < 15 && phi_mm_name[k][0] && strncmp(phi_mm_name[k], nm, 47) != 0) k++;
+                if (!phi_mm_name[k][0]) strncpy(phi_mm_name[k], nm, 47);
+                phi_mm_us[k][0] += phi_t1 - phi_t0;
+                phi_mm_us[k][1] += ggml_time_us() - phi_t1;
+                phi_mm_n[k]++;
+            }
         }
 #endif
     }
