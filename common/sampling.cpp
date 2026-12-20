@@ -648,6 +648,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
+    // the grammar has priority over the reasoning budget
+    if (grammar_should_apply(gsmpl)) {
+        common_reasoning_budget_check_grammar(rbudget, grmr);
+    }
+
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
 

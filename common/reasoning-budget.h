@@ -50,3 +50,6 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
 // Manually transition the reasoning budget sampler into the FORCING state.
 // Returns true if the transition occurred.
 bool common_reasoning_budget_force(struct llama_sampler * smpl);
+
+// Stop forcing if the grammar rejects the next forced token, forcing it would leave no token to sample.
+void common_reasoning_budget_check_grammar(struct llama_sampler * smpl, struct llama_sampler * grmr);

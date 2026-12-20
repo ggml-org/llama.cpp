@@ -293,6 +293,28 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
     return &ctx->end_matcher.seqs[ctx->end_match];
 }
 
+void common_reasoning_budget_check_grammar(struct llama_sampler * smpl, struct llama_sampler * grmr) {
+    if (!smpl) {
+        return;
+    }
+
+    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state != REASONING_BUDGET_FORCING || ctx->force_pos >= ctx->forced_tokens.size()) {
+        return;
+    }
+
+    llama_token_data       token_data       = { ctx->forced_tokens[ctx->force_pos], 1.0f, 0.0f };
+    llama_token_data_array token_data_array = { &token_data, 1, -1, false };
+
+    llama_sampler_apply(grmr, &token_data_array);
+
+    if (token_data.logit == -INFINITY) {
+        ctx->state = REASONING_BUDGET_DONE;
+        COM_WRN("%s", "grammar rejects the forced token, reasoning budget not enforced\n");
+    }
+}
+
 bool common_reasoning_budget_force(struct llama_sampler * smpl) {
     if (!smpl) {
         return false;

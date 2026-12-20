@@ -375,6 +375,40 @@ static void test_utf8_boundary_detection() {
     GGML_ASSERT(common_utf8_is_complete(std::string("hello\xC3\xA9", 7)));    // ASCII + complete 2-byte
 }
 
+// grammar stand-in that rejects one token
+static void test_grammar_reject_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const llama_token rejected = *(const llama_token *) smpl->ctx;
+    for (size_t i = 0; i < cur_p->size; i++) {
+        if (cur_p->data[i].id == rejected) {
+            cur_p->data[i].logit = -INFINITY;
+        }
+    }
+}
+
+static void test_reasoning_budget_check_grammar() {
+    const llama_token start = 100;
+    const llama_token end   = 200;
+
+    llama_sampler_i iface = {};
+    iface.apply = test_grammar_reject_apply;
+
+    llama_token rejected = end;
+    llama_sampler grmr = { &iface, &rejected };
+
+    auto * sampler = common_reasoning_budget_init(nullptr, {{start}}, {{end}}, {300, end}, 0, REASONING_BUDGET_FORCING);
+
+    // the grammar accepts the next forced token, keep forcing
+    common_reasoning_budget_check_grammar(sampler, &grmr);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+    // the grammar rejects the next forced token, stop forcing
+    llama_sampler_accept(sampler, 300);
+    common_reasoning_budget_check_grammar(sampler, &grmr);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    llama_sampler_free(sampler);
+}
+
 int main(void) {
     // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
@@ -511,8 +545,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_check_grammar();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
