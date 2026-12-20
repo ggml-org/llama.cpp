@@ -8009,13 +8009,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_rules({ "tool-0", "tool-calls" })
             .run();
 
-        // Commentary is allowed before a required tool call
-        tst.test(" to=commentary<|message|>Let me look that up.<|eom|>"
+        // Required tool choice after a reasoning message, with no commentary in between
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
                  "<|start|>assistant to=special_function<|message|>" + call_markup)
             .tools({ special_function_tool })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect(message_with_content_and_tool_call("Let me look that up.", "special_function", "{\"arg1\":1}"))
+            .expect(message_assist_call_thoughts)
             .run();
 
         // Parallel calls, one message per call, the first name is a prefix of the second

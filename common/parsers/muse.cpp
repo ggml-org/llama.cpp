@@ -123,7 +123,8 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + aside) + tool_calls;
+                // Limit to a single analysis channel before a tool call.
+                return p.optional(start + analysis) + tool_calls;
             }
 
             auto trailing_calls = p.optional(eom + tool_calls);
