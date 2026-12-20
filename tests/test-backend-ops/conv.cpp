@@ -541,6 +541,10 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
             test_cases.emplace_back(new test_pool2d(pool_type, type_input, {259, 5, 3, 2}, 128, 3, 64, 2, 64, 1));
             test_cases.emplace_back(new test_pool2d(pool_type, type_input, {193, 2, 1, 1}, 128, 1, 128, 1, 128, 2));
+            // padding > kernel on both axes: some windows are fully inside the padding
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 6, 6, 1, 1, 20, 20));
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {5, 5, 1, 1}, 4, 8, 1, 1, 9, 9));
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {1, 1, 2, 1}, 6, 6, 1, 1, 7, 7));
         }
     }
 
