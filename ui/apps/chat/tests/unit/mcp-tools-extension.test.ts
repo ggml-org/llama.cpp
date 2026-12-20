@@ -231,8 +231,8 @@ describe('MCP tool provider', () => {
 		const { provider } = contributed();
 
 		expect(provider.emptyHint?.()).toEqual({
-			action: 'Enable an MCP server to access',
-			sentence: 'To see MCP tools, add or enable an MCP server.',
+			action: 'Your MCP servers have no',
+			sentence: 'To see MCP tools, add an MCP server.',
 			toolsLabel: 'MCP Tools'
 		});
 

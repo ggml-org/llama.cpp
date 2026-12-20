@@ -1,4 +1,7 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 #include "ggml.h"
 #include "softmax.cuh"
 

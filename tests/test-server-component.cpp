@@ -4,13 +4,19 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
+#include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <regex>
 #include <string>
 #include <thread>
@@ -158,9 +164,7 @@ static void test_server_tokens_clone(testing & t) {
     t.assert_true("get_text_tokens", cl.get_text_tokens() == llama_tokens({1, 2, 3, 4}));
 }
 
-static void test_server_tokens_prefix_hashes(testing & t) {
-    const size_t n_blk = server_tokens::hash_block_size;
-
+static void test_server_tokens_get_hash(testing & t) {
     auto make_tokens = [](size_t n) {
         llama_tokens res(n);
         for (size_t i = 0; i < n; i++) {
@@ -170,49 +174,21 @@ static void test_server_tokens_prefix_hashes(testing & t) {
     };
 
     {
-        server_tokens a(make_tokens(3 * n_blk + 10), false);
-        t.assert_equal("full blocks only", (size_t) 3, a.get_prefix_hashes().size());
-        t.assert_equal("same tokens", 3 * n_blk, a.get_common_prefix_lower(a.clone().get_prefix_hashes()));
-        t.assert_equal("no hashes",   (size_t) 0, a.get_common_prefix_lower({}));
+        server_tokens a(make_tokens(200), false);
+        t.assert_true("same tokens", a.get_hash() == a.clone().get_hash());
 
-        // the exact value is 2 * n_blk + 5
-        llama_tokens toks = make_tokens(3 * n_blk + 10);
-        toks[2 * n_blk + 5] = 7;
-        server_tokens b(toks, false);
-        t.assert_equal("diverge in block 2", 2 * n_blk, a.get_common_prefix_lower(b.get_prefix_hashes()));
-        t.assert_equal("exact, diverge in block 2", 2 * n_blk + 5, a.get_common_prefix(b));
-        t.assert_equal("exact, same tokens",        3 * n_blk + 10, a.get_common_prefix(a.clone()));
-        t.assert_equal("b is shorter",       1 * n_blk, a.get_common_prefix_lower(server_tokens(make_tokens(n_blk + 3), false).get_prefix_hashes()));
-
-        toks[0] = 7;
-        t.assert_equal("diverge in block 0", (size_t) 0, a.get_common_prefix_lower(server_tokens(toks, false).get_prefix_hashes()));
+        llama_tokens toks = make_tokens(200);
+        toks.back() = 7;
+        t.assert_true("other last token", a.get_hash() != server_tokens(toks, false).get_hash());
+        t.assert_true("prefix", a.get_hash() != server_tokens(make_tokens(199), false).get_hash());
+        t.assert_equal("common prefix, other last token", (size_t) 199, a.get_common_prefix(server_tokens(toks, false)));
     }
 
     {
-        server_tokens a(make_tokens(3 * n_blk), false);
-        const auto hashes = a.get_prefix_hashes();
-
-        server_tokens b = a.clone();
-        b.set_token(n_blk + 1, 7);
-        t.assert_equal("set_token", n_blk, b.get_common_prefix_lower(hashes));
-
-        b = a.clone();
-        b.keep_first(n_blk + 1);
-        for (size_t i = n_blk + 1; i < 3 * n_blk; i++) {
-            b.push_back(7);
-        }
-        t.assert_equal("keep_first + push_back", n_blk, b.get_common_prefix_lower(hashes));
-
-        b.clear();
-        t.assert_equal("clear", (size_t) 0, b.get_prefix_hashes().size());
-    }
-
-    {
-        // the image chunk starts in block 0 and ends in a later block
         mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
         const mtmd_input_chunk * image = chunks[1];
         const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
-        const size_t i_image = n_blk - 4;
+        const size_t i_image = 10;
 
         auto make_mtmd = [&](bool with_image, llama_token last) {
             server_tokens res(make_tokens(i_image), true);
@@ -227,11 +203,365 @@ static void test_server_tokens_prefix_hashes(testing & t) {
         };
 
         server_tokens a = make_mtmd(true, 1);
-        t.assert_true("image is longer than a block", n_image > n_blk);
-        t.assert_equal("exact value", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
-        t.assert_equal("block ends inside the image", i_image, a.get_common_prefix_lower(make_mtmd(true, 2).get_prefix_hashes()));
-        t.assert_equal("text in place of the image",  (size_t) 0, a.get_common_prefix_lower(make_mtmd(false, 1).get_prefix_hashes()));
+        t.assert_true("image, same tokens", a.get_hash() == make_mtmd(true, 1).get_hash());
+        t.assert_true("text in place of the image", a.get_hash() != make_mtmd(false, 1).get_hash());
+        t.assert_equal("common prefix, image", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
+        t.assert_equal("common prefix, text in place of the image", i_image, a.get_common_prefix(make_mtmd(false, 1)));
     }
+}
+
+//
+// server_prompt_cache_disk
+//
+
+// the prompts share the first n_tokens - 1 tokens when only "last" differs
+static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token last, size_t size_main) {
+    llama_tokens toks(n_tokens);
+    for (size_t i = 0; i < n_tokens; i++) {
+        toks[i] = 100 + (llama_token) i;
+    }
+    toks.back() = last;
+
+    server_prompt_cache_state res;
+    res.prompt.tokens = server_tokens(toks, false);
+    res.data.main.assign(size_main, (uint8_t) last);
+    res.data.drft.assign(3, 7);
+
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens  = n_tokens / 2;
+    ckpt->pos_min   = 1;
+    ckpt->pos_max   = (llama_pos) n_tokens / 2;
+    ckpt->data_tgt  = { 1, 2, 3, 4 };
+    ckpt->data_spec = { 5 };
+    res.prompt.checkpoints.push_back(std::move(ckpt));
+
+    return res;
+}
+
+static void test_server_prompt_cache_disk(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t n_tok = 138;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat   = "0123456789abcdef";
+    const auto        state    = make_cache_state(n_tok, 1, 1000);
+    const auto &      tokens   = state.prompt.tokens;
+
+    {
+        common_params params;
+        const auto plain = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+        t.assert_true("different target layout", server_prompt_cache_disk_compat(params, 2, std::nullopt) != plain);
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        const auto mtp = server_prompt_cache_disk_compat(params, 1, 2);
+        t.assert_true("MTP without a separate draft model", mtp != plain);
+        t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
+        t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
+    }
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
+        t.assert_true("save", disk.save(state));
+        t.assert_true("save again", disk.save(state));
+        t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+    }
+
+    {
+        // the files are found again after a restart
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
+
+        const auto & entry = disk.get_entries().front();
+        t.assert_equal("n_tokens", n_tok, entry.tokens.size());
+        t.assert_equal("tokens in the index", n_tok, entry.tokens.get_common_prefix(tokens));
+
+        const auto other = make_cache_state(n_tok + 50, 2, 10);
+        t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.tokens));
+
+        const size_t n_max = 100000;
+
+        server_prompt_cache_state loaded;
+        t.assert_true("load, not enough shared",  !disk.load(other.prompt.tokens, n_tok - 1, n_max, loaded));
+        t.assert_true("load, prompt is too long", !disk.load(other.prompt.tokens, 0, n_tok - 1, loaded));
+        t.assert_true("load", disk.load(other.prompt.tokens, n_tok - 2, n_max, loaded));
+        t.assert_equal("tokens", n_tok, loaded.prompt.tokens.get_common_prefix(tokens));
+        t.assert_equal("tokens size", n_tok, loaded.prompt.tokens.size());
+        t.assert_true("state", loaded.data.main == state.data.main);
+        t.assert_true("draft state", loaded.data.drft == state.data.drft);
+        t.assert_equal("checkpoints", (size_t) 1, loaded.prompt.checkpoints.size());
+
+        const auto & ckpt     = *loaded.prompt.checkpoints.front();
+        const auto & ckpt_ref = *state.prompt.checkpoints.front();
+        t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
+        t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
+        t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
+        t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+
+        // same length, other last token: both are kept
+        t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
+        t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
+
+        // a longer prompt replaces the prompts that are its prefix
+        auto longer = make_cache_state(n_tok, 1, 1000);
+        longer.prompt.tokens.push_back(3);
+        t.assert_true("save longer", disk.save(longer));
+        t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
+    }
+
+    {
+        // a file that is not a cache file is left alone
+        const fs::path path_other = dir / "notes.cache";
+        std::ofstream(path_other) << "not a cache file";
+
+        // another model sees the files but cannot use them
+        server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
+        t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
+        t.assert_true("other compat, size", disk.size() > 2000);
+        t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
+    }
+
+    {
+        // room for two files of this size
+        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        const std::string oldest = disk.get_entries().front().name;
+
+        t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
+        t.assert_true("oldest file removed", !fs::exists(dir / oldest));
+        t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
+        t.assert_equal("quota skips", (uint64_t) 1, disk.get_stats().n_skips_quota);
+    }
+
+    {
+        // a broken file is removed
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        const auto & entry = disk.get_entries().front();
+        const fs::path path = dir / entry.name;
+        fs::resize_file(path, fs::file_size(path) - 1);
+
+        // the other file matches the same prompt and is loaded in its place
+        server_prompt_cache_state loaded;
+        t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
+        t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
+        t.assert_true("broken file deleted", !fs::exists(path));
+
+        const fs::path path_last = dir / disk.get_entries().front().name;
+        fs::resize_file(path_last, fs::file_size(path_last) - 1);
+        server_prompt_cache_disk disk_new(dir.string(), compat, 0, false);
+        t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+    }
+
+    t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
+
+    {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before corrupting header", disk.save(state));
+        const fs::path path = dir / disk.get_entries().front().name;
+#ifndef _WIN32
+        const auto perms = fs::status(path).permissions();
+        fs::permissions(path, fs::perms::none);
+        if (!std::ifstream(path)) {
+            server_prompt_cache_disk unreadable(dir.string(), compat, 0, false);
+            t.assert_equal("unreadable file counts towards quota", disk.size(), unreadable.size());
+            server_prompt_cache_state loaded;
+            t.assert_true("unreadable file not loaded", !disk.load(tokens, 0, 100000, loaded));
+            t.assert_true("unreadable file kept", fs::exists(path));
+        }
+        fs::permissions(path, perms);
+#endif
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            const uint64_t sizes[] = { UINT64_MAX, state.data.main.size() + state.data.drft.size() + 1 };
+            const std::streamoff offset_main_size = 2 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
+            file.seekp(offset_main_size);
+            file.write((const char *) sizes, sizeof(sizes));
+        }
+        server_prompt_cache_disk scanned(dir.string(), compat, 0, false);
+        t.assert_true("wrapped header sizes rejected during scan", scanned.get_entries().empty());
+
+        t.assert_true("save before corrupting checkpoint", scanned.save(state));
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            const uint64_t size_tgt = 0;
+            const std::streamoff payload = state.prompt.checkpoints.front()->size();
+            file.seekp(-payload - 3 * (std::streamoff) sizeof(uint64_t), std::ios::end);
+            file.write((const char *) &size_tgt, sizeof(size_tgt));
+        }
+        server_prompt_cache_state loaded;
+        t.assert_true("unused checkpoint bytes rejected", !scanned.load(tokens, 0, 100000, loaded));
+        t.assert_true("invalid checkpoint removed", !fs::exists(path));
+    }
+
+    {
+        // the last user message predates the tool calls
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        auto st = make_cache_state(n_tok, 1, 1000);
+        st.prompt.checkpoints.clear();
+        st.prompt.n_system = 25;
+        st.prompt.last_user_pos = 75;
+        const std::vector<std::pair<int64_t, int>> ckpts = { {10, 1}, {20, 1}, {60, 2}, {70, 2}, {90, 3}, {100, 4}, {130, 4} };
+        for (const auto & [n, id_task] : ckpts) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = n;
+            ckpt->id_task  = id_task;
+            ckpt->pos_min  = 0;
+            ckpt->pos_max  = (llama_pos) n;
+            ckpt->data_tgt = { 1 };
+            st.prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("thin, save", disk.save(st));
+
+        server_prompt_cache_state loaded;
+        t.assert_true("thin, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
+
+        std::vector<int64_t> n_tokens;
+        for (const auto & ckpt : loaded.prompt.checkpoints) {
+            n_tokens.push_back(ckpt->n_tokens);
+        }
+        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 70, 100, 130 }));
+
+        st.prompt.tokens.push_back(9);
+        st.prompt.last_user_pos = st.prompt.n_system;
+        t.assert_true("first turn, save", disk.save(st));
+        t.assert_true("first turn, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("first turn, no duplicate", (size_t) 3, loaded.prompt.checkpoints.size());
+
+        disk.min_tokens = n_tok + 1;
+        t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
+        t.assert_equal("short prompt skips", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
+        disk.lora.emplace_back();
+        t.assert_true("different lora, not saved", !disk.save(state));
+        t.assert_equal("lora skips", (uint64_t) 1, disk.get_stats().n_skips_lora);
+        t.assert_equal("only one skip reason", (uint64_t) 1, disk.get_stats().n_skips_min_tokens);
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        auto longer = make_cache_state(n_tok, 1, 2000);
+        longer.prompt.tokens.push_back(3);
+        t.assert_true("save replacement", disk.save(longer));
+        const auto path = dir / disk.get_entries().front().name;
+        fs::remove(path);
+        fs::create_directory(path);
+
+        t.assert_true("save prefix", disk.save(state));
+        t.assert_true("save unrelated prompt", disk.save(make_cache_state(n_tok, 2, 1000)));
+        const auto prefix = dir / disk.get_entries().front().name;
+        const auto other  = dir / disk.get_entries().back().name;
+        t.assert_true("rename failed", !disk.save(longer));
+        t.assert_true("prefix kept", fs::is_regular_file(prefix));
+        t.assert_true("unrelated prompt kept", fs::is_regular_file(other));
+        t.assert_equal("no eviction on failure", (uint64_t) 0, disk.get_stats().n_evictions);
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before lock failure", disk.save(state));
+        const auto tmp = dir / (disk.get_entries().front().name + ".tmp");
+        std::ofstream(tmp) << "partial";
+        const auto lock = dir / ".lock";
+        fs::remove(lock);
+        fs::create_directory(lock);
+
+        server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
+        t.assert_true("no unlocked scan", restarted.get_entries().empty());
+        server_prompt_cache_state loaded;
+        t.assert_true("no unlocked load", !disk.load(tokens, 0, 100000, loaded));
+        t.assert_true("no unlocked save", !disk.save(make_cache_state(n_tok, 2, 1000)));
+        t.assert_true("no unlocked cleanup", fs::exists(tmp));
+
+        fs::remove(lock);
+        t.assert_true("retry initial scan", restarted.load(tokens, 0, 100000, loaded));
+        t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
+        t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk writer(dir.string(), compat, 0, false);
+        fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        server_prompt_cache_disk reader(dir.string(), compat, 0, false);
+        server_prompt_cache_state loaded;
+        t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
+        t.assert_true("shared, write after miss", writer.save(state));
+        t.assert_true("shared, discover new file", reader.load(tokens, 0, 100000, loaded));
+        t.assert_true("shared, new state", loaded.data.main == state.data.main);
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        const auto request = make_cache_state(101, 3, 1000);
+        auto longer = make_cache_state(101, 1, 1000);
+        while (longer.prompt.tokens.size() < 200) {
+            longer.prompt.tokens.push_back(4);
+        }
+        t.assert_true("save 100/200 match", disk.save(longer));
+        server_prompt_cache_state loaded;
+        t.assert_true("equal fraction, skip read", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("no disk reads", (uint64_t) 0, disk.get_stats().n_loads);
+        t.assert_true("save 80/81 match", disk.save(make_cache_state(81, 2, 1000)));
+        t.assert_true("shorter prefix with better fraction", disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("only eligible file loaded", (size_t) 81, loaded.prompt.tokens.size());
+
+        t.assert_true("has_better, eligible file", disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
+        disk.min_tokens = 30;
+        t.assert_true("has_better, gain is too small", !disk.has_better(request.prompt.tokens, 50, 200, 0.5f));
+        t.assert_true("load, gain is too small", !disk.load(request.prompt.tokens, 50, 200, loaded, 0.5f));
+        t.assert_equal("gain is too small, no disk reads", (uint64_t) 1, disk.get_stats().n_loads);
+    }
+
+    {
+        // two servers with different models share the directory, both started on an empty directory
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        server_prompt_cache_disk disk_a(dir.string(), compat, 0, false);
+        server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false);
+
+        t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+        t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+        const std::string oldest = disk_a.get_entries().front().name;
+        fs::last_write_time(dir / oldest, fs::file_time_type::clock::now() - std::chrono::hours(1));
+
+        // b sees the files of a and removes the oldest one to stay under its limit
+        t.assert_true("shared, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
+        t.assert_equal("shared, b sees all files", (size_t) 2, disk_b.get_entries().size());
+        t.assert_true("shared, oldest file removed", !fs::exists(dir / oldest));
+
+        // a finds out when it looks for the removed prompt, the other one is still there
+        const auto state_1 = make_cache_state(n_tok, 1, 1000);
+        const auto state_2 = make_cache_state(n_tok, 2, 1000);
+        server_prompt_cache_state loaded;
+        t.assert_true("shared, removed prompt", !disk_a.load(state_1.prompt.tokens, n_tok - 1, 100000, loaded));
+        t.assert_equal("shared, a sees all files", (size_t) 2, disk_a.get_entries().size());
+        t.assert_true("shared, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
+        t.assert_equal("shared, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
+
+        // a file left by a killed server is removed
+        const fs::path path_tmp = dir / (oldest + ".tmp");
+        std::ofstream(path_tmp) << "partial";
+        t.assert_true("shared, save a after tmp", disk_a.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
+    }
+
+    fs::remove_all(dir);
 }
 
 static void test_server_tokens(testing & t) {
@@ -241,7 +571,142 @@ static void test_server_tokens(testing & t) {
     t.test("common_prefix", test_server_tokens_common_prefix);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
-    t.test("prefix_hashes", test_server_tokens_prefix_hashes);
+    t.test("get_hash", test_server_tokens_get_hash);
+}
+
+//
+// server_slot_sched
+//
+
+static void test_server_slot_sched_donor(testing & t) {
+    const int n_min = 64;
+
+    // tokens [0, n_same) are common to all prompts, the rest depends on the seed
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) (i % 1000) : (llama_token) (seed + i % 1000);
+        }
+        return server_tokens(res, false);
+    };
+
+    // a slot that has processed n_done tokens of its task
+    struct slot_data {
+        server_task   task = server_task(SERVER_TASK_TYPE_COMPLETION);
+        server_prompt prompt;
+    };
+
+    auto make_slot = [&](size_t n_same, size_t n, llama_token seed, size_t n_done) {
+        auto res = std::make_unique<slot_data>();
+        res->task.tokens   = make_tokens(n_same, n, seed);
+        res->prompt.tokens = make_tokens(n_same, n_done, seed);
+        return res;
+    };
+
+    auto make_info = [](int id, const slot_data & data) {
+        server_slot_info res;
+        res.id            = id;
+        res.task          = &data.task;
+        res.is_processing = true;
+        res.prompt        = &data.prompt;
+        res.can_donate    = true;
+        return res;
+    };
+
+    server_slot_sched sched;
+    sched.n_donor_min = n_min;
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = make_tokens(500, 800, 5000);
+
+    const auto s0 = make_slot(500, 900, 2000, 100); // shares 500 tokens, 100 done
+    const auto s1 = make_slot(300, 900, 3000, 300); // shares 300 tokens, all done
+    const auto s2 = make_slot(500, 700, 4000, 400); // shares 500 tokens, 400 done
+
+    {
+        const auto donor = sched.select_donor({ make_info(0, *s0), make_info(1, *s1) }, task, 3, 0);
+        t.assert_equal("longest prefix: slot",     0,   donor.id_slot);
+        t.assert_equal("longest prefix: n_tokens", 500, (int) donor.n_tokens);
+    }
+
+    {
+        const auto donor = sched.select_donor({ make_info(0, *s0), make_info(1, *s1), make_info(2, *s2) }, task, 3, 0);
+        t.assert_equal("same prefix, the furthest along: slot",     2,   donor.id_slot);
+        t.assert_equal("same prefix, the furthest along: n_tokens", 500, (int) donor.n_tokens);
+    }
+
+    t.assert_equal("the slot has enough",      -1, sched.select_donor({ make_info(0, *s0) }, task, 3, 500 - n_min + 1).id_slot);
+    t.assert_equal("the slot has just too few", 0, sched.select_donor({ make_info(0, *s0) }, task, 3, 500 - n_min).id_slot);
+    t.assert_equal("own slot is skipped",      -1, sched.select_donor({ make_info(0, *s0) }, task, 0, 0).id_slot);
+    t.assert_equal("no slots",                 -1, sched.select_donor({}, task, 0, 0).id_slot);
+
+    {
+        auto info = make_info(0, *s0);
+        info.can_donate = false;
+        t.assert_equal("cannot donate", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
+    }
+
+    {
+        auto info = make_info(0, *s0);
+        info.is_processing = false;
+        t.assert_equal("idle slot", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
+    }
+
+    {
+        // the prefix is shorter than the min
+        const auto s = make_slot(n_min - 1, 900, 2000, 0);
+        t.assert_equal("prefix too short", -1, sched.select_donor({ make_info(0, *s) }, task, 3, 0).id_slot);
+    }
+
+    {
+        // the slot still holds a longer match from its previous task
+        auto s = make_slot(200, 900, 2000, 0);
+        s->prompt.tokens = make_tokens(500, 600, 5000);
+        const auto donor = sched.select_donor({ make_info(0, *s) }, task, 3, 0);
+        t.assert_equal("tokens of the previous task: slot",     0,   donor.id_slot);
+        t.assert_equal("tokens of the previous task: n_tokens", 600, (int) donor.n_tokens);
+    }
+
+    // the memory is copied as a whole
+    sched.donor_exact = true;
+    {
+        auto info = make_info(0, *s0);
+
+        info.n_task_done = -1;
+        t.assert_equal("exact: not started", 0, sched.select_donor({ info }, task, 3, 0).id_slot);
+
+        info.n_task_done = 500;
+        t.assert_equal("exact: at the end of the shared tokens", 0, sched.select_donor({ info }, task, 3, 0).id_slot);
+
+        info.n_task_done = 501;
+        const auto past = make_slot(500, 900, 2000, 501);
+        info.prompt = &past->prompt;
+        t.assert_equal("exact: past the shared tokens", -1, sched.select_donor({ info }, task, 3, 0).id_slot);
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min = ckpt->pos_max = 249;
+        ckpt->n_tokens = 250;
+        past->prompt.checkpoints.push_back(ckpt);
+        t.assert_equal("exact: reuse checkpoint", 250, sched.select_donor({ info }, task, 3, 0).n_tokens);
+        t.assert_equal("exact: checkpoint saves too little", -1, sched.select_donor({ info }, task, 3, 200).id_slot);
+        t.assert_equal("exact: shorter prefix reuses more", 1, sched.select_donor({ info, make_info(1, *s1) }, task, 3, 0).id_slot);
+    }
+
+    {
+        // the task has the same prompt as the slot: 1 token is left for the task
+        server_task same(SERVER_TASK_TYPE_COMPLETION);
+        same.tokens = make_tokens(500, 900, 2000);
+        const auto donor = sched.select_donor({ make_info(0, *s0) }, same, 3, 0);
+        t.assert_equal("exact: same prompt: slot",     0,   donor.id_slot);
+        t.assert_equal("exact: same prompt: n_tokens", 899, (int) donor.n_tokens);
+
+        sched.donor_exact = false;
+        t.assert_equal("same prompt: n_tokens", 900, (int) sched.select_donor({ make_info(0, *s0) }, same, 3, 0).n_tokens);
+    }
+}
+
+static void test_server_slot_sched(testing & t) {
+    t.test("donor", test_server_slot_sched_donor);
 }
 
 //
@@ -263,6 +728,21 @@ static void test_utf8(testing & t) {
         t.assert_equal("cut 4-byte (3/4)", (size_t) 1, validate_utf8("a\xF0\x9F\x98"));
         t.assert_equal("cut only",         (size_t) 0, validate_utf8("\xF0\x9F\x98"));
         t.assert_equal("full then cut",    (size_t) 4, validate_utf8("\xF0\x9F\x98\x80\xC3"));
+    });
+
+    t.test("realtime text split across tokens", [](testing & t) {
+        common_chat_input pending;
+        pending.append("a\xE6", 1);
+        const auto first = server_realtime_take_text(pending);
+        t.assert_equal("complete prefix", std::string("a"), first.text);
+        pending.append("\xB5", 2);
+        t.assert_true("still incomplete", server_realtime_take_text(pending).empty());
+        pending.append("\x84", 3);
+        const auto last = server_realtime_take_text(pending);
+        t.assert_true("valid delta", is_valid_utf8(last.text));
+        t.assert_equal("joined text", std::string("a\xE6\xB5\x84"), first.text + last.text);
+        t.assert_true("token alignment", last.tokens == llama_tokens({LLAMA_TOKEN_NULL, 2, 3}));
+        t.assert_true("drained", pending.empty());
     });
 
     t.test("is_valid_utf8", [](testing & t) {
@@ -571,6 +1051,43 @@ static void test_server_response_terminate(testing & t) {
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
 }
 
+static void test_server_queue_deferred_order(testing & t) {
+    server_queue queue;
+
+    std::vector<int> order;
+    int n_updates = 0;
+
+    queue.on_new_task([&](server_task && task, bool) {
+        if (n_updates < 2) {
+            queue.defer(std::move(task));
+        } else {
+            order.push_back(task.id);
+        }
+        return true;
+    });
+
+    queue.on_update_slots([&]() {
+        n_updates++;
+        if (n_updates <= 2) {
+            queue.pop_deferred_tasks(0);
+            queue.pop_deferred_tasks(1);
+        } else {
+            queue.terminate();
+        }
+    });
+
+    for (int id = 0; id < 5; id++) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id      = id;
+        task.id_slot = id == 3 ? 0 : -1;
+        queue.post(std::move(task));
+    }
+
+    queue.start_loop();
+
+    t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -805,6 +1322,63 @@ static void test_decision_media_fields(testing & t) {
         error = e.what();
     }
     t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
+}
+
+// server_decision_context::parse_questions / split_sets of lfm3-d1
+//
+
+static void test_decision_d1_number_range(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_LFM3_D1;
+
+    const auto parse = [&](const json & range, const json & step) {
+        json question = {{"type", "number"}, {"instructions", "How many?"}, {"range", range}};
+        if (!step.is_null()) {
+            question["step"] = step;
+        }
+        return ctx.parse_questions({{"state", "x"}, {"questions", json{{"q", question}}}}, false).at(0).n_values;
+    };
+    t.assert_equal("one value per step", (size_t) 21, parse(json::array({0, 20}), 1));
+    t.assert_equal("no step", (size_t) 128, parse(json::array({0, 20}), nullptr));
+    // more steps than a size_t can hold
+    t.assert_equal("1e20 steps", (size_t) 128, parse(json::array({0, 1e20}), 1));
+    t.assert_equal("1e300 steps", (size_t) 128, parse(json::array({0, 1e300}), 1));
+
+    const auto rejects = [&](const char * name, const json & range, const json & step) {
+        bool thrown = false;
+        try {
+            parse(range, step);
+        } catch (const std::invalid_argument &) {
+            thrown = true;
+        }
+        t.assert_true(name, thrown);
+    };
+    rejects("the width of the range overflows", json::array({-1.7e308, 1.7e308}), nullptr);
+    rejects("no step fits in the range", json::array({0, 1e-300}), 1e300);
+}
+
+static void test_decision_d1_split_sets(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_LFM3_D1;
+
+    const std::vector<server_decision_question> questions(5);
+    const std::vector<size_t> n_tokens = { 100, 50, 50, 50, 200, 50 }; // the state, then each question
+    const auto split = [&](size_t n_ubatch, size_t set_size = 0) {
+        server_decision_params params;
+        params.set_size = set_size;
+        return ctx.split_sets(questions, params, n_tokens, n_ubatch);
+    };
+    using ends = std::vector<size_t>;
+    t.assert_true("all in one set",               split(500)    == ends({ 5 }));
+    t.assert_true("largest size that fits",       split(499)    == ends({ 4, 5 }));
+    t.assert_true("every set must fit",           split(350)    == ends({ 3, 5 }));
+    t.assert_true("a question too large alone",   split(250)    == ends({ 1, 2, 3, 4, 5 }));
+    t.assert_true("set_size of the request kept", split(250, 5) == ends({ 5 }));
+
+    std::vector<server_task> tasks(2);
+    tasks[0].decision.attn_scope = { 0, 0, 0, 1, 1, 2 };
+    tasks[1].decision.attn_scope = { 0, 0, 0, 1, 1, 1 };
+    t.assert_true("tokens of the sets", server_decision_set_tokens(tasks) == std::vector<size_t>({ 3, 2, 1, 3 }));
 }
 
 // server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
@@ -1159,6 +1733,152 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_responses_tool_output_items(testing & t, stop_type stop, size_t expected_arguments_done) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "Choose the tools.";
+    result.oaicompat_msg.content           = "Checking.";
+    const char * clock_args = stop == STOP_TYPE_LIMIT_TOKEN ? "{\"zone\":" : "{}";
+    result.oaicompat_msg.tool_calls = {
+        {"weather", "{\"city\":\"Paris\"}", "weather_id"},
+        {"clock",   clock_args,             "clock_id"},
+    };
+    result.stop = stop;
+
+    const json events = result.to_json_oaicompat_resp_stream();
+    const json & terminal = events.at(events.size() - 1);
+    const char * terminal_type = stop == STOP_TYPE_LIMIT_TOKEN ? "response.incomplete" : "response.completed";
+    t.assert_true("response ends last", terminal.at("event") == terminal_type);
+    const json & output = terminal.at("data").at("response").at("output");
+
+    size_t count = 0;
+    size_t arguments_done = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto & event = events[i];
+        if (event.at("event") == "response.function_call_arguments.done") {
+            ++arguments_done;
+        }
+        if (event.at("event") != "response.output_item.done") {
+            continue;
+        }
+        const json & data = event.at("data");
+        const json & item = data.at("item");
+        if (item.at("type") != "function_call") {
+            continue;
+        }
+        const auto & call = result.oaicompat_msg.tool_calls.at(count);
+        const size_t index = 2 + count; // Reasoning and text already occupy two output slots.
+        // The index is in the whole response, not just the list of tool calls.
+        t.assert_equal("index", index, data.at("output_index").get<size_t>());
+        // Associate each call with its own item and argument payload, in call order.
+        t.assert_true("item id", item.at("id") == "fc_" + call.id);
+        t.assert_true("arguments", item.at("arguments") == call.arguments);
+        // The event and terminal response must describe the same item at that index.
+        t.assert_true("same final item", item == output.at(index));
+        const bool call_completed = count < expected_arguments_done;
+        t.assert_true("tool item status", item.at("status") == (call_completed ? "completed" : "incomplete"));
+        const bool has_arguments_done = i > 0 && events.at(i - 1).at("event") == "response.function_call_arguments.done";
+        if (call_completed && t.assert_true("arguments done before item done", has_arguments_done)) {
+            const auto & args = events.at(i - 1).at("data");
+            t.assert_true("arguments event type", args.at("type") == "response.function_call_arguments.done");
+            t.assert_true("arguments item id", args.at("item_id") == item.at("id"));
+            t.assert_true("arguments output index", args.at("output_index") == data.at("output_index"));
+            t.assert_true("final arguments", args.at("arguments") == call.arguments);
+        }
+        ++count;
+    }
+    // A truncated call still has an output item, but no arguments.done event.
+    t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+    t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
+}
+
+static void test_responses_truncated_item_status(testing & t) {
+    for (const std::string last_type : {"reasoning", "message", "function_call"}) {
+        t.test(last_type, [&](testing & t) {
+            server_task_result_cmpl_final result{};
+            result.stop = STOP_TYPE_LIMIT_TOKEN;
+            result.oaicompat_msg.role = "assistant";
+            if (last_type == "reasoning" || last_type == "function_call") {
+                result.oaicompat_msg.reasoning_content = "Thinking.";
+            }
+            if (last_type != "reasoning") {
+                result.oaicompat_msg.content = "Checking.";
+            }
+            if (last_type == "function_call") {
+                result.oaicompat_msg.tool_calls = {{"clock", "{\"zone\":", "clock_id"}};
+            }
+
+            const auto response = result.to_json_oaicompat_resp();
+            const auto events = result.to_json_oaicompat_resp_stream();
+            const auto & terminal = events.back();
+            const auto & output = response.at("output");
+            const auto & streamed = terminal.at("data").at("response").at("output");
+            const std::vector<std::string> types = last_type == "function_call"
+                ? std::vector<std::string>{"reasoning", "message", "function_call"}
+                : std::vector<std::string>{last_type};
+            t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+            t.assert_true("SSE incomplete", terminal.at("event") == "response.incomplete");
+            t.assert_equal("JSON item count", types.size(), output.size());
+            t.assert_equal("SSE item count", types.size(), streamed.size());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = i + 1 == types.size() ? "incomplete" : "completed";
+                t.assert_true("JSON item type", output.at(i).at("type") == types[i]);
+                t.assert_true("SSE item type", streamed.at(i).at("type") == types[i]);
+                t.assert_true("JSON item status", output.at(i).at("status") == status);
+                t.assert_true("SSE item status", streamed.at(i).at("status") == status);
+            }
+        });
+    }
+}
+
+static void test_responses_time_limit(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.stop = STOP_TYPE_LIMIT_TIME;
+
+    // Verify the wire mapping without depending on a real-time deadline during generation.
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto   events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.back();
+    const auto & streamed = terminal.at("data").at("response");
+    t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+    t.assert_true("JSON time limit", response.at("incomplete_details").at("reason") == "time_limit");
+    t.assert_true("SSE incomplete event", terminal.at("event") == "response.incomplete");
+    t.assert_true("SSE matching status", streamed.at("status") == response.at("status"));
+    t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
+}
+
+static void test_server_slot_sched_paused(testing & t) {
+    server_prompt prompt;
+    server_slot_sched sched;
+
+    // slot 0 is idle, slot 1 runs a request, slot 2 runs a request that can be paused
+    std::vector<server_slot_info> slots(3);
+    for (int i = 0; i < 3; i++) {
+        slots[i].id = i;
+        slots[i].prompt = &prompt;
+        slots[i].is_processing = i > 0;
+    }
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+
+    t.test("idle slot", [&](testing & t) {
+        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    });
+
+    // a new request would take the cells that the paused request needs to resume
+    t.test("paused request", [&](testing & t) {
+        slots[2].is_paused = true;
+        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+
+        task.id_slot = 0;
+        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        task.id_slot = -1;
+
+        slots[2].is_paused = false;
+        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1171,27 +1891,37 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_prompt_reuse", test_server_prompt_reuse);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("server_response_terminate", test_server_response_terminate);
-    t.test("decision_escape", test_decision_escape);
-    t.test("rerank_template", test_rerank_template);
-    t.test("decision_class_scores", test_decision_class_scores);
-    t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields", test_decision_media_fields);
-    t.test("decision_depth",  test_decision_depth);
-    t.test("decision_media_order", test_decision_media_order);
-    t.test("glob_match",      test_glob_match);
-    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
-    t.test("stop_strings",    test_stop_strings);
-    t.test("speech_convert",  test_speech_convert);
-    t.test("anthropic_text_content", test_anthropic_text_content);
-    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_tokens",                   test_server_tokens);
+    t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("utf8",                            test_utf8);
+    t.test("sse",                             test_sse);
+    t.test("json_helpers",                    test_json_helpers);
+    t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("server_pipe",                     test_server_pipe);
+    t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("decision_escape",                 test_decision_escape);
+    t.test("rerank_template",                 test_rerank_template);
+    t.test("decision_class_scores",           test_decision_class_scores);
+    t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
+    t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("decision_d1_number_range",        test_decision_d1_number_range);
+    t.test("decision_d1_split_sets",          test_decision_d1_split_sets);
+    t.test("decision_depth",                  test_decision_depth);
+    t.test("decision_media_order",            test_decision_media_order);
+    t.test("glob_match",                      test_glob_match);
+    t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("stop_strings",                    test_stop_strings);
+    t.test("speech_convert",                  test_speech_convert);
+    t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
+    t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
+    t.test("responses_truncated_item_status", test_responses_truncated_item_status);
+    t.test("responses_time_limit",            test_responses_time_limit);
 
     return t.summary();
 }
