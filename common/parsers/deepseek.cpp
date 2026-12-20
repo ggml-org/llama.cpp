@@ -67,18 +67,32 @@ static json deepseek_v4_sort_tool_results(const json & messages) {
     return adjusted;
 }
 
-static common_chat_params common_chat_params_init_deepseek_v3_2(
-        const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
-    common_chat_params data;
+namespace {
 
+struct deepseek_dialect final : common_chat_dialect {
     // V4 uses the same DSML markup as V3.2, but names the tool call block "tool_calls"
     // instead of "function_calls", renders tool results in tool call order and its
     // non-thinking generation prompt ends with a bare </think> instead of an empty
     // <think></think> pair.
-    const bool is_v4 = tmpl.source().find("function_calls") == std::string::npos;
+    bool is_v4;
     // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>
-    const bool is_v41 = is_v4 && tmpl.source().find("｜DSML｜ calls>") != std::string::npos;
+    bool is_v41;
+
+    explicit deepseek_dialect(const std::string & src)
+        : is_v4(src.find("function_calls") == std::string::npos)
+        , is_v41(is_v4 && src.find("｜DSML｜ calls>") != std::string::npos) {}
+
+    const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params deepseek_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
+    common_chat_params data;
 
     std::optional<json> adjusted_messages;
     if (is_v4) {
@@ -314,12 +328,9 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(
     return data;
 }
 
-static const common_chat_dialect dialect_deepseek_v3_2 = {
-    /* .name = */ "DeepSeek V3.2/V4/V4.1",
-    /* .init = */ common_chat_params_init_deepseek_v3_2,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
     // The template source contains the token as a variable assignment, not as a literal in markup.
@@ -330,7 +341,7 @@ common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template
          (src.find("function_calls") != std::string::npos ||
           src.find("tool_calls") != std::string::npos)) ||
         src.find("｜DSML｜ calls>") != std::string::npos) {
-        return dialect_deepseek_v3_2;
+        return std::make_unique<deepseek_dialect>(src);
     }
-    return {};
+    return nullptr;
 }

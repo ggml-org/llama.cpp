@@ -1,8 +1,18 @@
 #include "parsers.h"
 
-static common_chat_params common_chat_params_init_minimax_m3(
+namespace {
+
+struct minimax_m3_dialect final : common_chat_dialect {
+    const char * name() const override { return "MiniMax-M3"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params minimax_m3_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -228,19 +238,16 @@ static common_chat_params common_chat_params_init_minimax_m3(
     return data;
 }
 
-static const common_chat_dialect dialect_minimax_m3 = {
-    /* .name = */ "MiniMax-M3",
-    /* .init = */ common_chat_params_init_minimax_m3,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_minimax_m3(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_minimax_m3(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
     // markup delimiters, so detect the template and use a dedicated parser.
     if (src.find("]<]minimax[>[") != std::string::npos &&
         src.find("<tool_call>") != std::string::npos &&
         src.find("<invoke name=") != std::string::npos) {
-        return dialect_minimax_m3;
+        return std::make_unique<minimax_m3_dialect>();
     }
-    return {};
+    return nullptr;
 }

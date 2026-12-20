@@ -4,9 +4,19 @@
 //   analysis (reasoning), final (answer), then tools when the model calls some:
 //   <toolcalls><call id="{id}"><name>{name}</name><arguments>{json}</arguments></call>...</toolcalls>
 // The generation prompt opens the analysis channel, and closes it right away when reasoning is disabled.
-static common_chat_params common_chat_params_init_olala(
+namespace {
+
+struct olala_dialect final : common_chat_dialect {
+    const char * name() const override { return "Olala"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params olala_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -108,16 +118,13 @@ static common_chat_params common_chat_params_init_olala(
     return data;
 }
 
-static const common_chat_dialect dialect_olala = {
-    /* .name = */ "Olala",
-    /* .init = */ common_chat_params_init_olala,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_olala(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
     if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
-        return dialect_olala;
+        return std::make_unique<olala_dialect>();
     }
-    return {};
+    return nullptr;
 }

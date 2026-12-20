@@ -55,9 +55,19 @@ static json apertus_1_5_adjust_messages(const json & messages) {
 // Apertus 1.5 format:
 // - reasoning: <|inner_prefix|>{reasoning}<|inner_suffix|>
 // - tool calls: <|tools_prefix|>[{"function_name": { ... }}]<|tools_suffix|>
-static common_chat_params common_chat_params_init_apertus_1_5(
-        const common_chat_template &          tmpl,
-        const autoparser::generation_params & inputs) {
+namespace {
+
+struct apertus_1_5_dialect final : common_chat_dialect {
+    const char * name() const override { return "Apertus 1.5"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params apertus_1_5_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     static const std::string ASSISTANT_START = "<|assistant_start|>";
     static const std::string INNER_START     = "<|inner_prefix|>";
     static const std::string INNER_END       = "<|inner_suffix|>";
@@ -170,17 +180,14 @@ static common_chat_params common_chat_params_init_apertus_1_5(
     return data;
 }
 
-static const common_chat_dialect dialect_apertus_1_5 = {
-    /* .name = */ "Apertus 1.5",
-    /* .init = */ common_chat_params_init_apertus_1_5,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_apertus_1_5(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_apertus_1_5(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
         src.find("<|inner_prefix|>") != std::string::npos &&
         src.find("<|tools_prefix|>") != std::string::npos) {
-        return dialect_apertus_1_5;
+        return std::make_unique<apertus_1_5_dialect>();
     }
-    return {};
+    return nullptr;
 }

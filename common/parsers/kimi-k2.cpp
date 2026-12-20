@@ -2,9 +2,19 @@
 
 // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
 // The ID contains both the function name and an incrementing counter
-static common_chat_params common_chat_params_init_kimi_k2(
+namespace {
+
+struct kimi_k2_dialect final : common_chat_dialect {
+    const char * name() const override { return "Kimi K2 Thinking"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params kimi_k2_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -126,18 +136,15 @@ static common_chat_params common_chat_params_init_kimi_k2(
     return data;
 }
 
-static const common_chat_dialect dialect_kimi_k2 = {
-    /* .name = */ "Kimi K2 Thinking",
-    /* .init = */ common_chat_params_init_kimi_k2,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_kimi_k2(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
     // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
     if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
         src.find("<|tool_call_begin|>") != std::string::npos) {
-        return dialect_kimi_k2;
+        return std::make_unique<kimi_k2_dialect>();
     }
-    return {};
+    return nullptr;
 }

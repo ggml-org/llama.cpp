@@ -67,9 +67,19 @@ static void inkling_split_media(common_chat_prompt & prompt) {
 //   <|message_model|><|content_thinking|>...<|end_message|>
 //   <|message_model|><|content_text|>...<|end_message|>
 //   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
-static common_chat_params common_chat_params_init_inkling(
+namespace {
+
+struct inkling_dialect final : common_chat_dialect {
+    const char * name() const override { return "Inkling"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params inkling_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -181,17 +191,14 @@ static common_chat_params common_chat_params_init_inkling(
     return data;
 }
 
-static const common_chat_dialect dialect_inkling = {
-    /* .name = */ "Inkling",
-    /* .init = */ common_chat_params_init_inkling,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_inkling(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_inkling(const common_chat_template & tmpl) {
     // Inkling 1 and 2
     const auto & src = tmpl.source();
     if (src.find("<|message_user|>") != std::string::npos &&
         src.find("<|content_image|>") != std::string::npos) {
-        return dialect_inkling;
+        return std::make_unique<inkling_dialect>();
     }
-    return {};
+    return nullptr;
 }

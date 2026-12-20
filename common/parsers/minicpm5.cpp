@@ -3,9 +3,19 @@
 // MiniCPM5 format:
 // - Reasoning: <think>{reasoning}</think> (optional)
 // - Tool calls: <function name="foo"><param name="bar">value</param></function>
-static common_chat_params common_chat_params_init_minicpm5(
+namespace {
+
+struct minicpm5_dialect final : common_chat_dialect {
+    const char * name() const override { return "MiniCPM5"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params minicpm5_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -128,18 +138,15 @@ static common_chat_params common_chat_params_init_minicpm5(
     return data;
 }
 
-static const common_chat_dialect dialect_minicpm5 = {
-    /* .name = */ "MiniCPM5",
-    /* .init = */ common_chat_params_init_minicpm5,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_minicpm5(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_minicpm5(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
     if (src.find("Tool usage guidelines:") != std::string::npos &&
         src.find("<function name=\"") != std::string::npos &&
         src.find("<param name=\"") != std::string::npos) {
-        return dialect_minicpm5;
+        return std::make_unique<minicpm5_dialect>();
     }
-    return {};
+    return nullptr;
 }

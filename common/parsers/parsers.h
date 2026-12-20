@@ -41,46 +41,46 @@ std::string common_chat_template_generation_prompt_impl(
 
 bool is_lfm2_template(const std::string & src);
 
-common_chat_dialect common_chat_dialect_apertus_1_5(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_apertus_1_5(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_cohere2moe(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_cohere2moe(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_deepseek_v3_2(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_gemma4(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gemma4(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_gigachat_v3(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gigachat_v3(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_gpt_oss(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gpt_oss(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_harmony_xml(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_harmony_xml(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_inkling(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_inkling(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_k2_horizon(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_k2_horizon(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_kimi_k2(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k2(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_kimi_k3(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k3(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_ling3(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_ling3(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_lfm2(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_lfm2(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_llm_jp_harmony(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_minicpm5(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_minicpm5(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_minimax_m3(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_minimax_m3(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_ministral_3(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_ministral_3(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_muse(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_olala(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_olala(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_qwen3_coder(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl);
 
-common_chat_dialect common_chat_dialect_translate_gemma(const common_chat_template & tmpl);
+std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl);

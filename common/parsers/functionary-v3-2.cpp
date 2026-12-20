@@ -1,9 +1,19 @@
 #include "parsers.h"
 
 // Functionary v3.2 - uses recipient-based format: >>>recipient\n{content}
-static common_chat_params common_chat_params_init_functionary_v3_2(
+namespace {
+
+struct functionary_v3_2_dialect final : common_chat_dialect {
+    const char * name() const override { return "Functionary v3.2"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params functionary_v3_2_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -94,17 +104,14 @@ static common_chat_params common_chat_params_init_functionary_v3_2(
     return data;
 }
 
-static const common_chat_dialect dialect_functionary_v3_2 = {
-    /* .name = */ "Functionary v3.2",
-    /* .init = */ common_chat_params_init_functionary_v3_2,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_functionary_v3_2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
     // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
     if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
-        return dialect_functionary_v3_2;
+        return std::make_unique<functionary_v3_2_dialect>();
     }
-    return {};
+    return nullptr;
 }

@@ -1447,10 +1447,10 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
-// Pick the dedicated dialect for a template, or empty for the autoparser.
+// Pick the dedicated dialect for a template, or null for the autoparser.
 // Order matters: the first match wins, and later checks assume the earlier ones did not match.
-static common_chat_dialect common_chat_template_detect_dialect(const common_chat_template & tmpl) {
-    using common_chat_dialect_fn = common_chat_dialect (*)(const common_chat_template &);
+static std::unique_ptr<common_chat_dialect> common_chat_template_detect_dialect(const common_chat_template & tmpl) {
+    using common_chat_dialect_fn = std::unique_ptr<common_chat_dialect> (*)(const common_chat_template &);
     static const common_chat_dialect_fn dialects[] = {
         common_chat_dialect_apertus_1_5,
         common_chat_dialect_ministral_3,
@@ -1478,14 +1478,14 @@ static common_chat_dialect common_chat_template_detect_dialect(const common_chat
 
     for (auto fn : dialects) {
         if (auto dialect = fn(tmpl)) {
-            if (dialect.name) {
-                LOG_DBG("Using specialized template: %s\n", dialect.name);
+            if (dialect->name()) {
+                LOG_DBG("Using specialized template: %s\n", dialect->name());
             }
             return dialect;
         }
     }
 
-    return {};
+    return nullptr;
 }
 
 common_chat_template::common_chat_template(const std::string & src, const std::string & bos_token, const std::string & eos_token) {
@@ -1501,10 +1501,8 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
     // LOG_INF("%s: caps:\n%s\n", __func__, this->caps.to_string().c_str());
 
     this->dialect = common_chat_template_detect_dialect(*this);
-    if (this->dialect.caps) {
-        this->dialect.caps(this->caps);
-    }
     if (this->dialect) {
+        this->dialect->adjust_caps(this->caps);
         return;
     }
 
@@ -1633,7 +1631,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     if (tmpl.dialect) {
-        return tmpl.dialect.init(tmpl, params);
+        return tmpl.dialect->init(tmpl, params);
     }
 
     if (!tmpl.analysis) {

@@ -1,8 +1,18 @@
 #include "parsers.h"
 
-static common_chat_params common_chat_params_init_gpt_oss(
+namespace {
+
+struct gpt_oss_dialect final : common_chat_dialect {
+    const char * name() const override { return "GPT-OSS"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params gpt_oss_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
@@ -153,15 +163,12 @@ static common_chat_params common_chat_params_init_gpt_oss(
     return data;
 }
 
-static const common_chat_dialect dialect_gpt_oss = {
-    /* .name = */ "GPT-OSS",
-    /* .init = */ common_chat_params_init_gpt_oss,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_gpt_oss(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gpt_oss(const common_chat_template & tmpl) {
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
     if (tmpl.source().find("<|channel|>") != std::string::npos) {
-        return dialect_gpt_oss;
+        return std::make_unique<gpt_oss_dialect>();
     }
-    return {};
+    return nullptr;
 }

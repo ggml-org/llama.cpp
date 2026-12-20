@@ -453,7 +453,7 @@ static int debug_single_template(const debug_options & opts) {
         if (chat_template.dialect) {
             LOG_ERR("\n");
             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
-            parser_data = chat_template.dialect.init(chat_template, params);
+            parser_data = chat_template.dialect->init(chat_template, params);
         } else {
             // Render template scenarios if requested
             if (opts.input_message != input_message_type::NONE &&

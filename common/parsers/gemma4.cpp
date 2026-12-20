@@ -280,11 +280,17 @@ class gemma4_schema_parser {
     }
 };
 
-}  // namespace
+struct gemma4_dialect final : common_chat_dialect {
+    const char * name() const override { return "Gemma4"; }
 
-static common_chat_params common_chat_params_init_gemma4(
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params gemma4_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -420,14 +426,11 @@ static common_chat_params common_chat_params_init_gemma4(
     return data;
 }
 
-static const common_chat_dialect dialect_gemma4 = {
-    /* .name = */ "Gemma4",
-    /* .init = */ common_chat_params_init_gemma4,
-};
+} // namespace
 
-common_chat_dialect common_chat_dialect_gemma4(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gemma4(const common_chat_template & tmpl) {
     if (tmpl.source().find("'<|tool_call>call:'") != std::string::npos) {
-        return dialect_gemma4;
+        return std::make_unique<gemma4_dialect>();
     }
-    return {};
+    return nullptr;
 }

@@ -7,14 +7,27 @@ bool is_lfm2_template(const std::string & src) {
            src.find("<|tool_list_end|>")   != std::string::npos;
 }
 
+namespace {
+
+struct lfm2_dialect final : common_chat_dialect {
+    bool tool_list_tokens;
+
+    explicit lfm2_dialect(bool tool_list_tokens) : tool_list_tokens(tool_list_tokens) {}
+
+    const char * name() const override { return tool_list_tokens ? "LFM2" : "LFM2.5"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
 // LFM2/LFM2.5 parser. Tool calls are almost Python-style and parallel-capable
 // (except dotted names and JSON literals true/false/null).
 // Always wrapped in <|tool_call_start|>[name(args)]<|tool_call_end|> with optional <think> reasoning.
 // tool_list_tokens preserves LFM2 system tool-list markers.
-static common_chat_params common_chat_params_init_lfm2(
+common_chat_params lfm2_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs,
-        bool tool_list_tokens) {
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     const std::string TOOL_CALL_START = "<|tool_call_start|>";
@@ -109,37 +122,17 @@ static common_chat_params common_chat_params_init_lfm2(
     return data;
 }
 
-static common_chat_params common_chat_params_init_lfm2_tokens(
-        const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ true);
-}
+} // namespace
 
-static common_chat_params common_chat_params_init_lfm2_5(
-        const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ false);
-}
-
-static const common_chat_dialect dialect_lfm2 = {
-    /* .name = */ "LFM2",
-    /* .init = */ common_chat_params_init_lfm2_tokens,
-};
-
-static const common_chat_dialect dialect_lfm2_5 = {
-    /* .name = */ "LFM2.5",
-    /* .init = */ common_chat_params_init_lfm2_5,
-};
-
-common_chat_dialect common_chat_dialect_lfm2(const common_chat_template & tmpl) {
+std::unique_ptr<common_chat_dialect> common_chat_dialect_lfm2(const common_chat_template & tmpl) {
     const auto & src = tmpl.source();
     if (is_lfm2_template(src)) {
-        return dialect_lfm2;
+        return std::make_unique<lfm2_dialect>(/* tool_list_tokens = */ true);
     }
     // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
     if (src.find("List of tools: ") != std::string::npos &&
         src.find("<|tool_list_start|>") == std::string::npos) {
-        return dialect_lfm2_5;
+        return std::make_unique<lfm2_dialect>(/* tool_list_tokens = */ false);
     }
-    return {};
+    return nullptr;
 }
