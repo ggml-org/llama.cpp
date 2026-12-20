@@ -1028,11 +1028,16 @@ struct ggml_tensor_extra_cl {
     // The actual size of the cl_mem object. This is needed when returning the
     // block to the pool.
     size_t actual_size;
+    // f16 copy of a 2-D f32 weight, read by the single-token GEMV instead of the f32
+    // data (which stays as is for every other use). Owned by this extra.
+    cl_mem f16_shadow = nullptr;
 
     void reset() {
         data_device = nullptr;
         offset = 0;
         actual_size = 0;
+        if (f16_shadow) { clReleaseMemObject(f16_shadow); }
+        f16_shadow = nullptr;
     }
 };
 

@@ -621,6 +621,30 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    // mul_mv_f16_f32_pl (small-matrix f16 decode GEMV, gemma-4 per-layer shapes)
+    // X2E by default; GGML_OPENCL_F16_PL=0/1 turns it off/on
+    const char * f16_pl_env = getenv("GGML_OPENCL_F16_PL");
+    if (f16_pl_env && f16_pl_env[0] ? f16_pl_env[0] != '0' : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_f16_f32_pl.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_f16_f32_pl.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        const char * names[2][3] = {
+            { "kernel_mul_mv_f16_f32_pl_l64_rb1", "kernel_mul_mv_f16_f32_pl_l64_rb2", "kernel_mul_mv_f16_f32_pl_l64_rb4" },
+            { "kernel_mul_mv_f16_f32_pl_l32_rb2", "kernel_mul_mv_f16_f32_pl_l32_rb4", "kernel_mul_mv_f16_f32_pl_l32_rb8" } };
+        for (int l = 0; l < 2; ++l) {
+            for (int i = 0; i < 3; ++i) {
+                CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[l][i] = clCreateKernel(prog, names[l][i], &err), err));
+            }
+        }
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
     // mul_mv_f16_f32_l4
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6094,6 +6118,97 @@ static void ggml_cl_fwht(ggml_backend_t backend, const ggml_tensor * src, ggml_t
     backend_ctx->enqueue_ndrange_kernel(kernel, 2, global, local, dst);
 }
 
+// An f32 weight with an f16 copy (see set_tensor) seen as an f16 tensor over that copy.
+// Returns src0 itself when it has no copy. tmp/tmp_extra must outlive the use.
+const ggml_tensor * ggml_cl_f16_shadow_view(const ggml_tensor * src0, ggml_tensor * tmp, ggml_tensor_extra_cl * tmp_extra) {
+    if (src0->type != GGML_TYPE_F32 || src0->view_src != nullptr || src0->extra == nullptr ||
+        ((const ggml_tensor_extra_cl *) src0->extra)->f16_shadow == nullptr) {
+        return src0;
+    }
+    *tmp       = *src0;
+    *tmp_extra = {};
+    tmp_extra->data_device = ((const ggml_tensor_extra_cl *) src0->extra)->f16_shadow;
+    tmp_extra->offset      = 0;
+    tmp->type      = GGML_TYPE_F16;
+    tmp->extra     = tmp_extra;
+    tmp->view_offs = 0;
+    tmp->nb[0] = sizeof(ggml_fp16_t);
+    tmp->nb[1] = tmp->nb[0] * src0->ne[0];
+    tmp->nb[2] = tmp->nb[1] * src0->ne[1];
+    tmp->nb[3] = tmp->nb[2] * src0->ne[2];
+    return tmp;
+}
+
+// Single-token f16 GEMV for small matrices (kernel_mul_mv_f16_f32_pl): one row split over
+// 64 or 32 lanes, so short rows (K = 256) still fill a subgroup's 16-byte loads. For the
+// gemma-4 per-layer-embedding shapes, which reach it through the f16 copy of their f32
+// weights. gate != nullptr applies GELU * gate[r]. Returns false (nothing enqueued) when the
+// shape is not one it serves.
+bool ggml_cl_mul_mv_f16_pl(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
+                           ggml_tensor * dst, const ggml_tensor * gate) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    static const int env = [] { const char * e = getenv("GGML_OPENCL_F16_PL"); return (e && e[0]) ? atoi(e) : -1; }();
+    if (env == 0 || backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[0][0] == nullptr) { return false; }
+    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) { return false; }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) { return false; }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) { return false; }
+    const int K = (int) src0->ne[0];
+    const int M = (int) src0->ne[1];
+    if (K % 8 != 0) { return false; }
+    int lpr_log2;
+    if (K % 512 == 0) {
+        lpr_log2 = 6;
+    } else if (K == 256) {
+        lpr_log2 = 5;
+    } else {
+        return false;
+    }
+    // the measured shapes: short rows, or few rows
+    if (env < 0 && !((K <= 512 && M <= 4096) || (M <= 512 && K <= 4096))) { return false; }
+
+    static const int rb_env = [] { const char * e = getenv("GGML_OPENCL_F16_PL_RB"); return (e && e[0]) ? atoi(e) : 0; }();
+    // RB index 0/1/2 = 1/2/4 rows (LPR 64) or 2/4/8 row pairs (LPR 32)
+    const int ki = rb_env ? std::min(std::max(rb_env - 1, 0), 2) : 0;
+    const int rb = lpr_log2 == 6 ? (1 << ki) : (2 << ki);
+    cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[lpr_log2 == 6 ? 0 : 1][ki];
+
+    ggml_tensor_extra_cl * ex0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * ex1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * exd = (ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong off0 = ex0->offset + src0->view_offs;
+    const cl_ulong off1 = ex1->offset + src1->view_offs;
+    const cl_ulong offd = exd->offset + dst->view_offs;
+    cl_mem   gmem = ex1->data_device;
+    cl_ulong offg = off1;
+    cl_int   mode = 0;
+    if (gate) {
+        ggml_tensor_extra_cl * exg = (ggml_tensor_extra_cl *) gate->extra;
+        gmem = exg->data_device;
+        offg = exg->offset + gate->view_offs;
+        mode = 1;
+    }
+
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ex0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ex1->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &gmem));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offg));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &exd->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &K));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &M));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &mode));
+
+    const int rows_per_sg = rb * (64 >> lpr_log2);
+    const int nsg         = 4;
+    size_t lws[1] = { (size_t) 64 * nsg };
+    size_t gws[1] = { (size_t) CEIL_DIV(M, rows_per_sg * nsg) * 64 * nsg };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
+    return true;
+}
+
 void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -6110,6 +6225,22 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
 
     if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, dst)) {
         ggml_cl_fwht(backend, src1, dst);
+        return;
+    }
+
+    // single-token GEMV over an f32 weight that has an f16 copy (see set_tensor)
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 &&
+        src1->ne[2] == 1 && src1->ne[3] == 1) {
+        ggml_tensor          f16_src0;
+        ggml_tensor_extra_cl f16_extra;
+        const ggml_tensor *  w = ggml_cl_f16_shadow_view(src0, &f16_src0, &f16_extra);
+        if (w != src0) {
+            ggml_cl_mul_mat(backend, w, src1, dst);
+            return;
+        }
+    }
+
+    if (ggml_cl_mul_mv_f16_pl(backend, src0, src1, dst, nullptr)) {
         return;
     }
 

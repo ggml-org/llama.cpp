@@ -1440,6 +1440,73 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     return true;
 }
 
+static bool ggml_opencl_node_is_noop(const ggml_tensor * node) {
+    return ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
+           node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE;
+}
+
+// gemma-4 per-layer block: MUL_MAT(inp_gate) -> GELU -> MUL(inp_this_layer) as one small
+// f16 GEMV with a GELU*gate epilogue (ggml_cl_mul_mv_f16_pl). No-op view nodes between the
+// ops are skipped. In the layers after the output rows are selected, a GET_ROWS that makes
+// the gate sits between the GELU and the MUL; it does not depend on the GEMV, so it is run
+// first. Returns the index of the MUL (the last node handled), or -1.
+static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    static const bool off = [] { const char * e = getenv("GGML_OPENCL_FUSE_PL_GELU"); return e && e[0] == '0'; }();
+    if (off) {
+        return -1;
+    }
+    int idx[4];
+    int got = 0;
+    for (int j = i; j < cgraph->n_nodes && got < 4; ++j) {
+        if (j > i && ggml_opencl_node_is_noop(cgraph->nodes[j])) { continue; }
+        idx[got++] = j;
+    }
+    if (got < 3) {
+        return -1;
+    }
+    ggml_tensor * pre = nullptr; // the GET_ROWS that makes the gate, if any
+    if (got == 4 && cgraph->nodes[idx[2]]->op == GGML_OP_GET_ROWS) {
+        pre    = cgraph->nodes[idx[2]];
+        idx[2] = idx[3];
+    }
+    const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_ext(cgraph, idx, ops, 3)) {
+        return -1;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[idx[0]];
+    const ggml_tensor * un  = cgraph->nodes[idx[1]];
+    ggml_tensor       * mul = cgraph->nodes[idx[2]];
+    if (ggml_get_unary_op(un) != GGML_UNARY_OP_GELU || un->src[0] != mm || mul->src[0] != un) {
+        return -1;
+    }
+    const ggml_tensor * x    = mm->src[1];
+    const ggml_tensor * gate = mul->src[1];
+    if (gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || !ggml_are_same_shape(gate, mul)) {
+        return -1;
+    }
+    // every work-group reads all of x, and gate[r] is read where dst[r] is written:
+    // the output may not overlap either (the pool allocator can reuse a dead buffer)
+    if (ggml_cl_tensors_overlap(mul, x) || ggml_cl_tensors_overlap(mul, gate)) {
+        return -1;
+    }
+    ggml_tensor          tmp;
+    ggml_tensor_extra_cl tmp_extra;
+    const ggml_tensor * w = ggml_cl_f16_shadow_view(mm->src[0], &tmp, &tmp_extra);
+    if (w->type != GGML_TYPE_F16) {
+        return -1;
+    }
+    if (pre != nullptr) {
+        // run ahead of the GEMV: it must make the gate, read neither GEMV result, and
+        // not land on x (x may be dead by the GET_ROWS, so its buffer can be reused)
+        if (pre != gate || pre->src[0] == mm || pre->src[0] == un || pre->src[1] == mm || pre->src[1] == un ||
+            ggml_cl_tensors_overlap(pre, x) || !ggml_cl_compute_forward(backend, pre)) {
+            return -1;
+        }
+    }
+    // on a decline the caller runs the nodes one by one; an early GET_ROWS is simply redone
+    return ggml_cl_mul_mv_f16_pl(backend, w, x, mul, gate) ? idx[2] : -1;
+}
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -1459,6 +1526,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT &&
+            backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[0][0] != nullptr) {
+            const int last = ggml_opencl_try_pl_gelu_mul(backend, cgraph, i);
+            if (last > 0) {
+                i = last;
+                continue;
+            }
         }
 
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
