@@ -551,7 +551,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_CDNA) {
         switch (ncols_dst) {
             case 1:
-                return table_id == MMVQ_PARAMETERS_GCN && type == GGML_TYPE_Q2_K && !small_k ? 1 : 2;
+                return table_id == MMVQ_PARAMETERS_GCN && type == GGML_TYPE_Q2_K && !small_k && !halve_iters ? 1 : 2;
             case 2:
             case 3:
                 return type == GGML_TYPE_Q3_K ? 1 : 2;
@@ -704,6 +704,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         }
         switch (type) { // tuned on MI50 (gfx906)
             case GGML_TYPE_Q2_K:
+                return nwarps == 2 ? 1 : 2;
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_IQ4_NL:
@@ -1416,6 +1417,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        if (table_id == MMVQ_PARAMETERS_GCN && type == GGML_TYPE_Q2_K) {
+            // On short grids, split long K loops across two waves and launch one block per row.
+            return !has_ids && blocks_per_row_x > 3 * blocks_per_iter_1warp && nrows_x <= (fusion.gate ? 1280 : 768);
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }
@@ -1449,8 +1454,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_fusion = mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    // Avoid compiling a second GB10 kernel for types whose block width does not change.
+    // Avoid compiling a second kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =
+#if defined(GGML_USE_HIP)
+        type == GGML_TYPE_Q2_K ||
+#endif
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
     const bool small_k     = ncols_dst == 1 && should_use_small_k(1);
     const bool halve_iters = ncols_dst == 1 && can_halve_iters && !small_k && should_halve_iters();
