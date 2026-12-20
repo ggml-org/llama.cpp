@@ -657,6 +657,12 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
         // We can handle noncontiguous floats because we're repacking to q8_k anyways
         return false;
     }
+    // the slab loops step in TILED_TILE_K; a row whose length is not a multiple of the block
+    // size holds no data for the tail, so no path can compute it: ggml_compute_forward_mul_mat
+    // rejects such ops loudly instead of falling through to vec_dot (which would drop the tail)
+    if (src0->ne[0] % TILED_TILE_K != 0) {
+        return false;
+    }
     return true;
 }
 #endif
@@ -892,6 +898,9 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     const struct ggml_tensor * src1 = dst->src[1];
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    // the gate rejects ragged K; the slab loops below step in TILED_TILE_K
+    GGML_ASSERT(ne00 % TILED_TILE_K == 0);
 
     const int ith = params->ith;
     const int nth = params->nth;

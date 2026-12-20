@@ -5,6 +5,10 @@
 // selects the tiled kernel set for this host; the parity section is compiled out where no
 // native set exists, as there is nothing to compare against there
 #include "../ggml/src/ggml-cpu/arch-fallback.h"
+#include "../ggml/src/ggml-cpu/tiled/tiled.h"
+
+// q8_K activations are filled with the ref quantizer directly: ggml_quantize_chunk has no q8_K case
+#include "../ggml/src/ggml-quants.h"
 
 #include <time.h>
 #include <math.h>
@@ -66,6 +70,55 @@ static void fill_tensor(struct ggml_tensor * t, const float * src, int64_t rows,
     free(im);
 }
 
+// like fill_tensor, but for a row length (cols) that is not a multiple of the type's block size:
+// a row physically holds only cols/blck whole blocks. Quantize each row separately from a
+// zero-padded scratch (a flat ggml_quantize_chunk over all rows would lose the row alignment
+// after the first ragged row) and write nothing beyond the tensor's byte count
+static void fill_tensor_ragged_k(struct ggml_tensor * t, const float * src, int64_t rows, int64_t cols, ggml_type qtype) {
+    GGML_ASSERT(t->ne[0] == cols);
+    GGML_ASSERT(rows * cols == ggml_nelements(t));
+
+    const int64_t bs = ggml_blck_size(qtype);
+    GGML_ASSERT(cols % bs != 0);
+    GGML_ASSERT(!ggml_quantize_requires_imatrix(qtype));
+
+    const int64_t nblk = cols / bs;
+    const size_t row_bytes = ggml_type_size(qtype) * (size_t) nblk;
+
+    void * q = malloc(ggml_nbytes(t));
+    memset(q, 0, ggml_nbytes(t));
+    if (nblk > 0) {
+        float * scratch = (float *) malloc((size_t) nblk * bs * sizeof(float));
+        for (int64_t r = 0; r < rows; r++) {
+            memset(scratch, 0, (size_t) nblk * bs * sizeof(float));
+            // copy only the whole blocks; the ragged tail holds no data and would overflow scratch
+            memcpy(scratch, src + r * cols, (size_t) nblk * bs * sizeof(float));
+            ggml_quantize_chunk(qtype, scratch, (char *) q + r * row_bytes, 0, 1, nblk * bs, NULL);
+        }
+        free(scratch);
+    }
+    ggml_backend_tensor_set(t, q, 0, ggml_nbytes(t));
+    free(q);
+}
+
+// like fill_tensor, but for q8_K: ggml_quantize_chunk has no q8_K case, so each row is
+// quantized with the ref kernel
+static void fill_tensor_q8_k(struct ggml_tensor * t, const float * src, int64_t rows, int64_t cols) {
+    GGML_ASSERT(t->ne[0] == cols);
+    GGML_ASSERT(rows * cols == ggml_nelements(t));
+    GGML_ASSERT(cols % QK_K == 0);
+
+    void * q = malloc(ggml_nbytes(t));
+    block_q8_K * blocks = (block_q8_K *) q;
+    for (int64_t r = 0; r < rows; r++) {
+        for (int64_t c = 0; c < cols; c += QK_K) {
+            quantize_row_q8_K_ref(src + r * cols + c, blocks + r * (cols / QK_K) + c / QK_K, QK_K);
+        }
+    }
+    ggml_backend_tensor_set(t, q, 0, ggml_nbytes(t));
+    free(q);
+}
+
 // The CPU-specific control API is resolved through the backend registry: with
 // GGML_BACKEND_DL the CPU backend is a runtime-loaded module and its symbols
 // are not available at link time
@@ -78,6 +131,19 @@ static void cpu_set_use_ref(ggml_backend_t backend, bool use_ref) {
         exit(1);
     }
     set_use_ref(backend, use_ref);
+}
+
+// ggml_tiled_wdata_size is resolved through the backend registry for the same reason as
+// cpu_set_use_ref above (not linkable against a runtime-loaded CPU backend)
+static size_t cpu_tiled_wdata_size(ggml_backend_t backend, int n_tasks, struct ggml_tensor * dst) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    size_t (* get_wdata)(int, struct ggml_tensor *) =
+        (size_t (*)(int, struct ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_tiled_wdata_size");
+    if (!get_wdata) {
+        fprintf(stderr, "ggml_tiled_wdata_size not available\n");
+        exit(1);
+    }
+    return get_wdata(n_tasks, dst);
 }
 
 static void cpu_set_n_threads(ggml_backend_t backend, int n_threads) {
@@ -114,7 +180,11 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
 
     fill_tensor(src1, src1_ref, M, N, GGML_TYPE_F32);
-    fill_tensor(src0, src0_ref, K, N, quant_type);
+    if (N % ggml_blck_size(quant_type) == 0) {
+        fill_tensor(src0, src0_ref, K, N, quant_type);
+    } else {
+        fill_tensor_ragged_k(src0, src0_ref, K, N, quant_type);
+    }
 
     cpu_set_use_ref(backend, true);
     ggml_backend_graph_compute(backend, gf);
@@ -371,7 +441,11 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     }
 
     fill_tensor(src1, b_ref, b_slots * batch, K, GGML_TYPE_F32);
-    fill_tensor(src0, as_ref, R * n_experts, K, quant_type);
+    if (K % ggml_blck_size(quant_type) == 0) {
+        fill_tensor(src0, as_ref, R * n_experts, K, quant_type);
+    } else {
+        fill_tensor_ragged_k(src0, as_ref, R * n_experts, K, quant_type);
+    }
     ggml_backend_tensor_set(ids_t, ids, 0, ggml_nbytes(ids_t));
 
     cpu_set_use_ref(backend, true);
@@ -410,6 +484,66 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     free(as_ref); free(b_ref); free(ids); free(dst_ref); free(dst_tiled);
+}
+
+// dense MUL_MAT with a contiguous Q8_K src1 (activations already quantized): the gate takes
+// this branch but no other case in this file covers it. N must be a multiple of the block
+// size, like all other cases here
+static void test_matmul_q8k(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+    srand(0xBEEF);
+
+    float * src1_ref = gen_rand_f32(M * N);
+    float * src0_ref = gen_rand_f32(N * K);
+    float * dst_out = (float *) malloc(M * K * sizeof(float));
+    float * dst_tiled = (float *) malloc(M * K * sizeof(float));
+
+    struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+
+    // src1 is already quantized; the tiled path reads it directly from src1->data
+    struct ggml_tensor * src1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_K, N, M);
+    struct ggml_tensor * src0 = ggml_new_tensor_2d(ctx, quant_type,   N, K);
+
+    struct ggml_cgraph * gf  = ggml_new_graph(ctx);
+    struct ggml_tensor * dst   = ggml_mul_mat(ctx, src0, src1);
+    ggml_build_forward_expand(gf, dst);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+    fill_tensor_q8_k(src1, src1_ref, M, N);
+    fill_tensor(src0, src0_ref, K, N, quant_type);
+
+    cpu_set_use_ref(backend, true);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, dst_out, 0, ggml_nbytes(dst));
+    cpu_set_use_ref(backend, false);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, dst_tiled, 0, ggml_nbytes(dst));
+
+    float max_err, rms_err;
+    compare_f32(dst_out, dst_tiled, M*K, &max_err, &rms_err);
+    float tol = 1e-3f;
+
+    printf("TEST %lldx%lld * %lldx%lld (%s, q8_k src1): %s (max_err: %f, rms: %f, tolerance: %f)\n",
+           (long long)M, (long long)N, (long long)N, (long long)K,
+           ggml_type_name(quant_type), (max_err <= tol) ? "PASS" : "FAIL", max_err, rms_err, tol);
+
+    if (max_err > tol) {
+        int64_t shown = 0;
+        for (int64_t i = 0; i < M*K && shown < 8; ++i) {
+            float err = fabsf(dst_out[i] - dst_tiled[i]);
+            if (err > tol) {
+                printf("  tiled vs std: i=%lld (m=%lld k=%lld) std=%f tiled=%f err=%f\n",
+                       (long long)i, (long long)(i/K), (long long)(i%K), dst_out[i], dst_tiled[i], err);
+                ++shown;
+            }
+        }
+        ++n_failed;
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    free(src1_ref); free(src0_ref); free(dst_out); free(dst_tiled);
 }
 
 static double time_graph_compute(ggml_backend_t backend, struct ggml_cgraph * gf) {
@@ -882,6 +1016,38 @@ int main(int argc, char ** argv) {
         test_mul_mat_id(backend, 1024,  256,   2, 2, 1,  16, GGML_TYPE_Q4_K);  // cne1 = 16
         test_mul_mat_id(backend, 1024,  256,   2, 1, 1,  16, GGML_TYPE_Q4_K);  // cne1 = 8
         test_mul_mat_id(backend,  512,  128,   2, 3, 1,   8, GGML_TYPE_Q5_K);  // cne1 = 12
+
+        // contiguous Q8_K src1: the gate accepts it, no other case takes this branch
+        test_matmul_q8k(backend, 357, 512, 137, GGML_TYPE_Q4_K);
+        test_matmul_q8k(backend, 256, 1024, 256, GGML_TYPE_Q6_K);
+
+#ifdef NDEBUG
+        // ragged K (reduction dim, src0's ne[0]) not a multiple of the block size: the tensor
+        // holds no data for the tail, so no path can compute it. The gate rejects such ops (the
+        // tiled wdata reservation is 0) and ggml_compute_forward_mul_mat aborts loudly at
+        // compute time in all builds. Pre-fix: dense dropped or read past the tail, MUL_MAT_ID
+        // read past the K tail, and the narrow path spun forever (k_extent == 0).
+        // Only run under NDEBUG: creating such quant tensors asserts in ggml_row_size in debug
+        {   struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
+            struct ggml_context * ctx = ggml_init(ip);
+            // the ragged dimension is the shared leading dim (src0->ne[0] = quantized row length)
+            struct ggml_tensor * src1_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 300, 256);
+            struct ggml_tensor * src0_r = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 300, 64);
+            struct ggml_tensor * dst_r  = ggml_mul_mat(ctx, src0_r, src1_r);
+            struct ggml_tensor * src1_o = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 256);
+            struct ggml_tensor * src0_o = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 512, 64);
+            struct ggml_tensor * dst_o  = ggml_mul_mat(ctx, src0_o, src1_o);
+
+            const size_t w_ragged = cpu_tiled_wdata_size(backend, 8, dst_r);
+            const size_t w_ok     = cpu_tiled_wdata_size(backend, 8, dst_o);
+            const bool ok = (w_ragged == 0) && (!GGML_CPU_TILED_NATIVE || w_ok > 0);
+            printf("TEST ragged-K gate: wdata ragged=%zu ok=%zu: %s\n",
+                   (size_t) w_ragged, (size_t) w_ok, ok ? "PASS" : "FAIL");
+            if (!ok) ++n_failed;
+
+            ggml_free(ctx);
+        }
+#endif
 
         // higher-dim (ne[2], ne[3] > 1)
         // equal-batch and broadcast shapes (src1_2=2*src0_2, src1_3=2*src0_3)
