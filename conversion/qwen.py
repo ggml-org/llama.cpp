@@ -895,6 +895,47 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     )
 
 
+class _WeMMEmbeddingOmniMixin:
+    # Checkpoints inherit mtp_num_hidden_layers from Qwen3.5 config but omit mtp.* weights.
+    no_mtp = True
+
+    gguf_writer: gguf.GGUFWriter
+    hparams: dict[str, Any]
+
+    _POOLING_TYPE_MAP = {
+        "MEAN": gguf.PoolingType.MEAN,
+        "CLS":  gguf.PoolingType.CLS,
+        "LAST": gguf.PoolingType.LAST,
+    }
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        if item[0] == "logit_scale.weight":
+            return None
+        return super().filter_tensors(item)  # ty: ignore[missing-attribute]
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()  # ty: ignore[missing-attribute]
+        pooling = self.hparams.get("pooling_type")
+        if pooling is not None:
+            key = str(pooling).upper()
+            if key not in self._POOLING_TYPE_MAP:
+                raise NotImplementedError(f"Unsupported WeMM pooling_type: {pooling!r}")
+            self.gguf_writer.add_pooling_type(self._POOLING_TYPE_MAP[key])
+
+
+@ModelBase.register("WeMMEmbeddingOmniModel", "WeMMOmniEmbedding")
+@ModelBase.example("tencent/WeMM-Embedding-Omni-0.9B")
+class WeMMEmbeddingOmniTextModel(_WeMMEmbeddingOmniMixin, Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35
+
+
+@ModelBase.register("WeMMEmbeddingOmniMoeModel")
+@ModelBase.example("tencent/WeMM-Embedding-Omni-35B-A3B")
+class WeMMEmbeddingOmniMoeTextModel(_WeMMEmbeddingOmniMixin, Qwen3_5MoeTextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+
+
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
