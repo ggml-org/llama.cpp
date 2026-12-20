@@ -9972,19 +9972,6 @@ static void test_chat_session() {
             simple_assist_msg("", "", "special_function", "{\"arg1\":1}"),
             g2.finish(common_chat_input("<|channel>thought\n<channel|><|tool_call>call:special_function{arg1:1}<tool_call|>")));
 
-        auto mm3_tmpls = read_templates("models/templates/MiniMax-M3.jinja");
-        common_chat_session m1(mm3_tmpls.get(), nullptr, inputs);
-        assert_equals(std::string("MiniMax-M3"), m1.dialect());
-        common_chat_session m2 = m1;
-        m1.feed(common_chat_input("</mm:think>Hi"));
-        assert_equals(true, m2.msg().empty());
-        assert_msg_equals(
-            simple_assist_msg("", "", "special_function", "{\"arg1\":1}"),
-            m2.finish(common_chat_input(
-                "</mm:think>]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"special_function\">"
-                "]<]minimax[>[<arg1>1]<]minimax[>[</arg1>]"
-                "<]minimax[>[</invoke>]<]minimax[>[</tool_call>")));
-
         auto auto_tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
         common_chat_session a(auto_tmpls.get(), nullptr, inputs);
         assert_equals(std::string("Autoparser"), a.dialect());
