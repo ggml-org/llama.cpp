@@ -13,20 +13,19 @@ namespace {
 struct ling3_dialect final : common_chat_dialect {
     const char * name() const override { return "Ling 3.0 (Bailing V3)"; }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_params ling3_dialect::init(
+common_chat_session ling3_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
-    data.supports_thinking = true;
+    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    session.set_supports_thinking(true);
 
     const std::string ROLE        = "<role>ASSISTANT</role>";
     const std::string THINK_START = "<think>";
@@ -39,37 +38,37 @@ common_chat_params ling3_dialect::init(
     const std::string ROLE_END    = "<|role_end|>";
     const std::string ARG_VAL_END = "</arg_value>";
 
-    data.preserved_tokens = {
+    session.set_preserved_tokens({
         THINK_START, THINK_END, CALL_START, CALL_END,
         ARG_KEY, ARG_KEY_END, ARG_VAL, ARG_VAL_END, ROLE_END,
-    };
+    });
 
-    data.thinking_start_tag = THINK_START;
+    session.set_thinking_start_tag(THINK_START);
     // Support both </think> and <tool_call> as reasoning end sequences: a call
     // can be emitted before the think block is closed.
-    data.thinking_end_tags  = { THINK_END, CALL_START };
+    session.set_thinking_end_tags({ THINK_END, CALL_START });
 
-    data.message_delimiters = {
+    session.set_message_delimiters({
         { COMMON_CHAT_ROLE_ASSISTANT, "<role>ASSISTANT</role>" },
         { COMMON_CHAT_ROLE_USER,      "<role>HUMAN</role>"     },
         { COMMON_CHAT_ROLE_TOOL,      "<role>OBSERVATION</role>" },
         { COMMON_CHAT_ROLE_SYSTEM,    "<role>SYSTEM</role>"    },
-    };
+    });
 
     // the model may spell the end-of-turn control token out as text tokens,
     // which does not stop generation; a literal stop string catches it either
     // way (as the Laguna patch does for its </assistant> token)
-    data.additional_stops = { ROLE_END };
+    session.set_additional_stops({ ROLE_END });
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = ROLE + "\n" + THINK_START + msg.reasoning_content;
+        gen_prompt = ROLE + "\n" + THINK_START + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + msg.render_content();
+            gen_prompt += THINK_END + msg.render_content();
         }
 
-        data.prompt.append(data.generation_prompt);
+        prompt.append(gen_prompt);
     }
 
     // The generation prompt pre-opens the think block when thinking is on, so
@@ -80,18 +79,21 @@ common_chat_params ling3_dialect::init(
     if (inputs.has_continuation()) {
         think_open = inputs.continue_final_message != COMMON_CHAT_CONTINUATION_CONTENT;
     } else {
-        auto last_open  = data.generation_prompt.rfind(THINK_START);
-        auto last_close = data.generation_prompt.rfind(THINK_END);
+        auto last_open  = gen_prompt.rfind(THINK_START);
+        auto last_close = gen_prompt.rfind(THINK_END);
         think_open      = last_open != std::string::npos &&
                      (last_close == std::string::npos || last_open > last_close);
     }
+
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto end = p.end();
 
         // the effective parse input is generation_prompt + model output, so the
@@ -197,17 +199,20 @@ common_chat_params ling3_dialect::init(
     });
 
     if (include_grammar) {
-        data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
-        });
+        const bool grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        session.set_grammar_lazy(grammar_lazy);
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, grammar_lazy);
+        }));
 
-        data.grammar_triggers = {
+        session.set_grammar_triggers({
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, CALL_START },
-        };
+        });
     }
 
-    return data;
+    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace

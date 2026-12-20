@@ -26,7 +26,8 @@ struct generation_params;
 struct autoparser;
 }  // namespace autoparser
 
-struct common_chat_params;
+class common_chat_parser;
+class common_chat_session;
 struct common_chat_template;
 
 // Base class for dedicated chat template dialects (see common/parsers).
@@ -35,7 +36,7 @@ struct common_chat_dialect {
 
     virtual const char * name() const = 0;
 
-    virtual common_chat_params init(
+    virtual common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const = 0;
 
@@ -275,19 +276,6 @@ struct common_chat_tool_choice {
 void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_choice & tool_choice,
                               const std::function<void(size_t, const common_json &)> & fn);
 
-enum common_chat_format {
-    COMMON_CHAT_FORMAT_CONTENT_ONLY,
-
-    // These are intended to be parsed by the PEG parser
-    COMMON_CHAT_FORMAT_PEG_SIMPLE,
-    COMMON_CHAT_FORMAT_PEG_NATIVE,
-    COMMON_CHAT_FORMAT_PEG_GEMMA4,
-    COMMON_CHAT_FORMAT_PEG_MINIMAX_M3,
-
-    COMMON_CHAT_FORMAT_COUNT,  // Not a format, just the # formats
-};
-
-
 // Continuation method provided via `continue_final_message`
 enum common_chat_continuation {
     COMMON_CHAT_CONTINUATION_NONE,
@@ -346,22 +334,6 @@ struct common_chat_prompt {
     void replace_last(const std::string & from, const std::string & to);
 };
 
-struct common_chat_params {
-    common_chat_format                  format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
-    common_chat_prompt                  prompt;
-    std::string                         grammar;
-    bool                                grammar_lazy         = false;
-    std::string                         generation_prompt;
-    bool                                supports_thinking    = false;
-    std::string                         thinking_start_tag;  // e.g., "<think>"
-    std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
-    std::vector<common_grammar_trigger> grammar_triggers;
-    std::vector<std::string>            preserved_tokens;
-    std::vector<std::string>            additional_stops;
-    common_peg_arena                    parser;
-    common_chat_msg_delimiters          message_delimiters;
-};
-
 struct common_chat_input {
     std::string              text;
     std::vector<llama_token> tokens;
@@ -387,18 +359,35 @@ struct common_chat_input {
 
 common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text);
 
-// per-message parsing syntax
-// should be derived from common_chat_params
-struct common_chat_parser_params {
-    common_chat_format format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
-    common_chat_input  generation_prompt;
-    bool               debug  = false; // Enable debug output for PEG parser
-    common_peg_arena   parser = {};
-    common_chat_parser_params() = default;
-    common_chat_parser_params(const common_chat_params & chat_params) {
-        format  = chat_params.format;
-        generation_prompt = common_chat_input(chat_params.generation_prompt);
-    }
+class common_chat_parser {
+  public:
+    common_chat_parser() { result.role = "assistant"; }
+    virtual ~common_chat_parser() = default;
+
+    virtual std::unique_ptr<common_chat_parser> clone() const = 0;
+
+    // Underlying PEG arena when backed by a PEG grammar, or nullptr.
+    virtual const common_peg_arena * peg_arena() const { return nullptr; }
+
+    void set_debug(bool enabled) { debug = enabled; }
+    void set_generation_prompt(common_chat_input prefix);
+    void set_dialect(std::string name) { dialect_name = std::move(name); }
+
+    const std::string &     dialect() const { return dialect_name; }
+    const common_chat_msg & msg()     const { return result; }
+
+    const common_chat_msg & feed(const common_chat_input & chunk);
+    const common_chat_msg & finish(const common_chat_input & chunk = {});
+
+  protected:
+    virtual common_chat_msg parse(const common_chat_input & input, bool is_partial) const = 0;
+
+    std::string       dialect_name;
+    common_chat_input input;
+    common_chat_msg   result;
+    bool              started  = false;
+    bool              finished = false;
+    bool              debug    = false;
 };
 
 // Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
@@ -423,8 +412,8 @@ void        common_chat_templates_set_specials(struct common_chat_templates * tm
 bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
 
-struct common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
-                                                      const struct common_chat_templates_inputs & inputs);
+common_chat_session common_chat_templates_apply(const struct common_chat_templates *        tmpls,
+                                                const struct common_chat_templates_inputs & inputs);
 
 // Format single message, while taking into account the position of that message in chat history
 std::string common_chat_format_single(const struct common_chat_templates * tmpls,
@@ -438,10 +427,6 @@ std::string common_chat_format_example(const struct common_chat_templates *     
                                        bool                                       use_jinja,
                                        const std::map<std::string, std::string> & chat_template_kwargs);
 
-const char *    common_chat_format_name(common_chat_format format);
-common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
-common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
-
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
@@ -454,26 +439,56 @@ struct common_chat_session_params {
 
 class common_chat_session {
   public:
-    common_chat_session() { result.role = "assistant"; }
+    common_chat_session();
+    common_chat_session(const common_chat_session & other);
+    common_chat_session & operator=(const common_chat_session & other);
+    common_chat_session(common_chat_session &&) noexcept = default;
+    common_chat_session & operator=(common_chat_session &&) noexcept = default;
+    ~common_chat_session() = default;
 
     common_chat_session(const common_chat_templates *        tmpls,
                         const llama_vocab *                  vocab,
                         const common_chat_templates_inputs & inputs,
                         const common_chat_session_params &   params = {});
 
-    const common_chat_prompt & prompt() const { return prompt_parts; }
-    common_chat_format       format()   const { return parser_params.format; }
-    const common_chat_msg &  msg()      const { return result; }
-    const common_peg_arena & parser()   const { return parser_params.parser; }
-    const std::string &      media_marker() const { return media_marker_text; }
+    const common_chat_prompt & prompt()       const { return prompt_parts; }
+    const std::string &        dialect()      const { return parser_->dialect(); }
+    const common_chat_msg &    msg()          const { return parser_->msg(); }
+    const common_chat_parser & parser()       const { return *parser_; }
+    const std::string &        media_marker() const { return media_marker_text; }
 
-    const std::string &              grammar()            const { return grammar_text; }
-    const std::string &              generation_prompt()  const { return generation_prompt_text; }
-    const std::string &              thinking_start_tag() const { return thinking_start; }
-    const std::vector<std::string> & thinking_end_tags()  const { return thinking_ends; }
-    const std::vector<std::string> & additional_stops()   const { return stops; }
+    const std::string &                         grammar()            const { return grammar_text; }
+    bool                                        grammar_lazy()       const { return grammar_lazy_; }
+    const std::vector<common_grammar_trigger> & grammar_triggers()   const { return grammar_triggers_; }
+    const std::vector<std::string> &            preserved_tokens()   const { return preserved_token_strings; }
+    const std::string &                         generation_prompt()  const { return generation_prompt_text; }
+    bool                                        supports_thinking()  const { return supports_thinking_; }
+    const std::string &                         thinking_start_tag() const { return thinking_start; }
+    const std::vector<std::string> &            thinking_end_tags()  const { return thinking_ends; }
+    const std::vector<std::string> &            additional_stops()   const { return stops; }
 
     const common_chat_msg_delimiters & message_delimiters() const { return delimiters; }
+
+    void set_dialect(std::string name);
+    void set_prompt(common_chat_prompt prompt)                          { prompt_parts = std::move(prompt); }
+    void append_prompt(const std::string & text, uint32_t mark = 0)     { prompt_parts.append(text, mark); }
+    void set_grammar(std::string grammar)                               { grammar_text = std::move(grammar); }
+    void set_grammar_lazy(bool lazy)                                    { grammar_lazy_ = lazy; }
+    void set_grammar_triggers(std::vector<common_grammar_trigger> trgs) { grammar_triggers_ = std::move(trgs); }
+    void add_grammar_trigger(common_grammar_trigger trg)                { grammar_triggers_.push_back(std::move(trg)); }
+    void set_preserved_tokens(std::vector<std::string> tokens)          { preserved_token_strings = std::move(tokens); }
+    void add_preserved_token(std::string token)                         { preserved_token_strings.push_back(std::move(token)); }
+    void add_preserved_tokens(std::initializer_list<std::string> toks)  { preserved_token_strings.insert(preserved_token_strings.end(), toks.begin(), toks.end()); }
+    void set_additional_stops(std::vector<std::string> extra_stops)     { stops = std::move(extra_stops); }
+    void set_generation_prompt(std::string gen_prompt)                  { generation_prompt_text = std::move(gen_prompt); }
+    void set_supports_thinking(bool supports)                           { supports_thinking_ = supports; }
+    void set_thinking_start_tag(std::string tag)                        { thinking_start = std::move(tag); }
+    void set_thinking_end_tags(std::vector<std::string> tags)           { thinking_ends = std::move(tags); }
+    void add_thinking_end_tag(std::string tag)                          { thinking_ends.push_back(std::move(tag)); }
+    void set_message_delimiters(common_chat_msg_delimiters delims)      { delimiters = std::move(delims); }
+    void set_parser(std::unique_ptr<common_chat_parser> parser);
+
+    void mark_continuation(const common_chat_msg & msg);
 
     void apply_sampling(common_params_sampling & sampling) const;
 
@@ -486,21 +501,20 @@ class common_chat_session {
   private:
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
-    bool                                grammar_lazy = false;
-    std::vector<common_grammar_trigger> grammar_triggers;
-    std::set<llama_token>               preserved_tokens;
+    bool                                grammar_lazy_ = false;
+    std::vector<common_grammar_trigger> grammar_triggers_;
+    std::vector<std::string>            preserved_token_strings;
+    std::set<llama_token>               preserved_token_ids;
     std::vector<std::string>            stops;
     std::string                         generation_prompt_text;
+    bool                                supports_thinking_ = false;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
     std::string                         media_marker_text;
 
-    common_chat_parser_params  parser_params;
-    common_chat_msg_delimiters delimiters;
-    common_chat_input          input;
-    common_chat_msg            result;
-    bool                       templated = false;
-    bool                       finished  = false;
+    std::unique_ptr<common_chat_parser> parser_;
+    common_chat_msg_delimiters          delimiters;
+    bool                                templated = false;
 };
 
 // used by arg and server

@@ -9,7 +9,175 @@
 
 namespace {
 
-using gemma4 = common_chat_peg_gemma4_mapper;
+class gemma4_mapper final : public common_chat_peg_mapper {
+  public:
+    // Tags of the Gemma 4 argument syntax. The parser may wrap them in any rules.
+    static constexpr const char * STRING         = "gemma4-string";
+    static constexpr const char * STRING_CONTENT = "gemma4-string-content";
+    static constexpr const char * NUMBER         = "gemma4-number";
+    static constexpr const char * BOOL           = "gemma4-bool";
+    static constexpr const char * NULL_          = "gemma4-null";
+    static constexpr const char * ARRAY          = "gemma4-array";
+    static constexpr const char * DICT           = "gemma4-dict";
+    static constexpr const char * DICT_KV        = "gemma4-dict-kv";
+    static constexpr const char * DICT_KEY       = "gemma4-dict-key";
+    static constexpr const char * DICT_KEY_NAME  = "gemma4-dict-key-name";
+
+    using common_chat_peg_mapper::common_chat_peg_mapper;
+
+    void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result) override {
+        for (const auto & node : result.nodes) {
+            visit(arena, node);
+        }
+    }
+
+  private:
+    // Collects the nearest descendants carrying tag, looking through the rules the parser
+    // wraps around the tagged nodes.
+    static void collect(const common_peg_ast_arena & arena, const common_peg_ast_node & node, const std::string & tag, std::vector<common_peg_ast_id> & out) {
+        for (auto child_id : node.children) {
+            const auto & child = arena.get(child_id);
+            if (child.tag == tag) {
+                out.push_back(child_id);
+            } else {
+                collect(arena, child, tag, out);
+            }
+        }
+    }
+
+    static std::string to_json(const common_peg_ast_arena & arena, common_peg_ast_id id) {
+        const auto & node = arena.get(id);
+
+        if (node.text.empty()) {
+            return "";
+        }
+
+        if (node.tag == NUMBER || node.tag == BOOL || node.tag == NULL_) {
+            return std::string(node.text);
+        }
+
+        if (node.tag == STRING_CONTENT) {
+            return common_chat_escape_json_string_inner(node.sanitized_text());
+        }
+
+        if (node.tag == STRING) {
+            std::string out = "\"";
+            for (auto child_id : node.children) {
+                out += to_json(arena, child_id);
+            }
+            if (!node.is_partial) {
+                out += "\"";
+            }
+            return out;
+        }
+
+        if (node.tag == ARRAY) {
+            std::string out = "[";
+            for (size_t i = 0; i < node.children.size(); i++) {
+                if (i > 0) {
+                    out += ',';
+                }
+                out += to_json(arena, node.children[i]);
+            }
+            if (!node.is_partial) {
+                out += ']';
+            }
+            return out;
+        }
+
+        if (node.tag == DICT_KEY) {
+            auto name_id = arena.find_by_tag(node, DICT_KEY_NAME);
+
+            std::string out = "\"";
+            if (name_id != COMMON_PEG_INVALID_AST_ID) {
+                out += common_chat_escape_json_string_inner(std::string(arena.get(name_id).text));
+            }
+            if (!node.is_partial) {
+                out += "\":";
+            }
+            return out;
+        }
+
+        if (node.tag == DICT) {
+            std::vector<common_peg_ast_id> members;
+            collect(arena, node, DICT_KV, members);
+
+            std::string out = "{";
+            for (size_t i = 0; i < members.size(); i++) {
+                if (i > 0) {
+                    out += ',';
+                }
+                out += to_json(arena, members[i]);
+            }
+            if (!node.is_partial) {
+                out += '}';
+            }
+            return out;
+        }
+
+        // members, rules and other wrappers
+        std::string out;
+        for (auto child_id : node.children) {
+            out += to_json(arena, child_id);
+        }
+        return out;
+    }
+
+    void visit(const common_peg_ast_arena & arena, common_peg_ast_id id) {
+        const auto & node = arena.get(id);
+
+        if (node.tag == "reasoning") {
+            result.reasoning_content += node.sanitized_text();
+            return;
+        }
+
+        if (node.tag == "content") {
+            result.content += node.sanitized_text();
+            return;
+        }
+
+        if (node.tag == "tool") {
+            auto name_id = arena.find_by_tag(node, "tool-name");
+            auto args_id = arena.find_by_tag(node, "tool-args");
+
+            if (name_id != COMMON_PEG_INVALID_AST_ID && args_id != COMMON_PEG_INVALID_AST_ID) {
+                const auto & name_node = arena.get(name_id);
+                const auto & args_node = arena.get(args_id);
+
+                if (!name_node.is_partial) {
+                    common_chat_tool_call call;
+                    call.name = std::string(name_node.text);
+                    if (!args_node.children.empty()) {
+                        call.arguments = to_json(arena, args_node.children[0]);
+                    }
+                    result.tool_calls.push_back(call);
+                }
+            }
+
+            return;
+        }
+
+        for (auto child_id : node.children) {
+            visit(arena, child_id);
+        }
+    }
+};
+
+class gemma4_parser final : public common_chat_peg_parser {
+  public:
+    using common_chat_peg_parser::common_chat_peg_parser;
+
+    std::unique_ptr<common_chat_parser> clone() const override {
+        return std::make_unique<gemma4_parser>(*this);
+    }
+
+  protected:
+    std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const override {
+        return std::make_unique<gemma4_mapper>(msg);
+    }
+};
+
+using gemma4 = gemma4_mapper;
 
 struct depth_guard {
     int & depth;
@@ -283,64 +451,66 @@ class gemma4_schema_parser {
 struct gemma4_dialect final : common_chat_dialect {
     const char * name() const override { return "Gemma4"; }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_params gemma4_dialect::init(
+common_chat_session gemma4_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
 
-    if (inputs.add_generation_prompt && string_ends_with(data.prompt.str(), "<turn|>\n")) {
+    if (inputs.add_generation_prompt && string_ends_with(prompt.str(), "<turn|>\n")) {
         // This may happen if the model generates content + tool_call, the
         // template does not add the model's next turn and confuses the model
         // from emitting its proper reasoning token sequence.
-        data.generation_prompt = "<|turn>model\n";
-        data.prompt.append(data.generation_prompt);
+        gen_prompt = "<|turn>model\n";
+        prompt.append(gen_prompt);
     }
 
-    data.message_delimiters = {
+    session.set_message_delimiters({
         { COMMON_CHAT_ROLE_USER,      "<|turn>user"  },
         { COMMON_CHAT_ROLE_ASSISTANT, "<|turn>model" },
-    };
+    });
 
-    data.format            = COMMON_CHAT_FORMAT_PEG_GEMMA4;
-    data.supports_thinking  = true;
-    data.thinking_start_tag = "<|channel>thought";
+    session.set_supports_thinking(true);
+    session.set_thinking_start_tag("<|channel>thought");
     // a tool call may start before the thought channel is closed; <channel|> stays first, the budget sampler forces it
-    data.thinking_end_tags  = {"<channel|>", "<|tool_call>"};
+    session.set_thinking_end_tags({"<channel|>", "<|tool_call>"});
 
-    data.preserved_tokens = {
+    session.set_preserved_tokens({
         "<|channel>",
         "<channel|>",
         "<|tool_call>",
         "<tool_call|>",
         "<|turn>",
-    };
+    });
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = string_ends_with(data.prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "";
-        data.generation_prompt += "<|channel>thought\n" + msg.reasoning_content;
+        gen_prompt = string_ends_with(prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "";
+        gen_prompt += "<|channel>thought\n" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<channel|>" + msg.render_content();
+            gen_prompt += "<channel|>" + msg.render_content();
         }
 
-        data.prompt.append(data.generation_prompt);
+        prompt.append(gen_prompt);
     }
+
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.optional(p.token("<|turn>") + p.literal("model\n")));
         auto channel_start = p.token("<|channel>");
         auto channel_end = p.token("<channel|>");
@@ -417,13 +587,15 @@ common_chat_params gemma4_dialect::init(
     });
 
     if (include_grammar) {
-        data.grammar_lazy = false;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
-        });
+        session.set_grammar_lazy(false);
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
+        }));
     }
 
-    return data;
+    session.set_parser(std::make_unique<gemma4_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace

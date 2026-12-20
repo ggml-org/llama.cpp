@@ -6,33 +6,35 @@ namespace {
 struct functionary_v3_2_dialect final : common_chat_dialect {
     const char * name() const override { return "Functionary v3.2"; }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_params functionary_v3_2_dialect::init(
+common_chat_session functionary_v3_2_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
-    data.preserved_tokens  = {
+    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    session.set_preserved_tokens({
         ">>>all",
-    };
+    });
 
     auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
     auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
-        data.generation_prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n" + msg.render_content();
-        data.prompt.append(data.generation_prompt);
+        gen_prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n" + msg.render_content();
+        prompt.append(gen_prompt);
     }
 
-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
+
+    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // Functionary v3.2 format:
         // - Normal content: >>>all\n{content}
         // - Tool calls: >>>function_name\n{json_args}
@@ -88,20 +90,22 @@ common_chat_params functionary_v3_2_dialect::init(
     });
 
     if (include_grammar) {
-        data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        session.set_grammar_lazy(inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
 
-        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
-        });
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, session.grammar_lazy());
+        }));
 
         // Grammar trigger for when the model starts outputting a tool call
         // (after the initial ">>>" in the generation prompt but recipient other than "all")
-        data.grammar_triggers = {
+        session.set_grammar_triggers({
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, ">>>(?!all)" }
-        };
+        });
     }
 
-    return data;
+    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace

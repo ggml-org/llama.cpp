@@ -449,11 +449,11 @@ static int debug_single_template(const debug_options & opts) {
         json tools = opts.with_tools ? build_tools_definition() : json();
 
         generation_params params = prepare_debug_params(opts, tools);
-        common_chat_params            parser_data;
+        common_chat_session           session;
         if (chat_template.dialect) {
             LOG_ERR("\n");
             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
-            parser_data = chat_template.dialect->init(chat_template, params);
+            session = chat_template.dialect->init(chat_template, params);
         } else {
             // Render template scenarios if requested
             if (opts.input_message != input_message_type::NONE &&
@@ -478,28 +478,27 @@ static int debug_single_template(const debug_options & opts) {
                 analysis.analyze_template(chat_template);
 
                 // Generate Parser
-                parser_data = peg_generator::generate_parser(chat_template, params, analysis);
+                session = peg_generator::generate_parser(chat_template, params, analysis);
             }
         }
 
-        if (!std::empty(parser_data.parser)) {
+        if (const auto * arena = session.parser().peg_arena()) {
             LOG_ERR("\n=== Generated Parser ===\n");
-            const common_peg_arena & arena = parser_data.parser;
-            LOG_ERR("%s\n", arena.dump(arena.root()).c_str());
+            LOG_ERR("%s\n", arena->dump(arena->root()).c_str());
 
             LOG_ERR("\n=== Generated Grammar ===\n");
-            LOG_ERR("%s\n", parser_data.grammar.c_str());
+            LOG_ERR("%s\n", session.grammar().c_str());
 
             LOG_ERR("\n=== Generated Lazy Grammar ===\n");
-            LOG_ERR("%d\n", parser_data.grammar_lazy);
+            LOG_ERR("%d\n", session.grammar_lazy());
 
             LOG_ERR("\n=== Generated Grammar Triggers ===\n");
-            for (const common_grammar_trigger & cgt : parser_data.grammar_triggers) {
+            for (const common_grammar_trigger & cgt : session.grammar_triggers()) {
                 LOG_ERR("Token: %d | Type: %d | Value: %s\n", cgt.token, cgt.type, cgt.value.c_str());
             }
 
             LOG_ERR("\n=== Preserved Tokens ===\n");
-            for (const std::string & token : parser_data.preserved_tokens) {
+            for (const std::string & token : session.preserved_tokens()) {
                 LOG_ERR("  '%s'\n", token.c_str());
             }
         }

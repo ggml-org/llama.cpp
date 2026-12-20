@@ -122,7 +122,7 @@ struct task_params {
     server_control_response control_response;
 
     // reported in generation_settings, parsing itself is owned by the chat session
-    common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+    std::string             chat_dialect     = "Content-only";
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
 
     // message spans for checkpointing
@@ -319,7 +319,7 @@ struct server_task {
         }
 
         session.apply_sampling(params.sampling);
-        params.chat_format = session.format();
+        params.chat_dialect = session.dialect();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
         params.message_spans = tokens.find_message_spans(session.message_delimiters());
     }

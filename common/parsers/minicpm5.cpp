@@ -8,38 +8,37 @@ namespace {
 struct minicpm5_dialect final : common_chat_dialect {
     const char * name() const override { return "MiniCPM5"; }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_params minicpm5_dialect::init(
+common_chat_session minicpm5_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
-    data.supports_thinking = true;
-    data.preserved_tokens  = {
+    common_chat_prompt prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    std::string gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    session.set_supports_thinking(true);
+    session.set_preserved_tokens({
         "<function",
         "<param",
         "</function>",
         "</param>",
         "<think>",
         "</think>",
-    };
+    });
 
-    data.thinking_start_tag = "<think>";
-    data.thinking_end_tags  = {"</think>"};
+    session.set_thinking_start_tag("<think>");
+    session.set_thinking_end_tags({"</think>"});
 
-    data.message_delimiters = {
+    session.set_message_delimiters({
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" },
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
-    };
+    });
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
@@ -49,15 +48,18 @@ common_chat_params minicpm5_dialect::init(
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = "<|im_start|>assistant\n<think>\n" + msg.reasoning_content;
+        gen_prompt = "<|im_start|>assistant\n<think>\n" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "\n</think>\n\n" + msg.render_content();
+            gen_prompt += "\n</think>\n\n" + msg.render_content();
         }
 
-        data.prompt.append(data.generation_prompt);
+        prompt.append(gen_prompt);
     }
 
-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
+
+    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal("<|im_start|>assistant\n");
 
         auto reasoning = p.eps();
@@ -125,17 +127,19 @@ common_chat_params minicpm5_dialect::init(
     });
 
     if (include_grammar) {
-        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
-        });
+        session.set_grammar_lazy(!(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, session.grammar_lazy());
+        }));
 
-        data.grammar_triggers = {
+        session.set_grammar_triggers({
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<function" },
-        };
+        });
     }
 
-    return data;
+    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace

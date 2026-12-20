@@ -13,45 +13,44 @@ struct olala_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
     }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_params olala_dialect::init(
+common_chat_session olala_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
-    data.supports_thinking = true;
+    common_chat_prompt prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    std::string gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    session.set_supports_thinking(true);
 
-    data.thinking_start_tag = "<|channel_start|>analysis<|content|>";
-    data.thinking_end_tags  = { "<|channel_end|>" };
+    session.set_thinking_start_tag("<|channel_start|>analysis<|content|>");
+    session.set_thinking_end_tags({ "<|channel_end|>" });
 
-    data.preserved_tokens = {
+    session.set_preserved_tokens({
         "<|im_start|>", "<|im_end|>", "<|channel_start|>", "<|channel_end|>", "<|content|>",
-    };
+    });
 
-    data.message_delimiters = {
+    session.set_message_delimiters({
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"    },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>developer" },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool"      },
-    };
+    });
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = "<|im_start|>assistant<|channel_start|>analysis<|content|>" + msg.reasoning_content;
+        gen_prompt = "<|im_start|>assistant<|channel_start|>analysis<|content|>" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<|channel_end|><|channel_start|>final<|content|>" + msg.render_content();
+            gen_prompt += "<|channel_end|><|channel_start|>final<|content|>" + msg.render_content();
         }
 
-        data.prompt.append(data.generation_prompt);
+        prompt.append(gen_prompt);
     }
 
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
@@ -59,7 +58,10 @@ common_chat_params olala_dialect::init(
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
+
+    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto channel_start = p.token("<|channel_start|>");
         auto channel_end   = p.token("<|channel_end|>");
         auto open_content  = p.token("<|content|>");
@@ -113,13 +115,15 @@ common_chat_params olala_dialect::init(
 
     if (include_grammar) {
         // The grammar scans for the trigger itself, so the sampler runs it from the first token
-        data.grammar_lazy = false;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        });
+        session.set_grammar_lazy(false);
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+        }));
     }
 
-    return data;
+    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace

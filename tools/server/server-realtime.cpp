@@ -293,7 +293,7 @@ struct realtime_conversation {
     }
 
     std::string render(const std::vector<common_chat_msg> & messages, bool add_generation_prompt = false) const {
-        return common_chat_templates_apply(deps.meta.chat_params.tmpls.get(), chat_inputs(messages, add_generation_prompt)).prompt.str();
+        return common_chat_templates_apply(deps.meta.chat_params.tmpls.get(), chat_inputs(messages, add_generation_prompt)).prompt().str();
     }
 
     // the text around a user and an assistant turn, from placeholder messages

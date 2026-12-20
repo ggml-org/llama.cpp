@@ -18,7 +18,7 @@ struct muse_dialect final : common_chat_dialect {
         }
     }
 
-    common_chat_params init(
+    common_chat_session init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
@@ -29,42 +29,41 @@ struct muse_dialect final : common_chat_dialect {
 //   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
 //   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
 //   <|start|>assistant to=user<|message|>CONTENT<|eom|>
-common_chat_params muse_dialect::init(
+common_chat_session muse_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_params data;
+    common_chat_session session;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = "<|start|>assistant";
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
-    data.supports_thinking = true;
+    common_chat_prompt prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
+    std::string gen_prompt = "<|start|>assistant";
+    session.set_supports_thinking(true);
 
-    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
-    data.thinking_end_tags  = {"<|eom|>"};
+    session.set_thinking_start_tag("<|start|>assistant to=self<|message|>");
+    session.set_thinking_end_tags({"<|eom|>"});
 
-    data.preserved_tokens = {
+    session.set_preserved_tokens({
         "<|start|>", "<|message|>", "<|eom|>",
         // ATEM tool-call markup emitted on " to=<tool>" turns.
         "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
         "</atem:invoke>", "</atem:function_calls>",
-    };
+    });
 
-    data.message_delimiters = {
+    session.set_message_delimiters({
         { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
-    };
+    });
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
+        gen_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
+            gen_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
         }
 
-        data.prompt.append(data.generation_prompt);
+        prompt.append(gen_prompt);
     }
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
@@ -74,7 +73,10 @@ common_chat_params muse_dialect::init(
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    session.set_prompt(std::move(prompt));
+    session.set_generation_prompt(std::move(gen_prompt));
+
+    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
         auto message     = p.token("<|message|>");
         auto eom         = p.token("<|eom|>");
@@ -164,13 +166,15 @@ common_chat_params muse_dialect::init(
     if (include_grammar) {
         // Every message starts with a recipient header, so the grammar is not lazy.
         // The model cannot generate a recipient that is not self, commentary, user, or a tool.
-        data.grammar_lazy = false;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder);
-        });
+        session.set_grammar_lazy(false);
+        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder);
+        }));
     }
 
-    return data;
+    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+
+    return session;
 }
 
 } // namespace
