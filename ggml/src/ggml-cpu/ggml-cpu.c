@@ -1277,6 +1277,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         void ggml_knc_pack_q8_K_qs_4(const void * vy, size_t by, int nb, void * yq);
         void ggml_vec_dot_q5_K_q8_K_2x8a(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
         void ggml_knc_pack_q8_K_qs_8(const void * vy, size_t by, int nb, void * yq);
+        void ggml_vec_dot_q5_K_q8_K_2x8a_rows(int n, int np, float * GGML_RESTRICT s, size_t bs, size_t sp, const void * GGML_RESTRICT vx, size_t bx, size_t bxp, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
+        // KNC (GGML_PHI_ROWS=0 turns it off): the 8 column tiles with the blocks outer (2x8a_rows)
+        static int phi_rows = -1;
+        if (phi_rows < 0) { const char * e = getenv("GGML_PHI_ROWS"); phi_rows = e ? atoi(e) != 0 : 1; }
         static __thread uint8_t * knc_yq      = NULL;   // per thread, grown when needed, never freed
         static __thread size_t    knc_yq_size = 0;
         const int    nbk     = (int) (ne00 / ggml_blck_size(vec_dot_type));
@@ -1305,6 +1309,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
                     const int64_t n    = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
                     float *       dst0 = (float *) ((char *) dst->data + ir1*nb1) + iir0;
+                    if (ncol == 8 && phi_rows) {
+                        ggml_vec_dot_q5_K_q8_K_2x8a_rows(ne00, (int) n, tmp4, 16, 2, (const char *) src0->data + iir0*nb01,
+                                                         nb01*nr0_split, nb01, src1_col, row_size, knc_yq);
+                    } else
                     for (int64_t ir0 = iir0; ir0 < iir0 + n; ++ir0) {
                         const char * x = (const char *) src0->data + ir0*nb01;
                         if (ncol == 8) {

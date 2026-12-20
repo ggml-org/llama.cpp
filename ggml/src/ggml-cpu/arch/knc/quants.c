@@ -2766,6 +2766,49 @@ void ggml_vec_dot_q5_K_q8_K_2x8a(int n, float * restrict s, size_t bs, const voi
   }
 }
 
+// 2x8a for np pairs of rows (np <= 8) with the same 8 columns, the blocks in the outer loop: the 8 bit values
+// of one block of the 8 columns (2 KB of yq) are used for up to 4 pairs while they are in L1, instead of all
+// of yq (2 KB per block, 28 KB for 3584 values) being read again for every pair. Pair p: rows vx + p*bxp and
+// vx + p*bxp + bx, results at s + p*sp + c*bs + r. The same block order and sums per pair as 2x8a, so the
+// results are bit-identical to it.
+void ggml_vec_dot_q5_K_q8_K_2x8a_rows(int n, int np, float * restrict s, size_t bs, size_t sp, const void * restrict vx, size_t bx, size_t bxp, const void * restrict vy, size_t by, const void * restrict yq);
+void ggml_vec_dot_q5_K_q8_K_2x8a_rows(int n, int np, float * restrict s, size_t bs, size_t sp, const void * restrict vx, size_t bx, size_t bxp, const void * restrict vy, size_t by, const void * restrict yq)
+{
+  const int nb = n / QK_K;
+
+  struct knc_acc8 {
+    float32x16_t sums[16];
+    int32_t      scratch[32];   // the block kernel uses the 128 bytes after sums[15]
+  };
+  struct knc_acc8 acc[4] __attribute__((aligned(64)));
+
+  for (int p0 = 0; p0 < np; p0 += 4) {
+    const int pn = np - p0 < 4 ? np - p0 : 4;
+    for (int p = 0; p < pn; ++p) {
+      for (int k = 0; k < 16; ++k) GGML_F32x16_VEC_ZERO(&acc[p].sums[k]);
+    }
+    for (int i = 0; i < nb; ++i) {
+      const block_q8_K * y0  = (const block_q8_K *) vy + i;
+      const uint8_t *    yqi = (const uint8_t *) yq + (size_t) i * 2048;
+      for (int p = 0; p < pn; ++p) {
+        const uint8_t *    xp = (const uint8_t *) vx + (size_t) (p0 + p) * bxp;
+        const block_q5_K * x0 = (const block_q5_K *) xp + i;
+        const block_q5_K * x1 = (const block_q5_K *) (xp + bx) + i;
+        GGML_Q5K_Q8K_BLOCK_FMA_2x8A(x0, x1, y0, by, yqi, acc[p].sums);
+      }
+    }
+    for (int p = 0; p < pn; ++p) {
+      for (int c = 0; c < 8; ++c) {
+        for (int r = 0; r < 2; ++r) {
+          float sum = 0.0f;
+          for (int l = 0; l < GGML_F32_EPR; ++l) sum += ((float *) &acc[p].sums[2*c + r])[l];
+          s[(size_t) (p0 + p) * sp + c*bs + r] = sum;
+        }
+      }
+    }
+  }
+}
+ 
 // Like ggml_vec_dot_q5_K_q8_K_2x4, with the 8 bit values of the four columns taken from yq
 // (packed by ggml_knc_pack_q8_K_qs_4). The results are bit-identical: only the loads differ.
 void ggml_vec_dot_q5_K_q8_K_2x4a(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, const void * restrict yq);
