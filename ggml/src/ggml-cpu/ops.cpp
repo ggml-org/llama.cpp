@@ -9834,6 +9834,39 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
+#if defined(__k1om__)
+    if (use_split_kv_path && neq2 > 1 && nth >= 2*neq2) {
+        // KNC: split by head and by KV chunk, nth/neq2 chunks per head (8 for 28 heads on 240 threads), so each
+        // head is combined from 8 partial results instead of nth: the combining runs on one thread per head and
+        // reads every partial from another core. Same layout as below: [q_head][kv_chunk][M, S, VKQ].
+        const int64_t n_kv_chunks   = nth / neq2;
+        const int64_t chunk_size    = (nek1 + n_kv_chunks - 1) / n_kv_chunks;
+        const int64_t partial_size  = 2 + DV;
+        float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+
+        const int64_t q_head = ith / n_kv_chunks;
+        const int64_t c      = ith % n_kv_chunks;
+        if (q_head < neq2) {
+            const int64_t ic_start = c * chunk_size;
+            const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+            if (ic_start < nek1) {
+                // one_chunk writes the partial of q_head at partials + q_head*partial_stride
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                    params, dst, q_head, q_head + 1, ic_start, ic_end,
+                    partials_base + c * partial_size, n_kv_chunks * partial_size);
+            } else {
+                float * partial = partials_base + (q_head * n_kv_chunks + c) * partial_size;
+                partial[0] = -INFINITY;  // M
+                partial[1] = 0.0f;       // S
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+        ggml_flash_attn_ext_reduce_partials(params, dst, n_kv_chunks, chunk_size);
+        return;
+    }
+#endif
+
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
 
