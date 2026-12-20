@@ -1727,6 +1727,180 @@ void ggml_knc_f16_f32_8x1(int n, const void * x, size_t bx, const float * y0, fl
 			  "k1", "cc", "eax", "r10", "r12", "memory");
 }
 
+// Flash attention, V part, for DV = 128: a_q[:] += sum over the n positions i of p_q[i] * V_i, for two
+// queries (or one): V_i is row i of V (f16, bv bytes apart, 32 byte aligned), p_q the softmax weights of
+// query q. The two output rows stay in 16 registers for all n positions; the multiply-adds read V straight
+// from memory, converting f16 to f32 on the way.
+void ggml_knc_fa_pv_2x128(int n, const float * p0, const float * p1, const void * v, size_t bv, float * a0, float * a1);
+void ggml_knc_fa_pv_2x128(int n, const float * p0, const float * p1, const void * v, size_t bv, float * a0, float * a1)
+{
+  const char * vp = (const char *) v;
+  int np = n;
+  if (np <= 0) return;
+  __asm__ __volatile__ (
+			"lea\t(%[V],%[BV],4),\t%%r10\n\t"                                         // r10: 4 rows of V ahead, for the prefetch
+			"vloadunpackld\t0(%[A0]),\t%%zmm16\n\t"                                   // the output rows of the query (128 floats), at any alignment
+			"vloadunpackhd\t64(%[A0]),\t%%zmm16\n\t"
+			"vloadunpackld\t64(%[A0]),\t%%zmm17\n\t"
+			"vloadunpackhd\t128(%[A0]),\t%%zmm17\n\t"
+			"vloadunpackld\t128(%[A0]),\t%%zmm18\n\t"
+			"vloadunpackhd\t192(%[A0]),\t%%zmm18\n\t"
+			"vloadunpackld\t192(%[A0]),\t%%zmm19\n\t"
+			"vloadunpackhd\t256(%[A0]),\t%%zmm19\n\t"
+			"vloadunpackld\t256(%[A0]),\t%%zmm20\n\t"
+			"vloadunpackhd\t320(%[A0]),\t%%zmm20\n\t"
+			"vloadunpackld\t320(%[A0]),\t%%zmm21\n\t"
+			"vloadunpackhd\t384(%[A0]),\t%%zmm21\n\t"
+			"vloadunpackld\t384(%[A0]),\t%%zmm22\n\t"
+			"vloadunpackhd\t448(%[A0]),\t%%zmm22\n\t"
+			"vloadunpackld\t448(%[A0]),\t%%zmm23\n\t"
+			"vloadunpackhd\t512(%[A0]),\t%%zmm23\n\t"
+			"vloadunpackld\t0(%[A1]),\t%%zmm24\n\t"
+			"vloadunpackhd\t64(%[A1]),\t%%zmm24\n\t"
+			"vloadunpackld\t64(%[A1]),\t%%zmm25\n\t"
+			"vloadunpackhd\t128(%[A1]),\t%%zmm25\n\t"
+			"vloadunpackld\t128(%[A1]),\t%%zmm26\n\t"
+			"vloadunpackhd\t192(%[A1]),\t%%zmm26\n\t"
+			"vloadunpackld\t192(%[A1]),\t%%zmm27\n\t"
+			"vloadunpackhd\t256(%[A1]),\t%%zmm27\n\t"
+			"vloadunpackld\t256(%[A1]),\t%%zmm28\n\t"
+			"vloadunpackhd\t320(%[A1]),\t%%zmm28\n\t"
+			"vloadunpackld\t320(%[A1]),\t%%zmm29\n\t"
+			"vloadunpackhd\t384(%[A1]),\t%%zmm29\n\t"
+			"vloadunpackld\t384(%[A1]),\t%%zmm30\n\t"
+			"vloadunpackhd\t448(%[A1]),\t%%zmm30\n\t"
+			"vloadunpackld\t448(%[A1]),\t%%zmm31\n\t"
+			"vloadunpackhd\t512(%[A1]),\t%%zmm31\n\t"
+			"1:\n\t"                                                                  // one row of V: 128 values, times the weight of this position for each query
+			"vprefetch0\t(%%r10)\n\t"
+			"vprefetch0\t64(%%r10)\n\t"
+			"vprefetch0\t128(%%r10)\n\t"
+			"vprefetch0\t192(%%r10)\n\t"
+			"vbroadcastss\t(%[P0]),\t%%zmm0\n\t"                                      // the softmax weights of this position
+			"vbroadcastss\t(%[P1]),\t%%zmm1\n\t"
+			"vfmadd231ps\t(%[V])%{float16%},\t%%zmm0,\t%%zmm16\n\t"                   // out += p * V (f16 -> f32, straight from memory)
+			"vfmadd231ps\t(%[V])%{float16%},\t%%zmm1,\t%%zmm24\n\t"
+			"vfmadd231ps\t32(%[V])%{float16%},\t%%zmm0,\t%%zmm17\n\t"
+			"vfmadd231ps\t32(%[V])%{float16%},\t%%zmm1,\t%%zmm25\n\t"
+			"vfmadd231ps\t64(%[V])%{float16%},\t%%zmm0,\t%%zmm18\n\t"
+			"vfmadd231ps\t64(%[V])%{float16%},\t%%zmm1,\t%%zmm26\n\t"
+			"vfmadd231ps\t96(%[V])%{float16%},\t%%zmm0,\t%%zmm19\n\t"
+			"vfmadd231ps\t96(%[V])%{float16%},\t%%zmm1,\t%%zmm27\n\t"
+			"vfmadd231ps\t128(%[V])%{float16%},\t%%zmm0,\t%%zmm20\n\t"
+			"vfmadd231ps\t128(%[V])%{float16%},\t%%zmm1,\t%%zmm28\n\t"
+			"vfmadd231ps\t160(%[V])%{float16%},\t%%zmm0,\t%%zmm21\n\t"
+			"vfmadd231ps\t160(%[V])%{float16%},\t%%zmm1,\t%%zmm29\n\t"
+			"vfmadd231ps\t192(%[V])%{float16%},\t%%zmm0,\t%%zmm22\n\t"
+			"vfmadd231ps\t192(%[V])%{float16%},\t%%zmm1,\t%%zmm30\n\t"
+			"vfmadd231ps\t224(%[V])%{float16%},\t%%zmm0,\t%%zmm23\n\t"
+			"vfmadd231ps\t224(%[V])%{float16%},\t%%zmm1,\t%%zmm31\n\t"
+			"add\t$4,\t%[P0]\n\t"
+			"add\t$4,\t%[P1]\n\t"
+			"add\t%[BV],\t%[V]\n\t"
+			"add\t%[BV],\t%%r10\n\t"
+			"dec\t%[N]\n\t"
+			"jnz\t1b\n\t"
+			"vpackstorelps\t%%zmm16,\t0(%[A0])\n\t"
+			"vpackstorehps\t%%zmm16,\t64(%[A0])\n\t"
+			"vpackstorelps\t%%zmm17,\t64(%[A0])\n\t"
+			"vpackstorehps\t%%zmm17,\t128(%[A0])\n\t"
+			"vpackstorelps\t%%zmm18,\t128(%[A0])\n\t"
+			"vpackstorehps\t%%zmm18,\t192(%[A0])\n\t"
+			"vpackstorelps\t%%zmm19,\t192(%[A0])\n\t"
+			"vpackstorehps\t%%zmm19,\t256(%[A0])\n\t"
+			"vpackstorelps\t%%zmm20,\t256(%[A0])\n\t"
+			"vpackstorehps\t%%zmm20,\t320(%[A0])\n\t"
+			"vpackstorelps\t%%zmm21,\t320(%[A0])\n\t"
+			"vpackstorehps\t%%zmm21,\t384(%[A0])\n\t"
+			"vpackstorelps\t%%zmm22,\t384(%[A0])\n\t"
+			"vpackstorehps\t%%zmm22,\t448(%[A0])\n\t"
+			"vpackstorelps\t%%zmm23,\t448(%[A0])\n\t"
+			"vpackstorehps\t%%zmm23,\t512(%[A0])\n\t"
+			"vpackstorelps\t%%zmm24,\t0(%[A1])\n\t"
+			"vpackstorehps\t%%zmm24,\t64(%[A1])\n\t"
+			"vpackstorelps\t%%zmm25,\t64(%[A1])\n\t"
+			"vpackstorehps\t%%zmm25,\t128(%[A1])\n\t"
+			"vpackstorelps\t%%zmm26,\t128(%[A1])\n\t"
+			"vpackstorehps\t%%zmm26,\t192(%[A1])\n\t"
+			"vpackstorelps\t%%zmm27,\t192(%[A1])\n\t"
+			"vpackstorehps\t%%zmm27,\t256(%[A1])\n\t"
+			"vpackstorelps\t%%zmm28,\t256(%[A1])\n\t"
+			"vpackstorehps\t%%zmm28,\t320(%[A1])\n\t"
+			"vpackstorelps\t%%zmm29,\t320(%[A1])\n\t"
+			"vpackstorehps\t%%zmm29,\t384(%[A1])\n\t"
+			"vpackstorelps\t%%zmm30,\t384(%[A1])\n\t"
+			"vpackstorehps\t%%zmm30,\t448(%[A1])\n\t"
+			"vpackstorelps\t%%zmm31,\t448(%[A1])\n\t"
+			"vpackstorehps\t%%zmm31,\t512(%[A1])\n\t"
+			: [N] "+r" (np), [P0] "+r" (p0), [P1] "+r" (p1), [V] "+r" (vp)
+			: [BV] "r" (bv), [A0] "r" (a0), [A1] "r" (a1)
+			: "zmm0", "zmm1", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31", "cc", "r10", "memory");
+}
+
+void ggml_knc_fa_pv_1x128(int n, const float * p0, const void * v, size_t bv, float * a0);
+void ggml_knc_fa_pv_1x128(int n, const float * p0, const void * v, size_t bv, float * a0)
+{
+  const char * vp = (const char *) v;
+  int np = n;
+  if (np <= 0) return;
+  __asm__ __volatile__ (
+			"lea\t(%[V],%[BV],4),\t%%r10\n\t"                                         // r10: 4 rows of V ahead, for the prefetch
+			"vloadunpackld\t0(%[A0]),\t%%zmm16\n\t"                                   // the output rows of the query (128 floats), at any alignment
+			"vloadunpackhd\t64(%[A0]),\t%%zmm16\n\t"
+			"vloadunpackld\t64(%[A0]),\t%%zmm17\n\t"
+			"vloadunpackhd\t128(%[A0]),\t%%zmm17\n\t"
+			"vloadunpackld\t128(%[A0]),\t%%zmm18\n\t"
+			"vloadunpackhd\t192(%[A0]),\t%%zmm18\n\t"
+			"vloadunpackld\t192(%[A0]),\t%%zmm19\n\t"
+			"vloadunpackhd\t256(%[A0]),\t%%zmm19\n\t"
+			"vloadunpackld\t256(%[A0]),\t%%zmm20\n\t"
+			"vloadunpackhd\t320(%[A0]),\t%%zmm20\n\t"
+			"vloadunpackld\t320(%[A0]),\t%%zmm21\n\t"
+			"vloadunpackhd\t384(%[A0]),\t%%zmm21\n\t"
+			"vloadunpackld\t384(%[A0]),\t%%zmm22\n\t"
+			"vloadunpackhd\t448(%[A0]),\t%%zmm22\n\t"
+			"vloadunpackld\t448(%[A0]),\t%%zmm23\n\t"
+			"vloadunpackhd\t512(%[A0]),\t%%zmm23\n\t"
+			"1:\n\t"                                                                  // one row of V: 128 values, times the weight of this position for each query
+			"vprefetch0\t(%%r10)\n\t"
+			"vprefetch0\t64(%%r10)\n\t"
+			"vprefetch0\t128(%%r10)\n\t"
+			"vprefetch0\t192(%%r10)\n\t"
+			"vbroadcastss\t(%[P0]),\t%%zmm0\n\t"                                      // the softmax weights of this position
+			"vfmadd231ps\t(%[V])%{float16%},\t%%zmm0,\t%%zmm16\n\t"                   // out += p * V (f16 -> f32, straight from memory)
+			"vfmadd231ps\t32(%[V])%{float16%},\t%%zmm0,\t%%zmm17\n\t"
+			"vfmadd231ps\t64(%[V])%{float16%},\t%%zmm0,\t%%zmm18\n\t"
+			"vfmadd231ps\t96(%[V])%{float16%},\t%%zmm0,\t%%zmm19\n\t"
+			"vfmadd231ps\t128(%[V])%{float16%},\t%%zmm0,\t%%zmm20\n\t"
+			"vfmadd231ps\t160(%[V])%{float16%},\t%%zmm0,\t%%zmm21\n\t"
+			"vfmadd231ps\t192(%[V])%{float16%},\t%%zmm0,\t%%zmm22\n\t"
+			"vfmadd231ps\t224(%[V])%{float16%},\t%%zmm0,\t%%zmm23\n\t"
+			"add\t$4,\t%[P0]\n\t"
+			"add\t%[BV],\t%[V]\n\t"
+			"add\t%[BV],\t%%r10\n\t"
+			"dec\t%[N]\n\t"
+			"jnz\t1b\n\t"
+			"vpackstorelps\t%%zmm16,\t0(%[A0])\n\t"
+			"vpackstorehps\t%%zmm16,\t64(%[A0])\n\t"
+			"vpackstorelps\t%%zmm17,\t64(%[A0])\n\t"
+			"vpackstorehps\t%%zmm17,\t128(%[A0])\n\t"
+			"vpackstorelps\t%%zmm18,\t128(%[A0])\n\t"
+			"vpackstorehps\t%%zmm18,\t192(%[A0])\n\t"
+			"vpackstorelps\t%%zmm19,\t192(%[A0])\n\t"
+			"vpackstorehps\t%%zmm19,\t256(%[A0])\n\t"
+			"vpackstorelps\t%%zmm20,\t256(%[A0])\n\t"
+			"vpackstorehps\t%%zmm20,\t320(%[A0])\n\t"
+			"vpackstorelps\t%%zmm21,\t320(%[A0])\n\t"
+			"vpackstorehps\t%%zmm21,\t384(%[A0])\n\t"
+			"vpackstorelps\t%%zmm22,\t384(%[A0])\n\t"
+			"vpackstorehps\t%%zmm22,\t448(%[A0])\n\t"
+			"vpackstorelps\t%%zmm23,\t448(%[A0])\n\t"
+			"vpackstorehps\t%%zmm23,\t512(%[A0])\n\t"
+			: [N] "+r" (np), [P0] "+r" (p0), [V] "+r" (vp)
+			: [BV] "r" (bv), [A0] "r" (a0)
+			: "zmm0", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "cc", "r10", "memory");
+}
+
 // The nrc == 2 path of ggml_vec_dot_q5_K_q8_K(). Called from there.
 void ggml_vec_dot_q5_K_q8_K_2x2(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by)
 {

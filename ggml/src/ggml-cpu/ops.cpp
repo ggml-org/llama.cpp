@@ -10,6 +10,11 @@
 
 #if defined(__k1om__)
 #include "arch/knc/knc-vec.h"
+// the KNC tile kernels in arch/knc/quants.c, for the flash attention
+extern "C" void ggml_knc_f16_f32_8x2(int n, const void * x, size_t bx, const float * y0, const float * y1, float * s0, float * s1);
+extern "C" void ggml_knc_f16_f32_8x1(int n, const void * x, size_t bx, const float * y0, float * s0);
+extern "C" void ggml_knc_fa_pv_2x128(int n, const float * p0, const float * p1, const void * v, size_t bv, float * a0, float * a1);
+extern "C" void ggml_knc_fa_pv_1x128(int n, const float * p0, const void * v, size_t bv, float * a0);
 #endif
 
 #include <algorithm>
@@ -9466,6 +9471,27 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
+#if defined(__k1om__)
+            // KNC: KQ = Q K^T straight from the F16 rows of K, 8 positions x 2 queries per tile kernel,
+            // instead of converting and transposing K into K_f32 and a plain C GEMM.
+            const bool knc_kq = k_type == GGML_TYPE_F16 && !kv_rows && DK % 32 == 0 && kv_tile % 8 == 0 &&
+                                nbk1 % 32 == 0 && nbk2 % 32 == 0 && nbk3 % 32 == 0 && ((uintptr_t) k->data) % 32 == 0;
+            if (knc_kq) {
+                const char  * k_base = (const char *) k->data + ic*nbk1 + ik2*nbk2 + ik3*nbk3;
+                const float * Qf     = (const float *) Q_q;
+                for (int tq = 0; tq < tile_rows; tq += 2) {
+                    for (int tk = 0; tk < kv_tile; tk += 8) {
+                        if (tq + 1 < tile_rows) {
+                            ggml_knc_f16_f32_8x2(DK, k_base + tk*nbk1, nbk1, Qf + tq*DK, Qf + (tq + 1)*DK,
+                                                 KQ + tq*KV_TILE_SZ + tk, KQ + (tq + 1)*KV_TILE_SZ + tk);
+                        } else {
+                            ggml_knc_f16_f32_8x1(DK, k_base + tk*nbk1, nbk1, Qf + tq*DK, KQ + tq*KV_TILE_SZ + tk);
+                        }
+                    }
+                }
+            } else
+#endif
+            {
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
             for (int tk = 0; tk < kv_tile; tk++) {
@@ -9489,6 +9515,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
             memset(KQ, 0, tile_rows * KV_TILE_SZ * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, tile_rows, DK, KV_TILE_SZ);
+            }
             ggml_vec_scale_f32(tile_rows * KV_TILE_SZ, KQ, scale);
 
             if (logit_softcap != 0.0f) {
@@ -9544,6 +9571,28 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
 
             // V accumulation: VKQ32 += softmax(KQ) * V
+#if defined(__k1om__)
+            // KNC: straight from the F16 rows of V, two queries at a time, the outputs in registers.
+            const bool knc_pv = v_type == GGML_TYPE_F16 && !kv_rows && DV == 128 &&
+                                nbv1 % 32 == 0 && nbv2 % 32 == 0 && nbv3 % 32 == 0 && ((uintptr_t) v->data) % 32 == 0;
+            if (knc_pv) {
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    if (skip[tq]) {
+                        memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
+                    }
+                }
+                const char * v_base = (const char *) v->data + ic*nbv1 + iv2*nbv2 + iv3*nbv3;
+                for (int tq = 0; tq < tile_rows; tq += 2) {
+                    if (tq + 1 < tile_rows) {
+                        ggml_knc_fa_pv_2x128(kv_tile, KQ + tq*KV_TILE_SZ, KQ + (tq + 1)*KV_TILE_SZ, v_base, nbv1,
+                                             VKQ32 + tq*DV, VKQ32 + (tq + 1)*DV);
+                    } else {
+                        ggml_knc_fa_pv_1x128(kv_tile, KQ + tq*KV_TILE_SZ, v_base, nbv1, VKQ32 + tq*DV);
+                    }
+                }
+            } else
+#endif
+            {
             // Pack V tile to contiguous F32, zero-padded
             for (int tk = 0; tk < kv_tile; tk++) {
                 const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
@@ -9564,6 +9613,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
             simd_gemm(VKQ32, KQ, V32, tile_rows, KV_TILE_SZ, DV);
+            }
         }
 
         // sinks (apply only to valid rows in the tile)
