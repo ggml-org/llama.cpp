@@ -1,5 +1,11 @@
 #include "models.h"
 
+ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+    ggml_prec_set_acc(cur, GGML_PREC_BF16);
+    return cur;
+}
+
 // MuseGlimmer vision encoder: 50-layer ViT with 2D RoPE, sparse block-diagonal
 // window attention (every 4th + last layer global), pixel-shuffle downsample, then
 // adapter MLP + LLM's vision_projection.

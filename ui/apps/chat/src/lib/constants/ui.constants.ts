@@ -10,7 +10,6 @@ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SidebarAction, TitlebarLayout, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -167,6 +166,8 @@ export const SETTINGS_DIALOG_MAX_WIDTH = {
 	WITH_MENU: 'md:max-w-236!',
 	WITHOUT_MENU: 'md:max-w-176!'
 } as const;
+/** The settings dialog's height cap: as tall as General alone, so the menu does not make it taller. */
+export const SETTINGS_DIALOG_MAX_HEIGHT = 'md:max-h-[min(calc(100vh-4rem),39.375rem)]!';
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '20rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
@@ -222,8 +223,7 @@ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
- * own setting.
+ * the models, waiting behind their own setting, and the settings.
  */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
@@ -239,11 +239,6 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
-	},
-	{
-		action: SidebarAction.MCP_SERVERS,
-		icon: McpLogo,
-		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,
