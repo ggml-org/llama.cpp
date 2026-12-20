@@ -802,9 +802,10 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
     }
 
     // narrow path (small nrows): we're memory bound in this case so do longer, skinny tiled in order
-    // to have contiguous reads and improve memory bandwidth
-    if (nrows <= TILED_MICRO) {
-        const int k_extent = ggml_tiled_narrow_k_extent(nrows, ne00);
+    // to have contiguous reads and improve memory bandwidth. The extent must divide ne00, or the
+    // k loop below would never advance; otherwise fall through to the per-slab path
+    const int k_extent = nrows <= TILED_MICRO ? ggml_tiled_narrow_k_extent(nrows, ne00) : 0;
+    if (k_extent > 0) {
         const int num_k = k_extent / TILED_TILE_K;
         for (int64_t k0 = 0; k0 < ne00; k0 += k_extent) {
             const int kstart = (int) (k0 / TILED_TILE_K);
@@ -1016,10 +1017,12 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
             // result buffer zeroed once per macrotile
             memset(ws->acc, 0, (size_t)TILED_TILE_ROWS * TILED_TILE_ROWS * sizeof(float));
 
-            if (n_src1 <= TILED_MICRO) {
-                // narrow path: if we have few enough rows, we're memory bound
-                // Do longer, skinner tiles so we have longer contiguous reads and improve bandwidth
-                const int k_extent = ggml_tiled_narrow_k_extent(n_src1, ne00);
+            // narrow path: if we have few enough rows, we're memory bound
+            // Do longer, skinner tiles so we have longer contiguous reads and improve bandwidth.
+            // The extent must divide ne00, or the k loop below would never advance; otherwise
+            // fall through to the per-slab path
+            const int k_extent = n_src1 <= TILED_MICRO ? ggml_tiled_narrow_k_extent(n_src1, ne00) : 0;
+            if (k_extent > 0) {
                 const int num_k = k_extent / TILED_TILE_K;
                 for (int64_t k0 = 0; k0 < ne00; k0 += k_extent) {
                     const int kstart = (int) (k0 / TILED_TILE_K);
