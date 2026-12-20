@@ -94,6 +94,8 @@ export const MCP_SIGN_IN_TEXT = {
 	CANCEL: 'Cancel',
 	FINISH: 'Finish signing in',
 	FINISH_DETAIL: 'In the window that opened.',
+	HF_ALREADY_SIGNED_IN:
+		'You are already signed in with Hugging Face, as when sharing traces. This server uses the same account.',
 	HF_DETAIL: 'Lets this server act as you on the Hugging Face Hub.',
 	HF_SIGNED_IN_DETAIL: 'This server uses your Hugging Face account.',
 	HF_TITLE: 'Use your Hugging Face account',

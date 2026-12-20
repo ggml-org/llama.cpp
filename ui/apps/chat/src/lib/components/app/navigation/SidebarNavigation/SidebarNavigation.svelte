@@ -10,7 +10,6 @@
 		DialogDiscoverModels,
 		DialogGroup,
 		DialogGroupPicker,
-		DialogMcpServers,
 		DialogSearch,
 		DialogSettingsChat,
 		ModelsManagerModelDrawer,
@@ -22,7 +21,6 @@
 	} from '#lib/components/app/index.ts';
 	import {
 		ROUTES,
-		SETTINGS_SECTION_SLUGS,
 		SIDEBAR_COLLAPSE_WIDTH,
 		SIDEBAR_COLLAPSED_WIDTH,
 		SIDEBAR_CONTENT_FADE_MS,
@@ -594,10 +592,6 @@
 				openDialog(() => uiStore.openModelsManager());
 
 				break;
-			case SidebarAction.MCP_SERVERS:
-				openDialog(() => uiStore.openMcpServers());
-
-				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
 				openSettingsAt(null);
@@ -608,17 +602,7 @@
 
 	/** Opens the settings on a section and a setting in it, or on their first page. */
 	function openSettingsAt(target: SettingsTarget | null): void {
-		// the MCP servers have a dialog of their own, reached from the sidebar while Enable MCP is
-		// on; while it is off, the settings open on their first page, where its switch is
-		const isMcpServers = target?.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS;
-
-		if (isMcpServers && uiStore.isSidebarActionShown(SidebarAction.MCP_SERVERS)) {
-			openDialog(() => uiStore.openMcpServers());
-
-			return;
-		}
-
-		settingsTarget = isMcpServers ? null : target;
+		settingsTarget = target;
 
 		// the sheet rises over the sidebar, which stays open behind it
 		if (isOnMobile) settingsSheetOpen = true;
@@ -857,8 +841,6 @@
 {/if}
 
 <DialogSearch bind:open={searchOpen} onOpenSetting={openSettingsAt} />
-
-<DialogMcpServers bind:open={uiStore.mcpServersOpen} />
 
 <DialogDiscoverModels bind:open={uiStore.discoverModelsOpen} />
 
