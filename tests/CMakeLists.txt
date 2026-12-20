@@ -401,6 +401,8 @@ else()
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+# the kernel-set selection guard in this test must see the same ISA macros as the cpu backend it tests
+target_compile_options(test-tiled-mulmat PRIVATE ${GGML_CPU_ARCH_FLAGS})
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")

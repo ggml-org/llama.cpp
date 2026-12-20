@@ -723,6 +723,12 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
     target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 
+    if (NOT tag_name)
+        # expose the default backend's arch flags so test targets can compile with the same ISA macros as this backend;
+        # ALL_VARIANTS builds (all variants tagged) intentionally leave it empty
+        set(GGML_CPU_ARCH_FLAGS "${ARCH_FLAGS}" CACHE INTERNAL "")
+    endif()
+
     if (EMSCRIPTEN)
         set_target_properties(${GGML_CPU_NAME} PROPERTIES COMPILE_FLAGS "-msimd128")
     endif()
