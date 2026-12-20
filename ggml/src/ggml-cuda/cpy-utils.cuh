@@ -17,13 +17,21 @@ static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val,
 static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, block_q4_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
+    int has_nan = 0;
 
     for (int j = 0; j < QK4_0; ++j) {
         const float v = x[j];
+        has_nan |= isnan(v) != 0;
         if (amax < fabsf(v)) {
             amax = fabsf(v);
             vmax = v;
         }
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = vmax / -8;
@@ -74,13 +82,22 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
 static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, block_q5_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
+    int has_nan = 0;
 
     for (int j = 0; j < QK5_0; ++j) {
         const float v = x[j];
+        has_nan |= isnan(v) != 0;
         if (amax < fabsf(v)) {
             amax = fabsf(v);
             vmax = v;
         }
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qh, 0, sizeof(y->qh));
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d  = vmax / -16;
@@ -136,10 +153,18 @@ static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, blo
 
 static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, block_q8_0 * __restrict__ y) {
     float amax = 0.0f; // absolute max
+    int has_nan = 0;
 
     for (int j = 0; j < QK8_0; j++) {
         const float v = x[j];
+        has_nan |= isnan(v) != 0;
         amax = fmaxf(amax, fabsf(v));
+    }
+
+    if (has_nan) {
+        y->d = NAN;
+        memset(y->qs, 0, sizeof(y->qs));
+        return;
     }
 
     const float d = amax / ((1 << 7) - 1);

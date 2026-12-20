@@ -117,13 +117,21 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
+        int has_nan = 0;
 
         for (int j = 0; j < qk; j++) {
             const float v = x[i*qk + j];
+            has_nan |= isnan(v) != 0;
             if (amax < fabsf(v)) {
                 amax = fabsf(v);
                 max  = v;
             }
+        }
+
+        if (has_nan) {
+            y[i].d = GGML_FP32_TO_FP16(NAN);
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
         }
 
         const float d  = max / -8;
@@ -191,13 +199,22 @@ void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_REST
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
+        int has_nan = 0;
 
         for (int j = 0; j < qk; j++) {
             const float v = x[i*qk + j];
+            has_nan |= isnan(v) != 0;
             if (amax < fabsf(v)) {
                 amax = fabsf(v);
                 max  = v;
             }
+        }
+
+        if (has_nan) {
+            y[i].d = GGML_FP32_TO_FP16(NAN);
+            memset(y[i].qh, 0, sizeof(y[i].qh));
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
         }
 
         const float d  = max / -16;
@@ -276,10 +293,18 @@ void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GGML_REST
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
+        int has_nan = 0;
 
         for (int j = 0; j < QK8_0; j++) {
             const float v = x[i*QK8_0 + j];
+            has_nan |= isnan(v) != 0;
             amax = MAX(amax, fabsf(v));
+        }
+
+        if (has_nan) {
+            y[i].d = GGML_FP32_TO_FP16(NAN);
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
         }
 
         const float d = amax / ((1 << 7) - 1);
