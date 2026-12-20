@@ -62,7 +62,9 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 
     ggml_tensor * res;
 
-    if (!ggml_is_contiguous(cur)) {
+    // View ops other than RESHAPE can become contiguous at n_tokens == 1,
+    // flipping this node between CONT and RESHAPE across batches.
+    if (!ggml_is_contiguous(cur) || (cur->view_src != nullptr && cur->op != GGML_OP_RESHAPE)) {
         res = ggml_cont_2d(ctx, cur, n, ggml_nelements(cur)/n);
     } else {
         res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);
