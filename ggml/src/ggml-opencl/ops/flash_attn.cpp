@@ -625,17 +625,64 @@ bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend
     return true;
 }
 
+// MQ decode with K bound as an image1d_buffer_t, so K is read through the texture cache.
+// Built for the X2E where one workgroup owns the whole gqa group (head_sub 1): with
+// head_sub > 1 each KV row is read several times and the image path loses. DK=512 at
+// gqa 2 (gemma-4-E4B MTP drafter) also loses and is left out.
+// GGML_OPENCL_FA_MQ_KIMG=0/1 turns it off/on on any Adreno.
+static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_context * backend_ctx,
+                                                          const ggml_opencl_fa_dim * cfg, int gqa) {
+    const int dk = cfg->dk;
+    const int dv = cfg->dv;
+    const std::tuple<int, int, int> key = {dk, dv, gqa};
+    auto & fa = backend_ctx->fa;
+    static const int env = [] {
+        const char * e = getenv("GGML_OPENCL_FA_MQ_KIMG");
+        return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool on = env >= 0 ? env == 1 :
+                    (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && !(dk == 512 && gqa == 2));
+    if (!on || dk == 64 || dk == 128 || fa.f32_f16_mq_decode_k_img.count(key) > 0 ||
+        fa.f32_f16_mq_decode_hs.count(key) == 0 || fa.f32_f16_mq_decode_hs.at(key) != 1) {
+        return;
+    }
+    // V loads moved ahead of the K dot; slower at MQ_GQA 2
+    const std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, FA_VARIANT_F32_F16) +
+                             " -D FA_MQ_ONLY -D FA_MQ_SPLIT_ONLY -D FA_MQ_KIMG -D FA_HEAD_SUB=1" +
+                             " -D MQ_GQA=" + std::to_string(gqa) +
+                             (gqa != 2 ? " -D FA_MQS_VPRE" : "");
+    const std::string src = ggml_opencl_fa_kernel_src(FA_VARIANT_F32_F16);
+    const char * kernel_name = "flash_attn_f32_f16_q1_vec_mq_split_k_img";
+    for (int nsg = 4; nsg >= 1; nsg /= 2) {
+        const size_t wg = 64 * nsg;
+        cl_program prog = build_program_from_source_ex(
+            backend_ctx->context, backend_ctx->device, src.c_str(),
+            opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg),
+            /*fatal=*/false, "fa f32_f16 mq decode k_img", backend_ctx->queue);
+        if (!prog) {
+            continue;
+        }
+        cl_int err;
+        cl_kernel kernel = clCreateKernel(prog, kernel_name, &err);
+        clReleaseProgram(prog);
+        if (err != CL_SUCCESS) {
+            continue;
+        }
+        if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, kernel, wg, kernel_name, dk, dv)) {
+            clReleaseKernel(kernel);
+            continue;
+        }
+        fa.f32_f16_mq_decode_k_img[key] = kernel;
+        fa.f32_f16_mq_decode_k_img_wg[key] = wg;
+        return;
+    }
+}
+
 static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context * backend_ctx, int dk, int dv, int gqa) {
     const std::tuple<int, int, int> key = {dk, dv, gqa};
     auto & fa = backend_ctx->fa;
     if (fa.f32_f16_mq_decode.count(key) > 0 || fa.f32_f16_mq_decode_attempted.count(key) > 0 ||
         backend_ctx->kernel_compile_opts.empty()) {
-        return;
-    }
-    if (gqa == 4 && dk != 128 && fa.f32_f16_q1_vec_mq_split.count({dk, dv}) > 0) {
-        fa.f32_f16_mq_decode[key] = fa.f32_f16_q1_vec_mq_split.at({dk, dv});
-        fa.f32_f16_mq_decode_wg[key] = 256;
-        fa.f32_f16_mq_decode_hs[key] = 1;
         return;
     }
     fa.f32_f16_mq_decode_attempted.insert(key);
@@ -649,9 +696,18 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
     if (cfg == nullptr) {
         return;
     }
+    if (gqa == 4 && dk != 128 && fa.f32_f16_q1_vec_mq_split.count({dk, dv}) > 0) {
+        fa.f32_f16_mq_decode[key] = fa.f32_f16_q1_vec_mq_split.at({dk, dv});
+        fa.f32_f16_mq_decode_wg[key] = 256;
+        fa.f32_f16_mq_decode_hs[key] = 1;
+        ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(backend_ctx, cfg, gqa);
+        return;
+    }
 
     const bool cluster = dk == 64 || dk == 128;
+    // an odd ratio (Llama-3.2-3B: 24 Q heads over 8 KV heads) cannot be split, so one group takes all of it
     const int head_sub = gqa == 16 ? (cluster ? 4 : 8) :
+                         gqa % 2   ? 1 :
                          cluster   ? 2 : (gqa == 8 ? (dk == 512 ? 4 : 2) : 1);
     const int nsg_max = dk == 64 ? 1 : (dk == 128 || (gqa == 8 && dk == 256) ? 2 : 4);
     const char * kernel_name = cluster ? "flash_attn_f32_f16_q1_vec_mq_split_c8" : "flash_attn_f32_f16_q1_vec_mq_split";
@@ -684,6 +740,7 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
         fa.f32_f16_mq_decode[key] = kernel;
         fa.f32_f16_mq_decode_wg[key] = wg;
         fa.f32_f16_mq_decode_hs[key] = head_sub;
+        ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(backend_ctx, cfg, gqa);
         return;
     }
 }
@@ -3697,6 +3754,286 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     return true;
 }
 
+// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512
+// (96, DK/DV 96/64, 192/128, 320/256, 576/512; 80 and 112 with f16 K/V only), f32 Q, f16 / q8_0 / q4_0 K and V
+// (same type), f16 mask or none, logit softcap, ALiBi, KV length a multiple of 64.
+// Program index of a K/V head size pair; the order matches the builder in mul_mat_adreno.cpp.
+static int ggml_cl_fa_coopmat_hd_idx(int64_t dk, int64_t dv) {
+    static const int hds[11][2] = { { 64, 64 }, { 128, 128 }, { 256, 256 }, { 512, 512 }, { 80, 80 }, { 96, 96 }, { 112, 112 },
+                                    { 96, 64 }, { 192, 128 }, { 320, 256 }, { 576, 512 } };
+    for (int i = 0; i < 11; i++) {
+        if (hds[i][0] == dk && hds[i][1] == dv) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
+    return t == GGML_TYPE_F16 ? 0 : t == GGML_TYPE_Q8_0 ? 1 : t == GGML_TYPE_Q4_0 ? 2 : -1;
+}
+
+bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
+    const int hi = ggml_cl_fa_coopmat_hd_idx(op->src[0]->ne[0], op->src[2]->ne[0]);
+    const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
+    // kernels are built lazily (first buffer allocation), after supports_op is first asked:
+    // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible || hi < 0 || ti < 0 || (ti != 0 && (hi == 4 || hi == 6)) ||
+        (backend_ctx->kernels_loaded && backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr)) {
+        return false;
+    }
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * sinks = op->src[4];
+    // f16 K/V: the generic kernels are faster at DK 512 and for DK 256 decode (gemma-4 E4B on the 850)
+    if (k->type == GGML_TYPE_F16 && (q->ne[0] == 512 || (q->ne[0] == 256 && q->ne[1] < 64))) {
+        return false;
+    }
+    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+        return false;
+    }
+    // no mask (encoders): the kernel reads a zero row instead
+    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] ||
+                            mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[0] != sizeof(ggml_fp16_t))) {
+        return false;
+    }
+    if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != op->src[0]->ne[2] ||
+                             !ggml_is_contiguous(sinks))) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || v->type != k->type || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
+    const size_t kv_ts = ggml_type_size(k->type);
+    const int64_t n_head = q->ne[2], n_head_kv = k->ne[2];
+    return k->ne[0] == q->ne[0] &&
+           k->ne[1] % 64 == 0 && v->ne[1] == k->ne[1] &&
+           q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+           n_head_kv > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 64 && v->ne[2] == n_head_kv &&
+           q->nb[0] == sizeof(float) && k->nb[0] == kv_ts && v->nb[0] == kv_ts &&
+           (k->nb[1] % 2) == 0 && (v->nb[1] % 2) == 0 &&
+           (k->nb[2] % 2) == 0 && (v->nb[2] % 2) == 0 && (k->view_offs % 2) == 0 && (v->view_offs % 2) == 0 &&
+           ggml_is_contiguous(op);
+}
+
+static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int dv = v->ne[0];
+    const int hd_idx = ggml_cl_fa_coopmat_hd_idx(q->ne[0], dv);
+    // q8_0 / q4_0 prefill: dequantize K and V to f16 once and run the f16 kernel, instead of every query
+    // head and 64-row tile dequantizing the same blocks inside the kernel (which also spills). Costs one
+    // layer's K and V in f16. Qwen3-4B pp512 @ d4096 on the 850: q8_0 K/V 468 -> 596 t/s, q4_0 479 -> 594
+    // (f16 K/V 594). GGML_OPENCL_FA_COOPMAT_QDEQ=0 keeps the quantized build.
+    static const bool qdeq_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_QDEQ"); return !(e && e[0] == '0'); }();
+    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 && q->ne[0] != 512 &&
+                      backend_ctx->fa.fa_coopmat[0][hd_idx].plain != nullptr &&
+                      backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
+    const auto & fk = backend_ctx->fa.fa_coopmat[qdeq ? 0 : ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
+    if (fk.plain == nullptr) {
+        GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
+                   "set GGML_OPENCL_FA_COOPMAT=0");
+    }
+
+    const int n_q       = q->ne[1];
+    const int n_kv      = k->ne[1];
+    const int n_head    = q->ne[2];
+    const int n_head_kv = k->ne[2];
+    const int G         = n_head / n_head_kv;
+    float scale, max_bias, softcap;
+    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    if (softcap != 0.0f) {
+        scale /= softcap;
+    }
+    const int   n_head_log2 = 1 << (int) floorf(log2f((float) n_head));
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+    // small batches (decode, spec verify): fold the G query heads sharing a kv head into one wave,
+    // and split the KV across waves when there are too few of them to fill the GPU
+    const int F       = (n_q < 64 && G > 1) ? G : 1;
+    const int T       = 64 / F;
+    const int n_rowwg = (n_q + T - 1) / T;
+    const int n_waves = n_rowwg * (F == 1 ? n_head : n_head_kv) * fk.ndv;
+    int n_split = 1;
+    if (n_waves < 48) {
+        n_split = std::max(1, std::min(4, n_kv / 256));
+    }
+    int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    // n_q * G <= 4 query rows per kv head (decode at GQA 1-4, spec verify of up to 4 tokens at GQA 1) on the vector
+    // kernel, split to about 512 waves: Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B
+    // 23.7 -> 25.7. More rows would need a second wave per kv head re-reading the KV: the matrix unit kernel,
+    // which takes up to 64 rows per KV pass, is faster there.
+    const bool use_vec = fk.vec && n_q * G <= 4;
+    if (use_vec) {
+        n_split = std::max(1, std::min(n_kv / 128, (512 + n_head_kv - 1) / n_head_kv));
+        kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    }
+
+    auto * eq = (ggml_tensor_extra_cl *) q->extra;
+    auto * ek = (ggml_tensor_extra_cl *) k->extra;
+    auto * ev = (ggml_tensor_extra_cl *) v->extra;
+    auto * em = mask ? (ggml_tensor_extra_cl *) mask->extra : nullptr;
+    auto * ed = (ggml_tensor_extra_cl *) dst->extra;
+    const ggml_tensor * sinks = dst->src[4];
+    auto * es = sinks ? (ggml_tensor_extra_cl *) sinks->extra : nullptr;
+    // no mask: every row reads one zero row (stride 0), kept across calls
+    cl_mem   buf_m;
+    cl_ulong offm, nbm1;
+    if (em) {
+        buf_m = em->data_device;
+        offm  = em->offset + mask->view_offs;
+        nbm1  = mask->nb[1];
+    } else {
+        auto & zm = backend_ctx->fa.prealloc_fa_cm_zero_mask;
+        const size_t zm_size = (size_t) n_kv * sizeof(ggml_fp16_t);
+        if (zm.size < zm_size) {
+            zm.allocate(backend_ctx->context, zm_size);
+            const cl_ushort zero = 0;
+            CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, zm.buffer, &zero, sizeof(zero), 0, zm.size, 0, NULL, NULL));
+        }
+        buf_m = zm.buffer;
+        offm  = 0;
+        nbm1  = 0;
+    }
+    // without sinks the mask buffer is passed as a placeholder
+    cl_mem   buf_s     = es ? es->data_device : buf_m;
+    cl_ulong offs      = es ? es->offset + sinks->view_offs : 0;
+    cl_int   has_sinks = es ? 1 : 0;
+
+    // base buffers + byte offsets: no per-call sub-buffers (host cost matters at decode)
+    cl_ulong offq = eq->offset + q->view_offs;
+    cl_ulong offk = ek->offset + k->view_offs;
+    cl_ulong offv = ev->offset + v->view_offs;
+    cl_ulong offd = ed->offset + dst->view_offs;
+
+    const size_t part_rows = (size_t) n_split * n_head * n_q;
+    backend_ctx->fa.prealloc_fa_cm_part_o.allocate(backend_ctx->context,  std::max<size_t>(16, n_split > 1 ? part_rows * dv * sizeof(float) : 16));
+    backend_ctx->fa.prealloc_fa_cm_part_ml.allocate(backend_ctx->context, std::max<size_t>(16, n_split > 1 ? part_rows * 2 * sizeof(float) : 16));
+
+    cl_ulong nbq1 = q->nb[1], nbq2 = q->nb[2];
+    cl_ulong nbk1 = k->nb[1], nbk2 = k->nb[2];
+    cl_ulong nbv1 = v->nb[1], nbv2 = v->nb[2];
+
+    // q8_0 / q4_0 K/V that set_tensor stored as SoA (not the KV cache, which set_rows keeps AoS): read an AoS copy
+    cl_mem buf_k = ek->data_device;
+    cl_mem buf_v = ev->data_device;
+    ggml_cl_flash_attn_temp_buffer temp_k_aos;
+    ggml_cl_flash_attn_temp_buffer temp_v_aos;
+    cl_ulong nb3_unused;
+    ggml_cl_flash_attn_reconstruct_aos(backend_ctx, k, temp_k_aos, buf_k, offk, nbk1, nbk2, nb3_unused);
+    ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, temp_v_aos, buf_v, offv, nbv1, nbv2, nb3_unused);
+    if (qdeq) {
+        const auto & fq = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
+        auto deq = [&](const ggml_tensor * t, ggml_cl_buffer & out, cl_mem & buf, cl_ulong & off, cl_ulong & nb1, cl_ulong & nb2) {
+            const cl_int nblk0 = (cl_int) (t->ne[0] / 32), ne1 = (cl_int) t->ne[1], n = nblk0 * ne1 * (cl_int) t->ne[2];
+            out.allocate(backend_ctx->context, (size_t) n * 32 * sizeof(cl_half));
+            cl_uint ai = 0;
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_mem),   &buf));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &off));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &nb1));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_ulong), &nb2));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &nblk0));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &ne1));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_int),   &n));
+            CL_CHECK(clSetKernelArg(fq.deq, ai++, sizeof(cl_mem),   &out.buffer));
+            size_t g[3] = { (size_t) (n + 63) / 64 * 64, 1, 1 }, l[3] = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(fq.deq, 1, g, l, dst);
+            buf = out.buffer;
+            off = 0;
+            nb1 = (cl_ulong) t->ne[0] * sizeof(cl_half);
+            nb2 = nb1 * ne1;
+        };
+        deq(k, backend_ctx->fa.prealloc_fa_cm_k16, buf_k, offk, nbk1, nbk2);
+        deq(v, backend_ctx->fa.prealloc_fa_cm_v16, buf_v, offv, nbv1, nbv2);
+    }
+
+    cl_kernel kn = use_vec ? fk.vec : (F > 1 && fk.sb) ? fk.sb : fk.plain;
+    // DV = 256 prefill: splitting O over two waves (each recomputing S, 1.5x the QK work) halves the
+    // accumulators. pp512 @ d4096 on the 850: gemma-3-4b 855 -> 963, Qwen3.5-4B 560 -> 593,
+    // gemma-3-1b 2415 -> 2782. GGML_OPENCL_FA_COOPMAT_256_SPLIT=0 keeps the plain build.
+    static const bool split256 = [] {
+        const char * e = getenv("GGML_OPENCL_FA_COOPMAT_256_SPLIT");
+        return !(e && e[0] == '0');
+    }();
+    int dv_waves = fk.ndv;
+    if (!use_vec && F == 1 && fk.prefill && split256) {
+        kn = fk.prefill;
+        dv_waves = 2;
+    }
+    cl_uint a = 0;
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &eq->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offq));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq2));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_k));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offk));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbk1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbk2));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_v));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offv));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbv1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbv2));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_m));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offm));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbm1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &ed->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &backend_ctx->fa.prealloc_fa_cm_part_o.buffer));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &backend_ctx->fa.prealloc_fa_cm_part_ml.buffer));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_q));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_kv));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_kv));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &scale));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      use_vec ? &G : &F));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &kv_per_split));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_s));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offs));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_int),   &has_sinks));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &softcap));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &max_bias));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m0));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m1));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_log2));
+
+    size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
+    size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
+    if (use_vec) {
+        lws[0] = 64;
+        gws[0] = 64;
+        gws[1] = (size_t) n_head_kv;
+    }
+    backend_ctx->enqueue_ndrange_kernel(kn, 3, gws, lws, dst);
+
+    if (n_split > 1) {
+        cl_kernel kr = fk.reduce;
+        a = 0;
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &backend_ctx->fa.prealloc_fa_cm_part_o.buffer));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &backend_ctx->fa.prealloc_fa_cm_part_ml.buffer));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &ed->data_device));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_ulong), &offd));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_q));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_head));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_split));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &buf_s));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_ulong), &offs));
+        CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_int), &has_sinks));
+        size_t rgws[3] = { (size_t) dv, (size_t) n_head, (size_t) n_q };
+        size_t rlws[3] = { (size_t) (dv % 64 == 0 ? 64 : 16), 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
+    }
+}
+
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -3731,6 +4068,11 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     }
 #endif
 
+    if (ggml_cl_fa_coopmat_can_use(backend_ctx, dst)) {
+        ggml_cl_fa_coopmat_run(backend, dst);
+        return;
+    }
+
     // Compile DK512 decode separately from the prefill programs.
     const bool fa_decode_only_512 = (d_head_q == 512);
 
@@ -3757,7 +4099,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
     const bool mq_decode_kernel = backend_ctx->gpu_family == ADRENO && is_mixed &&
                                   d_head_q == d_head_v && n_head_kv > 0 && n_head % n_head_kv == 0 &&
-                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && mq_gqa == 4)) &&
+                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && (mq_gqa == 3 || mq_gqa == 4))) &&
                                     ggml_opencl_fa_use_c8(backend_ctx)) ||
                                    ((d_head_q == 256 || d_head_q == 512) && (mq_gqa == 4 || mq_gqa == 8)) ||
                                    mq_decode_x2e);
@@ -4134,6 +4476,11 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 fd_head_sub = backend_ctx->fa.f32_f16_mq_decode_hs.at(mq_decode_key);
                 use_fd_mq = true;
                 use_fd_mq_decode = true;
+                if (backend_ctx->fa.f32_f16_mq_decode_k_img.count(mq_decode_key) > 0) {
+                    fd_k_split = backend_ctx->fa.f32_f16_mq_decode_k_img.at(mq_decode_key);
+                    fd_mq_wg = backend_ctx->fa.f32_f16_mq_decode_k_img_wg.at(mq_decode_key);
+                    use_fa_k_img = true;
+                }
             } else if (nq1_only && lmq_on && is_mixed && d_head_q == 128 && d_head_v == 128 &&
                 gqa_ratio_dispatch == 8 &&
                 backend_ctx->fa.f32_f16_q1_local_mq_split_g8.count(dk_dv) > 0) {
@@ -4481,7 +4828,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 
             // if image creation fails, fallback to buffer based kernels
             if (k_img == nullptr) {
-                if (gqa_ratio_dispatch == 4 &&
+                if (use_fd_mq_decode) {
+                    k_split = backend_ctx->fa.f32_f16_mq_decode.at(mq_decode_key);
+                    fd_mq_wg = backend_ctx->fa.f32_f16_mq_decode_wg.at(mq_decode_key);
+                } else if (gqa_ratio_dispatch == 4 &&
                     backend_ctx->fa.f32_f16_q1_vec_mq_split.count(dk_dv) > 0) {
                     k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split.at(dk_dv);
                 } else {

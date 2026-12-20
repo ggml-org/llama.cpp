@@ -18,6 +18,14 @@ export const CORS_PROXY = {
 	URL_PARAM: 'url'
 } as const;
 
+/** The question asked before Enable MCP is turned off. */
+export const MCP_TURN_OFF_TEXT = {
+	BODY: 'The model stops calling tools in chats: your MCP servers and the tools that run in the browser. Your servers stay saved for when you turn MCP back on.',
+	CANCEL: 'Keep MCP on',
+	CONFIRM: 'Turn off',
+	TITLE: 'Turn off MCP?'
+} as const;
+
 /** Why Enable MCP is on and read-only: llama-server runs MCP servers of its own. */
 export const ENABLE_MCP_SERVER_RUNS_NOTE =
 	'On while llama-server runs MCP servers from its --mcp-servers-config.';

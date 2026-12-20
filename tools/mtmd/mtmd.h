@@ -64,7 +64,7 @@ enum mtmd_video_template {
     MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
     MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
     MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
-    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float64 linspace trunc)
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float32 linspace trunc)
 };
 
 // opaque types
@@ -373,6 +373,7 @@ MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
 // batch is valid for a given context, cannot be shared across contexts
 MTMD_API mtmd_batch * mtmd_batch_init(mtmd_context * ctx);
 MTMD_API void         mtmd_batch_free(mtmd_batch * batch);
+MTMD_API void         mtmd_batch_clear(mtmd_batch * batch);
 
 // only media chunks are allowed, text chunks will be rejected
 // returns 0 on success
@@ -385,7 +386,20 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 0 on success
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
+
+// get the output on the host, valid until the batch is modified or freed
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+
+// append n_tokens encoded rows starting at offset in chunk, including their positions
+// pos is the start of the whole chunk, even when offset > 0
+// return the first index in dst, or a negative error without changing dst
+MTMD_API int32_t mtmd_batch_transfer_output(mtmd_batch * batch,
+                                             const mtmd_input_chunk * chunk,
+                                             struct llama_batch_ext * dst,
+                                             llama_seq_id seq_id,
+                                             llama_pos pos,
+                                             int32_t offset,
+                                             int32_t n_tokens);
 
 
 // Set callback for all future logging events.
