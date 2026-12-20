@@ -350,7 +350,7 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
 // E17 compilers up to E17.52.10.18 (Adreno 850) crash inside clBuildProgram on a
 // sub-group shuffle in a loop that follows another function in the program.
 // Newer E17 compilers are assumed fixed.
-static bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_context * backend_ctx) {
+bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_context * backend_ctx) {
     const auto & ver = backend_ctx->adreno_cl_compiler_version;
     return ver.type == ADRENO_CL_COMPILER_TYPE::E17 &&
            !ver.newer_than(ADRENO_CL_COMPILER_TYPE::E17, 52, 10, 18);
@@ -4162,6 +4162,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst)) {
         ggml_cl_adreno_xmem_attn_run(backend, q, k, dst);
+        return;
+    }
+    if (ggml_cl_flash_attn_gmem(backend, q, k, dst)) {
         return;
     }
 #endif

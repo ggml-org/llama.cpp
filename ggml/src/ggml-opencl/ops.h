@@ -964,6 +964,7 @@ struct ggml_opencl_mul_mat_id_kernels {
 };
 
 void ggml_cl_init_fa_dims_table();
+bool ggml_opencl_fa_e17_shuffle_loop_crash(const ggml_backend_opencl_context * backend_ctx);
 bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx);
 bool use_fa_bin_kernels_prefill(
@@ -1053,6 +1054,9 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst);
 bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// returns false when it declines the op
+bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+
 // adreno mul_mat
 bool ggml_cl_can_use_adreno_xmem_gemm_f16_f32(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 void ggml_cl_mul_mat_f16_f32_adreno_xmem(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

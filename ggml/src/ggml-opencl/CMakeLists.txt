@@ -48,6 +48,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/concat.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
+                         ops/flash_attn_gmem.cpp
                          ops/mul_mat.cpp
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
@@ -540,6 +541,8 @@ set(GGML_OPENCL_KERNELS
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     list(APPEND GGML_OPENCL_KERNELS
+        flash_attn_gmem
+        flash_attn_gmem_decode
         gemm_xmem_f16_f32_os8
         gemm_moe_mxfp4_f32_ns_coopmat
         gemm_moe_mxfp4_f32_ns_coopmat_rp

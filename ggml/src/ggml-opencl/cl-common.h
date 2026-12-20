@@ -452,6 +452,12 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+    // prefill in on-chip global memory, key is (dk, dv, gqa)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
+    // the same for a few query rows, key is (dk, dv, rows per job)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_decode_kernels;
+    ggml_cl_buffer gmem;
+    cl_mem gmem_counters = nullptr;
     // generic prefill tile dims (f16 / f32 paths)
     std::map<std::pair<int, int>, int>       bm;
     std::map<std::pair<int, int>, int>       bn;
@@ -534,6 +540,7 @@ struct ggml_backend_opencl_context {
     size_t max_alloc_size;
     cl_ulong local_mem_size;
     size_t max_workgroup_size;
+    size_t gmem_size = 0;                    // cl_qcom_onchip_global_memory
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
@@ -1005,6 +1012,15 @@ struct ggml_backend_opencl_context {
                 CL_CHECK(clReleaseMemObject(fa.fd_partial.buffer));
                 fa.fd_partial.buffer = nullptr;
                 fa.fd_partial.size = 0;
+            }
+            if (fa.gmem.buffer) {
+                CL_CHECK(clReleaseMemObject(fa.gmem.buffer));
+                fa.gmem.buffer = nullptr;
+                fa.gmem.size = 0;
+            }
+            if (fa.gmem_counters) {
+                CL_CHECK(clReleaseMemObject(fa.gmem_counters));
+                fa.gmem_counters = nullptr;
             }
 #ifdef GGML_OPENCL_PROFILING
             flush_profiling_batch();
