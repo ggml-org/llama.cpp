@@ -147,6 +147,9 @@ extern int g_ggml_sycl_dynamic_precision;
 // GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: the XMX type an F32 src1 request may run on instead of f32
 // (TF32, or BF16 which also allows tf32). F32 (default): none. F16: src1 requests are ignored.
 extern int g_ggml_sycl_dynamic_required_precision;
+// GGML_SYCL_GDN_PRECISION: the operand type of the chunked gated delta net (F16 or BF16, else the recurrent kernel).
+// Default: GGML_SYCL_DYNAMIC_PRECISION.
+extern int g_ggml_sycl_gdn_precision;
 
 // [TAG_GGML_PREC] src1 precision request of the MUL_MAT/MUL_MAT_ID op dst
 static inline int32_t ggml_sycl_src1_prec(const ggml_tensor * dst) {

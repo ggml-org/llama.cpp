@@ -490,17 +490,18 @@ static void launch_gated_delta_net(const float *   q_d,
 #ifdef GGML_SYCL_SUPPORT_XMX
 namespace {
 
-// The XMX combinations of the operand type that GGML_SYCL_DYNAMIC_PRECISION selects: F16 8x16x16 (combination 0)
-// and 8x8x16 (4), or BF16 8x16x16 (6) and 8x8x16 (7). TF32 and F32 use the recurrent kernel.
+// The XMX combinations of the operand type that GGML_SYCL_GDN_PRECISION (default: GGML_SYCL_DYNAMIC_PRECISION)
+// selects: F16 8x16x16 (combination 0) and 8x8x16 (4), or BF16 8x16x16 (6) and 8x8x16 (7). TF32 and F32 use the
+// recurrent kernel.
 int gdn_combos(const sycl::device & device) {
     static const int enabled = ggml_sycl_get_env("GGML_SYCL_GDN_CHUNKED", 1);
     if (!enabled) {
         return 0;
     }
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F16) {
+    if (g_ggml_sycl_gdn_precision == GGML_SYCL_DYNAMIC_PRECISION_F16) {
         return xmx_device_combos(device) & ((1 << 0) | (1 << 4));
     }
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_BF16) {
+    if (g_ggml_sycl_gdn_precision == GGML_SYCL_DYNAMIC_PRECISION_BF16) {
         return xmx_device_combos(device) & ((1 << 6) | (1 << 7));
     }
     return 0;
@@ -1203,7 +1204,7 @@ static bool gdn_chunked_run(ggml_backend_sycl_context & ctx, const gdn_chunk_in 
     return true;
 }
 
-// F16 or BF16 operands, as GGML_SYCL_DYNAMIC_PRECISION selects
+// F16 or BF16 operands, as GGML_SYCL_GDN_PRECISION selects
 template <int S_v>
 static bool gdn_chunked(ggml_backend_sycl_context & ctx, const gdn_chunk_in & in, int64_t n_seqs, const float * s_d,
                         float * dst_d, float * state_d, float scale) {

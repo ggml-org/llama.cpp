@@ -232,12 +232,13 @@ struct test_gated_delta_net : public test_case {
     double max_nmse_err(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         if (type_qkv == GGML_TYPE_F32 && !kda && (head_size == 64 || head_size == 128) && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
-            // SYCL chunked GDN rounds matrix operands to F16, or BF16 with GGML_SYCL_DYNAMIC_PRECISION=BF16.
-            // Same token limits as the SYCL dispatch.
+            // SYCL chunked GDN rounds matrix operands to F16, or to BF16 with GGML_SYCL_GDN_PRECISION=BF16 (default:
+            // GGML_SYCL_DYNAMIC_PRECISION). Same token limits as the SYCL dispatch.
             const int64_t bh         = head_count * v_repeat * n_seqs;
             const int64_t min_tokens = bh <= 5 || bh >= 24 ? 320 : bh >= 12 ? 448 : 1024;
             const char *  chunked    = std::getenv("GGML_SYCL_GDN_CHUNKED");
-            const char *  precision  = std::getenv("GGML_SYCL_DYNAMIC_PRECISION");
+            const char *  gdn        = std::getenv("GGML_SYCL_GDN_PRECISION");
+            const char *  precision  = gdn && *gdn ? gdn : std::getenv("GGML_SYCL_DYNAMIC_PRECISION");
             static const std::regex f16("F16", std::regex::icase);
             static const std::regex bf16("BF16", std::regex::icase);
             if (n_seq_tokens >= min_tokens && (!chunked || std::atoi(chunked))) {
