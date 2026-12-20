@@ -103,6 +103,71 @@ void extract_mxfp4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
     });
 }
 
+// Converts MXFP4 blocks to i4 with one f16 scale per block (see ggml_openvino_mxfp4_experts_as_i4). A block is its
+// E8M0 scale times the levels {0, +-1, +-2, +-3, +-4, +-6, +-8, +-12} / 2, which 16 evenly spaced i4 levels cannot
+// all hold. The i4 step is max / k for the level of largest magnitude, with the k and sign of the lowest squared
+// error; these 10 candidates come within 4% of the error of a fine search on gpt-oss-20b.
+void extract_mxfp4_as_i4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i4);
+    static constexpr int8_t levels[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static constexpr float divisors[] = {6.0f, 6.5f, 7.0f, 7.5f, 8.0f};
+
+    const auto * data = static_cast<const uint8_t *>(tensor->data);
+    auto * weights = static_cast<uint8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+
+    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
+        const uint8_t * block = data + i * MXFP4_BLOCK_BYTES;
+        const uint8_t * qs = block + sizeof(uint8_t);
+        int count[16] = {};
+        for (size_t j = 0; j < MXFP4_BLOCK_QS_SIZE; ++j) {
+            count[qs[j] & 0x0F]++;
+            count[qs[j] >> 4]++;
+        }
+        int max = 0;
+        for (int c = 0; c < 16; ++c) {
+            if (count[c] > 0 && std::abs(levels[c]) > std::abs(max)) {
+                max = levels[c];
+            }
+        }
+        auto quantize = [](int level, float step) {
+            return std::clamp(static_cast<int>(std::nearbyint(level / step)), -8, 7);
+        };
+        float step = 0.0f;
+        float best_err = INFINITY;
+        for (float k : divisors) {
+            for (float sign : {1.0f, -1.0f}) {
+                if (max == 0) {
+                    continue;
+                }
+                // the scale is stored in f16, so the error is that of the f16 step
+                const float s = static_cast<float>(ov::float16(sign * std::abs(max) / k));
+                float err = 0.0f;
+                for (int c = 0; c < 16; ++c) {
+                    const float e = levels[c] - quantize(levels[c], s) * s;
+                    err += count[c] * e * e;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    step = s;
+                }
+            }
+        }
+        // the levels are twice the MXFP4 values, so the E8M0 scale is halved as in GGML_E8M0_TO_FP32_HALF
+        scales[i] = ov::float16(std::ldexp(step, static_cast<int>(block[0]) - 128));
+        auto code = [&](uint8_t nibble) {
+            return static_cast<uint8_t>((step == 0.0f ? 0 : quantize(levels[nibble], step)) & 0x0F);
+        };
+        // ggml keeps element j in the low and element j + 16 in the high nibble of byte j; OpenVINO keeps
+        // elements 2m and 2m + 1 in byte m, low nibble first
+        uint8_t * dst = weights + i * MXFP4_BLOCK_QS_SIZE;
+        for (size_t j = 0; j < MXFP4_BLOCK_QS_SIZE; j += 2) {
+            dst[j / 2] = code(qs[j] & 0x0F) | (code(qs[j + 1] & 0x0F) << 4);
+            dst[8 + j / 2] = code(qs[j] >> 4) | (code(qs[j + 1] >> 4) << 4);
+        }
+    });
+}
+
 // Extracts (weight, scales) from 2-bit tensors loaded as u2 (see ggml_openvino_u2_group_size). Layout: |16 bit scale|group x 2 bit codes|, code j at bits [2*(j%4), +1] of byte j/4.
 // OpenVINO packs u2 the same way, so the codes are copied as they are, in the {0,1,2,3} encoding; make_int2_weights subtracts the scalar zero point of 1.
 // scales_arr may hold one scale per several blocks (see q2_0_is_group_128); the first block's scale is kept.
@@ -1127,6 +1192,14 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
     ggml_tensor temp_tensor = *tensor;
     temp_tensor.data = const_cast<void *>(data);
 
+    if (ggml_openvino_mxfp4_experts_as_i4(tensor)) {
+        extract_mxfp4_as_i4_data(&temp_tensor, weights, scales);
+        ov::Tensor no_zp;
+        auto result = make_int_weights(weights, scales, no_zp, MXFP4_BLOCK_SIZE, false, true).get_node_shared_ptr();
+        result->set_friendly_name(tensor->name);
+        return result;
+    }
+
     if (tensor->type == GGML_TYPE_MXFP4) {
         extract_mxfp4_data(&temp_tensor, weights, scales);
         auto result = make_mxfp4_weights(weights, scales).get_node_shared_ptr();
@@ -1359,7 +1432,8 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // tensors are handled by requantize_to_buffers and keep an integer zero point.
     const bool zp_is_f16 = !layout.is_requant && (use_bias || ggml_openvino_use_exact_zero_point(tensor));
 
-    const bool is_3d_mxfp4_moe = tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
+    const bool is_mxfp4 = tensor->type == GGML_TYPE_MXFP4 && !ggml_openvino_mxfp4_experts_as_i4(tensor);
+    const bool is_3d_mxfp4_moe = is_mxfp4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
     if (is_3d_mxfp4_moe && !ggml_openvino_mxfp4_gather_matmul_enabled()) {
         ov::Shape packed_shape = {static_cast<size_t>(tensor->ne[3]),
                                   static_cast<size_t>(tensor->ne[2]),
@@ -1407,7 +1481,7 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // Create weight/scale/zp tensors - shared between both paths
     // For symmetric quantization, use signed types (i4/i8) and no ZP tensor
     ov::element::Type weight_type;
-    if (tensor->type == GGML_TYPE_MXFP4) {
+    if (is_mxfp4) {
         weight_type = ov::element::f4e2m1;
     } else if (layout.is_u2) {
         weight_type = ov::element::u2;
@@ -1420,9 +1494,8 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // A merged Q2_0 tensor needs half the scales the layout reserves.
     scale_shape.back() /= q2_0_is_group_128(tensor, data) ? 128 : layout.weights_per_block;
 
-    const ov::element::Type scale_type = tensor->type == GGML_TYPE_MXFP4 ?
-                                             (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) :
-                                             ov::element::f16;
+    const ov::element::Type scale_type =
+        is_mxfp4 ? (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) : ov::element::f16;
     ov::element::Type zp_type = layout.is_u4 ? ov::element::u4 : ov::element::u8;
     if (zp_is_f16) {
         zp_type = ov::element::f16;

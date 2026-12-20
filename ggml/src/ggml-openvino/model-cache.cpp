@@ -445,7 +445,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
     // Version 22 stores a Q3_K token_embd as q4_0_128 on the NPU (was Q8_0_C).
     // Version 23 uses the tanh GELU for GEGLU (was erf).
-    h = fnv1a_u64(h, 23);
+    // Version 24 loads MXFP4 MoE experts as i4 on GPU (were raw blocks on the CPU).
+    h = fnv1a_u64(h, 24);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

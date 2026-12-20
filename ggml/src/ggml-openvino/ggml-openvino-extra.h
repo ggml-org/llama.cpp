@@ -244,6 +244,9 @@ bool ggml_openvino_kv_4d_enabled();
 // Load MXFP4 MoE experts as f4e2m1 weight and f32 scale planes for GatherMatmulCompressed, instead of raw blocks
 bool ggml_openvino_mxfp4_gather_matmul_enabled();
 
+// Load MXFP4 MoE experts as i4 with one f16 scale per MXFP4 block (GPU, without GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL)
+bool ggml_openvino_mxfp4_experts_as_i4(const ggml_tensor * tensor);
+
 // GDN q pre-scale for eligible graphs on the NPU static path. On by default;
 // GGML_OPENVINO_GDN_Q_SCALE=0 (or a negative or non-numeric value) turns it off.
 bool ggml_openvino_gdn_prescale_enabled();

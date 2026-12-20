@@ -170,7 +170,7 @@ All devices:
 - `FP16` and `BF16` tensors are used as they are.
 - A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`, and on GPU `Q5_0`, `Q5_1` and `Q8_0`, which keep their layout.
 - `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
-- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights. On the GPU, `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` splits them into planes: see [MXFP4 expert weights](#mxfp4-expert-weights).
+- `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights, on the CPU and the NPU. On the GPU they are converted to i4, or split into planes with `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
 CPU and GPU:
 
@@ -209,7 +209,9 @@ With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` (GPU only), MXFP4 expert weigh
 
 Non-backend weights and self-contained-blob paths that preserve raw bytes still require separate extracted storage. Source GGUF mappings can also remain mapped; load-time extraction does not unmap those files.
 
-Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables. On the GPU, a `MUL_MAT_ID` whose decoded experts would exceed 1 GiB runs on the CPU backend.
+Without it, on the GPU, MXFP4 expert weights are converted to i4 during loading, with one f16 scale per 32 weights (the layout of a symmetric `Q4_0` expert), and run as `GatherMatmulCompressed` (`extract_mxfp4_as_i4_data()`). The 16 evenly spaced i4 levels cannot hold the MXFP4 levels (0, 0.5, 1, 1.5, 2, 3, 4, 6 times the scale), so this is lossy: the i4 step of each block is its largest level divided by the one of 10 candidates (6 to 8 in steps of 0.5, both signs) with the lowest squared error.
+
+On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_ID` decodes the selected experts with lookup tables.
 
 ## Compiled model cache
 

@@ -1146,6 +1146,13 @@ static bool is_moe_expert(const ggml_tensor * tensor) {
     return tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
 }
 
+bool ggml_openvino_mxfp4_experts_as_i4(const ggml_tensor * tensor) {
+    // The GPU plugin's GatherMatmulCompressed and MOECompressed take no f4e2m1 weights, and the raw blocks need a
+    // temporary of all the selected expert weights
+    return tensor->type == GGML_TYPE_MXFP4 && is_moe_expert(tensor) && tensor->ne[3] == 1 && ggml_openvino_is_gpu() &&
+           !ggml_openvino_mxfp4_gather_matmul_enabled();
+}
+
 // Q5_0, Q5_1 and Q8_0 keep their weights as 8-bit values and follow the same rules.
 static bool is_8bit_layout(ggml_type type) {
     return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
@@ -1344,6 +1351,15 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
     if (tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1)) {
         layout.weights_per_block = 32;
         layout.is_symmetric = true;
+        if (ggml_openvino_mxfp4_experts_as_i4(tensor)) {
+            layout.is_u4 = true;
+            layout.weights_size = n_elements / 2;
+            layout.scales_size = (n_elements / layout.weights_per_block) * sizeof(uint16_t);
+            layout.weights_offset = 0;
+            layout.scales_offset = GGML_PAD(layout.weights_size, alignment);
+            layout.total_size = layout.scales_offset + layout.scales_size;
+            return layout;
+        }
         if (!ggml_openvino_mxfp4_gather_matmul_enabled()) {
             // The raw 17-byte blocks, decoded in the MUL_MAT_ID graph
             layout.weights_size = ggml_nbytes(tensor);

@@ -3151,7 +3151,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         // Only raw-block MXFP4 still needs the large-temporary guard; every other quantized type goes through GatherMatmul, which never materializes the selected expert weights.
         if (!ggml_openvino_mxfp4_gather_matmul_enabled() && ggml_openvino_is_gpu() && op->src[0] != nullptr &&
-            op->src[0]->type == GGML_TYPE_MXFP4 && mul_mat_id_requires_large_tmp(op)) {
+            op->src[0]->type == GGML_TYPE_MXFP4 && !ggml_openvino_mxfp4_experts_as_i4(op->src[0]) &&
+            mul_mat_id_requires_large_tmp(op)) {
             return {false, "MUL_MAT_ID with MXFP4 weights requires large temporary on GPU"};
         }
         break;
