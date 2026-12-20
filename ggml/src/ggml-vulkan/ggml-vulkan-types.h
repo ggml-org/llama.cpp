@@ -194,6 +194,47 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
 
 static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
+// mul_mat_vec_moe.comp
+struct vk_moe_vec_key {
+    ggml_type type;
+    uint32_t K;
+    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
+    int32_t glu;        // >= 0 for MOE_GATE_UP
+    bool bias;
+    uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
+
+    bool operator<(const vk_moe_vec_key & o) const {
+        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+    }
+};
+
+// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
+enum vk_moe_fusion {
+    VK_MOE_NONE,
+    VK_MOE_GATE_UP,
+    VK_MOE_DOWN_SUM,
+};
+
+// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
+// variable number of nodes, see vk_moe_down_sum.
+static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_edges {
+    { 2, 0, 0 }, // glu->src[0] == gate
+    { 2, 1, 1 }, // glu->src[1] == up
+};
+
+// with the experts' biases (gpt-oss)
+static constexpr std::initializer_list<ggml_op> moe_gate_up_bias_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edges {
+    { 1, 0, 0 }, // gate's add_id->src[0] == gate
+    { 3, 0, 2 }, // up's add_id->src[0]   == up
+    { 4, 0, 1 }, // glu->src[0]           == gate's add_id
+    { 4, 1, 3 }, // glu->src[1]           == up's add_id
+};
+
 #define VK_VENDOR_ID_AMD 0x1002
 
 #define VK_VENDOR_ID_APPLE 0x106b
@@ -214,14 +255,18 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_CHECK(err, msg, dev)                                     \
     do {                                                            \
+        if ((dev)->device_lost) {                                   \
+            break;                                                  \
+        }                                                           \
         vk::Result err_;                                            \
         try {                                                       \
             err_ = (err);                                           \
         } catch (vk::DeviceLostError &) {                           \
-            ggml_vk_print_device_lost_info(dev);                    \
-            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
-                #err, __FILE__, __LINE__);                          \
-            throw;                                                  \
+            if (ggml_vk_set_device_lost(dev)) {                     \
+                GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",        \
+                    #err, __FILE__, __LINE__);                      \
+            }                                                       \
+            break;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
@@ -257,6 +302,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 struct vk_pipeline_struct;
 
 typedef std::shared_ptr<struct vk_pipeline_struct> vk_pipeline;
+using vk_mat_vec_pipelines = std::array<vk_pipeline, 2>; // F32 and BF16 dst
+using vk_mat_vec_input_pipelines = std::array<vk_mat_vec_pipelines, 2>; // F32 and BF16 src1
 
 struct vk_pipeline_struct {
     std::string name;
@@ -302,10 +349,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    ggml_type type_d = GGML_TYPE_F32;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d);
     }
 };
 
@@ -870,6 +918,7 @@ struct vk_device_struct {
     bool dot2_f16 {};
     bool ocp_fp4 {};
     bool float8_native {};
+    bool bf16_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -878,6 +927,9 @@ struct vk_device_struct {
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
+
+    // sticky, the backend has to be recreated
+    std::atomic<bool> device_lost {false};
 
     bool serialize_submissions {};
 
@@ -911,9 +963,12 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
+    vk_pipeline pipeline_matmul_split_k_reduce_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -921,12 +976,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-
-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -981,9 +1035,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
     vk_pipeline pipeline_cpy_transpose_f32_f16;
     vk_pipeline pipeline_cpy_transpose_02_16, pipeline_cpy_transpose_02_32;
-    // [src0 0=fp32,1=fp16][dst]
-    vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // [src0 0=fp32,1=fp16,2=bf16][dst]
+    vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -1104,6 +1158,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1129,6 +1184,7 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_count_experts_bf16;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1152,6 +1208,7 @@ struct vk_device_struct {
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
+    bool avoid_8bit_vectors;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
     bool disable_stream_k;
@@ -1400,6 +1457,68 @@ struct vk_epilogue_dispatch_args {
     std::vector<size_t>                   misalign; // per epilogue buffer, the bytes from the descriptor offset to the tensor
 };
 
+// Command buffer reuse: a repeated graph replays the command buffers captured on its second run.
+struct vk_graph_node_properties {
+    ggml_tensor node;
+    void * src_data_ptrs[GGML_MAX_SRC];
+    // data pointers are offsets from a fake base shared by all buffers, so they don't identify the buffer
+    ggml_backend_buffer_t src_buffers[GGML_MAX_SRC];
+    int64_t src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+    size_t src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+    ggml_type src_types[GGML_MAX_SRC];
+    // fusion checks whether a source is a leaf, which the node itself doesn't record
+    ggml_op src_ops[GGML_MAX_SRC];
+    // fusion checks use counts, and a scheduler split takes them from the whole graph
+    int32_t use_count;
+};
+
+// everything one capture owns; the descriptor sets and command buffers are freed with their pools
+struct vk_graph_resources {
+    vk_command_pool cmd_pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    // in submission order
+    std::vector<vk::CommandBuffer> cmd_buffers;
+    // the almost-ready fence is signaled after this many command buffers (0 for none)
+    size_t almost_ready_count = 0;
+
+    void destroy(vk::Device & dev) {
+        if (cmd_pool.pool) {
+            cmd_pool.destroy(dev);
+        }
+        for (auto & pool : descriptor_pools) {
+            dev.destroyDescriptorPool(pool);
+        }
+        descriptor_pools.clear();
+        descriptor_sets.clear();
+        cmd_buffers.clear();
+        almost_ready_count = 0;
+    }
+};
+
+struct vk_cached_graph {
+    uint64_t uid = 0;
+    // a capture was started for the current graph
+    bool warmup_complete = false;
+    // submitted and not waited on yet; without SIMULTANEOUS_USE the command buffers can't be resubmitted until then
+    bool in_flight = false;
+    // the graph does something a replay can't repeat, so don't capture it until the graph changes
+    bool disabled = false;
+    // the capture missed part of the graph; try again on the next computation
+    bool capture_aborted = false;
+    // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
+    bool disable_fusion = false;
+    // the context's lookup count at this graph's last lookup, to find the least recently used graph
+    uint64_t last_use = 0;
+
+    std::vector<vk_graph_node_properties> node_props;
+
+    vk_graph_resources resources;
+
+    // buffer_destroy_count when the capture started; any destroy since then may have freed a buffer the capture uses
+    uint64_t destroy_count_at_capture = 0;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1460,6 +1579,13 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
+    // captured graphs, keyed by the graph's first node
+    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    uint64_t vk_graph_lookup_count = 0;
+    vk_cached_graph * active_capture_graph = nullptr;
+    // pools of dropped captures, freed after the next synchronize
+    std::vector<vk_graph_resources> vk_graphs_retired;
+
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
@@ -1481,6 +1607,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
