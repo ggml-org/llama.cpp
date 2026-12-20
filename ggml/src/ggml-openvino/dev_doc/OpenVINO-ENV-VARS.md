@@ -84,7 +84,6 @@ These variables control the in-process cache of compiled models and decoders.
 Notes:
 
 - `GGML_OPENVINO_FULL_GRAPH_KEY`: use it when two different graphs could share the default key. What the default key holds: [In-process caches](README.md#in-process-caches).
-- `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1` cannot be used with `GGML_OPENVINO_DISABLE_CACHE=1`: the backend aborts.
 
 ### NPUW dumps
 
@@ -108,16 +107,16 @@ These variables control how the backend binds the attention KV cache. Details: [
 | Variable | Device | Type | Default | Description |
 |---|---|---|---|---|
 | `GGML_OPENVINO_KV_SLICE` | all | Integer | `1` | Bind the KV cache, and size the KQ masks, at the attended length instead of the full context. `0`: off. |
-| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | `1` with OpenVINO 2026.5 or later, else `0` | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
+| `GGML_OPENVINO_ENABLE_KV_4D` | GPU | Boolean | `1` | Bind the KV cache as `[1, ctx, n_heads_kv, head_size]` for in-place updates. See the notes. |
 | `GGML_OPENVINO_GPU_KV_ROUND_UP` | GPU | Boolean | `1` | Round the attended width up on dynamic stateless GPU. `0` uses the GGML mask width. |
 | `GGML_OPENVINO_NPU_BLOB_PREBUILD` | NPU | Boolean | `1` | One decode graph for each KV window. `0`: one decode graph for the whole context. See the notes. |
 
 Notes:
 
 - `GGML_OPENVINO_KV_SLICE`: `1` is on with KV window base 1024. `N` (a multiple of 256) is on with KV window base `N`. The base applies to the static NPU path; dynamic CPU and GPU graphs use the value only as on or off.
-- `GGML_OPENVINO_ENABLE_KV_4D` unset: on with OpenVINO 2026.5 or later. `0` forces it off, a positive value forces it on. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
+- `GGML_OPENVINO_KV_SLICE=0`: `llama-bench -d` fails on the NPU.
+- `GGML_OPENVINO_ENABLE_KV_4D`: `0` turns it off. The cases that do not use it are in [4-D KV binding on the GPU](README.md#4-d-kv-binding-on-the-gpu).
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD`: the backend builds the window graphs, or reads them from the compiled model cache, at the first call. The KV window base comes from `GGML_OPENVINO_KV_SLICE`.
-- Use the same `GGML_OPENVINO_NPU_BLOB_PREBUILD` value in the run that writes the compiled model cache and in the runs that read it.
 
 ### Graph and ops
 
@@ -137,7 +136,7 @@ Notes:
 - `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`: by default the model reads the two values from the KQ mask shape, so the GPU plugin can select its fused attention kernel.
 - `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`: the rank alignment runs on every GPU graph. It works around a GPU plugin defect: an element-wise op with operands of different rank gives wrong results when the plugin fuses it into RMS norm.
 - `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE`: for an unfused OpenVINO replay graph, keep the value `0` and use a GPU plugin without the replay fusion pass. See [GPU replay fusion](QWEN-MTP.md#gpu-replay-fusion).
-- `GGML_OPENVINO_DISABLE_PAGED_GDN`: by default a plain `GATED_DELTA_NET` (no replay) runs as `PagedGatedDeltaNet`, which updates the recurrent cache in place. `1` keeps the cache rows as model outputs. Part of the compiled model cache key. See [Plain GDN on PagedGatedDeltaNet](QWEN-MTP.md#plain-gdn-on-pagedgateddeltanet).
+- `GGML_OPENVINO_DISABLE_PAGED_GDN`: by default a plain `GATED_DELTA_NET` (no replay) runs as `PagedGatedDeltaNet`, which updates the recurrent cache in place. `1` keeps the cache rows as model outputs. See [Plain GDN on PagedGatedDeltaNet](QWEN-MTP.md#plain-gdn-on-pagedgateddeltanet).
 - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: the direct binding applies to dynamic graphs that are not split. When the shape and the type of the output match, the backend reuses the tensor of the last call. Otherwise it binds the GPU buffer through a new remote tensor.
 
 ### NPU
@@ -219,7 +218,6 @@ Most of these options are off by default. They are not validated for general use
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
-- `GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY=1` cannot be used with `GGML_OPENVINO_ENABLE_FALLBACK=1` or `GGML_OPENVINO_FORCE_STATIC=1`: the backend aborts.
 - `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights ([openvinotoolkit/openvino#39555](https://github.com/openvinotoolkit/openvino/pull/39555)); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
 - `GGML_OPENVINO_FORCE_STATIC`: use it to separate translation bugs from NPU plugin or driver problems.
 - `GGML_OPENVINO_FORCE_STATIC` also runs the NPU translation of MoE blocks. It computes every expert on the CPU or the GPU and is slow.
@@ -229,7 +227,7 @@ Notes:
 - With `GGML_OPENVINO_GDN_NATIVE_STATE`, saved states and `GGML_OPENVINO_DEBUG_NODE` dumps hold the OpenVINO layout. `test-backend-ops` fails with it.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD`: an explicit `GGML_OPENVINO_NPUW_UNFOLD_IREQS` or `GGML_OPENVINO_NPU_CONFIG` value takes precedence.
 - `GGML_OPENVINO_NPU_DECODE_UNFOLD` has no effect on graphs with a MoE block, which get `NPUW_UNFOLD_IREQS=NO`.
-- `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. The option is part of the key of the compiled model cache when set. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
+- `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED`: the weights of the top-k experts are gathered by the router's indices before their dequantization (the scales on the expert axis), and only those experts are computed, as with the `DEVICE_ROUTED` MoE hint of the NPUW LLM pipeline. NPUW then isolates no experts: the decode graph gets `NPUW_ONLINE_PIPELINE=REP`, `NPUW_ONLINE_KEEP_BLOCK_SIZE=4` (the smallest repeating block that is kept: 4 layers, with the expert weights as function inputs read from the weights bank) and `NPUW_UNFOLD_IREQS=YES`. Prefill stays host-routed. Without it the decode graph computes all experts per token batch and NPUW routes them on the host. If the NPU compile of the decode graph fails, the error says so and names the option. On a 32 GB machine with an 18 GB NPU shared memory limit, a 35B model with group-128 weights runs out of NPU shared memory in this mode; `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` needs less.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND`: with it, a large `-c` costs memory only for the context that is reached. `llama-perplexity` fails with it.
 - The KV layout of `GGML_OPENVINO_NPU_KV_ON_DEMAND`: [KV windows on the NPU](README.md#kv-windows-on-the-npu).
 
@@ -305,12 +303,12 @@ Other properties for `GGML_OPENVINO_NPU_CONFIG`. The backend does not set them, 
 | `COMPILATION_NUM_THREADS` | Integer | unset | number of CPU cores | Threads of the NPU compiler. |
 | `LOG_LEVEL` | String | unset | `LOG_ERROR` | Log level of the NPU plugin, for example `LOG_INFO`. |
 | `NPUW_LLM_GENERATE_HINT` | String | unset | `FAST_COMPILE` | Properties of the decode graph, as in the NPUW LLM pipeline. `BEST_PERF`: `NPUW_ONLINE_PIPELINE=NONE`. See the notes. |
-| `NPUW_UNFOLD_IREQS` | Boolean | `NO`, see the notes | `NO` | One infer request for each part, also for repeating blocks. |
+| `NPUW_UNFOLD_IREQS` | Boolean | unset, see the notes | `NO` | One infer request for each part, also for repeating blocks. |
 
 Notes:
 
 - `NPUW_LLM_GENERATE_HINT`: the backend removes it from the properties and sets the decode graph properties that it selects. The prefill graph does not change. A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps its properties (`NPUW_ONLINE_PIPELINE=REP`). The backend takes `BEST_PERF` only and ignores other values with a warning. Without the hint, the decode graph keeps the backend properties. With `BEST_PERF`, the compilation of the decode graphs takes longer, more with a larger context.
-- `NPUW_UNFOLD_IREQS`: `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. `NO` on the other graphs. A value from `GGML_OPENVINO_NPU_CONFIG` wins.
+- `NPUW_UNFOLD_IREQS`: the backend sets it in these cases. `NO` on graphs with a MoE block. `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. A value from `GGML_OPENVINO_NPU_CONFIG` or `GGML_OPENVINO_NPUW_UNFOLD_IREQS` wins.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.
 - To list the properties of the installed plugin, use the OpenVINO `hello_query_device` sample: see [Profiling and debug dumps](COOKBOOK.md#profiling-and-debug-dumps).
@@ -333,6 +331,6 @@ Each of these variables sets one NPU property. They still work. `GGML_OPENVINO_N
 |---|---|---|---|---|
 | `GGML_OPENVINO_COMPILATION_NUM_THREADS` | NPU | String | number of CPU cores | Sets `COMPILATION_NUM_THREADS`. |
 | `GGML_OPENVINO_NPU_COMPILE_CONFIG` | NPU | String | unset | Sets `NPU_COMPILATION_MODE_PARAMS`. |
-| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | `DRIVER`, `PLUGIN` for `GATED_DELTA_NET` models | Sets `NPU_COMPILER_TYPE`. |
+| `GGML_OPENVINO_NPU_COMPILER_TYPE` | NPU | String | `DRIVER`, see [NPU plugin properties](#npu-plugin-properties) | Sets `NPU_COMPILER_TYPE`. |
 | `GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL` | NPU | String | `YES` | Sets `NPUW_FUNCALL_FOR_ALL`. |
-| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | `NO`, see [NPU plugin properties](#npu-plugin-properties) | Sets `NPUW_UNFOLD_IREQS`. |
+| `GGML_OPENVINO_NPUW_UNFOLD_IREQS` | NPU | String | unset, see [NPU plugin properties](#npu-plugin-properties) | Sets `NPUW_UNFOLD_IREQS`. |

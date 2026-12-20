@@ -15,12 +15,13 @@ Contents:
 - [Where to change what](#where-to-change-what)
 - [Source layout](#source-layout)
 - [Weight layouts](#weight-layouts)
-- [MXFP4 expert weights](#mxfp4-expert-weights)
+  - [MXFP4 expert weights](#mxfp4-expert-weights)
 - [Compiled model cache](#compiled-model-cache)
 - [KV cache binding](#kv-cache-binding)
-- [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
-- [KV-only prefill](#kv-only-prefill)
-- [NPU host gather](#npu-host-gather)
+- [Static (NPU) path](#static-npu-path)
+  - [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
+  - [KV-only prefill](#kv-only-prefill)
+  - [NPU host gather](#npu-host-gather)
 - [Multimodal](#multimodal)
 - [Reading graph dumps](#reading-graph-dumps)
 - [Glossary](#glossary)
@@ -168,16 +169,17 @@ All devices:
 
 - `FP16` and `BF16` tensors are used as they are.
 - A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`, and on GPU `Q5_0`, `Q5_1` and `Q8_0`, which keep their layout.
-- `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU with OpenVINO 2026.x, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
+- `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
 - `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights. On the GPU, `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` splits them into planes: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
 CPU and GPU:
 
 - By default, `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout: weights, scales and zero points are extracted directly. `q4_sym128_all` and `q4_asym64_all` of `GGML_OPENVINO_REQUANT_KQUANT` requantize `Q4_K`; `q4_asym64_all` also requantizes `Q8_0`, `Q5_0` and `Q5_1` to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64).
+- `q4_asym64_all` follows the primary and backup precision scheme of [NNCF](https://github.com/openvinotoolkit/nncf) `INT4_ASYM` with `ratio=1.0`, `group_size=64` and `backup_mode=INT8_SYM`: `Q4_1_64` is the primary layout and `Q8_0_C` the backup. It requantizes the GGUF values, not the original floating-point model. Floating-point weights stay unchanged.
 - By default, `Q5_0` and `Q5_1` tensors become 8-bit values with the same scales per 32 weights (`Q5_1` also keeps its zero points).
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead, or `native`, which keeps 8-bit values with the scales per 32 (`Q5_K`) or 16 (`Q6_K`) weights. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 - `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_sym128_all` gives `Q4_0_128` and `q4_asym64_all` gives `Q4_1_64`.
-- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128`. `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
+- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128` (`Q8_0_C` for `IQ4_NL` rows whose width is not a multiple of 128). `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
 - MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`: `q4_sym128` and `q4_sym128_all` give `Q4_0_64`, and `q4_asym64` and `q4_asym64_all` give `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64).
 
 GPU:
@@ -201,7 +203,7 @@ Layout names:
 - `Q4_0_C`: 4-bit, symmetric, one scale per row.
 - `Q4_1_64`: 4-bit, asymmetric, one scale and one zero point per 64 weights.
 
-## MXFP4 expert weights
+### MXFP4 expert weights
 
 With `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1` (GPU only), MXFP4 expert weights are extracted once during loading into backend-buffer planes: 16 bytes of adjacent F4 pairs and one F32 scale (4 bytes) per 32 weights, with an aligned scale-plane offset. The raw 17-byte blocks are not retained in the regular backend weight buffer. The fallback graph and GPU conversion pass share these planes; the pass only creates Constant views and graph nodes, without allocating or converting weight data.
 
@@ -242,7 +244,7 @@ Without it, and on the CPU and the NPU, the backend keeps the raw 17-byte blocks
 
 - `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
-- `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS`, whose default depends on the OpenVINO version or the device. On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
+- `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example of `GGML_OPENVINO_ENABLE_KV_4D` and of `GGML_OPENVINO_ROPE_SINCOS` (its default depends on the device). On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
 - It also holds the effective GDN decompose chunk (`0` when the decomposition is off).
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
@@ -288,7 +290,7 @@ Five variables control how the backend binds the attention KV cache. Their value
 
 - `GGML_OPENVINO_ENABLE_KV_4D` binds the KV cache as `[1, ctx, n_heads_kv, head_size]`, so the GPU plugin can update and read it in place.
 - It uses the upstream stateless in-place attention KV update pattern where eligible. It binds full-capacity cache tensors and lets the GPU fusion expose the live prefix to attention.
-- The default depends on the OpenVINO version. The GPU plugin updates the 4-D cache in place from OpenVINO 2026.5 ([openvino#37569](https://github.com/openvinotoolkit/openvino/pull/37569)). Older versions run this layout much slower.
+- It is on by default. `GGML_OPENVINO_ENABLE_KV_4D=0` turns it off. The GPU plugin updates the 4-D cache in place ([openvino#37569](https://github.com/openvinotoolkit/openvino/pull/37569)).
 - The current eligibility covers one physical stream, including unified KV. It also needs a dynamic, stateless graph that is not split (`GgmlOvDecoder::is_kvcache_4d()`).
 - `-fa off` (transposed V cache) and soft-capped attention (Gemma 2) keep the full-cache layout.
 - A KV cache read by several layers (Gemma 4 KV sharing) keeps the full-cache layout. The GPU plugin does not read it in place in the 4-D layout, and runs the attention of those layers on its reference SDPA, which is much slower.
@@ -310,7 +312,6 @@ Five variables control how the backend binds the attention KV cache. Their value
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD=1`: decode attends the smallest window that covers the next position, with one decode graph for each window. The prefill windows are aligned to them. Every decode window is built, or read from the cache, on the first call.
 - With `GGML_OPENVINO_NPU_BLOB_PREBUILD=1` and `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first prompt also writes (or reads) the prefill graph of every window. Only the prefill graph in use stays loaded, unless `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` or `GGML_OPENVINO_NPU_KV_ON_DEMAND=1` keeps them all loaded.
 - `GGML_OPENVINO_NPU_BLOB_PREBUILD=0`, or `GGML_OPENVINO_KV_SLICE=0`: one decode graph attends the whole context, and prefill graphs are built on first use.
-- Use the same values of both variables in the run that writes the cache and in the runs that read it.
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND=1` with `GGML_OPENVINO_NPU_BLOB_PREBUILD` and `GGML_OPENVINO_KV_SLICE` on (the defaults): K is stored head-major (`[heads][rows][head_size]`) and V transposed (`[heads][head_size][rows]`), as OpenVINO GenAI does. Every static graph binds the whole storage, and attention uses V transposed. Sliding-window layers keep the ggml row layout (`ggml_openvino_npu_kv_head_major_enabled()`).
 
 ### Attended width on the GPU
@@ -321,7 +322,11 @@ Five variables control how the backend binds the attention KV cache. Their value
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
 
-## Cacheless graphs on the NPU
+## Static (NPU) path
+
+These topics apply to the static path: the NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`. The KV windows of the static path are in [KV windows on the NPU](#kv-windows-on-the-npu).
+
+### Cacheless graphs on the NPU
 
 Models without a KV cache (BERT-style embedding and reranking models, embeddinggemma) build attention without one (`is_cacheless_attn` in the model parameters). Qwen3-Embedding and Qwen3-Reranker have a KV cache and take the normal static path. On the NPU the cacheless graphs run on the static path:
 
@@ -330,7 +335,7 @@ Models without a KV cache (BERT-style embedding and reranking models, embeddingg
 - K and V are padded on the token axis up to the mask width (`TAG_NO_CACHE_PAD`, `translate_pad()`). A static graph keeps the padding of the op parameters, because the NPU compiler needs an upper bound for every dimension. The dynamic path takes the padding from the mask at run time.
 - The softmax mask keeps the mask width, and the mask has no KV window (`GgmlOvDecoder::get_graph_input_shape()`).
 
-## KV-only prefill
+### KV-only prefill
 
 On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), models whose tail layers read the KV cache of an earlier layer (Gemma 3n/4 E-series) get a KV-only prefill by default.
 
@@ -343,7 +348,7 @@ On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), mod
 - If a later batch needs more than one output token, or the output step fails, the backend logs a warning and uses the full prefill from then on.
 - `GGML_OPENVINO_KV_ONLY_PREFILL=0` turns it off.
 
-## NPU host gather
+### NPU host gather
 
 `GGML_OPENVINO_NPU_HOST_GATHER` (NPU only, on by default; `0` turns it off) gathers the rows of large host-resident embedding tables on the host.
 
@@ -359,6 +364,7 @@ Image input is experimental. Supported models and limits: [Known Limitations](..
 - Qwen3.5 reuses its vision graph across image resolutions. `GgmlOvDecoder::is_dynamic_vision_graph()` accepts the graph: image patches (`IM2COL`), vision RoPE and attention, with only inputs and weights at the graph boundary.
 - Gemma 4 uses resolution-specific encoder graphs. For such graphs, `graph_key` holds the image input shape.
 - The small preprocessing graph has no weights. It takes the naive path, which compiles it on every call (`naive_compute()` in `utils.cpp`).
+- Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
 
 ## Reading graph dumps
 

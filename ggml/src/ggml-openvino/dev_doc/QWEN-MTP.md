@@ -7,7 +7,7 @@ This page covers how the OpenVINO backend runs Qwen3.5/Qwen3.6 multi-token predi
 - The backend finds replay groups by graph structure. It is validated with `qwen35` and `qwen35moe`, with one or more slots.
 - Reference model: the [UD](README.md#glossary) Qwen3.6-35B-A3B MTP GGUF model file.
 - Attention KV binding (`GGML_OPENVINO_ENABLE_KV_4D`, `GGML_OPENVINO_KV_SLICE`, `GGML_OPENVINO_GPU_KV_ROUND_UP`): [KV cache binding](README.md#kv-cache-binding).
-- Backend files: [Source layout](README.md#source-layout). Known limitation of cache-only MTP serving: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Backend files: [Source layout](README.md#source-layout).
 
 Contents:
 
@@ -24,10 +24,10 @@ Contents:
 
 ## Requirements
 
-- Dynamic stateless GPU execution (`GGML_OPENVINO_DEVICE=GPU`). OpenVINO replay requires it.
 - A GGUF model file that contains MTP weights.
+- OpenVINO runs the replay only on the GPU, with dynamic stateless execution (`GGML_OPENVINO_DEVICE=GPU`). On the CPU and the NPU, the ggml CPU backend runs the replay ops. See [Replay graph contract](#replay-graph-contract).
 - For several slots, the unified KV cache (`--kv-unified`) is the recommended layout. See [KV cache binding](README.md#kv-cache-binding).
-- For Qwen3.6-35B-A3B Q4_K_M, the recommended requantization is `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`. Details: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- The recommended weight layout for Qwen3.6-35B-A3B Q4_K_M: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
 ## Replay graph selection
 
@@ -215,7 +215,6 @@ slot 3 -> row 0 -> private scratch, ignored
 - Graphs with the replay interface get their own cache entries, because the interface replaces the bank Results with `Assign` sinks (an extra `extra_cfg` term in `utils.cpp`).
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
-- Cache-only MTP serving needs OpenVINO 2026.5.1 or later: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).
 
 ## Testing and profiling
