@@ -684,6 +684,13 @@ static void usage(char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 4 && strcmp(argv[1], "--test-pad-ext-construction") == 0) {
+        if (strlen(argv[3]) != 1 || argv[3][0] < '0' || argv[3][0] > '3') {
+            return 1;
+        }
+        return test_pad_ext_construction(argv[2], argv[3][0] - '0');
+    }
+
     test_mode mode = MODE_TEST;
     output_formats output_format = CONSOLE;
     const char * op_names_filter = nullptr;
