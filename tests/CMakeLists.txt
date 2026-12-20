@@ -183,7 +183,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -356,7 +356,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -371,12 +371,25 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
+llama_build(test-backend-allreduce.cpp LINK ggml)
 
-# the internal ops of the MoE expert cache, on the devices that have them
-llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
 
-llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
@@ -442,11 +455,10 @@ add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    # Needs non-public ggml-impl.h
+    # Need non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
-
-    # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

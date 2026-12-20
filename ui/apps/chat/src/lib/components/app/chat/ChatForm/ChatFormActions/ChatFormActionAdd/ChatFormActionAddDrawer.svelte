@@ -252,19 +252,10 @@
 	</InsetList>
 
 	<!-- the MCP servers, each with its switch -->
-	{#if toolsPanel.otherGroups.length > 0 || toolsPanel.offGroups.length > 0}
+	{#if toolsPanel.otherGroups.length > 0}
 		<InsetList>
 			{#each toolsPanel.otherGroups as group (group.key)}
 				{@render groupRow(group)}
-			{/each}
-
-			<!-- MCP servers set up but switched off: their switch turns them on -->
-			{#each toolsPanel.offGroups as group (group.key)}
-				<InsetListRow as="label" icon={McpLogo}>
-					<span class="min-w-0 flex-1 truncate">{group.label}</span>
-
-					<Switch checked={false} onCheckedChange={() => void group.enable()} size="lg" />
-				</InsetListRow>
 			{/each}
 		</InsetList>
 	{/if}

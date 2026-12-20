@@ -6147,6 +6147,32 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
+    // The kernels below read src1 as contiguous; a permuted src1 (the MLA absorbed
+    // q and FA output) is copied first.
+    if (src1t == GGML_TYPE_F32 && !ggml_is_contiguous(src1) &&
+        (src0t == GGML_TYPE_Q4_1 || src0t == GGML_TYPE_Q5_0 || src0t == GGML_TYPE_Q5_1 ||
+         src0t == GGML_TYPE_MXFP4 || src0t == GGML_TYPE_IQ4_NL || src0t == GGML_TYPE_Q4_K ||
+         src0t == GGML_TYPE_Q5_K || src0t == GGML_TYPE_Q6_K)) {
+        ggml_tensor          fake_src1 = *src1;
+        ggml_tensor_extra_cl fake_extra = {};
+        cl_ulong nb[4];
+        backend_ctx->prealloc_src1_cont.allocate(backend_ctx->context, ggml_nbytes(src1));
+        ggml_cl_copy_to_contiguous(backend, src1, backend_ctx->prealloc_src1_cont.buffer,
+            nb[0], nb[1], nb[2], nb[3]);
+        fake_extra.data_device = backend_ctx->prealloc_src1_cont.buffer;
+        fake_extra.offset      = 0;
+        fake_src1.extra     = &fake_extra;
+        fake_src1.view_src  = nullptr;
+        fake_src1.view_offs = 0;
+        for (int i = 0; i < 4; i++) {
+            fake_src1.nb[i] = nb[i];
+        }
+        ggml_tensor d = *dst;
+        d.src[1] = &fake_src1;
+        ggml_cl_mul_mat(backend, src0, &fake_src1, &d);
+        return;
+    }
+
     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;

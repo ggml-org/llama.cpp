@@ -47,7 +47,7 @@
 		inline?: boolean;
 		/** Two-way bound query, kept in sync with the text after `/cwd `. */
 		query: string;
-		/** The chat form's card: the panel opens under it, as wide as it is. */
+		/** The chat form's card: the panel opens over it, as wide as it is. */
 		anchor?: HTMLElement | null;
 		onChange?: (directory: string | null) => void;
 		/** Lets the host refocus the chat input after the popover closes. */
@@ -521,7 +521,7 @@
 {/snippet}
 
 <!-- a phone picks in a drawer from the screen's bottom, or on a page of the sheet that asked;
-     elsewhere a panel under the chat form and as wide as it, above it where there is no room -->
+     elsewhere a panel over the chat form and as wide as it, like the other pickers of the form -->
 {#if embedded}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div onkeydown={handlePickerKeydown}>
@@ -565,7 +565,7 @@
 			onOpenAutoFocus={(event) => event.preventDefault()}
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
-			side="bottom"
+			side="top"
 			sideOffset={CHAT_FORM_PANEL_GAP_PX}
 			trapFocus={!inline}
 		>

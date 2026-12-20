@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)

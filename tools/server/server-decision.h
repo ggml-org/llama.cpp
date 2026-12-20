@@ -16,6 +16,9 @@ enum server_decision_question_type {
     SERVER_DECISION_QUESTION_CHOICE,
     SERVER_DECISION_QUESTION_SCORE,
     SERVER_DECISION_QUESTION_NOUL,
+    SERVER_DECISION_QUESTION_NUMBER, // lfm3-d1: an estimate on a grid of values
+    SERVER_DECISION_QUESTION_BOX,    // lfm3-d1: where something is in the picture
+    SERVER_DECISION_QUESTION_BOXES,  // lfm3-d1: every instance of something in the picture
 };
 
 struct server_decision_option {
@@ -28,10 +31,28 @@ struct server_decision_question {
     server_decision_question_type type;
     json instructions;
     std::vector<server_decision_option> options; // in the order of the model outputs
+
+    // lfm3-d1
+    bool   multiple = false;   // choice: each option is its own yes or no
+    double low      = 0.0;     // number: the range of the grid
+    double high     = 0.0;
+    size_t n_values = 0;       // number: the size of the grid
+    json   unit     = nullptr; // number: null or text
+    size_t n_blocks = 0;       // boxes: the most instances read
+};
+
+// lfm3-d1: the request options of d1 api.py
+struct server_decision_params {
+    std::string score_readout = "median"; // a score answer: "mean", "median" or "argmax" level
+    double      abstain_below = 0.0;      // a choice picks its "I don't know" option if the best other one is below this share, 0 = off
+    size_t      set_size      = 0;        // questions read in one pass, 0 = the model's
 };
 
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
+
+    // max questions and options in one prompt, see llama_n_spans_max(), set after init()
+    uint32_t n_spans_max = 0;
 
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
@@ -93,6 +114,9 @@ struct server_decision_context {
     // support_audio_input: false if the server has no audio encoder, a spoken question is then rejected
     std::vector<server_decision_question> parse_questions(const json & body, bool support_audio_input) const;
 
+    // throw std::invalid_argument on bad input
+    server_decision_params parse_params(const json & body) const;
+
     // the state as the model reads it, done once per request; returns the state for most models
     json prepare_state(const json & state) const;
 
@@ -126,8 +150,9 @@ struct server_decision_context {
             const mtmd_helper_init_opt & init_opt,
             server_task & task) const;
 
-    // lfm3-d1: max questions per prompt, 0 if each question has its own prompt
-    size_t set_size(const std::vector<server_decision_question> & questions) const;
+    // lfm3-d1: the end of each set of questions packed in one prompt, empty if each question has its own prompt
+    // n_tokens: see server_decision_set_tokens(), if given the sets also fit in n_ubatch when the request has no "set_size"
+    std::vector<size_t> split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params, const std::vector<size_t> & n_tokens = {}, size_t n_ubatch = 0) const;
 
     // set the prompt of these questions packed after their state, the result has the scores of all their options
     void fill_task_set(
@@ -138,8 +163,11 @@ struct server_decision_context {
             const mtmd_helper_init_opt & init_opt,
             server_task & task) const;
 
+    // number of scores in the result of a question
+    size_t n_outputs(const server_decision_question & question) const;
+
     // scores: the raw model outputs of each variant
-    json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false) const;
+    json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false, const server_decision_params & params = {}) const;
 
 private:
     const llama_vocab * vocab = nullptr;
@@ -147,7 +175,9 @@ private:
 
     std::map<std::string, float> temperatures; // "<type>" or "<type>.<n_options bucket>"
     std::map<size_t, std::vector<float>> score_bias; // added to the scores of a score question, by number of levels
+    std::map<std::string, std::vector<std::pair<double, double>>> calibration; // (raw, calibrated) knots of a typed answer, by name
     size_t n_options_max   = 0;
+    size_t max_input_tokens = 0; // Nemotron decision read limit
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
     bool   noul_criteria_order = false; // noul options are in the order of the criteria keys, if given
     bool   choice_sorted   = false; // choice options are in the order of their keys
@@ -165,6 +195,13 @@ private:
     size_t      max_head_tokens   = 0; // question + options
     size_t      max_option_tokens = 48;
 
+    // LFM3_D1
+    std::string d1_noul_tail; // what the template writes after the instructions of a noul question without criteria
+    std::string d1_lead;      // what the template writes after the assistant header
+    server_decision_question  d1_edge_grid;   // the values of a box edge
+    std::vector<llama_tokens> d1_edge_groups; // the label tokens of each value, empty if box questions are not supported
+    std::vector<std::string>  d1_edge_codes;  // the label text of each value, empty if the values are number tokens
+
     // H2O_LIGHTNING
     std::vector<std::string> quoted_spellings; // texts of the special tokens, quoted in the input, longest first
     std::string              quoted_first;     // the first bytes of these texts
@@ -177,9 +214,15 @@ private:
             size_t n_images,
             bool is_audio = false) const;
     json render_options(const server_decision_question & question, size_t variant) const;
-    size_t n_outputs(const server_decision_question & question) const;
     // LFM2_D1: label text and tokens of each option
     void d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const;
+    // LFM2_D1, LFM3_D1: label tokens of each output, and its position from the last token of the prompt
+    void d1_readout(const server_decision_question & question, bool has_media, std::vector<llama_tokens> & groups, std::vector<int32_t> & offsets) const;
+    // LFM3_D1: number question, the label tokens of each grid value if they are all single numbers
+    bool d1_number_groups(const server_decision_question & question, std::vector<llama_tokens> & groups, double scale = 1.0) const;
+    // LFM3_D1: the text of a typed question after its instructions, to the end of the prompt (d1 prompt.py)
+    // slot_ends: if the answer is read at several places, the end of the text of each
+    std::string d1_typed_text(const server_decision_question & question, bool has_media, std::vector<size_t> * slot_ends = nullptr) const;
     // H2O_LIGHTNING: the input of the template, its texts are rendered as the reference shim does
     json render_h2o(const json & state, const server_decision_question & question) const;
     std::string h2o_cut_state(const std::string & text) const;
@@ -188,6 +231,7 @@ private:
     void init_quoted_spellings(uint32_t attrs, size_t min_size);
     // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)
     std::string d1_break(const std::string & text) const;
+    void fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const;
     void fill_task_laya(llama_tokens & tokens, const server_decision_question & question, server_task & task) const;
     void fill_task_d1omni(
             const json & state,
@@ -207,6 +251,9 @@ private:
 // each group is one parent and its children, it takes at most n_slots slots
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
+
+// lfm3-d1: number of tokens of the state, then of each question in order, from the tasks of fill_task_set()
+std::vector<size_t> server_decision_set_tokens(const std::vector<server_task> & tasks);
 
 // order the media as the joint head reads them: images, then audio, then video
 // throw std::invalid_argument on a video if allow_video is false

@@ -7,23 +7,31 @@
 #include <cstddef>
 #include <ctime>
 #include <memory>
+#include <openvino/op/abs.hpp>
 #include <openvino/op/add.hpp>
 #include <openvino/op/bitwise_and.hpp>
 #include <openvino/op/bitwise_right_shift.hpp>
+#include <openvino/op/bucketize.hpp>
 #include <openvino/op/clamp.hpp>
-#include <openvino/op/constant.hpp>
 #include <openvino/op/concat.hpp>
+#include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/cos.hpp>
 #include <openvino/op/divide.hpp>
+#include <openvino/op/equal.hpp>
+#include <openvino/op/floor.hpp>
 #include <openvino/op/gather.hpp>
 #include <openvino/op/greater_eq.hpp>
 #include <openvino/op/less.hpp>
 #include <openvino/op/logical_or.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/negative.hpp>
 #include <openvino/op/range.hpp>
+#include <openvino/op/reduce_max.hpp>
+#include <openvino/op/reduce_min.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/round.hpp>
 #include <openvino/op/select.hpp>
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/sin.hpp>
@@ -1548,6 +1556,224 @@ OutputVector translate_recurrent_cache_reset(const NodeContext & context) {
     auto zero = ov::op::v0::Constant::create(cache_rs.get_element_type(), ov::Shape{}, {0});
     auto cleared_cache_rs = std::make_shared<ov::op::v1::Select>(keep_mask_reshape, cache_rs, zero);
     return rename_outputs_with_suffix({cleared_cache_rs}, context.get_name());
+}
+
+namespace {
+
+ov::Output<ov::Node> i64_values(const std::vector<int64_t> & values) {
+    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
+}
+
+ov::Output<ov::Node> f16_scalar(float value) {
+    return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {value});
+}
+
+ov::Output<ov::Node> f16_values(const std::vector<float> & values) {
+    return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{values.size()}, values);
+}
+
+// [begin, end) of the last axis
+ov::Output<ov::Node> last_axis_slice(const ov::Output<ov::Node> & x, int64_t begin, int64_t end) {
+    return std::make_shared<ov::op::v8::Slice>(x, i64_values({begin}), i64_values({end}), i64_values({1}),
+                                               i64_values({-1}));
+}
+
+// The elements at the given indices of the last axis
+ov::Output<ov::Node> last_axis_gather(const ov::Output<ov::Node> & x, const std::vector<int32_t> & indices) {
+    return std::make_shared<ov::op::v8::Gather>(
+        x, ov::op::v0::Constant::create(ov::element::i32, ov::Shape{indices.size()}, indices),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1}));
+}
+
+// [.., n] -> [.., n / block, block], and back for a result of the given rank
+ov::Output<ov::Node> to_blocks(const ov::Output<ov::Node> & x, int64_t block) {
+    std::vector<int64_t> shape(x.get_partial_shape().rank().get_length() - 1, 0);
+    shape.insert(shape.end(), {-1, block});
+    return std::make_shared<ov::op::v1::Reshape>(x, i64_values(shape), true);
+}
+
+ov::Output<ov::Node> from_blocks(const ov::Output<ov::Node> & x, int64_t rank) {
+    std::vector<int64_t> shape(rank - 1, 0);
+    shape.push_back(-1);
+    return std::make_shared<ov::op::v1::Reshape>(x, i64_values(shape), true);
+}
+
+// A byte value in [0, 255] as the i8 with the same bits
+ov::Output<ov::Node> to_byte(const ov::Output<ov::Node> & x) {
+    auto wrapped =
+        std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::GreaterEqual>(x, f16_scalar(128.0f)),
+                                             std::make_shared<ov::op::v1::Subtract>(x, f16_scalar(256.0f)), x);
+    return std::make_shared<ov::op::v0::Convert>(wrapped, ov::element::i8);
+}
+
+// The byte value in [0, 255] of an i8, as f16
+ov::Output<ov::Node> from_byte(const ov::Output<ov::Node> & x) {
+    auto value = std::make_shared<ov::op::v0::Convert>(x, ov::element::f16);
+    return std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Less>(value, f16_scalar(0.0f)),
+                                                std::make_shared<ov::op::v1::Add>(value, f16_scalar(256.0f)), value);
+}
+
+// The f16 scale bytes by table lookup (OpenVINO has no bitcast). The bits 0 .. 0x7BFF give the finite f16 values >= 0 in ascending order, so the position of |d| among them is its bits.
+constexpr int32_t F16_FINITE = 0x7C00;
+
+// The two bytes [.., 2] of the f16 scale with magnitude m [.., 1] and the sign bit `negative` (q4_0 only)
+ov::Output<ov::Node> f16_scale_bytes(const ov::Output<ov::Node> & m, const ov::Output<ov::Node> & negative = {}) {
+    std::vector<float> values(F16_FINITE);
+    std::vector<int8_t> bytes(4 * F16_FINITE);
+    for (int32_t bits = 0; bits < F16_FINITE; bits++) {
+        values[bits] = ggml_fp16_to_fp32((ggml_fp16_t) bits);
+        for (int32_t sign = 0; sign < 2; sign++) {
+            bytes[2 * (sign * F16_FINITE + bits)] = (int8_t) (bits & 0xFF);
+            bytes[2 * (sign * F16_FINITE + bits) + 1] = (int8_t) ((bits >> 8) | (sign << 7));
+        }
+    }
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto magnitude = std::make_shared<ov::op::v0::Convert>(m, ov::element::f16);
+    std::vector<float> bounds(values.begin() + 1, values.end());
+    ov::Output<ov::Node> index =
+        std::make_shared<ov::op::v3::Bucketize>(magnitude, f16_values(bounds), ov::element::i32, false);
+    // a value equal to a bound can land in the bucket below (the CPU plugin): step up when the value there is smaller
+    auto below = std::make_shared<ov::op::v1::Less>(
+        std::make_shared<ov::op::v8::Gather>(f16_values(values), index, axis), magnitude);
+    index = std::make_shared<ov::op::v1::Add>(index, std::make_shared<ov::op::v0::Convert>(below, ov::element::i32));
+    if (negative.get_node_shared_ptr()) {
+        index = std::make_shared<ov::op::v1::Add>(
+            index, std::make_shared<ov::op::v1::Select>(
+                       negative, ov::op::v0::Constant::create(ov::element::i32, {}, {F16_FINITE}),
+                       ov::op::v0::Constant::create(ov::element::i32, {}, {0})));
+    }
+    // [.., 1] -> [.., 1, 2] -> [.., 2]
+    auto pairs = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{2 * (size_t) F16_FINITE, 2}, bytes);
+    return std::make_shared<ov::op::v0::Squeeze>(std::make_shared<ov::op::v8::Gather>(pairs, index, axis),
+                                                 i64_values({-2}));
+}
+
+// The f16 scale [.., 1] from its two bytes (i8)
+ov::Output<ov::Node> f16_scale(const ov::Output<ov::Node> & lo, const ov::Output<ov::Node> & hi) {
+    // by index hi * 256 + lo + 32896 of the signed bytes; Inf and NaN give 0
+    std::vector<ov::float16> values(65536);
+    for (int32_t index = 0; index < 65536; index++) {
+        const int32_t hi = (index - 32768) >> 8, lo = index - 32896 - hi * 256;
+        const int32_t bits = ((hi & 0xFF) << 8) | (lo & 0xFF);
+        const bool finite = ((bits >> 10) & 31) != 31;
+        values[index] = finite ? ov::float16::from_bits((uint16_t) bits) : ov::float16(0.0f);
+    }
+    auto as_i32 = [](const ov::Output<ov::Node> & x) {
+        return std::make_shared<ov::op::v0::Convert>(x, ov::element::i32);
+    };
+    auto index = std::make_shared<ov::op::v1::Add>(
+        std::make_shared<ov::op::v1::Multiply>(as_i32(hi), ov::op::v0::Constant::create(ov::element::i32, {}, {256})),
+        std::make_shared<ov::op::v1::Add>(as_i32(lo), ov::op::v0::Constant::create(ov::element::i32, {}, {32896})));
+    return std::make_shared<ov::op::v8::Gather>(
+        ov::op::v0::Constant::create(ov::element::f16, ov::Shape{values.size()}, values), index,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+}
+
+int64_t kv_block_bytes(int ggml_type) {
+    return ggml_type == GGML_TYPE_Q8_0 ? 34 : 18;
+}
+
+}  // namespace
+
+ov::Output<ov::Node> quantize_kv_rows(const ov::Output<ov::Node> & rows, int ggml_type) {
+    FRONT_END_GENERAL_CHECK(ggml_type == GGML_TYPE_Q8_0 || ggml_type == GGML_TYPE_Q4_0,
+                            "Unsupported quantized KV cache type");
+    const int64_t rank = rows.get_partial_shape().rank().get_length();
+    auto blocks = to_blocks(std::make_shared<ov::op::v0::Convert>(rows, ov::element::f16), 32);
+    auto axis = i64_values({-1});
+    ov::Output<ov::Node> d, scale;
+    if (ggml_type == GGML_TYPE_Q8_0) {
+        auto amax = std::make_shared<ov::op::v1::ReduceMax>(std::make_shared<ov::op::v0::Abs>(blocks), axis, true);
+        d = std::make_shared<ov::op::v1::Multiply>(amax, f16_scalar(1.0f / 127.0f));
+        scale = f16_scale_bytes(d);
+    } else {
+        // the value of largest magnitude, with its sign
+        auto vmax = std::make_shared<ov::op::v1::ReduceMax>(blocks, axis, true);
+        auto vmin = std::make_shared<ov::op::v1::ReduceMin>(blocks, axis, true);
+        auto max = std::make_shared<ov::op::v1::Select>(
+            std::make_shared<ov::op::v1::GreaterEqual>(vmax, std::make_shared<ov::op::v0::Negative>(vmin)), vmax, vmin);
+        d = std::make_shared<ov::op::v1::Multiply>(max, f16_scalar(-1.0f / 8.0f));
+        // d = -max / 8 has the sign bit when max >= 0 (a block of zeros has d = -0, as in ggml)
+        scale = f16_scale_bytes(std::make_shared<ov::op::v0::Abs>(d),
+                                std::make_shared<ov::op::v1::GreaterEqual>(max, f16_scalar(0.0f)));
+    }
+    // a block of zeros has d = 0 and all values 0 (q4_0: 8)
+    auto divisor = std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Equal>(d, f16_scalar(0.0f)),
+                                                        f16_scalar(1.0f), d);
+    auto scaled = std::make_shared<ov::op::v1::Divide>(blocks, divisor);
+    ov::Output<ov::Node> qs;
+    if (ggml_type == GGML_TYPE_Q8_0) {
+        auto q = std::make_shared<ov::op::v5::Round>(scaled, ov::op::v5::Round::RoundMode::HALF_AWAY_FROM_ZERO);
+        qs = std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v0::Clamp>(q, -127.0, 127.0),
+                                                   ov::element::i8);
+    } else {
+        // element j in the low nibble of byte j, element j + 16 in the high one
+        auto q = std::make_shared<ov::op::v0::Clamp>(
+            std::make_shared<ov::op::v0::Floor>(std::make_shared<ov::op::v1::Add>(scaled, f16_scalar(8.5f))), 0.0,
+            15.0);
+        qs = to_byte(std::make_shared<ov::op::v1::Add>(
+            last_axis_slice(q, 0, 16),
+            std::make_shared<ov::op::v1::Multiply>(last_axis_slice(q, 16, 32), f16_scalar(16.0f))));
+    }
+    return from_blocks(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{scale, qs}, -1), rank);
+}
+
+ov::Output<ov::Node> dequantize_kv_rows(const ov::Output<ov::Node> & bytes,
+                                        int ggml_type,
+                                        const ov::Output<ov::Node> & cache,
+                                        const ov::Output<ov::Node> & tokens) {
+    FRONT_END_GENERAL_CHECK(ggml_type == GGML_TYPE_Q8_0 || ggml_type == GGML_TYPE_Q4_0,
+                            "Unsupported quantized KV cache type");
+    const auto shape = bytes.get_partial_shape();
+    const int64_t rank = shape.rank().get_length();
+    const int64_t block_bytes = kv_block_bytes(ggml_type);
+    const int64_t n_blocks = shape[rank - 1].get_length() / block_bytes;
+    // Gather with constant indices: a reshape and strided slices of the block layout are slow on dynamic shapes
+    std::vector<int32_t> lo(n_blocks), hi(n_blocks);
+    for (int64_t b = 0; b < n_blocks; b++) {
+        lo[b] = (int32_t) (b * block_bytes);
+        hi[b] = (int32_t) (b * block_bytes + 1);
+    }
+    // read the scales from the cache when given, so the rows are its only other reader
+    auto scale_byte = [&](const std::vector<int32_t> & indices) -> ov::Output<ov::Node> {
+        if (!cache.get_node_shared_ptr()) {
+            return last_axis_gather(bytes, indices);
+        }
+        return std::make_shared<ov::op::v8::Slice>(last_axis_gather(cache, indices), i64_values({0}), tokens,
+                                                   i64_values({1}), i64_values({1}));
+    };
+    auto d = f16_scale(scale_byte(lo), scale_byte(hi));
+    ov::Output<ov::Node> q;
+    if (ggml_type == GGML_TYPE_Q8_0) {
+        std::vector<int32_t> qs(n_blocks * 32);
+        for (int64_t j = 0; j < n_blocks * 32; j++) {
+            qs[j] = (int32_t) ((j / 32) * block_bytes + 2 + j % 32);
+        }
+        q = std::make_shared<ov::op::v0::Convert>(last_axis_gather(bytes, qs), ov::element::f16);
+    } else {
+        std::vector<int32_t> qs(n_blocks * 16);
+        for (int64_t j = 0; j < n_blocks * 16; j++) {
+            qs[j] = (int32_t) ((j / 16) * block_bytes + 2 + j % 16);
+        }
+        auto packed = from_byte(last_axis_gather(bytes, qs));
+        auto high = std::make_shared<ov::op::v0::Floor>(
+            std::make_shared<ov::op::v1::Multiply>(packed, f16_scalar(1.0f / 16.0f)));
+        auto low = std::make_shared<ov::op::v1::Subtract>(
+            packed, std::make_shared<ov::op::v1::Multiply>(high, f16_scalar(16.0f)));
+        auto nibbles =
+            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{to_blocks(low, 16), to_blocks(high, 16)}, -1);
+        q = std::make_shared<ov::op::v1::Subtract>(from_blocks(nibbles, rank), f16_scalar(8.0f));
+    }
+    ov::Output<ov::Node> values =
+        from_blocks(std::make_shared<ov::op::v1::Multiply>(
+                        to_blocks(q, 32), std::make_shared<ov::op::v0::Unsqueeze>(d, i64_values({-1}))),
+                    rank);
+    if (rank == 4 && shape[0].is_static() && shape[2].is_static()) {
+        // keep the static dims for SDPA
+        values = std::make_shared<ov::op::v1::Reshape>(
+            values, i64_values({shape[0].get_length(), -1, shape[2].get_length(), n_blocks * 32}), false);
+    }
+    return values;
 }
 
 }  // namespace ggml
