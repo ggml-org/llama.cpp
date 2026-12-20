@@ -511,6 +511,19 @@ namespace mx = ggml_sycl_xmx::matrix;
 // Build U, W and P for all chunks in parallel. Only the second kernel needs the incoming state.
 // Keep the solve and the state in F32. Round the operands of the matrix products to F16.
 
+// 1: clamp b v, the state and D to the F16 range before they become F16 operands, so an overflow saturates and does
+// not put inf or NaN into the recurrent state. The other operands are bounded by 1 (L2-normed q and k, beta <= 1,
+// log gate <= 0). 0: plain conversion.
+#define GDN_CLAMP_F16 1
+
+// NaN stays NaN
+static inline sycl::half gdn_f16(float x) {
+#if GDN_CLAMP_F16
+    x = x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
+#endif
+    return (sycl::half) x;
+}
+
 template <int D> constexpr int gdn_chunk = D / 2;
 constexpr int GDN_BLOCK  = 16; // diagonal block size for the triangular solve
 constexpr int GDN_XMX_TM = 8;
@@ -773,7 +786,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             for (int j = 0; j < GDN_LD; ++j) {
                 const int r  = r0 + j;
                 const int n1 = S_v + col;
-                Rb[(col / TN) * C * TN + ((r >> 1) * TN + col % TN) * 2 + (r & 1)] = (sycl::half) (BE[r] * bv[j]);
+                Rb[(col / TN) * C * TN + ((r >> 1) * TN + col % TN) * 2 + (r & 1)] = gdn_f16(BE[r] * bv[j]);
                 Rb[(n1 / TN) * C * TN + ((r >> 1) * TN + n1 % TN) * 2 + (r & 1)] =
                     (sycl::half) (BE[r] * sycl::exp(G[r]) * bk[j]);
             }
@@ -853,6 +866,10 @@ static ESIMD_INLINE void gdn_product(gdn_core<MR> & core, const sycl::half * a, 
 
 static ESIMD_INLINE void gdn_pack(uint32_t offset, grouped_gemm_esimd::simd<float, 8 * 16> values) {
     using namespace sycl::ext::intel::esimd;
+#if GDN_CLAMP_F16
+    values.merge(simd<float, 8 * 16>(65504.0f), values > 65504.0f);
+    values.merge(simd<float, 8 * 16>(-65504.0f), values < -65504.0f);
+#endif
     simd<sycl::half, 128> packed;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
@@ -1005,7 +1022,7 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
                     for (int idx = lid; idx < S_v * TN; idx += NI) {
                         const int i = idx / TN;
                         const int n = idx % TN;
-                        Sh[((i >> 1) * TN + n) * 2 + (i & 1)] = (sycl::half) Sf[idx];
+                        Sh[((i >> 1) * TN + n) * 2 + (i & 1)] = gdn_f16(Sf[idx]);
                     }
                     sycl::group_barrier(wg);
 
@@ -1021,7 +1038,7 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
                     for (int idx = lid; idx < C * TN; idx += NI) {
                         const int r = idx / TN;
                         const int n = idx % TN;
-                        Dh[((r >> 1) * TN + n) * 2 + (r & 1)] = (sycl::half) Df[idx];
+                        Dh[((r >> 1) * TN + n) * 2 + (r & 1)] = gdn_f16(Df[idx]);
                     }
                     sycl::group_barrier(wg);
 
