@@ -292,6 +292,8 @@ olmoe               ,1   ,any     ,RMS_NORM+MUL                ,      9
 olmoe               ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS   ,      2
 openelm             ,0   ,any     ,RMS_NORM+MUL                ,      9
 orion               ,0   ,any     ,NORM+MUL+ADD                ,      5
+ouro                ,0   ,any     ,RMS_NORM+MUL                ,      6
+ouro                ,0   ,any     ,RMS_NORM+MUL+ADD            ,      3
 paddleocr           ,1   ,any     ,RMS_NORM+MUL                ,      5
 pangu-embedded      ,0   ,any     ,RMS_NORM+MUL                ,      5
 phi2                ,0   ,any     ,ADD+ADD                     ,      2
