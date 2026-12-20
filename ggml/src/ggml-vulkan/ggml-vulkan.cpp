@@ -8381,9 +8381,9 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
-    // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
+    // The aligned shaders other than coopmat2 index each batch in vectors of up to eight elements.
     const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
-    const bool batch_aligned = !f16_cm1 ||
+    const bool batch_aligned = ctx->device->coopmat2 ||
         ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
          (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
