@@ -217,6 +217,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
             size = {tile_size, tile_size * (1 + img.anyres.grid_x * img.anyres.grid_y)};
         }
         img.set_size(size, false, false);
+        if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+            batch.entries.push_back(img);
+        }
         LOG_INF("%s: warmup with image size = %d x %d\n", __func__, size.width, size.height);
     } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
         // TODO: improve this, move to per-model impl
@@ -1450,6 +1453,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("pos_h", positions_h);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int grid_w = pos_w;            // image_size_width  / patch_size
                 const int grid_h = pos_h;            // image_size_height / patch_size
@@ -1504,13 +1508,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_attn_mask(sp_mask);
 
-                // pixel-shuffle gather (original order): f*f spatial neighbours grouped
-                std::vector<int32_t> dsp; dsp.reserve(n_tok);
-                for (int oy = 0; oy < grid_h / f; oy++)
-                    for (int ox = 0; ox < grid_w / f; ox++)
+                // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
+                const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
+                const int pooled_w = grid_w / pf;
+                const int pooled_h = grid_h / pf;
+                std::vector<int32_t> dsp; dsp.reserve((size_t) pooled_w * pooled_h);
+                for (int oy = 0; oy < pooled_h / f; oy++)
+                    for (int ox = 0; ox < pooled_w / f; ox++)
                         for (int ry = 0; ry < f; ry++)
                             for (int rx = 0; rx < f; rx++)
-                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
+                                dsp.push_back((oy * f + ry) * pooled_w + (ox * f + rx));
                 set_input_i32("muse_glimmer_ds_perm", dsp);
             } break;
         case PROJECTOR_TYPE_MINICPMV:
@@ -3210,7 +3217,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
+        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");

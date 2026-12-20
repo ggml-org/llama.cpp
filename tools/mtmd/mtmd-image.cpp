@@ -2238,6 +2238,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
     return output;
 }
 
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const mtmd_image_u8 & img) const {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
+    const int max_tokens = hparams.video_max_frame_tokens;
+
+    const mtmd_image_size original_size = img.get_size();
+    const mtmd_image_size target_size   = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+
+    mtmd_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
+    return hparams.video_max_frames;
+}
+
 //
 // mtmd_image_preprocessor_inkling2v
 //
