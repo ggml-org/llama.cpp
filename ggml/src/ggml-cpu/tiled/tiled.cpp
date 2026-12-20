@@ -594,6 +594,17 @@ static bool ggml_tiled_matmul_forced(void) {
     return forced;
 }
 
+// GGML_CPU_TILED_KERNEL: test/bench knob; "generic" selects the scalar reference kernels
+static bool ggml_tiled_kernel_generic(void) {
+    static bool use_generic = false;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const char * env = getenv("GGML_CPU_TILED_KERNEL");
+        use_generic = env != NULL && strcmp(env, "generic") == 0;
+    });
+    return use_generic;
+}
+
 // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
 // entries' type switch
 
@@ -763,7 +774,7 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
 
 // one (g, k) macrotile: zero the acc window, sweep K in 256 element slabs, scatter the result rows
 // rows points at this k window's routed src1 rows, row r at its base block
-template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
 static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_tensor * src0,
                                    const char * src0_cur, int64_t r, int64_t k, int64_t nrows,
                                    const int32_t * expert_rows,
@@ -801,17 +812,29 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             // slabs) so each activation row is a long stream, then repack each slab in place
             tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
             // repack the whole k_extent chunk in place: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
-            tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+            if constexpr (GENERIC) {
+                tiled_repack_src1_generic(&ws->src1, 0, num_k, ACTBIAS);
+            } else {
+                tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+            }
             // weight groups (16 at a time): unpack the k_extent chunk of the group (the long per-row
             // read), then one standard MAC per slab accumulating into the same acc rows
             for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
                 const int n0 = (int) MIN(TILED_MICRO, r_end - ir0);
                 const B * wbase = (const B *) (src0_cur + ir0 * src0->nb[1] + kstart * src0_bs);
                 tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
-                tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                if constexpr (GENERIC) {
+                    tiled_repack_src0_generic<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                } else {
+                    tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                }
                 float * buf = ws->acc + (ir0 - r) * TILED_TILE_ROWS;
                 for (int slab = 0; slab < num_k; slab++) {
-                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                    if constexpr (GENERIC) {
+                        tiled_run_microtile_generic<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                    } else {
+                        tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                    }
                 }
             }
         }
@@ -820,16 +843,30 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
         for (int64_t ib = 0; ib < ne00; ib += TILED_TILE_K) {
             const int kblk = (int) (ib / TILED_TILE_K);
             tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
-            tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+            if constexpr (GENERIC) {
+                tiled_repack_src0_generic<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+            } else {
+                tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+            }
             tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
             // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
             // (j0-outer) so only the bands actually used are repacked and each is L1-hot
             for (int64_t ir1 = 0; ir1 < nrows; ir1 += TILED_MICRO) {
-                tiled_repack_src1(&ws->src1, (int) ir1, 1, ACTBIAS);
+                if constexpr (GENERIC) {
+                    tiled_repack_src1_generic(&ws->src1, (int) ir1, 1, ACTBIAS);
+                } else {
+                    tiled_repack_src1(&ws->src1, (int) ir1, 1, ACTBIAS);
+                }
                 for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
-                    tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
-                        (int) (ir0 - r), (int) ir1, 1, 0,
-                        ws->acc, TILED_TILE_ROWS);
+                    if constexpr (GENERIC) {
+                        tiled_run_microtile_generic<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                            (int) (ir0 - r), (int) ir1, 1, 0,
+                            ws->acc, TILED_TILE_ROWS);
+                    } else {
+                        tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                            (int) (ir0 - r), (int) ir1, 1, 0,
+                            ws->acc, TILED_TILE_ROWS);
+                    }
                 }
             }
         }
@@ -841,7 +878,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
 // one expert of MUL_MAT_ID: each k window's dispatched rows are pointed at by a per-window
 // row pointer list and swept over the thread's row windows, the dst rows are scattered back
 // per window
-template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
 static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
         const struct ggml_compute_params * params,
               struct ggml_tensor *         dst,
@@ -894,12 +931,12 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
         for (int64_t g = g0; g < g1; g++) {
             const int64_t r = g * TILED_MMID_GROUP;
 
-            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
+            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, GENERIC>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
         }
     }
 }
 
-template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
 static void ggml_compute_forward_mul_mat_tiled_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -990,17 +1027,29 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                     // (all slabs) so each activation row is a long stream, then repack each slab in place
                     tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
                     // repack the whole k_extent chunk in place, if kernel wants to: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
-                    tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+                    if constexpr (GENERIC) {
+                        tiled_repack_src1_generic(&ws->src1, 0, num_k, ACTBIAS);
+                    } else {
+                        tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
+                    }
                     // weight groups: unpack the k_extent chunk of each 16-row group (the long per-row
                     // read), then one standard MAC per slab accumulating into the same acc rows
                     for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
                         const int n0 = (int) MIN(MICRO, iir0_end - ir0);
                         const B * wbase = (const B *) (src0_row + ir0 * nb01 + kstart * src0_bs);
                         tiled_unpack_src0(wbase, src0_stride, n0, &ws->src0, num_k);
-                        tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                        if constexpr (GENERIC) {
+                            tiled_repack_src0_generic<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                        } else {
+                            tiled_repack_src0<SUBBLK>(&ws->src0, n0, num_k, BIAS, ACTBIAS);
+                        }
                         float * buf = ws->acc + (ir0 - iir0) * TILED_TILE_ROWS;
                         for (int slab = 0; slab < num_k; slab++) {
-                            tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                            if constexpr (GENERIC) {
+                                tiled_run_microtile_generic<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                            } else {
+                                tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
+                            }
                         }
                     }
                 }
@@ -1009,16 +1058,30 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                 for (int64_t ib = 0; ib < ne00; ib += TILE) {
                     const int kblk = (int) (ib / TILE);
                     tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
-                    tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+                    if constexpr (GENERIC) {
+                        tiled_repack_src0_generic<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+                    } else {
+                        tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
+                    }
                     tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
 
                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
-                        tiled_repack_src1(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS);
+                        if constexpr (GENERIC) {
+                            tiled_repack_src1_generic(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS);
+                        } else {
+                            tiled_repack_src1(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS);
+                        }
                         for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
-                            tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
-                                (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
-                                ws->acc, TILED_TILE_ROWS);
+                            if constexpr (GENERIC) {
+                                tiled_run_microtile_generic<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                                    (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
+                                    ws->acc, TILED_TILE_ROWS);
+                            } else {
+                                tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                                    (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
+                                    ws->acc, TILED_TILE_ROWS);
+                            }
                         }
                     }
                 }
@@ -1031,7 +1094,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
     }
 }
 
-template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
 static void ggml_compute_forward_mul_mat_tiled_driver(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1140,7 +1203,7 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
-        ggml_compute_forward_mul_mat_tiled_one_chunk<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst, ir0_start, ir0_end, ir1_start, ir1_end, ws);
+        ggml_compute_forward_mul_mat_tiled_one_chunk<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, GENERIC>(params, dst, ir0_start, ir0_end, ir1_start, ir1_end, ws);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -1152,7 +1215,7 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
 
 // src0 type dispatch, shared by the MUL_MAT and MUL_MAT_ID entries: one expert for
 // MUL_MAT_ID (expert_rows != NULL), the full op for MUL_MAT
-template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
+template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
 static bool tiled_matmul_dispatch(const struct ggml_compute_params * params,
                                   struct ggml_tensor * dst,
                                   const int32_t * expert_rows,
@@ -1160,9 +1223,9 @@ static bool tiled_matmul_dispatch(const struct ggml_compute_params * params,
                                   int64_t cne1,
                                   char * scratch) {
     if (expert_rows == NULL) {
-        ggml_compute_forward_mul_mat_tiled_driver<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst);
+        ggml_compute_forward_mul_mat_tiled_driver<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, GENERIC>(params, dst);
     } else {
-        ggml_compute_forward_mul_mat_id_tiled_one_expert<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(params, dst, cur_a, cne1, expert_rows, scratch);
+        ggml_compute_forward_mul_mat_id_tiled_one_expert<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS, GENERIC>(params, dst, cur_a, cne1, expert_rows, scratch);
     }
     return true;
 }
@@ -1174,33 +1237,48 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
                                             int64_t cur_a = 0,
                                             int64_t cne1 = 0,
                                             char * scratch = NULL) {
+    // read per op so tests can switch kernel sets between ops in one process
+    const bool generic = ggml_tiled_kernel_generic();
     switch (dst->src[0]->type) {
         case GGML_TYPE_Q6_K:
-            return tiled_matmul_dispatch<block_q6_K, 16, false, 32, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_q6_K, 16, false, 32, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_q6_K, 16, false, 32, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_Q5_K:
-            return tiled_matmul_dispatch<block_q5_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_q5_K, 32, true,  0, false, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_q5_K, 32, true,  0, false, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_Q4_K:
-            return tiled_matmul_dispatch<block_q4_K, 32, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_q4_K, 32, true,  0, false, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_q4_K, 32, true,  0, false, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_Q3_K:
-            return tiled_matmul_dispatch<block_q3_K, 16, false,  4, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_q3_K, 16, false,  4, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_q3_K, 16, false,  4, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_Q2_K:
-            return tiled_matmul_dispatch<block_q2_K, 16, true,  0, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_q2_K, 16, true,  0, false, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_q2_K, 16, true,  0, false, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ4_XS:
-            return tiled_matmul_dispatch<block_iq4_xs, 32, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq4_xs, 32, false, 128, false, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq4_xs, 32, false, 128, false, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ2_XXS:
-            return tiled_matmul_dispatch<block_iq2_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq2_xxs, 32, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq2_xxs, 32, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ2_XS:
-            return tiled_matmul_dispatch<block_iq2_xs, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq2_xs, 16, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq2_xs, 16, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ2_S:
-            return tiled_matmul_dispatch<block_iq2_s, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq2_s, 16, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq2_s, 16, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ3_XXS:
-            return tiled_matmul_dispatch<block_iq3_xxs, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq3_xxs, 32, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq3_xxs, 32, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ3_S:
-            return tiled_matmul_dispatch<block_iq3_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq3_s, 32, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq3_s, 32, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ1_S:
-            return tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ1_M:
-            return tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+            return generic ? tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true, true>(params, dst, expert_rows, cur_a, cne1, scratch)
+                           : tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         default:
             return false;
     }

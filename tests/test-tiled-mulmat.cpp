@@ -2,6 +2,10 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+// selects the tiled kernel set for this host; the parity section is compiled out where no
+// native set exists, as there is nothing to compare against there
+#include "../ggml/src/ggml-cpu/arch-fallback.h"
+
 #include <time.h>
 #include <math.h>
 #include <stdio.h>
@@ -148,6 +152,83 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     free(src1_ref); free(src0_ref); free(dst_out); free(dst_tiled);
 }
 
+// parity of the native kernels against the scalar reference kernels (GGML_CPU_TILED_KERNEL=generic),
+// same quantized inputs and op, only the kernel set differs; compiled out where no native set exists
+#if GGML_CPU_TILED_NATIVE
+static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+    srand(0xBEEF);
+
+    float * src1_ref = gen_rand_f32(M * N);
+    float * src0_ref = gen_rand_f32(N * K);
+    float * dst_auto = (float *) malloc(M * K * sizeof(float));
+    float * dst_gen  = (float *) malloc(M * K * sizeof(float));
+
+    struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+
+    struct ggml_tensor * src1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, M);
+    struct ggml_tensor * src0 = ggml_new_tensor_2d(ctx, quant_type,   N, K);
+
+    struct ggml_cgraph * gf  = ggml_new_graph(ctx);
+    struct ggml_tensor * dst   = ggml_mul_mat(ctx, src0, src1);
+    ggml_build_forward_expand(gf, dst);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+    fill_tensor(src1, src1_ref, M, N, GGML_TYPE_F32);
+    fill_tensor(src0, src0_ref, K, N, quant_type);
+
+    // the knob is read per op, so it can be switched between these two runs in one process
+#if defined(_WIN32)
+    _putenv("GGML_CPU_TILED_KERNEL=");
+#else
+    setenv("GGML_CPU_TILED_KERNEL", "", 1);
+#endif
+    cpu_set_use_ref(backend, false);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, dst_auto, 0, ggml_nbytes(dst));
+
+#if defined(_WIN32)
+    _putenv("GGML_CPU_TILED_KERNEL=generic");
+#else
+    setenv("GGML_CPU_TILED_KERNEL", "generic", 1);
+#endif
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(dst, dst_gen, 0, ggml_nbytes(dst));
+
+#if defined(_WIN32)
+    _putenv("GGML_CPU_TILED_KERNEL=");
+#else
+    setenv("GGML_CPU_TILED_KERNEL", "", 1);
+#endif
+
+    float max_err, rms_err;
+    compare_f32(dst_auto, dst_gen, M*K, &max_err, &rms_err);
+    float tol = 1e-3f;
+
+    printf("TEST parity %lldx%lld * %lldx%lld (%s): %s (max delta: %f, rms: %f, tolerance: %f)\n",
+           (long long)M, (long long)N, (long long)N, (long long)K,
+           ggml_type_name(quant_type), (max_err <= tol) ? "PASS" : "FAIL", max_err, rms_err, tol);
+
+    if (max_err > tol) {
+        int64_t shown = 0;
+        for (int64_t i = 0; i < M*K && shown < 8; ++i) {
+            float err = fabsf(dst_auto[i] - dst_gen[i]);
+            if (err > tol) {
+                printf("  native vs generic: i=%lld (m=%lld k=%lld) native=%f generic=%f err=%f\n",
+                       (long long)i, (long long)(i/K), (long long)(i%K), dst_auto[i], dst_gen[i], err);
+                ++shown;
+            }
+        }
+        ++n_failed;
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    free(src1_ref); free(src0_ref); free(dst_auto); free(dst_gen);
+}
+#endif // GGML_CPU_TILED_NATIVE
+
 // Higher-dim (ne[2], ne[3] > 1) check, std (ggml_mul_mat) is trusted as the reference
 //
 // src1 (F32)  : [N, M, src1_2, src1_3]   ne0=N (reduction), ne1=M (out0)
@@ -207,8 +288,9 @@ static void test_matmul_highdim(ggml_backend_t backend, int64_t M, int64_t N, in
     float tol = (quant_type == GGML_TYPE_F32) ? 1e-4f : fmaxf(1e-3f, 1e-3f*scale);
 
     // which path did the tiled op take (mirrors the hard-constraint gate; the
-    // harness runs with force on, so the profitability check is bypassed)
-    bool tiled_kernel = (N % 256 == 0) && (src0_2 > 0) && (src0_3 > 0)
+    // harness runs with force on, so the profitability check is bypassed). On arches without
+    // a native kernel set the gate declines at compile time, so the run is stock
+    bool tiled_kernel = GGML_CPU_TILED_NATIVE && (N % 256 == 0) && (src0_2 > 0) && (src0_3 > 0)
         && (src1_2 % src0_2 == 0) && (src1_3 % src0_3 == 0);
 
     printf("TEST %lldx%lldx%lldx%lld * %lldx%lldx%lldx%lld (%s, %s): %s (max_err: %f, rms: %f, scale: %f)\n",
@@ -696,6 +778,22 @@ int main(int argc, char ** argv) {
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ1_M);
     test_mul_mat_id(backend,  256,  256,   2, 8, 1,  64, GGML_TYPE_Q4_K);  // single block, cne1 = 256
     test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_IQ2_XXS); // iq type, imatrix quant
+
+    // parity: all 13 types, native kernels vs the forced scalar reference kernels; compiles out
+    // on arches without a native set. Two shapes per type: standard per-slab and narrow multi-slab
+#if GGML_CPU_TILED_NATIVE
+    {
+        const ggml_type parity_types[] = { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q3_K,
+                                           GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
+                                           GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S,
+                                           GGML_TYPE_IQ1_M };
+        const size_t n_parity = sizeof(parity_types) / sizeof(parity_types[0]);
+        for (size_t i = 0; i < n_parity; ++i) {
+            test_matmul_parity(backend, 256, 512, 256, parity_types[i]);
+            test_matmul_parity(backend,   8, 512, 512, parity_types[i]);
+        }
+    }
+#endif
 
     if (run_fuzz) {
         printf("Running fuzz tests.\n");
