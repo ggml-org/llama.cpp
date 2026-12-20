@@ -845,9 +845,11 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
     cl_ulong offset2 = extra2->offset + src2->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // The MoE GEMV wraps the ids in a sub-buffer, which needs a base-aligned offset;
     // an unaligned ids view takes the GEMM instead.
     const bool ids_aligned = offset2 % backend_ctx->alignment == 0;
+#endif
 
     GGML_UNUSED(offset0);
 
