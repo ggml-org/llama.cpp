@@ -9175,7 +9175,54 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
+#if defined(__k1om__)
+        // KNC: 8 positions at a time: K q with the 8x1 tile kernel, the softmax of the 8 (one rescale of the
+        // running sum per group instead of per position), and V with the pv kernel, the output row in registers.
+        // The same online softmax as the loop below, only grouped. The rest of the positions go through the loop.
+        int64_t ic_knc = ic_start;
+        if (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k_vec_dot_type == GGML_TYPE_F32 &&
+            !rows && !bias_row && logit_softcap == 0.0f && DK % 32 == 0 && DV == 128 &&
+            nbk1 % 32 == 0 && nbk2 % 32 == 0 && nbk3 % 32 == 0 && ((uintptr_t) k->data) % 32 == 0 &&
+            nbv1 % 32 == 0 && nbv2 % 32 == 0 && nbv3 % 32 == 0 && ((uintptr_t) v->data) % 32 == 0) {
+            const float * qf = (const float *) Q_q;   // q as F32, the vec_dot type of F16
+            for (; ic_knc + 8 <= ic_end; ic_knc += 8) {
+                float mv8[8];
+                bool  any = false;
+                for (int j = 0; j < 8; ++j) {
+                    const float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic_knc + j]) : 0.0f;
+                    mv8[j] = mv*slope;
+                    any |= mv8[j] != -INFINITY;
+                }
+                if (!any) {
+                    continue;
+                }
+                float s8[8];
+                ggml_knc_f16_f32_8x1(DK, (const char *) k->data + ic_knc*nbk1 + ik2*nbk2 + ik3*nbk3, nbk1, qf, s8);
+                float Mg = -INFINITY;
+                for (int j = 0; j < 8; ++j) {
+                    s8[j] = mv8[j] == -INFINITY ? -INFINITY : s8[j]*scale + mv8[j];
+                    Mg = fmaxf(Mg, s8[j]);
+                }
+                if (Mg > M) {
+                    const float ms = expf(M - Mg);
+                    ggml_vec_scale_f32(DV, VKQ32, ms);
+                    S *= ms;
+                    M  = Mg;
+                }
+                float p8[8];
+                float sum = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    p8[j] = s8[j] == -INFINITY ? 0.0f : expf(s8[j] - M);
+                    sum  += p8[j];
+                }
+                S += sum;
+                ggml_knc_fa_pv_1x128(8, p8, (const char *) v->data + ic_knc*nbv1 + iv2*nbv2 + iv3*nbv3, nbv1, VKQ32);
+            }
+        }
+        for (int64_t ic = ic_knc; ic < ic_end; ++ic) {
+#else
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+#endif
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
