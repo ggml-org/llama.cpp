@@ -1290,8 +1290,9 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     case GGML_TYPE_IQ3_S:
     case GGML_TYPE_IQ4_XS:
     case GGML_TYPE_IQ4_NL:
+        // IQ4_NL rows can be a multiple of 32 only
         if (sym128_all) {
-            return ExtraQuantType::Q4_0_128;
+            return tensor->ne[0] % 128 == 0 ? ExtraQuantType::Q4_0_128 : ExtraQuantType::Q8_0_C;
         }
         // Unpacked, these weights are exact but take 8 bits each (i8 + one scale per 32). Q4_1_64 keeps 4 bits:
         // less memory and faster decoding, at a small accuracy cost. GGML_OPENVINO_REQUANT_KQUANT=native keeps i8.
@@ -1368,7 +1369,7 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
         return layout;
     }
 
-    // Check if requantization is needed (NPU-specific)
+    // Check if requantization is needed
     auto requant_type = ggml_openvino_get_requant_type(tensor, use_bias);
     if (requant_type.has_value()) {
         layout.is_requant = true;
@@ -1405,122 +1406,94 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
             layout.weights_per_block = tensor->ne[0];
             layout.is_symmetric = true;
             break;
-        case ExtraQuantType::Q8_0_32:
-            layout.is_u4 = false;
-            layout.weights_per_block = 32;
-            layout.is_symmetric = true;
-            break;
         case ExtraQuantType::Q8_0_C:
             layout.is_u4 = false;
             layout.weights_per_block = tensor->ne[0];
             layout.is_symmetric = true;
             break;
-        case ExtraQuantType::Q8_1_C:
-            layout.is_u4 = false;
-            layout.weights_per_block = tensor->ne[0];
-            break;
         default:
             GGML_ABORT("Code of re-quantizing to channel-wise is not updated");
         }
+    } else {
+        // Normal extraction (no requant) - determine format based on tensor type
+        layout.is_u4 = false;
+        layout.weights_per_block = 32;
+        layout.is_symmetric = false;
 
-        if (layout.is_requant) {
-            // Calculate sizes for requantized format
-            layout.weights_size = layout.is_u4 ? (n_elements / 2) : n_elements;
-            int64_t n_blocks = n_elements / layout.weights_per_block;
-            layout.scales_size = n_blocks * sizeof(uint16_t);
-            // For symmetric quantization, no zp needed (weights stored as signed)
-            if (layout.is_symmetric) {
-                layout.zp_size = 0;
-            } else {
-                layout.zp_size = layout.is_u4 ? ((n_blocks + 1) / 2) : n_blocks;
-            }
+        switch (tensor->type) {
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_0:
+            layout.is_u4 = true;
+            layout.is_symmetric = true;
+            break;
 
-            layout.weights_offset = 0;
-            layout.scales_offset = ((layout.weights_size + alignment - 1) / alignment) * alignment;
-            layout.zp_offset = layout.scales_offset + ((layout.scales_size + alignment - 1) / alignment) * alignment;
-            layout.total_size = layout.zp_offset + layout.zp_size;
-            layout.total_size = std::max(layout.total_size, ggml_nbytes(tensor));
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_K:
+            layout.is_u4 = true;
+            break;
+
+        case GGML_TYPE_Q8_0:
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_0:
+            // i8 weights (5-bit values minus 16), symmetric (scale only)
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_1:
+            // u8 weights (5-bit values), asymmetric (scale + zero point)
+            break;
+
+        case GGML_TYPE_Q6_K:
+            layout.weights_per_block = 16;
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q3_K:
+            // i4 weights in [-4, 3], one scale per 16
+            layout.is_u4 = true;
+            layout.weights_per_block = 16;
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            // i8 weights from the lookup tables, one scale per 32
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_K:
+            break;
+
+        case GGML_TYPE_Q2_0:
+            // Codes {0,1,2,3} dequantize as (code - 1) * scale. The zero point is the same for every block, so make_int2_weights emits it as a scalar and no zp array is stored (is_symmetric means "no per-block zp" here).
+            layout.is_u2 = true;
+            layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
+            layout.is_symmetric = true;
+            break;
+
+        default:
+            // Unsupported quantization type
             return layout;
         }
-    }
-
-    // Normal extraction (no requant) - determine format based on tensor type
-    layout.is_u4 = false;
-    layout.weights_per_block = 32;
-    layout.is_symmetric = false;
-
-    switch (tensor->type) {
-    case GGML_TYPE_MXFP4:
-    case GGML_TYPE_Q4_0:
-        layout.is_u4 = true;
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q4_K:
-        layout.is_u4 = true;
-        break;
-
-    case GGML_TYPE_Q8_0:
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_0:
-        // i8 weights (5-bit values minus 16), symmetric (scale only)
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_1:
-        // u8 weights (5-bit values), asymmetric (scale + zero point)
-        break;
-
-    case GGML_TYPE_Q6_K:
-        layout.weights_per_block = 16;
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q3_K:
-        // i4 weights in [-4, 3], one scale per 16
-        layout.is_u4 = true;
-        layout.weights_per_block = 16;
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_IQ4_NL:
-    case GGML_TYPE_IQ4_XS:
-    case GGML_TYPE_IQ3_XXS:
-    case GGML_TYPE_IQ3_S:
-        // i8 weights from the lookup tables, one scale per 32
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_K:
-        break;
-
-    case GGML_TYPE_Q2_0:
-        // Codes {0,1,2,3} dequantize as (code - 1) * scale. The zero point is the same for every block, so make_int2_weights emits it as a scalar and no zp array is stored (is_symmetric means "no per-block zp" here).
-        layout.is_u2 = true;
-        layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
-        layout.is_symmetric = true;
-        break;
-
-    default:
-        // Unsupported quantization type
-        return layout;
     }
 
     // Calculate sizes
     // Weights: U2 = n_elements/4 bytes, U4 = n_elements/2 bytes, U8 = n_elements bytes
     layout.weights_size = layout.is_u2 ? (n_elements / 4) : (layout.is_u4 ? (n_elements / 2) : n_elements);
 
-    // Scales: F16 per block, except MXFP4 which stores one E8M0 byte per block.
+    // Scales: F16 per block, except a native MXFP4 weight, which stores one E8M0 byte per block.
     int64_t n_blocks = n_elements / layout.weights_per_block;
-    layout.scales_size = n_blocks * (tensor->type == GGML_TYPE_MXFP4 ? sizeof(uint8_t) : sizeof(uint16_t));
+    const bool e8m0_scales = tensor->type == GGML_TYPE_MXFP4 && !layout.is_requant;
+    layout.scales_size = n_blocks * (e8m0_scales ? sizeof(uint8_t) : sizeof(uint16_t));
     // For symmetric quantization, no zp needed (weights stored as signed). An exact zero point
-    // needs one f16 per block instead of a packed u4/u8 integer zero point.
+    // needs one f16 per block instead of a packed u4/u8 integer zero point. A requantized weight keeps the integer one.
     if (layout.is_symmetric) {
         layout.zp_size = 0;
-    } else if (use_bias || exact_zp) {
+    } else if (!layout.is_requant && (use_bias || exact_zp)) {
         layout.zp_size = n_blocks * sizeof(uint16_t);
     } else {
         layout.zp_size = layout.is_u4 ? ((n_blocks + 1) / 2) : n_blocks;

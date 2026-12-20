@@ -14,11 +14,10 @@
 #include <optional>
 #include <string>
 
-// ExtraQuantType enum - defines requantization target formats
-// Q4_1_64: u4, group 64, *true* asymmetric (per-group scale and zero point). Note that
-// Q4_0_128/Q4_0_C are symmetric despite taking the unsigned branch of quantize_q4_0 -- that branch
-// pins zp to 8 with d = max/-8, which is algebraically symmetric.
-enum class ExtraQuantType { F16, Q4_0_C, Q8_1_C, Q4_0_128, Q4_0_64, Q8_0_C, Q8_0_32, Q4_1_64 };
+// Requantization target formats. Q4_0_* and Q8_0_C are symmetric: signed i4/i8 weights and no zero point.
+// Q4_1_64 is asymmetric: u4 weights with a scale and an integer zero point per group of 64.
+// The model cache key hashes these values (utils.cpp), so do not change them.
+enum class ExtraQuantType { F16 = 0, Q4_0_C = 1, Q4_0_128 = 3, Q4_0_64 = 4, Q8_0_C = 5, Q4_1_64 = 7 };
 
 ov::Core & ov_singleton_core();
 
@@ -316,8 +315,8 @@ bool ggml_openvino_gpu_u2_matmul_broken();
 std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor * tensor, bool no_requant = false);
 
 // True if an asymmetric weight keeps an exact f16 zero point instead of a rounded integer one.
-// Always true for MoE expert weights (llama.cpp's *_exps / *_chexps tensors). Other weights need
-// GGML_OPENVINO_EXACT_ZERO_POINT.
+// MoE expert weights (llama.cpp's *_exps / *_chexps tensors) always do, other 2D weights with GGML_OPENVINO_EXACT_ZERO_POINT.
+// A requantized weight keeps an integer zero point, also a MoE expert that the GPU requantizes to Q4_1_64.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
 
 // True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.
