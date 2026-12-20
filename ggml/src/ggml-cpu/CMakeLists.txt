@@ -418,7 +418,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         endif()
     elseif (GGML_SYSTEM_ARCH STREQUAL "PowerPC")
         message(STATUS "PowerPC detected")
-        list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/powerpc/quants.c)
+        list(APPEND GGML_CPU_SOURCES
+            ggml-cpu/arch/powerpc/quants.c
+            ggml-cpu/arch/powerpc/repack.cpp
+            )
         if (GGML_NATIVE)
             if (${CMAKE_SYSTEM_PROCESSOR} MATCHES "ppc64")
                 file(READ "/proc/cpuinfo" POWER10_M)
