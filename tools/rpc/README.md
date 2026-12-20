@@ -95,6 +95,18 @@ $ bin/ggml-rpc-server -c
 
 By default, the cache is stored in the `$HOME/.cache/llama.cpp/rpc` directory and can be controlled via the `LLAMA_CACHE` environment variable.
 
+### Parallel cache probes
+
+Set `GGML_RPC_LOAD_THREADS` on the client to overlap FNV-1a hashing across independent weights when the server uses `-c`.
+
+```bash
+GGML_RPC_LOAD_THREADS=8 llama-cli -m model.gguf --rpc 192.168.88.10:50052
+```
+
+The default is serial. Values from 2 to 64 limit concurrent uploads per loader. Higher values are capped at 64. Only full RPC weights larger than 10 MiB are eligible. Lazy weights, tensor validation and 2D transfers keep their usual paths.
+
+Mapped weights use the mapping directly. Buffered and direct I/O loads can retain up to 512 MiB of extra staging buffers. Large weights may therefore load serially. File reads stay on the loader thread. Progress reports submitted bytes and cancellation waits for outstanding uploads.
+
 ### RDMA transport
 
 The RPC backend can use RDMA instead of TCP for lower latency and higher throughput. The transport is negotiated during the initial handshake -- no changes to command-line usage are required, and the connection falls back to TCP unless both peers can use RDMA.
