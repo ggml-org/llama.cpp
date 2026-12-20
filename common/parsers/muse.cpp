@@ -15,6 +15,9 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
+    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
+
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>",
         // ATEM tool-call markup emitted on " to=<tool>" turns.
