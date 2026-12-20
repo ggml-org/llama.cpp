@@ -3779,12 +3779,12 @@ bool ggml_cl_fa_coopmat_i8_enabled() {
     return on;
 }
 
-// Query and KV rows from which the int8 scores pay: 256 / 2048 at head 128, 128 / 256 at head 256, 64 / 256 at
-// head 512 (128 KV rows per step there). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the
+// Query and KV rows from which the int8 scores pay: 256 / 2048 at head 128, 64 / 256 at head 256 and 512
+// (128 KV rows per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the
 // query bound to 64.
 static bool ggml_cl_fa_coopmat_i8_rows(int dk, int n_q, int n_kv) {
     static const int min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
-    return n_q >= (min_kv >= 0 ? 64 : dk == 128 ? 256 : dk == 256 ? 128 : 64) &&
+    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : 256) &&
            n_kv >= (min_kv >= 0 ? min_kv : dk == 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
 }
 
@@ -4140,7 +4140,8 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->fa.prealloc_fa_cm_i8_k8.buffer));
     }
 
-    size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
+    // the int8 kernel's DV waves (head 256 and 512) form one work group
+    size_t lws[3] = { (size_t) (i8 ? 64 * dv_waves : fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv), (size_t) n_split };
     if (use_vec) {
         lws[0] = 64;
