@@ -947,8 +947,8 @@ struct llm_graph_params {
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
+                (!ubatch.has_embd() && !other.ubatch.has_embd()) ||
+                (ubatch.token && other.ubatch.token && ubatch.has_embd() && other.ubatch.has_embd())
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
             (!ubatch.embd_row   == !other.ubatch.embd_row);

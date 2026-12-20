@@ -108,16 +108,18 @@ private:
 };
 
 // Helper function for decoding an image whose embeddings have already been calculated
-int32_t mtmd_helper_decode_image_chunk(
+static int32_t decode_chunk(
         mtmd_context * ctx,
         struct llama_context * lctx,
         const mtmd_input_chunk * chunk,
+        mtmd_batch * mbatch,
         float * encoded_embd,
         llama_pos n_past,
         llama_seq_id seq_id,
         int32_t n_batch,
         llama_pos * new_n_past,
         mtmd_helper_post_decode_callback callback,
+        mtmd_helper_post_decode_range_callback range_callback,
         void * user_data) {
     GGML_ASSERT(n_batch > 0);
     auto chunk_type = mtmd_input_chunk_get_type(chunk);
@@ -134,9 +136,15 @@ int32_t mtmd_helper_decode_image_chunk(
     int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
     int32_t i_batch = 0;
     int32_t n_img_batches = (n_tokens + n_batch - 1) / n_batch;
-    decode_embd_batch batch_embd(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
+    std::unique_ptr<decode_embd_batch> batch_embd;
+    llama_batch_ext_ptr batch;
+    if (encoded_embd) {
+        batch_embd = std::make_unique<decode_embd_batch>(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
+    } else {
+        batch.reset(llama_batch_ext_init(lctx));
+    }
 
-    if (mtmd_decode_use_mrope(ctx)) {
+    if (batch_embd && mtmd_decode_use_mrope(ctx)) {
         if (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
             const auto image_tokens = mtmd_input_chunk_get_tokens_image(chunk);
             if (!image_tokens) {
@@ -146,20 +154,29 @@ int32_t mtmd_helper_decode_image_chunk(
             const auto n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
             std::vector<mtmd_decoder_pos> rel_pos(n_tokens);
             mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos.data());
-            batch_embd.set_position_mrope_2d(rel_pos, seq_id);
+            batch_embd->set_position_mrope_2d(rel_pos, seq_id);
         } else if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
-            batch_embd.set_position_mrope_1d(n_past, seq_id);
+            batch_embd->set_position_mrope_1d(n_past, seq_id);
         } else {
             GGML_ABORT("invalid chunk type for M-RoPE");
         }
-    } else {
-        batch_embd.set_position_normal(n_past, seq_id);
+    } else if (batch_embd) {
+        batch_embd->set_position_normal(n_past, seq_id);
     }
+
+    auto process = [&](llama_process_type type, int offset, int n) {
+        if (batch_embd) {
+            return llama_process(lctx, type, batch_embd->render(lctx, offset, n));
+        }
+        llama_batch_ext_clear(batch.get());
+        const int32_t ret = mtmd_batch_transfer_output(mbatch, chunk, batch.get(), seq_id, n_past, offset, n);
+        return ret < 0 ? ret : llama_process(lctx, type, batch.get());
+    };
 
     // encoder-decoder: the embeddings go to the cross attention, they take no position in the decoder
     if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
         LOG_INF("encoding %s for cross attention, n_tokens = %d\n", name, n_tokens);
-        int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch_embd.render(lctx, 0, n_tokens));
+        int32_t ret = process(LLAMA_PROCESS_TYPE_ENCODE, 0, n_tokens);
         if (ret != 0) {
             LOG_ERR("failed to encode %s\n", name);
             return ret;
@@ -178,19 +195,21 @@ int32_t mtmd_helper_decode_image_chunk(
         LOG_INF("decoding %s batch %d/%d, n_tokens_batch = %d\n", name, i_batch+1, n_img_batches, n_tokens_batch);
 
         int64_t t1 = ggml_time_ms();
-        int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, pos_offset, n_tokens_batch));
+        int32_t ret = process(LLAMA_PROCESS_TYPE_DECODE, pos_offset, n_tokens_batch);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             return ret;
         }
 
         if (callback != nullptr) {
-            const mtmd_helper_embd_batch view = batch_embd.get_view(pos_offset, n_tokens_batch);
+            const mtmd_helper_embd_batch view = batch_embd->get_view(pos_offset, n_tokens_batch);
             ret = callback(&view, user_data);
-            if (ret != 0) {
-                LOG_ERR("post-decode callback failed\n");
-                return ret;
-            }
+        } else if (range_callback) {
+            ret = range_callback(pos_offset, n_tokens_batch, user_data);
+        }
+        if (ret != 0) {
+            LOG_ERR("post-decode callback failed\n");
+            return ret;
         }
 
         LOG_INF("%s decoded (batch %d/%d) in %" PRId64 " ms\n", name, i_batch+1, n_img_batches, ggml_time_ms() - t1);
@@ -202,6 +221,21 @@ int32_t mtmd_helper_decode_image_chunk(
     *new_n_past = n_past;
 
     return 0;
+}
+
+int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx, llama_context * lctx, const mtmd_input_chunk * chunk,
+        float * encoded_embd, llama_pos n_past, llama_seq_id seq_id, int32_t n_batch, llama_pos * new_n_past,
+        mtmd_helper_post_decode_callback callback, void * user_data) {
+    if (!encoded_embd) {
+        return -1;
+    }
+    return decode_chunk(ctx, lctx, chunk, nullptr, encoded_embd, n_past, seq_id, n_batch, new_n_past, callback, nullptr, user_data);
+}
+
+int32_t mtmd_helper_decode_batch_chunk(mtmd_context * ctx, llama_context * lctx, const mtmd_input_chunk * chunk,
+        mtmd_batch * batch, llama_pos n_past, llama_seq_id seq_id, int32_t n_batch, llama_pos * new_n_past,
+        mtmd_helper_post_decode_range_callback callback, void * user_data) {
+    return decode_chunk(ctx, lctx, chunk, batch, nullptr, n_past, seq_id, n_batch, new_n_past, nullptr, callback, user_data);
 }
 
 int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
@@ -251,7 +285,11 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
 
         LOG_INF("encoding %s slice...\n", name);
 
-        ret = mtmd_encode_chunk(ctx, chunk);
+        mtmd::batch_ptr batch(mtmd_batch_init(ctx));
+        ret = mtmd_batch_add_chunk(batch.get(), chunk);
+        if (ret == 0) {
+            ret = mtmd_batch_encode(batch.get());
+        }
         if (ret != 0) {
             LOG_ERR("failed to encode %s slice\n", name);
             return ret;
@@ -259,8 +297,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
 
         LOG_INF("%s slice encoded in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
 
-        float * embd = mtmd_get_output_embd(ctx);
-        ret = mtmd_helper_decode_image_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
+        ret = mtmd_helper_decode_batch_chunk(ctx, lctx, chunk, batch.get(), n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             return ret;

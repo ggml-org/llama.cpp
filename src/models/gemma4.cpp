@@ -217,17 +217,6 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     auto inp_attn_prune = *inp_attn;
 
-    if (model.per_layer_tok_embd) {
-        // fold per_layer_input_scale (1/sqrt(2)) from project_per_layer_inputs() into tok_embd_scale
-        const float tok_embd_scale = sqrtf((float) n_embd_per_layer) / sqrtf(2.0f);
-
-        inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
-        inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, inp_per_layer->ne[1]);
-
-        // inp_per_layer shape: [n_embd_per_layer, n_tokens, n_layer]
-        inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
-    }
-
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
@@ -358,6 +347,17 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             cur = build_attn(inp_attn,
                     model.layers[il].wo, nullptr,
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        }
+
+        if (il == 0 && inp_per_layer) {
+            // fold per_layer_input_scale (1/sqrt(2)) from project_per_layer_inputs() into tok_embd_scale
+            const float tok_embd_scale = sqrtf((float) n_embd_per_layer) / sqrtf(2.0f);
+
+            inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
+            inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, inp_per_layer->ne[1]);
+
+            // inp_per_layer shape: [n_embd_per_layer, n_tokens, n_layer]
+            inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
