@@ -21,15 +21,15 @@ namespace {
 struct cohere2moe_dialect final : common_chat_dialect {
     const char * name() const override { return "Cohere2 MoE"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session cohere2moe_dialect::init(
+common_chat_session_options cohere2moe_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";
     const std::string TURN_END      = "<|END_OF_TURN_TOKEN|>";
@@ -48,28 +48,28 @@ common_chat_session cohere2moe_dialect::init(
     // Stable prefix of the generation prompt that precedes the (forced) <|START_THINKING|> marker.
     const std::string GEN_PREFIX = TURN_START + CHATBOT;
 
-    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_supports_thinking(true);
-    session.set_thinking_start_tag(THINK_START);
-    session.set_thinking_end_tags({THINK_END});
-    session.set_preserved_tokens({
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.supports_thinking  = true;
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tags  = {THINK_END};
+    data.preserved_tokens   = {
         TURN_START, TURN_END, CHATBOT, USER, SYSTEM,
         THINK_START, THINK_END,
         TEXT_START, TEXT_END,
         ACTION_START, ACTION_END,
         RESULT_START, RESULT_END,
-    });
+    };
 
     // Declare per-role message delimiters. Tool results are rendered with the
     // system token followed by <|START_TOOL_RESULT|>, so the "tool" delimiter must be listed before
     // the plain "system" one (it is a strict superset, and the role split tries delimiters in order).
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, GEN_PREFIX },
         { COMMON_CHAT_ROLE_USER,      TURN_START + USER },
         { COMMON_CHAT_ROLE_TOOL,      TURN_START + SYSTEM + RESULT_START },
         { COMMON_CHAT_ROLE_SYSTEM,    TURN_START + SYSTEM },
-    });
+    };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
@@ -79,16 +79,13 @@ common_chat_session cohere2moe_dialect::init(
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = GEN_PREFIX + THINK_START + msg.reasoning_content;
+        data.generation_prompt = GEN_PREFIX + THINK_START + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += THINK_END + TEXT_START + msg.render_content();
+            data.generation_prompt += THINK_END + TEXT_START + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
@@ -138,19 +135,19 @@ common_chat_session cohere2moe_dialect::init(
     });
 
     if (include_grammar) {
-        session.set_grammar_lazy(!has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, session.grammar_lazy());
-        }));
-
-        session.set_grammar_triggers({
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, ACTION_START }
+        data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
         });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, ACTION_START }
+        };
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

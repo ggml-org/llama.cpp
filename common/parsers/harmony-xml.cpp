@@ -6,54 +6,50 @@ namespace {
 struct harmony_xml_dialect final : common_chat_dialect {
     const char * name() const override { return "Harmony XML"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session harmony_xml_dialect::init(
+common_chat_session_options harmony_xml_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_message_delimiters({
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>developer" },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
-    });
+    };
 
-    session.set_supports_thinking(true);
+    data.supports_thinking = true;
 
-    session.set_thinking_start_tag("<|channel|>analysis<|message|>");
-    session.set_thinking_end_tags({"<|end|>"});
+    data.thinking_start_tag = "<|channel|>analysis<|message|>";
+    data.thinking_end_tags  = {"<|end|>"};
 
     // EOG text must reach the parser: an XML call has no closing tag of its own
     static const std::vector<std::string> EOG = {
         "<|call|>", "<|return|>", "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
     };
 
-    std::vector<std::string> preserved_tokens = {
+    data.preserved_tokens = {
         "<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>",
     };
-    preserved_tokens.insert(preserved_tokens.end(), EOG.begin(), EOG.end());
-    session.set_preserved_tokens(std::move(preserved_tokens));
+    data.preserved_tokens.insert(data.preserved_tokens.end(), EOG.begin(), EOG.end());
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = "<|start|>assistant<|channel|>analysis<|message|>" + msg.reasoning_content;
+        data.generation_prompt = "<|start|>assistant<|channel|>analysis<|message|>" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += "<|end|><|start|>assistant<|channel|>final<|message|>" + msg.render_content();
+            data.generation_prompt += "<|end|><|start|>assistant<|channel|>final<|message|>" + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
@@ -207,23 +203,22 @@ common_chat_session harmony_xml_dialect::init(
     });
 
     if (include_grammar) {
-        const bool grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
-        session.set_grammar_lazy(grammar_lazy);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, grammar_lazy);
-        }));
+        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
+        });
 
-        if (grammar_lazy) {
-            session.set_grammar_triggers({
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
                 { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "^\\s+to$" },
                 { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|start\\|>assistant(\\s+to)" },
-            });
+            };
         }
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

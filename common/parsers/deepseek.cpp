@@ -84,15 +84,15 @@ struct deepseek_dialect final : common_chat_dialect {
 
     const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session deepseek_dialect::init(
+common_chat_session_options deepseek_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     std::optional<json> adjusted_messages;
     if (is_v4) {
@@ -160,47 +160,44 @@ common_chat_session deepseek_dialect::init(
     const std::string TC_SEPARATOR = "\n\n";
 
     // lets the server find user turns in the prompt and place context checkpoints there
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, GEN_PROMPT },
         { COMMON_CHAT_ROLE_USER, "<｜User｜>" },
-    });
+    };
 
-    auto prompt = common_chat_template_direct_apply_impl(
+    data.prompt = common_chat_template_direct_apply_impl(
         tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(
+    data.generation_prompt = common_chat_template_generation_prompt_impl(
         tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
-    session.set_supports_thinking(true);
-    session.set_thinking_start_tag(THINK_START);
-    session.set_thinking_end_tags({THINK_END, FC_START});
-    session.set_preserved_tokens({
+    data.supports_thinking  = true;
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tags  = {THINK_END, FC_START};
+    data.preserved_tokens   = {
         DSML,
         THINK_START,
         THINK_END,
-    });
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
         if (is_v4 && msg.reasoning_content.empty()) {
-            gen_prompt = GEN_PROMPT + THINK_END;
+            data.generation_prompt = GEN_PROMPT + THINK_END;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                gen_prompt += msg.render_content();
+                data.generation_prompt += msg.render_content();
             }
         } else {
-            gen_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+            data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                gen_prompt += THINK_END + msg.render_content();
+                data.generation_prompt += THINK_END + msg.render_content();
             }
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
 
     bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     bool has_tool_calls = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PROMPT);
@@ -317,19 +314,19 @@ common_chat_session deepseek_dialect::init(
     });
 
     if (include_grammar) {
-        session.set_grammar_lazy(!has_response_format && has_tools && !require_tools);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, session.grammar_lazy());
-        }));
-
-        session.set_grammar_triggers({
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
+        data.grammar_lazy = !has_response_format && has_tools && !require_tools;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
         });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
+        };
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

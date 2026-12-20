@@ -13,53 +13,50 @@ struct olala_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
     }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session olala_dialect::init(
+common_chat_session_options olala_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    common_chat_prompt prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
-    std::string gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_supports_thinking(true);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.supports_thinking = true;
 
-    session.set_thinking_start_tag("<|channel_start|>analysis<|content|>");
-    session.set_thinking_end_tags({ "<|channel_end|>" });
+    data.thinking_start_tag = "<|channel_start|>analysis<|content|>";
+    data.thinking_end_tags  = { "<|channel_end|>" };
 
-    session.set_preserved_tokens({
+    data.preserved_tokens = {
         "<|im_start|>", "<|im_end|>", "<|channel_start|>", "<|channel_end|>", "<|content|>",
-    });
+    };
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"    },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>developer" },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool"      },
-    });
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = "<|im_start|>assistant<|channel_start|>analysis<|content|>" + msg.reasoning_content;
+        data.generation_prompt = "<|im_start|>assistant<|channel_start|>analysis<|content|>" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += "<|channel_end|><|channel_start|>final<|content|>" + msg.render_content();
+            data.generation_prompt += "<|channel_end|><|channel_start|>final<|content|>" + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
 
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto channel_start = p.token("<|channel_start|>");
@@ -115,15 +112,15 @@ common_chat_session olala_dialect::init(
 
     if (include_grammar) {
         // The grammar scans for the trigger itself, so the sampler runs it from the first token
-        session.set_grammar_lazy(false);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        }));
+        });
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

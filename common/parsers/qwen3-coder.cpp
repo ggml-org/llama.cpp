@@ -5,28 +5,28 @@ namespace {
 struct qwen3_coder_dialect final : common_chat_dialect {
     const char * name() const override { return "Qwen3-Coder"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session qwen3_coder_dialect::init(
+common_chat_session_options qwen3_coder_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
 
     auto supports_reasoning = tmpl.source().find("<think>") != std::string::npos;
 
-    session.set_supports_thinking(supports_reasoning);
-    session.set_preserved_tokens({
+    data.supports_thinking = supports_reasoning;
+    data.preserved_tokens  = {
         "<tool_call>",
         "</tool_call>",
-    });
+    };
 
     auto is_qwen3_coder  = !supports_reasoning;
 
@@ -46,26 +46,25 @@ common_chat_session qwen3_coder_dialect::init(
     }
 
     if (supports_reasoning) {
-        session.set_thinking_start_tag("<think>");
+        data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
         // The newline variant comes first so it is included in the forced message
         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+        data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
         if (compact_think) {
-            session.set_thinking_end_tags({ "</think>", "<tool_call>" });
-        } else {
-            session.set_thinking_end_tags({ "\n</think>", "</think>", "<tool_call>" });
+            data.thinking_end_tags = { "</think>", "<tool_call>" };
         }
-        session.add_preserved_tokens({ "<think>", "</think>" });
+        data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
     }
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
-    });
+    };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
@@ -75,22 +74,19 @@ common_chat_session qwen3_coder_dialect::init(
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = GEN_PREFIX;
+        data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            gen_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                gen_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += msg.render_content();
+            data.generation_prompt += msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
@@ -216,15 +212,15 @@ common_chat_session qwen3_coder_dialect::init(
 
     if (include_grammar) {
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
-        session.set_grammar_lazy(false);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy = false;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
             arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        }));
+        });
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

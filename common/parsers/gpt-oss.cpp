@@ -9,15 +9,15 @@ struct gpt_oss_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
     }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session gpt_oss_dialect::init(
+common_chat_session_options gpt_oss_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
     auto adjusted_messages = json::array();
@@ -42,44 +42,42 @@ common_chat_session gpt_oss_dialect::init(
         prompt.replace_last(std::string(return_token), std::string(end_token));
     }
 
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
-    session.set_message_delimiters({
+    data.prompt            = std::move(prompt);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>developer" },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>functions" },
-    });
+    };
 
-    session.set_supports_thinking(true);
+    data.supports_thinking = true;
 
-    session.set_thinking_start_tag("<|channel|>analysis<|message|>");
-    session.set_thinking_end_tags({"<|end|>"});
+    data.thinking_start_tag = "<|channel|>analysis<|message|>";
+    data.thinking_end_tags  = {"<|end|>"};
 
     // These special tokens are required to parse properly
-    session.set_preserved_tokens({
+    data.preserved_tokens = {
         "<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>",
-    });
+    };
 
     // Adjust prompt for continuation
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = "<|start|>assistant<|channel|>analysis<|message|>" + msg.reasoning_content;
+        data.generation_prompt = "<|start|>assistant<|channel|>analysis<|message|>" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += "<|end|><|start|>assistant<|channel|>final<|message|>" + msg.render_content();
+            data.generation_prompt += "<|end|><|start|>assistant<|channel|>final<|message|>" + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_assistant = p.token("<|start|>") + p.literal("assistant");
@@ -159,15 +157,15 @@ common_chat_session gpt_oss_dialect::init(
 
     if (include_grammar) {
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
-        session.set_grammar_lazy(false);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        }));
+        });
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

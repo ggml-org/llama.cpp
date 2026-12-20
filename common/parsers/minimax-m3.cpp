@@ -163,21 +163,21 @@ class minimax_m3_parser final : public common_chat_peg_parser {
 struct minimax_m3_dialect final : common_chat_dialect {
     const char * name() const override { return "MiniMax-M3"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session minimax_m3_dialect::init(
+common_chat_session_options minimax_m3_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_supports_thinking(true);
-    session.set_thinking_start_tag("<mm:think>");
-    session.set_thinking_end_tags({"</mm:think>"});
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.supports_thinking  = true;
+    data.thinking_start_tag = "<mm:think>";
+    data.thinking_end_tags  = {"</mm:think>"};
 
     // M3 prefixes every tool tag with the namespace token "]<]minimax[>[";
     // params use the parameter name as the tag (<file_path>...</file_path>).
@@ -188,44 +188,41 @@ common_chat_session minimax_m3_dialect::init(
     const std::string FC_END      = NS + "</tool_call>";
     const std::string INVOKE_END  = NS + "</invoke>";
 
-    session.set_preserved_tokens({
+    data.preserved_tokens = {
         NS,
         "<tool_call>",
         "</tool_call>",
         THINK_START,
         THINK_END,
-    });
+    };
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "]~b]ai"        },
         { COMMON_CHAT_ROLE_USER,      "]~b]user"      },
         { COMMON_CHAT_ROLE_TOOL,      "]~b]tool"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "]~b]developer" },
         { COMMON_CHAT_ROLE_SYSTEM,    "]~b]system"    },
-    });
+    };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    const std::string GEN_PROMPT = gen_prompt;
+    const std::string GEN_PROMPT = data.generation_prompt;
 
     using mm3 = minimax_m3_mapper;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+        data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += THINK_END + msg.render_content();
+            data.generation_prompt += THINK_END + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.prefix(GEN_PROMPT, THINK_START);
@@ -385,20 +382,19 @@ common_chat_session minimax_m3_dialect::init(
     });
 
     if (include_grammar) {
-        const bool grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
-        session.set_grammar_lazy(grammar_lazy);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, grammar_lazy);
-        }));
-
-        session.set_grammar_triggers({
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
+        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
         });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
+        };
     }
 
-    session.set_parser(std::make_unique<minimax_m3_parser>(std::move(arena)));
+    data.parser = std::make_unique<minimax_m3_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

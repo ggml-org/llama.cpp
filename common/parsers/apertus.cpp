@@ -60,12 +60,12 @@ namespace {
 struct apertus_1_5_dialect final : common_chat_dialect {
     const char * name() const override { return "Apertus 1.5"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session apertus_1_5_dialect::init(
+common_chat_session_options apertus_1_5_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
     static const std::string ASSISTANT_START = "<|assistant_start|>";
@@ -74,42 +74,42 @@ common_chat_session apertus_1_5_dialect::init(
     static const std::string TOOLS_START     = "<|tools_prefix|>";
     static const std::string TOOLS_END       = "<|tools_suffix|>";
 
-    common_chat_session session;
+    common_chat_session_options data;
 
     auto adjusted_messages = apertus_1_5_adjust_messages(inputs.messages);
-    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
-    session.set_supports_thinking(true);
-    session.set_thinking_start_tag(INNER_START);
-    session.set_thinking_end_tags({INNER_END});
-    session.set_preserved_tokens({
+    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
+    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
+    data.supports_thinking  = true;
+    data.thinking_start_tag = INNER_START;
+    data.thinking_end_tags  = {INNER_END};
+    data.preserved_tokens   = {
         INNER_START,
         INNER_END,
         TOOLS_START,
         TOOLS_END,
-    });
-    session.set_message_delimiters({
+    };
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, ASSISTANT_START         },
         { COMMON_CHAT_ROLE_TOOL,      "<|tool_output_start|>" },
         { COMMON_CHAT_ROLE_USER,      "<|user_start|>"        },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|system_start|>"      },
-    });
+    };
 
     if (inputs.has_continuation()) {
         const auto & message = inputs.continue_msg;
 
-        gen_prompt = ASSISTANT_START;
+        data.generation_prompt = ASSISTANT_START;
         if (!message.reasoning_content.empty()) {
-            gen_prompt += INNER_START + message.reasoning_content;
+            data.generation_prompt += INNER_START + message.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                gen_prompt += INNER_END;
+                data.generation_prompt += INNER_END;
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += message.render_content();
+            data.generation_prompt += message.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
 
     const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty() &&
@@ -117,9 +117,6 @@ common_chat_session apertus_1_5_dialect::init(
     const bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     const bool include_grammar     = has_response_format || has_tools;
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(ASSISTANT_START);
@@ -167,21 +164,21 @@ common_chat_session apertus_1_5_dialect::init(
     });
 
     if (include_grammar) {
-        session.set_grammar_lazy(!(has_response_format || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, session.grammar_lazy());
-        }));
+        data.grammar_lazy = !(has_response_format || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
+        });
 
-        if (has_tools && session.grammar_lazy()) {
-            session.set_grammar_triggers({
+        if (has_tools && data.grammar_lazy) {
+            data.grammar_triggers = {
                 { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOLS_START },
-            });
+            };
         }
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

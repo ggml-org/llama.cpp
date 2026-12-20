@@ -16,7 +16,7 @@ struct lfm2_dialect final : common_chat_dialect {
 
     const char * name() const override { return tool_list_tokens ? "LFM2" : "LFM2.5"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
@@ -25,10 +25,10 @@ struct lfm2_dialect final : common_chat_dialect {
 // (except dotted names and JSON literals true/false/null).
 // Always wrapped in <|tool_call_start|>[name(args)]<|tool_call_end|> with optional <think> reasoning.
 // tool_list_tokens preserves LFM2 system tool-list markers.
-common_chat_session lfm2_dialect::init(
+common_chat_session_options lfm2_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     const std::string TOOL_CALL_START = "<|tool_call_start|>";
     const std::string TOOL_CALL_END   = "<|tool_call_end|>";
@@ -47,16 +47,17 @@ common_chat_session lfm2_dialect::init(
         adjusted_messages.push_back(msg);
     }
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
-    session.set_supports_thinking(true);
-    session.set_preserved_tokens({ TOOL_CALL_START, TOOL_CALL_END, THINK_START, THINK_END });
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
+    data.supports_thinking = true;
+    data.preserved_tokens  = { TOOL_CALL_START, TOOL_CALL_END, THINK_START, THINK_END };
     if (tool_list_tokens) {
-        session.add_preserved_tokens({ TOOL_LIST_START, TOOL_LIST_END });
+        data.preserved_tokens.push_back(TOOL_LIST_START);
+        data.preserved_tokens.push_back(TOOL_LIST_END);
     }
 
-    session.set_thinking_start_tag(THINK_START);
-    session.set_thinking_end_tags({THINK_END});
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tags  = {THINK_END};
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
@@ -68,16 +69,13 @@ common_chat_session lfm2_dialect::init(
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+        data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += THINK_END + msg.render_content();
+            data.generation_prompt += THINK_END + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PROMPT);
@@ -110,20 +108,19 @@ common_chat_session lfm2_dialect::init(
     });
 
     if (include_grammar) {
-        const bool grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
-        session.set_grammar_lazy(grammar_lazy);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, grammar_lazy);
-        }));
-
-        session.set_grammar_triggers({
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOL_CALL_START }
+        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
         });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOL_CALL_START }
+        };
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

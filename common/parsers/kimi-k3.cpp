@@ -10,19 +10,19 @@ namespace {
 struct kimi_k3_dialect final : common_chat_dialect {
     const char * name() const override { return "Kimi K3"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session kimi_k3_dialect::init(
+common_chat_session_options kimi_k3_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_supports_thinking(true);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.supports_thinking = true;
 
     const std::string SEP         = "<|sep|>";
     const std::string MSG_START   = "<|open|>message role=\"assistant\"<|sep|>";
@@ -41,25 +41,25 @@ common_chat_session kimi_k3_dialect::init(
 
     // only the markers are special tokens. tag names ("think", "response", ...) are
     // normal tokens and must not be preserved, or prose with those words is broken
-    session.set_preserved_tokens({
+    data.preserved_tokens = {
         "<|open|>",
         "<|close|>",
         "<|sep|>",
         "<|end_of_msg|>",
-    });
+    };
 
-    session.set_thinking_start_tag(THINK_START);
-    session.set_thinking_end_tags({ THINK_END });
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tags  = { THINK_END };
 
     // per-role message-start delimiters. user/assistant messages only have the role
     // attribute, so the full opener is used. system and tool messages have more
     // attributes, so those delimiters stop after the closing quote of the role
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|open|>message role=\"assistant\"<|sep|>" },
         { COMMON_CHAT_ROLE_USER,      "<|open|>message role=\"user\"<|sep|>"      },
         { COMMON_CHAT_ROLE_TOOL,      "<|open|>message role=\"tool\""             },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|open|>message role=\"system\""           },
-    });
+    };
 
     auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
@@ -68,16 +68,13 @@ common_chat_session kimi_k3_dialect::init(
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = MSG_START + THINK_START + msg.reasoning_content;
+        data.generation_prompt = MSG_START + THINK_START + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += THINK_END + RESP_START + msg.render_content();
+            data.generation_prompt += THINK_END + RESP_START + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto end = p.end();
@@ -165,19 +162,19 @@ common_chat_session kimi_k3_dialect::init(
     });
 
     if (include_grammar) {
-        session.set_grammar_lazy(inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, session.grammar_lazy());
-        }));
-
-        session.set_grammar_triggers({
-            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOLS_START },
+        data.grammar_lazy = inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
         });
+
+        data.grammar_triggers = {
+            { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOLS_START },
+        };
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

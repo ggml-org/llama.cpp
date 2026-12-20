@@ -451,59 +451,56 @@ class gemma4_schema_parser {
 struct gemma4_dialect final : common_chat_dialect {
     const char * name() const override { return "Gemma4"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session gemma4_dialect::init(
+common_chat_session_options gemma4_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
 
-    if (inputs.add_generation_prompt && string_ends_with(prompt.str(), "<turn|>\n")) {
+    if (inputs.add_generation_prompt && string_ends_with(data.prompt.str(), "<turn|>\n")) {
         // This may happen if the model generates content + tool_call, the
         // template does not add the model's next turn and confuses the model
         // from emitting its proper reasoning token sequence.
-        gen_prompt = "<|turn>model\n";
-        prompt.append(gen_prompt);
+        data.generation_prompt = "<|turn>model\n";
+        data.prompt.append(data.generation_prompt);
     }
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_USER,      "<|turn>user"  },
         { COMMON_CHAT_ROLE_ASSISTANT, "<|turn>model" },
-    });
+    };
 
-    session.set_supports_thinking(true);
-    session.set_thinking_start_tag("<|channel>thought");
+    data.supports_thinking  = true;
+    data.thinking_start_tag = "<|channel>thought";
     // a tool call may start before the thought channel is closed; <channel|> stays first, the budget sampler forces it
-    session.set_thinking_end_tags({"<channel|>", "<|tool_call>"});
+    data.thinking_end_tags  = {"<channel|>", "<|tool_call>"};
 
-    session.set_preserved_tokens({
+    data.preserved_tokens = {
         "<|channel>",
         "<channel|>",
         "<|tool_call>",
         "<tool_call|>",
         "<|turn>",
-    });
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = string_ends_with(prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "";
-        gen_prompt += "<|channel>thought\n" + msg.reasoning_content;
+        data.generation_prompt = string_ends_with(data.prompt.str(), "<turn|>\n") ? "<|turn>model\n" : "";
+        data.generation_prompt += "<|channel>thought\n" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += "<channel|>" + msg.render_content();
+            data.generation_prompt += "<channel|>" + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
@@ -587,15 +584,15 @@ common_chat_session gemma4_dialect::init(
     });
 
     if (include_grammar) {
-        session.set_grammar_lazy(false);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             arena.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
-        }));
+        });
     }
 
-    session.set_parser(std::make_unique<gemma4_parser>(std::move(arena)));
+    data.parser = std::make_unique<gemma4_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

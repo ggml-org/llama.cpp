@@ -418,12 +418,12 @@ struct autoparser {
 
 class peg_generator {
   public:
-    static common_chat_session generate_parser(const common_chat_template &     tmpl,
-                                               const struct generation_params & inputs);
+    static common_chat_session_options generate_parser(const common_chat_template &     tmpl,
+                                                       const struct generation_params & inputs);
 
-    static common_chat_session generate_parser(const common_chat_template &     tmpl,
-                                               const struct generation_params & inputs,
-                                               const autoparser &               autoparser);
+    static common_chat_session_options generate_parser(const common_chat_template &     tmpl,
+                                                       const struct generation_params & inputs,
+                                                       const autoparser &               autoparser);
 };
 
 }  // namespace autoparser

@@ -10,15 +10,15 @@ namespace {
 struct k2_horizon_dialect final : common_chat_dialect {
     const char * name() const override { return "K2 Horizon"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session k2_horizon_dialect::init(
+common_chat_session_options k2_horizon_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
     // The template requires a thinking field on every assistant message
     auto messages = inputs.messages;
@@ -28,9 +28,9 @@ common_chat_session k2_horizon_dialect::init(
         }
     }
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs, messages);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, messages);
-    session.set_supports_thinking(true);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, messages);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, messages);
+    data.supports_thinking = true;
 
     const std::string effort      = inputs.extra_context.value("reasoning_effort", "high");
     const std::string call_format = inputs.extra_context.value("tool_call_format", "xml");
@@ -55,27 +55,26 @@ common_chat_session k2_horizon_dialect::init(
     const std::string ARG_VAL       = "<ifm|arg_value>";
     const std::string ARG_VAL_END   = "</ifm|arg_value>";
 
-    session.set_thinking_start_tag(THINK_START);
-    std::vector<std::string> thinking_end_tags = { THINK_END };
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tags  = { THINK_END };
 
     // The models sometimes close medium/low reasoning with the generic </ifm|think>
     if (think != "ifm|think") {
-        thinking_end_tags.push_back("</ifm|think>");
+        data.thinking_end_tags.push_back("</ifm|think>");
     }
 
-    std::vector<std::string> preserved_tokens = thinking_end_tags;
-    preserved_tokens.insert(preserved_tokens.end(), {
+    data.preserved_tokens = data.thinking_end_tags;
+    data.preserved_tokens.insert(data.preserved_tokens.end(), {
         THINK_START, SECTION_START, SECTION_END, CALL_START, CALL_END,
         ARG_KEY, ARG_KEY_END, ARG_TYPE, ARG_TYPE_END, ARG_VAL, ARG_VAL_END,
     });
-    session.set_preserved_tokens(std::move(preserved_tokens));
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, "<|ifm|im_start|>assistant" },
         { COMMON_CHAT_ROLE_USER,      "<|ifm|im_start|>user"      },
         { COMMON_CHAT_ROLE_TOOL,      "<|ifm|im_start|>tool"      },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|ifm|im_start|>system"    },
-    });
+    };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
@@ -83,23 +82,19 @@ common_chat_session k2_horizon_dialect::init(
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     // A tool call may start before the thought is closed, the real closers stay first, the budget sampler forces them
-    const auto think_closers = thinking_end_tags;
-    thinking_end_tags.push_back(SECTION_START);
-    session.set_thinking_end_tags(thinking_end_tags);
+    const auto think_closers = data.thinking_end_tags;
+    data.thinking_end_tags.push_back(SECTION_START);
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt = GEN_PREFIX + THINK_START + "\n" + msg.reasoning_content;
+        data.generation_prompt = GEN_PREFIX + THINK_START + "\n" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            gen_prompt += THINK_END + msg.render_content();
+            data.generation_prompt += THINK_END + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
@@ -108,7 +103,7 @@ common_chat_session k2_horizon_dialect::init(
         for (const auto & tag : think_closers) {
             think_end |= p.literal(tag);
         }
-        auto think_body  = p.until_one_of(thinking_end_tags);
+        auto think_body  = p.until_one_of(data.thinking_end_tags);
         auto think_block = [&](const common_peg_parser & body) {
             // Peek only, because the tool call rule will consume <ifm|tool_calls>
             return p.optional(THINK_START + p.space() + body + (think_end | p.peek(p.literal(SECTION_START))));
@@ -200,22 +195,21 @@ common_chat_session k2_horizon_dialect::init(
     });
 
     if (include_grammar) {
-        const bool grammar_lazy = !(has_response_format || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED);
-        session.set_grammar_lazy(grammar_lazy);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, grammar_lazy);
-        }));
+        data.grammar_lazy = !(has_response_format || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, data.grammar_lazy);
+        });
 
-        if (grammar_lazy) {
-            session.set_grammar_triggers({
+        if (data.grammar_lazy) {
+            data.grammar_triggers = {
                 { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, SECTION_START },
-            });
+            };
         }
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace

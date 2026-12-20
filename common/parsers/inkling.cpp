@@ -72,21 +72,21 @@ namespace {
 struct inkling_dialect final : common_chat_dialect {
     const char * name() const override { return "Inkling"; }
 
-    common_chat_session init(
+    common_chat_session_options init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session inkling_dialect::init(
+common_chat_session_options inkling_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session session;
+    common_chat_session_options data;
 
-    auto prompt     = common_chat_template_direct_apply_impl(tmpl, inputs);
-    auto gen_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    session.set_supports_thinking(true);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.supports_thinking = true;
 
-    inkling_split_media(prompt);
+    inkling_split_media(data.prompt);
 
     const std::string HEADER    = "<|message_model|>";
     const std::string THINK     = "<|content_thinking|>";
@@ -94,37 +94,34 @@ common_chat_session inkling_dialect::init(
     const std::string TOOL_JSON = "<|content_invoke_tool_json|>";
     const std::string END       = "<|end_message|>";
 
-    session.set_preserved_tokens({ HEADER, THINK, TEXT, TOOL_JSON, END });
+    data.preserved_tokens = { HEADER, THINK, TEXT, TOOL_JSON, END };
 
-    session.set_thinking_start_tag(THINK);
-    session.set_thinking_end_tags({ END });
+    data.thinking_start_tag = THINK;
+    data.thinking_end_tags  = { END };
 
-    session.set_message_delimiters({
+    data.message_delimiters = {
         { COMMON_CHAT_ROLE_ASSISTANT, HEADER               },
         { COMMON_CHAT_ROLE_USER,      "<|message_user|>"   },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|message_system|>" },
         { COMMON_CHAT_ROLE_TOOL,      "<|message_tool|>"   },
-    });
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        gen_prompt.clear();
+        data.generation_prompt.clear();
         if (!msg.reasoning_content.empty()) {
-            gen_prompt = HEADER + THINK + msg.reasoning_content;
+            data.generation_prompt = HEADER + THINK + msg.reasoning_content;
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            if (!gen_prompt.empty()) {
-                gen_prompt += END;
+            if (!data.generation_prompt.empty()) {
+                data.generation_prompt += END;
             }
-            gen_prompt += HEADER + TEXT + msg.render_content();
+            data.generation_prompt += HEADER + TEXT + msg.render_content();
         }
 
-        prompt.append(gen_prompt);
+        data.prompt.append(data.generation_prompt);
     }
-
-    session.set_prompt(std::move(prompt));
-    session.set_generation_prompt(std::move(gen_prompt));
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
@@ -184,15 +181,15 @@ common_chat_session inkling_dialect::init(
     });
 
     if (has_response_format || use_tools) {
-        session.set_grammar_lazy(false);
-        session.set_grammar(build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy = false;
+        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
-        }));
+        });
     }
 
-    session.set_parser(std::make_unique<common_chat_peg_parser>(std::move(arena)));
+    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
 
-    return session;
+    return data;
 }
 
 } // namespace
