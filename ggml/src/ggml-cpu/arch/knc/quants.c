@@ -1901,6 +1901,87 @@ void ggml_knc_fa_pv_1x128(int n, const float * p0, const void * v, size_t bv, fl
 			: "zmm0", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "cc", "r10", "memory");
 }
 
+// KNC: quantize_row_q8_K with vector instructions (the reference is x87 code, and during generation the
+// matrix multiplications wait for it). Per block: the largest |x| (vgmaxps), x*iscale rounded to the nearest
+// even integer (vcvtfxpntps2dq), at most 127, stored as 8 bit; the bsums from the stored values. As
+// quantize_row_q8_K_ref, except that x*iscale is rounded from float, where the reference may round from x87
+// extended precision: a value can differ by 1 in rare ties.
+void ggml_knc_quantize_row_q8_K(const float * restrict x, void * restrict vy, int64_t k);
+void ggml_knc_quantize_row_q8_K(const float * restrict x, void * restrict vy, int64_t k)
+{
+  static const uint32_t absmask = 0x7fffffff;
+  static const int32_t  c127    = 127;
+  block_q8_K * restrict y  = vy;
+  const int64_t         nb = k / QK_K;
+  float  amaxv[16] __attribute__((aligned(64)));
+  int8_t q[QK_K]   __attribute__((aligned(64)));
+
+  for (int64_t i = 0; i < nb; ++i, x += QK_K) {
+    __asm__ __volatile__ (
+			  "vpbroadcastd\t%[M],\t%%zmm0\n\t"
+			  "vpxord\t%%zmm1,\t%%zmm1,\t%%zmm1\n\t"
+			  "mov\t%[X],\t%%r8\n\t"
+			  "mov\t$16,\t%%ecx\n\t"
+			  "1:\n\t"
+			  "vloadunpackld\t(%%r8),\t%%zmm2\n\t"
+			  "vloadunpackhd\t64(%%r8),\t%%zmm2\n\t"
+			  "vpandd\t%%zmm0,\t%%zmm2,\t%%zmm2\n\t"
+			  "vgmaxps\t%%zmm2,\t%%zmm1,\t%%zmm1\n\t"
+			  "add\t$64,\t%%r8\n\t"
+			  "dec\t%%ecx\n\t"
+			  "jnz\t1b\n\t"
+			  "vgmaxps\t%%zmm1%{cdab%},\t%%zmm1,\t%%zmm1\n\t"
+			  "vgmaxps\t%%zmm1%{badc%},\t%%zmm1,\t%%zmm1\n\t"
+			  "vpermf32x4\t$0xb1,\t%%zmm1,\t%%zmm2\n\t"
+			  "vgmaxps\t%%zmm2,\t%%zmm1,\t%%zmm1\n\t"
+			  "vpermf32x4\t$0x4e,\t%%zmm1,\t%%zmm2\n\t"
+			  "vgmaxps\t%%zmm2,\t%%zmm1,\t%%zmm1\n\t"
+			  "vmovaps\t%%zmm1,\t(%[A])\n\t"
+			  :
+			  : [X] "r" (x), [A] "r" (amaxv), [M] "m" (absmask)
+			  : "zmm0", "zmm1", "zmm2", "ecx", "r8", "cc", "memory");
+    const float amax = amaxv[0];
+    if (!amax) {
+      y[i].d = 0;
+      memset(y[i].qs, 0, QK_K);
+      memset(y[i].bsums, 0, sizeof(y[i].bsums));
+      continue;
+    }
+    float max = 0;
+    for (int j = 0; j < QK_K; ++j) {
+      if (fabsf(x[j]) == amax) { max = x[j]; break; }   // the first with the largest |x|, as in the reference
+    }
+    const float iscale = -127.f/max;
+    __asm__ __volatile__ (
+			  "vbroadcastss\t%[S],\t%%zmm0\n\t"
+			  "vpbroadcastd\t%[C],\t%%zmm1\n\t"
+			  "mov\t%[X],\t%%r8\n\t"
+			  "mov\t%[Q],\t%%r9\n\t"
+			  "mov\t$16,\t%%ecx\n\t"
+			  "1:\n\t"
+			  "vloadunpackld\t(%%r8),\t%%zmm2\n\t"
+			  "vloadunpackhd\t64(%%r8),\t%%zmm2\n\t"
+			  "vmulps\t%%zmm0,\t%%zmm2,\t%%zmm2\n\t"
+			  "vcvtfxpntps2dq\t$0,\t%%zmm2,\t%%zmm3\n\t"
+			  "vpminsd\t%%zmm1,\t%%zmm3,\t%%zmm3\n\t"
+			  "vmovdqa32\t%%zmm3%{sint8%},\t(%%r9)\n\t"
+			  "add\t$64,\t%%r8\n\t"
+			  "add\t$16,\t%%r9\n\t"
+			  "dec\t%%ecx\n\t"
+			  "jnz\t1b\n\t"
+			  :
+			  : [X] "r" (x), [Q] "r" (q), [S] "m" (iscale), [C] "m" (c127)
+			  : "zmm0", "zmm1", "zmm2", "zmm3", "ecx", "r8", "r9", "cc", "memory");
+    memcpy(y[i].qs, q, QK_K);
+    for (int j = 0; j < QK_K/16; ++j) {
+      int sum = 0;
+      for (int ii = 0; ii < 16; ++ii) sum += q[j*16 + ii];
+      y[i].bsums[j] = sum;
+    }
+    y[i].d = 1/iscale;
+  }
+}
+
 // The nrc == 2 path of ggml_vec_dot_q5_K_q8_K(). Called from there.
 void ggml_vec_dot_q5_K_q8_K_2x2(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by)
 {

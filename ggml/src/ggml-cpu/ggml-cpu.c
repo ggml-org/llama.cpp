@@ -215,6 +215,10 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+#if defined(__k1om__)
+void ggml_knc_quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);   // arch/knc/quants.c
+#endif
+ 
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -403,7 +407,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
     [GGML_TYPE_Q8_K] = {
+#if defined(__k1om__)
+        .from_float               = ggml_knc_quantize_row_q8_K,
+#else
         .from_float               = quantize_row_q8_K,
+#endif
     },
     [GGML_TYPE_BF16] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_bf16,
@@ -1551,11 +1559,11 @@ static void ggml_compute_forward_mul_mat_scale(
 
 #if defined(__k1om__)
 static int     phi_mm1_on = -1;                 // GGML_PHI_OPTIME: MUL_MAT mit 1 Spalte, Zeit bis nach der Umwandlung / nach der Barriere
-static int64_t phi_mm1_us[2];
-static int64_t phi_mm1_n;
+static int64_t phi_mm1_us[2][2];               // [thread 0, thread 17][umwandeln, barriere]
+static int64_t phi_mm1_n[2];
 __attribute__((destructor)) static void phi_mm1_report(void) {
-    if (phi_mm1_n) fprintf(stderr, "phi-mm1 %lld x  umwandeln %.1f ms  barriere %.1f ms\n",
-                           (long long) phi_mm1_n, phi_mm1_us[0] / 1000.0, phi_mm1_us[1] / 1000.0);
+    for (int t = 0; t < 2; t++) if (phi_mm1_n[t]) fprintf(stderr, "phi-mm1 thread %2d %lld x  umwandeln %.1f us  barriere %.1f us (je Aufruf)\n", t ? 17 : 0,
+                           (long long) phi_mm1_n[t], (double) phi_mm1_us[t][0] / phi_mm1_n[t], (double) phi_mm1_us[t][1] / phi_mm1_n[t]);
 }
 #endif
  
@@ -1641,7 +1649,9 @@ UseGgmlGemm1:;
 
 #if defined(__k1om__)
     if (phi_mm1_on < 0) phi_mm1_on = getenv("GGML_PHI_OPTIME") != NULL;
-    const int64_t phi1_t0 = (ith == 0 && ne11 == 1 && ggml_is_quantized(src0->type) && phi_mm1_on) ? ggml_time_us() : 0;
+    // thread 17 converts block 0 of a column of 3584 values (14 blocks on 240 threads); thread 0 converts none
+    const int     phi1_w  = ith == 17 && ne10 == 3584 && nth == 240;
+    const int64_t phi1_t0 = ((ith == 0 || phi1_w) && ne11 == 1 && ggml_is_quantized(src0->type) && phi_mm1_on) ? ggml_time_us() : 0;
 #endif
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -1703,9 +1713,9 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 #if defined(__k1om__)
     if (phi1_t0) {
-        phi_mm1_us[0] += phi1_t1 - phi1_t0;
-        phi_mm1_us[1] += ggml_time_us() - phi1_t1;
-        phi_mm1_n++;
+        phi_mm1_us[phi1_w][0] += phi1_t1 - phi1_t0;
+        phi_mm1_us[phi1_w][1] += ggml_time_us() - phi1_t1;
+        phi_mm1_n[phi1_w]++;
     }
 #endif
 
