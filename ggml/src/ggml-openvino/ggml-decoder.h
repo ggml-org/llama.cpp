@@ -113,7 +113,7 @@ struct ComputeParams {
 
     int cache_rs_reset_idx = -1;
     int cache_rs_reset_len = -1;
-    // SSM/DeltaNet models otionally clear cache_r and cache_s of certain slots in the cgraph
+    // SSM/DeltaNet models optionally clear cache_r and cache_s of certain slots in the cgraph
     // 3: [ 18432,     4,     1,     1] RESHAPE              cache_r_l0 (reshaped)
     //    [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
     // 4: [ 18432,     1,     1,     1] VIEW                 cache_r_l0 (reshaped) (view)
@@ -122,7 +122,7 @@ struct ComputeParams {
     //    [ 18432,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)
 
     int s_copy_active_slot_len = -1;
-    // SSM/DeltaNet models otionally reorder slots of state cache, to make the active slots contiguous
+    // SSM/DeltaNet models optionally reorder slots of state cache, to make the active slots contiguous
     // leaf_5 is the inp->s_copy in llama-graph.cpp, eg if there are 8 slots in total and slot 3 and 7
     // are active in the current batch, leaf_5 will be [3, 7, 5, 6, 4]
     //  6: [     2,     1,     1,     1] VIEW                  (view)
@@ -431,6 +431,9 @@ public:
     // is_model_splitted that only need name membership.
     static std::set<std::string> collect_weight_names(ggml_cgraph * cgraph);
 
+    // Drops the cached weight nodes of host (non-OpenVINO) buffers, when no backend uses them any more.
+    static void clear_nonov_weight_cache();
+
     const ggml_tensor * get_tensor_used_op(const ggml_tensor * tensor) const;
 
     // True if the KV cache is a model input of shape [1, ctx, n_heads_kv, head_size] instead of
@@ -533,11 +536,6 @@ public:
 
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
-
-    // Was this decoder built for a graph with the same OUTPUT set as `cgraph`? The cache key is
-    // only (n_nodes, first/last node name), which cannot see a change in which tensors are marked
-    // as outputs, and the compiled model's Results are fixed at compile time.
-    bool has_same_graph_io(const ggml_cgraph * cgraph) const;
 
     // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
     // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
@@ -859,8 +857,6 @@ private:
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_weights;
     std::map<std::string, ggml_tensor *> m_model_outputs;
     std::set<std::string> m_model_output_names;
-    // The output set the compiled model was built from, for has_same_graph_io().
-    std::set<std::string> m_built_output_names;
     // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().
     bool m_token_dim_ambiguous = false;
     bool m_kv_only_outputs = false;

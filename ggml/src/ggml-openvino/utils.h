@@ -208,6 +208,11 @@ struct decoder_runtime_ctx {
     std::string shared_key;
     std::vector<std::pair<std::string, ov::VariableState>> replay_writebacks;
 
+    // Dynamic path: the request of ptr's compiled model and the names of its inputs and outputs.
+    std::shared_ptr<ov::InferRequest> infer_request;
+    std::vector<std::string> input_names;
+    std::vector<std::string> output_names;
+
     // Static path: the compiled models of this graph with their requests (ov_graph_compute_static).
     std::map<ov_static_variant_key, ov_static_variant> variants;
     // The prefill models only write the KV cache; logits come from one decode step (GGML_OPENVINO_KV_ONLY_PREFILL).
@@ -249,10 +254,12 @@ struct ov_runtime_context {
     bool stateful;
     // Static prefill chunk of this backend, set from its first graph, so all graphs of one model use the same size
     int prefill_chunk_size = 0;
-    std::unordered_map<graph_key, std::shared_ptr<decoder_runtime_ctx>, graph_key_hash> decoder_cache;
-    std::unordered_map<graph_key, std::shared_ptr<ov::InferRequest>, graph_key_hash> infer_request_cache;
-    std::unordered_map<graph_key, std::vector<std::string>, graph_key_hash> ov_input_names_cache;
-    std::unordered_map<graph_key, std::vector<std::string>, graph_key_hash> ov_output_names_cache;
+    struct cache_slot {
+        std::shared_ptr<decoder_runtime_ctx> ctx;
+        std::list<graph_key>::iterator lru;
+    };
+
+    std::unordered_map<graph_key, cache_slot, graph_key_hash> decoder_cache;
     // LRU order of decoder_cache's keys, oldest (least recently used) at the front. A pipeline
     // that interleaves distinct graph shapes every call -- e.g. DFlash cycling target/draft/
     // injection graphs every round -- needs a slot per shape open at once; a single-entry cache
@@ -271,41 +278,30 @@ struct ov_runtime_context {
 
     ov_runtime_context() : device("CPU"), stateful(false), stateful_kv_size(0) {}
 
-    // Mark `key` as the most recently used entry. Call on every cache hit and after inserting a
-    // new entry, so eviction always picks the graph shape that has gone longest unused.
-    void touch_locked(const graph_key & key) {
-        lru_keys.remove(key);
+    // Returns the entry of `key` and marks it as the most recently used, or nullptr when there is none.
+    std::shared_ptr<decoder_runtime_ctx> find_locked(const graph_key & key) {
+        auto it = decoder_cache.find(key);
+        if (it == decoder_cache.end()) {
+            return nullptr;
+        }
+        lru_keys.splice(lru_keys.end(), lru_keys, it->second.lru);
+        return it->second.ctx;
+    }
+
+    // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
+    std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key) {
+        while (!lru_keys.empty() && decoder_cache.size() >= max_cached_graphs) {
+            decoder_cache.erase(lru_keys.front());
+            lru_keys.pop_front();
+        }
+        auto ctx = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
         lru_keys.push_back(key);
-    }
-
-    // Drop the least recently used graph shape's compiled model and its associated per-key
-    // caches. Leaves every other shape's compiled model intact.
-    void evict_lru_locked() {
-        if (lru_keys.empty()) {
-            return;
-        }
-        graph_key victim = lru_keys.front();
-        lru_keys.pop_front();
-        decoder_cache.erase(victim);
-        infer_request_cache.erase(victim);
-        ov_input_names_cache.erase(victim);
-        ov_output_names_cache.erase(victim);
-    }
-
-    // Make room for one more graph shape if the cache is at capacity, then mark `key` as most
-    // recently used. Call right after inserting `key` into decoder_cache.
-    void admit_locked(const graph_key & key) {
-        while (decoder_cache.size() > max_cached_graphs) {
-            evict_lru_locked();
-        }
-        touch_locked(key);
+        decoder_cache.insert_or_assign(key, cache_slot{ctx, std::prev(lru_keys.end())});
+        return ctx;
     }
 
     void clear_caches_locked() {
         decoder_cache.clear();
-        infer_request_cache.clear();
-        ov_input_names_cache.clear();
-        ov_output_names_cache.clear();
         lru_keys.clear();
         kv_state_input_name_map.clear();
         stateful_kv_size = 0;
@@ -339,14 +335,6 @@ std::vector<T> pad_input(const T * data,
     }
 
     return padded;
-}
-
-template <typename T>
-std::vector<T> pad_input(const ggml_tensor * tensor, size_t padded_rows, size_t padded_cols, T pad_value) {
-    return pad_input<T>(reinterpret_cast<const T *>(tensor->data),
-                        static_cast<size_t>(tensor->ne[1]),  // rows
-                        static_cast<size_t>(tensor->ne[0]),  // cols
-                        padded_rows, padded_cols, pad_value);
 }
 
 const ggml_tensor * find_inp_pos_tensor(struct ggml_cgraph * cgraph);  // nullptr when the graph has none

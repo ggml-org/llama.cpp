@@ -477,8 +477,14 @@ static std::string ov_profiling_csv_field(const std::string & value) {
 
 // GGML_OPENVINO_DEBUG_OUTPUT, or GGML_OPENVINO_DEBUG_NODE (its extra outputs)
 static bool debug_output_enabled() {
-    return ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_OUTPUT") ||
-           ggml_openvino_getenv_str("GGML_OPENVINO_DEBUG_NODE");
+    static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_OUTPUT") ||
+                                ggml_openvino_getenv_str("GGML_OPENVINO_DEBUG_NODE");
+    return enabled;
+}
+
+static bool debug_input_enabled() {
+    static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_INPUT") != 0;
+    return enabled;
 }
 
 static void dump_ov_profiling_info(const ov::InferRequest & infer_request) {
@@ -1245,7 +1251,12 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
             continue;
         }
         auto * ggml_tensor = model_output_it->second;
-        std::memcpy(ggml_tensor->data, output_tensor.data(), output_tensor.get_byte_size());
+        if (ggml_openvino_buffer_is_remote(ggml_tensor)) {
+            // GPU device memory, which the host cannot write directly
+            ggml_backend_tensor_set(ggml_tensor, output_tensor.data(), 0, output_tensor.get_byte_size());
+        } else {
+            std::memcpy(ggml_tensor->data, output_tensor.data(), output_tensor.get_byte_size());
+        }
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -1408,19 +1419,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         const int64_t cache_lookup_start_time = ggml_time_us();
         if (cache_enabled) {
             std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-            auto it = r_ctx->decoder_cache.find(key);
-            cache_hit = it != r_ctx->decoder_cache.end();
-            if (cache_hit) {
-                entry = it->second;
-                r_ctx->touch_locked(key);
-            } else {
+            entry = r_ctx->find_locked(key);
+            cache_hit = entry != nullptr;
+            if (!cache_hit) {
                 if (r_ctx->stateful) {
                     r_ctx->clear_caches_locked();
                 }
-                auto mutex = std::make_shared<std::mutex>();
-                entry = std::make_shared<decoder_runtime_ctx>(mutex);
-                r_ctx->decoder_cache[key] = entry;
-                r_ctx->admit_locked(key);
+                entry = r_ctx->add_locked(key);
             }
         } else {
             auto mutex = std::make_shared<std::mutex>();
@@ -1430,24 +1435,14 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         cache_lookup_time += ggml_time_us() - cache_lookup_start_time;
 
         std::lock_guard<std::mutex> lock(*(entry->mutex));
-        cache_hit = cache_hit && entry->ptr && r_ctx->infer_request_cache.count(key) != 0;
+        cache_hit = cache_hit && entry->ptr && entry->infer_request;
 
         if (cache_hit) {
             ggml_decoder = entry->ptr;
-            // The cache key is only (n_nodes, first/last node name), so it cannot see a change in
-            // WHICH tensors are graph outputs -- and the compiled model's Results are fixed when it is
-            // built. A consumer that starts requesting extra outputs later (speculative decoding marks
-            // the target's per-layer residuals only once the draft is initialised) would otherwise keep
-            // reusing a model that never produces them, and the host would read unwritten buffers as
-            // zeros. Recompile when the output set differs.
+            // The graph key holds the output set, so a hit always has the outputs the compiled model was built with.
             old_m_params = ggml_decoder->get_model_params();
             if (!ggml_decoder->is_splited_model()) {
                 cache_hit = old_m_params.can_reuse_dynamically(m_params);
-            }
-            // Must come AFTER can_reuse_dynamically(), which ASSIGNS to cache_hit rather than
-            // and-ing into it and would otherwise silently undo this invalidation.
-            if (cache_hit && !ggml_decoder->has_same_graph_io(cgraph)) {
-                cache_hit = false;
             }
             // A model converted from a one-token graph may have the token dim in the wrong place for more tokens
             // (GLM-4.7-Flash -fa off: a warm-up decode, then a prompt). Convert again; that model also runs decode.
@@ -1457,8 +1452,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
         }
 
-        std::vector<std::string> ov_input_names;
-        std::vector<std::string> ov_output_names;
+        auto & ov_input_names = entry->input_names;
+        auto & ov_output_names = entry->output_names;
 
         if (cache_hit) {
             std::map<std::string, std::shared_ptr<ov::Node>> model_weights;
@@ -1468,12 +1463,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 ggml_decoder->update_io(cgraph);
             }
             ggml_decoder->add_extra_inputs();
-            {
-                std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-                infer_request = r_ctx->infer_request_cache.at(key);
-                ov_input_names = r_ctx->ov_input_names_cache.at(key);
-                ov_output_names = r_ctx->ov_output_names_cache.at(key);
-            }
+            infer_request = entry->infer_request;
 
             if (stateful_kv_only) {
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
@@ -1579,13 +1569,14 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             // The lock is released before binding tensors or running inference.
             auto shared_cache = r_ctx->compiled_cache;
             std::unique_lock<std::mutex> compile_lock(shared_cache->mutex);
+            ov_input_names.clear();
+            ov_output_names.clear();
             if (reconvert) {
                 // release the one-token model before compiling, so the device does not hold two copies of the weights
                 shared_cache->graphs.erase(entry->shared_key);
                 entry->ptr.reset();
                 entry->replay_writebacks.clear();
-                std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-                r_ctx->infer_request_cache.erase(key);
+                entry->infer_request.reset();
             }
             auto weight_names = get_weight_names(cgraph);
             ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
@@ -1640,10 +1631,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 blob_path = ggml_openvino_model_cache_blob_path(model_cache_dir, model_fp);
                 manifest_path = ggml_openvino_model_cache_manifest_path(model_cache_dir, model_fp);
             }
-            if (cache_enabled) {
-                std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-                r_ctx->infer_request_cache.erase(key);
-            }
+            entry->infer_request.reset();
 
             // Import standalone blobs with weights before graph conversion and compilation.
             // Split models use the plugin cache instead. The decoder still maps graph I/O.
@@ -1821,12 +1809,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                                 compiled_model.export_model(blob_out);
                                 blob_out.close();
                                 if (blob_out.good()) {
-                                    if (std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
-                                        std::rename(manifest_tmp.c_str(), manifest_path.c_str()) == 0) {
+                                    if (ggml_openvino_model_cache_publish(blob_tmp, blob_path, manifest_tmp,
+                                                                          manifest_path)) {
                                         GGML_LOG_INFO("ggml-openvino: model cache WROTE %s\n", blob_path.c_str());
-                                    } else {
-                                        std::remove(blob_tmp.c_str());
-                                        std::remove(manifest_tmp.c_str());
                                     }
                                 } else {
                                     std::remove(blob_tmp.c_str());
@@ -1864,12 +1849,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 graph.output_names = ov_output_names;
                 shared_cache->graphs.emplace(shared_key, std::move(graph));
             }
-            if (cache_enabled) {
-                std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-                r_ctx->infer_request_cache[key] = infer_request;
-                r_ctx->ov_input_names_cache[key] = ov_input_names;
-                r_ctx->ov_output_names_cache[key] = ov_output_names;
-            }
+            entry->infer_request = infer_request;
 
             if (stateful_kv_only && cache_enabled) {
                 const auto * inp_pos = get_inp_pos_tensor(cgraph);
@@ -1939,7 +1919,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 }
             }
 
-            if (ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_INPUT")) {
+            if (debug_input_enabled()) {
                 print_input_tensor_info(param_name, input_tensor);
             }
         }
@@ -2294,8 +2274,8 @@ static void build_static_model(const static_build_args & a,
 
     if (!imported && !model_cache_dir.empty() && model_fp != 0) {
         try {
-            const std::string blob_tmp = blob_path + ".tmp";
-            const std::string manifest_tmp = manifest_path + ".tmp";
+            const std::string blob_tmp = ggml_openvino_model_cache_temp_path(blob_path);
+            const std::string manifest_tmp = ggml_openvino_model_cache_temp_path(manifest_path);
             const std::string source_manifest_tmp = manifest_path + ".source.tmp";
             const bool manifest_ready = a.weightless_bank ? std::ifstream(source_manifest_tmp).good() :
                                                             ggml_openvino_model_cache_write_manifest(
@@ -2306,13 +2286,8 @@ static void build_static_model(const static_build_args & a,
                 if (blob_out.is_open()) {
                     compiled_model.export_model(blob_out);
                     blob_out.close();
-                    // std::rename does not replace an existing file on Windows, which would keep a stale blob.
-                    if (blob_out.good()) {
-                        std::remove(manifest_path.c_str());
-                        std::remove(blob_path.c_str());
-                    }
-                    if (blob_out.good() && std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
-                        std::rename(manifest_publish.c_str(), manifest_path.c_str()) == 0) {
+                    if (blob_out.good() &&
+                        ggml_openvino_model_cache_publish(blob_tmp, blob_path, manifest_publish, manifest_path)) {
                         GGML_LOG_INFO("ggml-openvino: model cache WROTE %s (%s)\n", blob_path.c_str(), tag);
                     } else {
                         std::remove(blob_tmp.c_str());
@@ -2864,14 +2839,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     std::shared_ptr<decoder_runtime_ctx> entry;
     if (cache_enabled) {
         std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-        auto it = r_ctx->decoder_cache.find(key);
-        if (it != r_ctx->decoder_cache.end()) {
-            entry = it->second;
-            r_ctx->touch_locked(key);
-        } else {
-            entry = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
-            r_ctx->decoder_cache[key] = entry;
-            r_ctx->admit_locked(key);
+        entry = r_ctx->find_locked(key);
+        if (!entry) {
+            entry = r_ctx->add_locked(key);
         }
     } else {
         entry = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
@@ -3092,7 +3062,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 auto input_tensor = get_ov_input_tensor_static_prefill(ggml_decoder, param_name, chunk_index);
                 infer_request->set_input_tensor(i, input_tensor);
 
-                if (ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_INPUT")) {
+                if (debug_input_enabled()) {
                     const auto input_tensor = infer_request->get_input_tensor(i);
                     print_input_tensor_info(param_name, input_tensor);
                 }
@@ -3258,7 +3228,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             auto input_tensor = get_ov_input_tensor_static_decode(ggml_decoder, param_name);
             infer_request->set_input_tensor(i, input_tensor);
 
-            if (ggml_openvino_getenv_int("GGML_OPENVINO_DEBUG_INPUT")) {
+            if (debug_input_enabled()) {
                 const auto input_tensor = infer_request->get_input_tensor(i);
                 print_input_tensor_info(param_name, input_tensor);
             }

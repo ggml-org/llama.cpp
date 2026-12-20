@@ -467,7 +467,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     // (lazy_tensor.cpp, op::Const::Const) will memcpy every constant "in case export
     // occurs", doubling memory usage per compile_model call.
     //
-    // The bin_offset field serves as a unique key (not a real file offset) — this is
+    // The bin_offset field serves as a unique key (not a real file offset) - this is
     // the same convention the GPU plugin uses for non-IR models (see
     // Plugin::set_weightless_cache_attributes in intel_gpu/src/plugin/plugin.cpp).
     // Each constant must have a distinct bin_offset, otherwise GPU's weightless cache

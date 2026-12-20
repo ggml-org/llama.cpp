@@ -371,6 +371,22 @@ std::string ggml_openvino_model_cache_temp_path(const std::string & path) {
     return path + ".tmp." + std::to_string(pid) + "." + std::to_string(ggml_time_us());
 }
 
+bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
+                                       const std::string & blob_path,
+                                       const std::string & manifest_tmp,
+                                       const std::string & manifest_path) {
+    // std::rename does not replace an existing file on Windows, which would keep a stale blob.
+    std::remove(manifest_path.c_str());
+    std::remove(blob_path.c_str());
+    if (std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
+        std::rename(manifest_tmp.c_str(), manifest_path.c_str()) == 0) {
+        return true;
+    }
+    std::remove(blob_tmp.c_str());
+    std::remove(manifest_tmp.c_str());
+    return false;
+}
+
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,
@@ -399,7 +415,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 20 keeps an 8-bit token_embd/output on GPU (was Q8_0_C).
     // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
     // Version 22 stores a Q3_K token_embd as q4_0_128 on the NPU (was Q8_0_C).
-    h = fnv1a_u64(h, 22);
+    // Version 23 uses the tanh GELU for GEGLU (was erf).
+    h = fnv1a_u64(h, 23);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -666,9 +683,9 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
     }
 
     // Publish the data file first and its size record last, so a valid record always describes a complete file.
-    const std::string data_tmp = path + ".tmp";
+    const std::string data_tmp = ggml_openvino_model_cache_temp_path(path);
     const std::string meta_path = path + ".meta";
-    const std::string meta_tmp = meta_path + ".tmp";
+    const std::string meta_tmp = ggml_openvino_model_cache_temp_path(meta_path);
     {
         std::ofstream f(data_tmp, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) {

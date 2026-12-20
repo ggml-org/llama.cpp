@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <openvino/op/abs.hpp>
@@ -149,7 +150,6 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight,
                                                            int mode,
-                                                           bool stateful,
                                                            int64_t head_dim) {
     constexpr int TYPE_IMROPE = 2;
     constexpr int TYPE_VISION = 3;
@@ -160,14 +160,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
     const bool is_mrope = (mode == TYPE_MROPE);
     const bool is_multi = is_imrope || is_vision || is_mrope;
 
-    if (stateful) {
-        inp_pos =
-            std::make_shared<ov::op::v0::Squeeze>(inp_pos, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
-        inp_pos = std::make_shared<ov::op::v0::Convert>(inp_pos, ov::element::f32);
-        auto pos_perm =
-            std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{2, 1, 0});
-        inp_pos = std::make_shared<ov::op::v1::Transpose>(inp_pos, pos_perm);
-    } else if (is_multi) {
+    if (is_multi) {
         inp_pos = std::make_shared<ov::op::v0::Convert>(inp_pos, ov::element::f32);
         auto pos_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {0, 0, 0, 4, -1});
         inp_pos = std::make_shared<ov::op::v1::Reshape>(inp_pos, pos_shape, true);
@@ -302,13 +295,8 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
         for (size_t i = 1; i < factor.size(); i++) {
             factor[i] = theta_scale * factor[i - 1];
         }
-        if (stateful) {
-            freq_factors =
-                std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, 1, factor.size()}, factor);
-        } else {
-            freq_factors =
-                std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, 1, 1, factor.size()}, factor);
-        }
+        freq_factors =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, 1, 1, factor.size()}, factor);
         if (rope_freqs_weight) {
             Output<Node> rope_factors = std::make_shared<ov::op::v8::Slice>(
                 rope_freqs_weight,
@@ -316,17 +304,10 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                 ov::op::v0::Constant::create(ov::element::i64, {1}, {(int64_t) n_dims_half}),
                 ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
                 ov::op::v0::Constant::create(ov::element::i64, {1}, {rope_freqs_weight->get_output_partial_shape(0).rank().get_length() - 1}));
-            if (stateful) {
-                rope_factors = std::make_shared<ov::op::v1::Reshape>(
-                    rope_factors,
-                    ov::op::v0::Constant::create(ov::element::i64, {3}, {(int64_t) 1, (int64_t) 1, (int64_t) n_dims_half}),
-                    false);
-            } else {
-                rope_factors = std::make_shared<ov::op::v1::Reshape>(
-                    rope_factors,
-                    ov::op::v0::Constant::create(ov::element::i64, {4}, {(int64_t) 1, (int64_t) 1, (int64_t) 1, (int64_t) n_dims_half}),
-                    false);
-            }
+            rope_factors = std::make_shared<ov::op::v1::Reshape>(
+                rope_factors,
+                ov::op::v0::Constant::create(ov::element::i64, {4}, {(int64_t) 1, (int64_t) 1, (int64_t) 1, (int64_t) n_dims_half}),
+                false);
             freq_factors = std::make_shared<ov::op::v1::Divide>(freq_factors, rope_factors);
         }
 
@@ -338,12 +319,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
             theta = theta_interp;
         } else {
             auto ramp_mix = rope_yarn_ramp_mix(n_dims_half, corr_dims, ext_factor);
-            Output<Node> one;
-            if (stateful) {
-                one = ov::op::v0::Constant::create(ov::element::f32, Shape{1, 1, 1}, {1.0f});
-            } else {
-                one = ov::op::v0::Constant::create(ov::element::f32, Shape{1, 1, 1, 1}, {1.0f});
-            }
+            Output<Node> one = ov::op::v0::Constant::create(ov::element::f32, Shape{1, 1, 1, 1}, {1.0f});
             auto one_minus_ramp = std::make_shared<ov::op::v1::Subtract>(one, ramp_mix);
 
             theta =
@@ -428,29 +404,20 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
 }
 
 ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_index, int slice_len, int axis) {
-    // Only works for VIEW operations that does a non-strided slice with optinal reshape on the slice result.
+    // Only works for VIEW operations that does a non-strided slice with optional reshape on the slice result.
     // The function only does the slice part, the reshape (if any) should be handled by the caller.
-    // Default axis is -1, which means slicing the last dimension.
-    // If the VIEW reshapes the result, `slice_len` should be provided
     auto input = context.get_input(input_index);
-    auto * op_params = (size_t *) context.get_input_op_params(input_index);
+    size_t view_offset;
+    std::memcpy(&view_offset, context.get_input_op_params(input_index), sizeof(view_offset));
     auto src_stride = context.get_input_stride(input_index);
 
-    int64_t slice_start = op_params[0] / src_stride[3];
-    if (slice_len == 0) {
-        slice_len = context.get_input_shape(input_index)[3].get_length();
-    }
+    int64_t slice_start = view_offset / src_stride[3];
     int64_t slice_end = slice_start + slice_len;
 
     auto begin = ov::op::v0::Constant::create(ov::element::i64, {1}, {slice_start});
     auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {slice_end});
     auto stride = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-    ov::Output<ov::Node> axes;
-    if (axis == -1) {
-        axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {context.is_stateful() ? 2 : 3});
-    } else {
-        axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {axis});
-    }
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {axis});
     auto sliced = std::make_shared<ov::op::v8::Slice>(input, begin, end, stride, axes);
     return sliced;
 }
@@ -828,7 +795,7 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
     }
 
     // If translate_view already resolved this VIEW (produced a Slice), the input
-    // will already have the expected shape — skip re-slicing.
+    // will already have the expected shape - skip re-slicing.
     //
     // Two notions of "matches" are accepted per axis:
     //   - both dims static and equal, OR

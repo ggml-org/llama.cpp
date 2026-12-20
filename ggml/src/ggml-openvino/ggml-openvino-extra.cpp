@@ -1080,18 +1080,9 @@ bool ggml_openvino_shape_from_mask_enabled() {
 }
 
 bool ggml_openvino_kv_4d_enabled() {
-    // GGML_OPENVINO_ENABLE_KV_4D unset: on with OpenVINO 2026.5 or later. The GPU plugin updates the 4-D cache in
-    // place from that version (openvino#37569); 2026.4 and older run this layout much slower.
-    static const bool enabled = [] {
-        if (ggml_openvino_getenv_str("GGML_OPENVINO_ENABLE_KV_4D") != nullptr) {
-            return ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
-        }
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
-               (major > 2026 || (major == 2026 && minor >= 5));
-    }();
+    // On unless GGML_OPENVINO_ENABLE_KV_4D=0. The GPU plugin updates the 4-D cache in place (openvino#37569).
+    static const bool enabled = ggml_openvino_getenv_str("GGML_OPENVINO_ENABLE_KV_4D") == nullptr ||
+                                ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
     return enabled;
 }
 
@@ -1102,14 +1093,8 @@ bool ggml_openvino_mxfp4_gather_matmul_enabled() {
 }
 
 bool ggml_openvino_gpu_u2_matmul_broken() {
-    // OpenVINO 2026.5 and older: the GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in 2027.0.
-    static const bool broken = [] {
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build == nullptr || std::sscanf(build, "%d.%d", &major, &minor) != 2 || major < 2027;
-    }();
-    return broken && ggml_openvino_is_gpu();
+    // The GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in OpenVINO 2027.0: remove once that release is pinned.
+    return ggml_openvino_is_gpu();
 }
 
 size_t ggml_openvino_max_alloc_size(const std::string & device) {

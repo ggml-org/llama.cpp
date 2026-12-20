@@ -9,6 +9,7 @@
 #include "openvino/utils.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cstddef>
@@ -36,24 +37,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-static std::set<std::string> collect_graph_output_names(const ggml_cgraph * cgraph) {
-    std::set<std::string> outputs;
-    for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
-        auto * node = cgraph->nodes[node_n];
-        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
-            outputs.insert(node->name);
-        }
-    }
-    return outputs;
-}
-
-bool GgmlOvDecoder::has_same_graph_io(const ggml_cgraph * cgraph) const {
-    if (m_built_output_names.empty()) {
-        return true;  // no snapshot (naive / test decoders): nothing to compare against
-    }
-    return collect_graph_output_names(cgraph) == m_built_output_names;
-}
 
 GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
                              ModelParams & model_params,
@@ -84,7 +67,6 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
 
     validate_cgraph();
 
-    m_built_output_names = collect_graph_output_names(cgraph);
     m_token_dim_ambiguous = m_compute_params.input_len == 1 && m_model_params.has_single_kv_head();
 
     set_input_output();
@@ -102,7 +84,6 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
 
 void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     m_cgraph = cgraph;
-    m_built_output_names = collect_graph_output_names(cgraph);
     m_model_inputs.clear();
     m_model_outputs.clear();
     m_node_info_list.clear();
@@ -1095,6 +1076,31 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         break;
     }
+    case GGML_OP_PAD: {
+        // [TAG_NO_CACHE_PAD]: K and V padded on dim 2, or the KQ bias on dim 0, at the end, up to the KQ mask width
+        int padded_dim = -1;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (node->op_params[2 * d] != 0 || (node->op_params[2 * d + 1] != 0 && padded_dim >= 0)) {
+                return 0;
+            }
+            if (node->op_params[2 * d + 1] != 0) {
+                padded_dim = d;
+            }
+        }
+        if (padded_dim != 0 && padded_dim != 2) {
+            break;
+        }
+        for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+            const auto * consumer = m_cgraph->nodes[i];
+            const ggml_tensor * mask = consumer->op == GGML_OP_FLASH_ATTN_EXT ? consumer->src[3] :
+                                       consumer->op == GGML_OP_SOFT_MAX       ? consumer->src[1] :
+                                                                                nullptr;
+            if (mask != nullptr && mask->ne[0] == node->ne[padded_dim]) {
+                return 1;
+            }
+        }
+        break;
+    }
     case GGML_OP_L2_NORM: {
         if (std::string(node->name).find("predelta") != std::string::npos) {
             op_case = 1;
@@ -1570,10 +1576,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             }
 
             compute_params.n_seq_active = mask->ne[3];
-            auto seq_size = cache_k->ne[0] * cache_k->ne[1] * ggml_type_size(cache_k->type);
             size_t offset;
             memcpy(&offset, cache_k_view->op_params, sizeof(size_t));
-            compute_params.seq_active_start = offset / seq_size;
+            compute_params.seq_active_start = offset / cache_k->nb[2];
 
             // a mask that is itself a graph input has the shape of its OV parameter
             const std::string mask_name = mask->op != GGML_OP_NONE || model_params.pruned_masks.count(mask) ?
@@ -1804,7 +1809,7 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
 
 void GgmlOvDecoder::validate_cgraph() const {
     if (m_model_params.n_seq > 1 && m_is_static == true) {
-        throw std::runtime_error("n_seq > 1 is not supported on NPU. Try setting -np 1.");
+        throw std::runtime_error("n_seq > 1 is not supported on NPU. Try setting -np 1 or --kv-unified.");
     }
 }
 
@@ -2680,12 +2685,28 @@ std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_no
 // Process-lifetime cache for weight nodes built from NON-OpenVINO buffers (e.g. the
 // token_embd.weight copy that lives in a CPU/mmap buffer and feeds GET_ROWS). Such
 // tensors have no OV buffer context to own a cached extra, so without this they are
-// re-extracted/re-requantized on every (re)compile — for token_embd that is a ~1-2 GB
+// re-extracted/re-requantized on every (re)compile - for token_embd that is a ~1-2 GB
 // F32 dequant each time. Keyed by tensor->data, which is stable for the process and
 // uniquely identifies the immutable weight bytes. OV-buffer weights keep using the
 // per-tensor extra cache and never reach here.
 static std::mutex g_nonov_weight_cache_mutex;
-static std::unordered_map<const void *, std::shared_ptr<ov::Node>> g_nonov_weight_cache;
+
+struct nonov_weight_entry {
+    ggml_type type;
+    std::array<int64_t, GGML_MAX_DIMS> ne;
+    std::shared_ptr<ov::Node> node;
+
+    bool matches(const ggml_tensor * tensor) const {
+        return node && type == tensor->type && std::equal(ne.begin(), ne.end(), tensor->ne);
+    }
+};
+
+static std::unordered_map<const void *, nonov_weight_entry> g_nonov_weight_cache;
+
+void GgmlOvDecoder::clear_nonov_weight_cache() {
+    std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
+    g_nonov_weight_cache.clear();
+}
 
 std::set<std::string> GgmlOvDecoder::collect_weight_names(ggml_cgraph * cgraph) {
     // Mirrors the name-selection logic of create_weight_nodes() but builds no nodes,
@@ -2765,8 +2786,8 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     if (cacheable_nonov) {
         std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
         auto it = g_nonov_weight_cache.find(tensor->data);
-        if (it != g_nonov_weight_cache.end()) {
-            return it->second;
+        if (it != g_nonov_weight_cache.end() && it->second.matches(tensor)) {
+            return it->second.node;
         }
     }
 
@@ -2817,8 +2838,12 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
         if (cacheable_nonov) {
             std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
             // Another thread may have inserted concurrently; keep the first.
-            auto [it, inserted] = g_nonov_weight_cache.emplace(tensor->data, ov_weight.weight_node);
-            return it->second;
+            auto & entry = g_nonov_weight_cache[tensor->data];
+            if (!entry.matches(tensor)) {
+                entry = {tensor->type, {}, ov_weight.weight_node};
+                std::copy(tensor->ne, tensor->ne + GGML_MAX_DIMS, entry.ne.begin());
+            }
+            return entry.node;
         }
         return ov_weight.weight_node;
     }
@@ -3734,7 +3759,6 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_MUL_MAT_ID:
-        case GGML_OP_SOLVE_TRI:
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:

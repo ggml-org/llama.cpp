@@ -40,7 +40,7 @@ struct dequant_inputs {
     bool ok = false;
 };
 
-// Peel the chain built by make_int4_weights/make_int8_weights back to its Constant inputs.
+// Peel the chain built by make_int_weights back to its Constant inputs.
 // Grouped weights keep the pre-Reshape rank-4 form [n_expert, n, k/group, group] with scale
 // and zp at [n_expert, n, k/group, 1], which is the layout MOECompressed expects. Channel-wise
 // weights stay rank-3 with a rank-3 scale and carry no zp.

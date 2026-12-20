@@ -73,9 +73,13 @@ bool gdn_per_key_gate_supported() {
             return false;
         }
         const auto model = std::make_shared<ov::Model>(gdn->outputs(), params);
-        return ov_singleton_core()
-                   .query_model(model, ggml_openvino_get_device_name())
-                   .count(gdn->get_friendly_name()) != 0;
+        try {
+            return ov_singleton_core()
+                       .query_model(model, ggml_openvino_get_device_name())
+                       .count(gdn->get_friendly_name()) != 0;
+        } catch (const std::exception &) {
+            return false;
+        }
     }();
     return supported;
 }
@@ -619,17 +623,13 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
         v = std::make_shared<ov::op::v1::Reshape>(v, ov::op::v0::Constant::create(ov::element::i64, {4},
             std::vector<int64_t>{0, 0, shape[2].get_length(), shape[3].get_length()}), true);
     }
-    if (context.get_op_case() == 1 && ggml_openvino_gdn_prescale_enabled()) {
-        q = std::make_shared<ov::op::v1::Multiply>(q,
-            ov::op::v0::Constant::create(ov::element::f32, {1}, {ggml_openvino_gdn_q_scale()}));
-    } else {
-        Output<Node> raw_q, raw_k;
-        float q_eps, k_eps;
-        if (match_gdn_l2_norm(q, raw_q, q_eps) && match_gdn_l2_norm(k, raw_k, k_eps)) {
-            auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
-            q = std::make_shared<ov::op::v0::NormalizeL2>(raw_q, axis, q_eps, ov::op::EpsMode::ADD);
-            k = std::make_shared<ov::op::v0::NormalizeL2>(raw_k, axis, k_eps, ov::op::EpsMode::ADD);
-        }
+    // The replay runs on the GPU only, so q is never pre-scaled (NPU)
+    Output<Node> raw_q, raw_k;
+    float q_eps, k_eps;
+    if (match_gdn_l2_norm(q, raw_q, q_eps) && match_gdn_l2_norm(k, raw_k, k_eps)) {
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+        q = std::make_shared<ov::op::v0::NormalizeL2>(raw_q, axis, q_eps, ov::op::EpsMode::ADD);
+        k = std::make_shared<ov::op::v0::NormalizeL2>(raw_k, axis, k_eps, ov::op::EpsMode::ADD);
     }
     // The replay graph reads the head count and the width of the gate and beta from their shapes, which the
     // translation of their producers can leave dynamic. Take them from the GGML shapes.

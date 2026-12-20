@@ -344,8 +344,8 @@ OutputVector translate_cpy(const NodeContext & context) {
         size_t elem_size = dst_stride[3];
         FRONT_END_OP_CONVERSION_CHECK(elem_size > 0, "CPY KV cache view update has invalid element size");
         int64_t start_elem = (int64_t) (offset_bytes / elem_size);
-        // op_case 5: decoder self-attention – write offset advances each step.
-        // op_case 6: encoder self-attn or cross-attn – offset fixed at compile time.
+        // op_case 5: decoder self-attention - write offset advances each step.
+        // op_case 6: encoder self-attn or cross-attn - offset fixed at compile time.
         const bool is_decoder_self_attn = (op_case == 5);
         auto ones_c = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{1, 1, 1});
         auto new_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ones_c, n_write_dyn}, 0);

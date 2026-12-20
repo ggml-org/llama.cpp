@@ -410,12 +410,18 @@ struct ggml_backend_openvino_buffer_context {
 
     bool allocate_remote_usm_buffer(const std::string & device_name) {
         GGML_ASSERT(ggml_openvino_is_gpu());
-        auto remote_context = ggml_openvino_get_remote_context(device_name);
-        auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
-        ov::intel_gpu::ocl::USMTensor usm_tensor =
-            gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
-        data = usm_tensor.get();
-        ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        try {
+            auto remote_context = ggml_openvino_get_remote_context(device_name);
+            auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
+            ov::intel_gpu::ocl::USMTensor usm_tensor =
+                gpu_context.create_usm_device_tensor(ov::element::u8, ov::Shape{size});
+            data = usm_tensor.get();
+            ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        } catch (const std::exception & e) {
+            GGML_LOG_ERROR("%s: failed to allocate %zu bytes of GPU memory: %s\n", __func__, size, e.what());
+            data = nullptr;
+            return false;
+        }
         return true;
     }
 
@@ -2040,6 +2046,7 @@ static void ggml_backend_openvino_free(ggml_backend_t backend) {
         std::lock_guard<std::mutex> cache_lock(cache->mutex);
         if (--cache->backend_count == 0) {
             cache->graphs.clear();
+            GgmlOvDecoder::clear_nonov_weight_cache();
             std::lock_guard<std::mutex> fingerprints_lock(g_fallback_fingerprints_mutex);
             g_fallback_fingerprints.clear();
         }
@@ -2741,19 +2748,11 @@ static bool tensor_name_starts_with(const ggml_tensor * tensor, const char * pre
     return tensor != nullptr && strncmp(tensor->name, prefix, strlen(prefix)) == 0;
 }
 
-// The GPU plugin of OpenVINO 2026.5 computes some convolutions wrongly when the kernel is a runtime input, as in
-// test-backend-ops: CONV_TRANSPOSE_1D and CONV_TRANSPOSE_2D with stride 1, and CONV_2D with a 1x1 f16 kernel and
-// padding. 2026.4 computes them right. Such ops run on another backend. Remove this check once a fixed OpenVINO
-// release is pinned.
+// The GPU plugin computes some convolutions wrongly when the kernel is a runtime input, as in test-backend-ops:
+// CONV_TRANSPOSE_1D and CONV_TRANSPOSE_2D with stride 1, and CONV_2D with a 1x1 f16 kernel and padding. Such ops run
+// on another backend. Remove this check once a fixed OpenVINO release is pinned.
 static bool gpu_has_conv_defect() {
-    static const bool affected_version = [] {
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
-               (major > 2026 || (major == 2026 && minor >= 5));
-    }();
-    return affected_version && ggml_openvino_is_gpu();
+    return ggml_openvino_is_gpu();
 }
 
 static bool is_msa_block_mask_expansion(const ggml_tensor * op) {
@@ -2823,6 +2822,15 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                            ", nb[2]=" + (op->src[0] != nullptr ? std::to_string(op->src[0]->nb[2]) : "null") +
                            ", nb[3]=" + (op->src[0] != nullptr ? std::to_string(op->src[0]->nb[3]) : "null")};
         }
+        // The translation writes src1 as one run at the offset, so the destination view must be contiguous.
+        const size_t view_nb[GGML_MAX_DIMS] = {ggml_type_size(op->type), nb1, nb2, nb3};
+        size_t run = ggml_type_size(op->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (op->src[1]->ne[d] > 1 && view_nb[d] != run) {
+                return {false, "SET into a non-contiguous destination view is not supported"};
+            }
+            run *= op->src[1]->ne[d];
+        }
         break;
     }
     case GGML_OP_GET_ROWS:
@@ -2856,7 +2864,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                                  op->src[0]->type == GGML_TYPE_Q4_1 || op->src[0]->type == GGML_TYPE_Q5_1 ||
                                  op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_IQ4_XS ||
                                  op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ3_S)) {
-            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp make_int8_weights/make_int4_weights: dequant is done in f16, not f32, to keep the Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
+            // These are all f16-arithmetic dequant rounding errors that intermittently exceed the tight 1e-7 NMSE threshold depending on the random test data (see ggml-quants.cpp make_int_weights: dequant is done in f16, not f32, to keep the Convert/Subtract/Multiply chain fusable into GatherMatmulCompressed/FullyConnectedCompressed for the shared non-test code paths). Q3_K, IQ4_XS, IQ3_XXS and IQ3_S also fold d and the integer group scale into one f16 scale per group, which rounds it by up to 2^-11.
             return {false, "GET_ROWS/SET_ROWS with ne[0] == 256 and type " + std::string(ggml_type_name(op->src[0]->type)) +
                            " rejected due to f16-arithmetic dequant rounding errors that intermittently exceed 1e-7 NMSE threshold"};
         }
@@ -3099,6 +3107,11 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             (op->src[0]->buffer == nullptr || ggml_openvino_getenv_int("GGML_OPENVINO_FORCE_STATIC"))) {
             return {false, "MUL_MAT with batched quantized src[0] and static shapes on GPU is not supported"};
         }
+        // Batched MXFP4 weights (one matrix per batch) give wrong results on the CPU plugin
+        if (!ggml_openvino_is_gpu() && op->src[0]->type == GGML_TYPE_MXFP4 &&
+            (op->src[0]->ne[2] > 1 || op->src[0]->ne[3] > 1)) {
+            return {false, "MUL_MAT with batched MXFP4 src[0] is not supported on " + ggml_openvino_get_device_name()};
+        }
         if (op->src[0]->ne[3] != op->src[1]->ne[3] && op->src[0]->ne[3] != 1 && op->src[1]->ne[3] != 1) {
             return {false, "MUL_MAT with incompatible broadcast on ne[3]: src0->ne[3]=" + std::to_string(op->src[0]->ne[3]) +
                            ", src1->ne[3]=" + std::to_string(op->src[1]->ne[3])};
@@ -3120,6 +3133,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         if (op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_BF16) {
             return {false, "MUL_MAT_ID with a BF16 src1 is not supported"};
+        }
+        // src1 has one row per token or one row per used expert; ggml also allows a divisor of n_used
+        if (op->src[1] != nullptr && op->src[2] != nullptr && op->src[1]->ne[1] != 1 &&
+            op->src[1]->ne[1] != op->src[2]->ne[0]) {
+            return {false, "MUL_MAT_ID with src1 ne[1]=" + std::to_string(op->src[1]->ne[1]) +
+                           " other than 1 or n_used=" + std::to_string(op->src[2]->ne[0]) + " is not supported"};
         }
         // The GPU plugin's GatherMatmul returns wrong values for the layouts test-backend-ops
         // produces: it builds a rank-4 input layout ([n_used, n_tokens, k, 1]) instead of rank 3
@@ -3168,12 +3187,6 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_GATED_DELTA_NET: {
-        // enable after https://github.com/openvinotoolkit/openvino/pull/35917 is included in OV release
-        // return true;
-        // if (ggml_openvino_is_gpu() && op->src[0]->ne[2] > 1) {
-        //     // CVS-186471
-        //     return true;
-        // }
         const char * reason = nullptr;
         // a VIEW of the PERMUTE (v with padded heads) is still a permuted v
         const ggml_tensor * v_src = op->src[2]->op == GGML_OP_VIEW ? op->src[2]->src[0] : op->src[2];
@@ -3184,6 +3197,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                  !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
             reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
                      "snapshots or the native state layout";
+        } else if (op->src[3]->ne[0] != 1 && ggml_openvino_is_static()) {
+            reason = "GATED_DELTA_NET with a per-key gate requires dynamic execution";
         } else if (op->op_params[0] > 1) {
             if (ggml_openvino_is_static()) {
                 reason = "GATED_DELTA_NET snapshots require dynamic execution";
@@ -3418,12 +3433,16 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         if (!supported) {
             return {false, "unary op " + std::string(ggml_unary_op_name(ggml_get_unary_op(op))) + " has no op translator"};
         }
-        // OV GPU matches ggml, CPU fails some tests
-        if (op->type == GGML_TYPE_F32 && ggml_get_unary_op(op) == GGML_UNARY_OP_EXP && !ggml_openvino_is_gpu()) {
-            return {false, "UNARY_EXP with F32 type is not supported on " + ggml_openvino_get_device_name()};
+        // OV GPU matches ggml, CPU fails some tests. A CPU with bf16 math returns inf near the bf16 maximum.
+        const bool exp_type = op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16;
+        if (exp_type && ggml_get_unary_op(op) == GGML_UNARY_OP_EXP && !ggml_openvino_is_gpu()) {
+            return {false, "UNARY_EXP with " + std::string(ggml_type_name(op->type)) + " type is not supported on " +
+                           ggml_openvino_get_device_name()};
         }
-        if (op->type == GGML_TYPE_F32 && ggml_get_unary_op(op) == GGML_UNARY_OP_EXPM1) {
-            return {false, "UNARY_EXPM1 with F32 type is not supported"};
+        if (ggml_get_unary_op(op) == GGML_UNARY_OP_EXPM1 &&
+            (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_BF16 && !ggml_openvino_is_gpu()))) {
+            return {false, "UNARY_EXPM1 with " + std::string(ggml_type_name(op->type)) + " type is not supported on " +
+                           ggml_openvino_get_device_name()};
         }
         // The result is copied back densely, so an in-place UNARY on a strided view would be written wrongly.
         if (op->view_src != nullptr && !ggml_is_contiguous(op)) {
