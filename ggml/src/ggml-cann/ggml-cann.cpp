@@ -157,6 +157,10 @@ static ggml_cann_device_info ggml_cann_init() {
     GGML_ASSERT(info.device_count <= GGML_CANN_MAX_DEVICES);
 
     for (int id = 0; id < info.device_count; ++id) {
+#ifdef ASCEND_310B
+        // Ascend RC mode (310B) does not support aclrtMemGetAllocationGranularity (VMM).
+        info.devices[id].vmm = false;
+#else
         aclrtPhysicalMemProp prop = {};
         prop.handleType           = ACL_MEM_HANDLE_TYPE_NONE;
         prop.allocationType       = ACL_MEM_ALLOCATION_TYPE_PINNED;
@@ -167,6 +171,7 @@ static ggml_cann_device_info ggml_cann_init() {
         err                       = aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED,
                                                                      &info.devices[id].vmm_granularity);
         info.devices[id].vmm      = err == ACL_SUCCESS;
+#endif  // ASCEND_310B
 
         size_t free, total;
         ggml_backend_cann_get_device_memory(id, &free, &total);
@@ -1223,6 +1228,39 @@ struct ggml_cann_nz_workspace {
  */
 static ggml_cann_nz_workspace g_nz_workspaces[GGML_CANN_MAX_DEVICES];
 
+#ifdef ASCEND_310B
+// Pack row-major [M, K] (ggml [K, M]) FP16 weights into FRACTAL_NZ (k1, m1, 16, 16).
+static void weight_format_to_nz_310b(ggml_tensor * tensor) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+    GGML_ASSERT(tensor->ne[0] > 0 && tensor->ne[1] > 0 && tensor->ne[2] == 1 && tensor->ne[3] == 1);
+    const size_t K = (size_t) tensor->ne[0];
+    const size_t M = (size_t) tensor->ne[1];
+    GGML_ASSERT(K <= SIZE_MAX - 15 && M <= SIZE_MAX - 15);
+    const size_t k1 = (K + 15) / 16;
+    const size_t m1 = (M + 15) / 16;
+    GGML_ASSERT(m1 <= SIZE_MAX / k1 / 256 / sizeof(uint16_t));
+    const size_t          nz_bytes = k1 * m1 * 256 * sizeof(uint16_t);
+    std::vector<uint16_t> nz_buf(k1 * m1 * 256, 0);
+    std::vector<uint16_t> row_buf(16 * K);
+    for (size_t m_base = 0; m_base < M; m_base += 16) {
+        const size_t m_cnt = std::min((size_t) 16, M - m_base);
+        const size_t chunk = m_cnt * K * sizeof(uint16_t);
+        ACL_CHECK(aclrtMemcpy(row_buf.data(), chunk, (const char *) tensor->data + m_base * K * sizeof(uint16_t), chunk,
+                              ACL_MEMCPY_DEVICE_TO_HOST));
+        for (size_t mo = 0; mo < m_cnt; mo++) {
+            const size_t     mi      = m_base / 16;
+            const uint16_t * src_row = row_buf.data() + mo * K;
+            for (size_t k = 0; k < K; k++) {
+                const size_t ki                              = k / 16;
+                const size_t ko                              = k % 16;
+                nz_buf[((ki * m1 + mi) * 16 + mo) * 16 + ko] = src_row[k];
+            }
+        }
+    }
+    ACL_CHECK(aclrtMemcpy(tensor->data, nz_bytes, nz_buf.data(), nz_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+}
+#endif  // ASCEND_310B
+
 /**
  * @brief Convert tensor weights to NZ format using Ascend CANN API.
  *
@@ -1238,6 +1276,11 @@ static ggml_cann_nz_workspace g_nz_workspaces[GGML_CANN_MAX_DEVICES];
  *       across calls. This reduces overhead from repeated memory allocation and deallocation.
  */
 static void weight_format_to_nz(ggml_tensor * tensor, int device) {
+#ifdef ASCEND_310B
+    GGML_UNUSED(device);
+    weight_format_to_nz_310b(tensor);
+    return;
+#endif  // ASCEND_310B
     acl_tensor_ptr weightTransposed = ggml_cann_create_tensor(tensor, tensor->ne, tensor->nb, 2, ACL_FORMAT_ND, 0);
     uint64_t       workspaceSize    = 0;
     aclOpExecutor * executor;
@@ -1286,8 +1329,12 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
     static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
 
     bool is_quantized = need_transform(tensor->type);
+#ifdef ASCEND_310B
+    bool is_nz = weight_to_nz && is_310b_nz_weight((const ggml_tensor *) tensor);
+#else
     bool is_nz        = !is_quantized && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
                  is_matmul_weight((const ggml_tensor *) tensor);
+#endif  // ASCEND_310B
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
@@ -1415,7 +1462,10 @@ static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
 #ifdef ASCEND_310P
         // TODO: Support 310p P2P copy
         return false;
-#endif
+#elif defined(ASCEND_310B)
+        // Ascend 310B RC mode has no multi-device P2P copy.
+        return false;
+#endif  // ASCEND_310P / ASCEND_310B
         // Different device but can access by peer.
         int32_t canAccessPeer = 0;
         ACL_CHECK(aclrtDeviceCanAccessPeer(&canAccessPeer, src_ctx->device, dst_ctx->device));
@@ -1567,6 +1617,19 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
+#ifdef ASCEND_310B
+    } else if (weight_to_nz && is_310b_nz_weight((const ggml_tensor *) tensor)) {
+        GGML_ASSERT(tensor->ne[0] > 0 && tensor->ne[1] > 0);
+        const size_t K = (size_t) tensor->ne[0];
+        const size_t M = (size_t) tensor->ne[1];
+        GGML_ASSERT(K <= SIZE_MAX - 15 && M <= SIZE_MAX - 15);
+        const size_t k_pad = GGML_PAD(K, 16);
+        const size_t m_pad = GGML_PAD(M, 16);
+        GGML_ASSERT(m_pad <= SIZE_MAX / k_pad / sizeof(uint16_t));
+        const size_t new_size = k_pad * m_pad * sizeof(uint16_t);
+        size                  = std::max(size, new_size);
+    }
+#else
     } else if (weight_to_nz && tensor->type != GGML_TYPE_BF16
                && is_matmul_weight((const ggml_tensor *) tensor)) {
         // NZ format weight are not support quantized yet.
@@ -1580,6 +1643,7 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
         ACL_CHECK(aclDestroyIntArray(acl_shape));
         size = std::max(size, new_size);
     }
+#endif  // ASCEND_310B
 
     return size;
 
@@ -1587,6 +1651,10 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
 }
 
 static bool ggml_backend_cann_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+#ifdef ASCEND_310B
+    // Ascend 310B (RC mode) uses unified memory shared with the host CPU.
+    return true;
+#endif  // ASCEND_310B
     return false;
 
     GGML_UNUSED(buft);
@@ -1699,6 +1767,12 @@ static void * ggml_cann_host_malloc(size_t size) {
     if (getenv("GGML_CANN_NO_PINNED") != nullptr) {
         return nullptr;
     }
+#ifdef ASCEND_310B
+    // Returning nullptr reuses the CPU aligned-buffer fallback in alloc_buffer.
+    // RC mode uses unified memory and aclrtMallocHost does not guarantee alignment.
+    GGML_UNUSED(size);
+    return nullptr;
+#endif  // ASCEND_310B
 
     const size_t alignment = 128;
     size                   = GGML_PAD(size, alignment);
@@ -2160,7 +2234,10 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
 #ifdef ASCEND_310P
         // TODO: Support 310p P2P copy
         return false;
-#endif
+#elif defined(ASCEND_310B)
+        // Ascend 310B RC mode has no multi-device P2P copy.
+        return false;
+#endif  // ASCEND_310P / ASCEND_310B
         ggml_backend_cann_buffer_context * buf_ctx_src = (ggml_backend_cann_buffer_context *) buf_src->context;
         ggml_backend_cann_buffer_context * buf_ctx_dst = (ggml_backend_cann_buffer_context *) buf_dst->context;
 
@@ -2392,6 +2469,136 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+#ifdef ASCEND_310B
+static bool ggml_backend_cann_supports_op_310b(const ggml_tensor * op) {
+    // 310B aclnn packages omit BF16, quantized kernels, and unmapped types (e.g. F8_E4M3).
+    auto is_supported_type = [](ggml_type type) {
+        return type != GGML_TYPE_BF16 && !ggml_is_quantized(type) && ggml_cann_type_mapping(type) != ACL_DT_UNDEFINED;
+    };
+    if (!is_supported_type(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] != nullptr && !is_supported_type(op->src[i]->type)) {
+            return false;
+        }
+    }
+
+    switch (op->op) {
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_ABS:
+                case GGML_UNARY_OP_NEG:
+                case GGML_UNARY_OP_GELU:
+                case GGML_UNARY_OP_SILU:
+                case GGML_UNARY_OP_RELU:
+                case GGML_UNARY_OP_SIGMOID:
+                case GGML_UNARY_OP_HARDSIGMOID:
+                case GGML_UNARY_OP_HARDSWISH:
+                case GGML_UNARY_OP_GELU_QUICK:
+                case GGML_UNARY_OP_TANH:
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_SGN:
+                case GGML_UNARY_OP_STEP:
+                case GGML_UNARY_OP_GELU_ERF:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_OP_GLU:
+            switch (ggml_get_glu_op(op)) {
+                case GGML_GLU_OP_REGLU:
+                case GGML_GLU_OP_GEGLU:
+                case GGML_GLU_OP_SWIGLU:
+                case GGML_GLU_OP_GEGLU_ERF:
+                case GGML_GLU_OP_GEGLU_QUICK:
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                return false;
+            }
+            // 310B ships only FP16->FP16 MatMulV2; batched matmul lacks NZ packing and is slower than CPU fallback.
+            if (op->src[0]->ne[2] > 1 || op->src[0]->ne[3] > 1 || op->src[1]->ne[2] > 1 || op->src[1]->ne[3] > 1) {
+                return false;
+            }
+            return op->src[0]->type == GGML_TYPE_F16 &&
+                   (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32);
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_CONT:
+            return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
+        case GGML_OP_CPY:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+        case GGML_OP_UPSCALE:
+            return (op->src[0]->ne[2] * op->ne[3] == op->src[0]->ne[3] * op->ne[2]) &&
+                   (op->op_params[0] == GGML_SCALE_MODE_NEAREST) && !(op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS);
+        case GGML_OP_POOL_2D:
+            {
+                const int32_t * opts = (const int32_t *) op->op_params;
+                if (static_cast<ggml_op_pool>(opts[0]) == GGML_OP_POOL_MAX) {
+                    return false;
+                }
+                return (opts[5] <= (opts[1] / 2)) && (opts[6] <= (opts[2] / 2));
+            }
+        case GGML_OP_SUM:
+            return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_REPEAT:
+            return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
+        case GGML_OP_PAD:
+            return ggml_get_op_params_i32(op, 8) == 0;
+        case GGML_OP_SCALE:
+            {
+                float bias;
+                memcpy(&bias, (const float *) (op->op_params) + 1, sizeof(float));
+                return bias == 0.0f;
+            }
+        case GGML_OP_SOFT_MAX:
+            return op->src[2] == nullptr;
+        case GGML_OP_TRI:
+        case GGML_OP_FILL:
+        case GGML_OP_DIAG:
+        case GGML_OP_SOLVE_TRI:
+            return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_CONCAT:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_DUP:
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_NORM:
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_ACC:
+        case GGML_OP_SET:
+        case GGML_OP_ARANGE:
+        case GGML_OP_LEAKY_RELU:
+        case GGML_OP_COS:
+        case GGML_OP_SIN:
+        case GGML_OP_LOG:
+        case GGML_OP_MEAN:
+        case GGML_OP_COUNT_EQUAL:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif  // ASCEND_310B
+
 /**
  * @brief Checks if the CANN backend supports a specific operation.
  *
@@ -2408,6 +2615,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
     if (ggml_get_src_scale(op, 0)) {
         return false;
     }
+
+#ifdef ASCEND_310B
+    return ggml_backend_cann_supports_op_310b(op);
+#endif  // ASCEND_310B
 
     switch (op->op) {
         case GGML_OP_UNARY:

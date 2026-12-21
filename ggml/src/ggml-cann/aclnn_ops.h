@@ -986,6 +986,12 @@ static bool is_matmul_weight(const ggml_tensor * tensor) {
     return false;
 }
 
+#ifdef ASCEND_310B
+static bool is_310b_nz_weight(const ggml_tensor * tensor) {
+    return tensor->type == GGML_TYPE_F16 && tensor->ne[2] == 1 && tensor->ne[3] == 1 && is_matmul_weight(tensor);
+}
+#endif  // ASCEND_310B
+
 /**
  * @brief Applies a element-wise operation to two input tensors using the CANN
  * backend.
