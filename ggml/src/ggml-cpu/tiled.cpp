@@ -1,7 +1,7 @@
 // scalar reference implementations of the tiled matmul kernels
 // arch-fallback.h renames them to the plain names where no native kernel exists
 
-#include "tiled-kernel.h"
+#include "tiled/tiled-kernel.h"
 
 #include "ggml.h"
 
@@ -80,7 +80,7 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
 
 // same dispatch as the native entry point, but only the scalar rungs exist here
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
-void tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+void ggml_tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     const bool standard = (num_k == 1);
     if (standard) {
@@ -93,45 +93,45 @@ void tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_
 // explicit instantiations for the in-use formats (q4_K and q5_K share the constants)
 // ACTBIAS is signature symmetry only: the act-bias MAC is a native x86 path, the scalar kernel ignores it
 // q4_K / q5_K: BIAS = 0
-template void tiled_run_microtile_generic<32, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<32, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq4_xs: sign trick (Wmax 127 overflows act-bias)
-template void tiled_run_microtile_generic<32, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<32, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xxs, iq3_xxs, iq3_s, iq1_s: act-bias (Wmax <= 62)
-template void tiled_run_microtile_generic<32, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<32, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xs, iq2_s, iq1_m: act-bias
-template void tiled_run_microtile_generic<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q6_K: act-bias (Wmax 32)
-template void tiled_run_microtile_generic<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q3_K: act-bias (Wmax 4)
-template void tiled_run_microtile_generic<16, false, 4, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<16, false, 4, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                 int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q2_K: BIAS = 0
-template void tiled_run_microtile_generic<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile_generic<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
 // Scalar definitions for unpackers.
 
 
-void tiled_unpk_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
+void ggml_tiled_unpk_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
 template <int S>
-void tiled_unpk_2bit_generic(const uint8_t * src, uint8_t * dst) {
+void ggml_tiled_unpk_2bit_generic(const uint8_t * src, uint8_t * dst) {
     for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> S) & 3); }
 }
 template <int S, int D, int M>
-void tiled_unpk_or_generic(uint8_t * dst, const uint8_t * src) {
+void ggml_tiled_unpk_or_generic(uint8_t * dst, const uint8_t * src) {
     for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> S) & M) << D)); }
 }
-void tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
+void ggml_tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
     for (int j = 0; j < 16; j++) { dst[j] = lut[src[j]]; }
 }
-void tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+void ggml_tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
                               const uint8_t signs[4], uint8_t * dst32) {
     const uint64_t g[4] = { g0, g1, g2, g3 };
     for (int l = 0; l < 4; l++) {
@@ -143,49 +143,49 @@ void tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g
     }
 }
 // 8 ternary grid bytes (0 = 0, 1 = +1, 0xFF = -1): dst[j] = 128 + delta + 8 * (int8_t) src[j]
-void tiled_unpk_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst) {
+void ggml_tiled_unpk_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst) {
     for (int j = 0; j < 8; j++) { dst[j] = (uint8_t) (128 + (int) delta + 8 * (int8_t) src[j]); }
 }
 
 // explicit instantiations of the unpack templates, one per argument set used by tiled.cpp
-template void tiled_unpk_2bit_generic<0>(const uint8_t * src, uint8_t * dst);
-template void tiled_unpk_2bit_generic<2>(const uint8_t * src, uint8_t * dst);
-template void tiled_unpk_2bit_generic<4>(const uint8_t * src, uint8_t * dst);
-template void tiled_unpk_2bit_generic<6>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpk_2bit_generic<0>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpk_2bit_generic<2>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpk_2bit_generic<4>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpk_2bit_generic<6>(const uint8_t * src, uint8_t * dst);
 
-template void tiled_unpk_or_generic<0, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<1, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<2, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<3, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<4, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<5, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<6, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<7, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<0, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<1, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<2, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<3, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<4, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<5, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<6, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<7, 4, 1>(uint8_t * dst, const uint8_t * src);
 
-template void tiled_unpk_or_generic<0, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<2, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<4, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<6, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<0, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<2, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<4, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<6, 4, 3>(uint8_t * dst, const uint8_t * src);
 
-template void tiled_unpk_or_generic<0, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<1, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<2, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<3, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<4, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<5, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<6, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void tiled_unpk_or_generic<7, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<0, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<1, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<2, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<3, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<4, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<5, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<6, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpk_or_generic<7, 2, 1>(uint8_t * dst, const uint8_t * src);
 
 // no-op on the generic path: the scalar microtile applies BIAS and the dmin term in-kernel, so there is no correction to precompute
 template <int SUBBLK>
-void tiled_repack_src0_generic(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
+void ggml_tiled_repack_src0_generic(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
     GGML_UNUSED(tile); GGML_UNUSED(n_rows); GGML_UNUSED(num_k); GGML_UNUSED(BIAS); GGML_UNUSED(corr);
 }
 
-template void tiled_repack_src0_generic<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
-template void tiled_repack_src0_generic<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0_generic<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0_generic<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
 // no-op on the generic path: the scalar microtile reads the natural code layout, so no repacking or act-biasing is needed
-void tiled_repack_src1_generic(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1_generic(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
 }

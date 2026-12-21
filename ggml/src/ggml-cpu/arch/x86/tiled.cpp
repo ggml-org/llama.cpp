@@ -1,6 +1,6 @@
 // mulmat microtile kernels, x86 native implementations
 // with no vector ISA this is an empty TU and arch-fallback.h selects the scalar
-// implementations from tiled/tiled-kernel-generic.cpp instead
+// implementations from the top-level tiled.cpp instead
 
 #include "../../tiled/tiled-kernel.h"
 
@@ -436,7 +436,7 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
 // constants (shifts/scaled-leas). num_k>1 (the narrow path) uses the NK=0 runtime-strided
 // version; it is memory-bound, so one version serves all of it.
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
-void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+void ggml_tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     const bool standard = (num_k == 1);
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
@@ -463,25 +463,25 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
 // explicit instantiations for the in-use formats (q4_K and q5_K share the constants)
 // ACTBIAS selects the act-bias MAC (Wmax <= 64); iq4_xs (Wmax 127) keeps the sign trick
 // q4_K / q5_K: BIAS = 0
- template void tiled_run_microtile<32, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+ template void ggml_tiled_run_microtile<32, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq4_xs: sign trick (Wmax 127 overflows act-bias)
-template void tiled_run_microtile<32, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<32, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xxs, iq3_xxs, iq3_s, iq1_s: act-bias (Wmax <= 62)
-template void tiled_run_microtile<32, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<32, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xs, iq2_s, iq1_m: act-bias
-template void tiled_run_microtile<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q6_K: act-bias (Wmax 32)
-template void tiled_run_microtile<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q3_K: act-bias (Wmax 4)
-template void tiled_run_microtile<16, false, 4, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 4, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                 int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q2_K: BIAS = 0
-template void tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
 
@@ -493,7 +493,7 @@ template void tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & sr
 // n_tiles 16x16 int32 tiles are transposed to the right (tile t occupies bytes
 // [t*64, t*64+64) per row). Each 16-row group is self-contained in row_stride*16 bytes.
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(bias);
     const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
     const int row_stride = num_k * TILED_TILE_K;
@@ -562,7 +562,7 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
 #elif defined(__AVX2__)
 // act-bias: pre-bias the activation in place (+128) so the MAC's maddubs(q1b, w) sees unsigned bytes;
 // no transpose on AVX2 (natural layout). 16 rows x n_tiles*64 bytes, row r at base + r*row_stride
-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     if (!bias) {
         return;
     }
@@ -579,7 +579,7 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     }
 }
 #else
-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
 }
 #endif
@@ -608,7 +608,7 @@ static int32_t tiled_byte_sum_16(const uint8_t * p) {
 // HAS_MIN = false, which is exactly the act-bias case). Reused across all act bands and weight groups.
 // No-op off AVX2 (the act-bias MAC is AVX2-only) and when corr is false (iq4_xs / BIAS = 0).
 template <int SUBBLK>
-void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
+void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
 #if defined(__AVX2__)
     if (!corr) {
         return;
@@ -632,6 +632,6 @@ void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, 
 #endif
 }
 
-template void tiled_repack_src0<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
-template void tiled_repack_src0<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 #endif // native tiled kernels require a vector ISA
