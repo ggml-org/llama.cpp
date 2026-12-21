@@ -7655,7 +7655,7 @@ void ggml_vk_matmul(
         const uint32_t groups_with_extra_unit = total_work_units % stream_k_groups;
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
             k_units_per_tile, work_units_per_group, groups_with_extra_unit,
             0, 0, 0, 0, 0, 0, 0, 0
         };
@@ -7701,7 +7701,7 @@ void ggml_vk_matmul(
                 uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
                 vk_mat_mat_push_constants pc = {
-                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, uint32_t(padded_n - n_base),
+                    m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, uint32_t(padded_n - n_base),
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 };
                 init_pushconst_fastdiv(pc);
@@ -7729,7 +7729,7 @@ void ggml_vk_matmul(
         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
         vk_mat_mat_push_constants pc1 = {
-            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, scale.per_expert, scale.ne0, padded_n,
+            m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         };
         init_pushconst_fastdiv(pc1);
@@ -8116,6 +8116,20 @@ static uint32_t ggml_vk_fp8_a_index_size(const vk_device & device, const ggml_te
     return offsets % 16 == 0 ? 16 : offsets % 4 == 0 ? 4 : 1;
 }
 
+static bool ggml_vk_matmul_batch_aligned(const vk_device & device, ggml_type type_a, ggml_type type_b,
+                                         uint64_t batches_a, uint32_t stride_a, uint64_t batches_b, uint32_t stride_b) {
+    // Coopmat2 computes batch offsets without dividing by LOAD_VEC_A or LOAD_VEC_B.
+    if (device->coopmat2 && (type_a != GGML_TYPE_BF16 || device->coopmat_bf16_support)) {
+        return true;
+    }
+    // Match LOAD_VEC_A and LOAD_VEC_B set by matmul_shaders() in vulkan-shaders-gen.cpp.
+    const uint32_t load_width = (device->fp16 || device->coopmat_support) ? matmul_fp16_vector_width : 4;
+    const uint32_t load_width_a = (type_a == GGML_TYPE_BF16 || type_a == GGML_TYPE_F8_E4M3) ? 4 : load_width;
+    const uint32_t load_width_b = type_b == GGML_TYPE_BF16 ? 4 : load_width;
+    return (batches_a == 1 || stride_a % load_width_a == 0) &&
+           (batches_b == 1 || stride_b % load_width_b == 0);
+}
+
 static bool ggml_vk_fp8_a_aligned(const vk_device & device, const ggml_tensor * a, uint32_t a_index_size) {
     // CM2 tensor layout strides are 32-bit byte offsets.
     return a_index_size == 16 && (!device->coopmat2_fp8_support || a->nb[1] <= UINT32_MAX);
@@ -8381,15 +8395,13 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
-    // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
-    const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
-    const bool batch_aligned = !f16_cm1 ||
-        ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
-         (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
+    const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, mmp_type_a, mmp_type_b,
+                                                            ne02*ne03, stride_batch_x, ne12*ne13, stride_batch_y);
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
-    const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
+    const bool aligned_k_tail = can_align && !ctx->device->coopmat2 && ctx->device->coopmat_support &&
+                                mmp_type_a == GGML_TYPE_F16 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     // Keep using the smaller tile if a column of large tiles would leave SMs idle.
     const uint32_t fp8_small_tile_n_max =
@@ -9835,9 +9847,15 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    const uint32_t stride_b_y = quantize_y_fp8 ? fp8_stride : y_staged_row_stride;
+    uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_b_y*ne11 : ggml_vk_batch_stride(src1);
+
+    const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, qx_needs_dequant ? f16_type : src0->type, y_kernel_type,
+                                                            ne02, stride_batch_x, ne12, stride_batch_y);
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
-                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
+                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
 
@@ -10060,14 +10078,8 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
 
-    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
-    uint32_t stride_b_y = quantize_y_fp8 ? fp8_stride : y_staged_row_stride;
-    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
     if (quantize_y_fp8) {
         stride_batch_y = fp8_stride * fp8_cols;
-    }
-
-    if (quantize_y_fp8) {
         stride_batch_x = ne02 > 1 ? src0->nb[2] / fp8_a_index_size : 0;
     } else if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
@@ -10371,11 +10383,16 @@ static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_
 // layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.
 static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n,
                                    vk_moe_fusion fusion, const vk_moe_down_sum & ds) {
-    const ggml_tensor * mm = cgraph->nodes[node_idx];
-    const ggml_tensor * last = cgraph->nodes[node_idx + n];
+    const auto begin = cgraph->nodes + node_idx;
+    const auto end = begin + n + 1;
+    const ggml_tensor * mm = *begin;
+    const ggml_tensor * last = *(end - 1);
+    // The fused kernel requires f32 for its intermediates and output.
+    if (std::any_of(begin, end, [](const ggml_tensor * node) { return node->type != GGML_TYPE_F32; })) {
+        return false;
+    }
     // The dispatch writes the last node as one contiguous output with an aligned offset. (An in-place ADD of the expert
-    // views would make it a strided view.) The fused ops make f32 tensors with their inputs' shapes, so the nodes after mm
-    // need few shape checks.
+    // views would make it a strided view.)
     if (!ggml_vk_moe_vec_supported(ctx, mm) ||
         !ggml_is_contiguous(last) ||
         get_misalign_bytes(ctx, last) != 0 ||

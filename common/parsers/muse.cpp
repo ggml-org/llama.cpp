@@ -1,17 +1,13 @@
 #include "parsers.h"
 
-// An assistant turn is rendered as one or more messages, each
-// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
-// <|eom|> (more messages follow) or <|eot|> (end of turn):
-//   - chain-of-thought:  to=self, terminated by <|eom|>
-//   - user facing aside: to=commentary, terminated by <|eom|>
-//   - final answer:      to=user, terminated by <|eot|>
-// A commentary message carries content the user sees while the assistant keeps
-// working, typically before or between tool calls.
-// The generation prompt is just "<|start|>assistant"; the model emits its own
-// " to=...<|message|>".
-common_chat_params common_chat_params_init_muse_spark(const common_chat_template &          tmpl,
-                                                               const autoparser::generation_params & inputs) {
+// Muse Glimmer and Muse Spark parser.
+// The assistant turn is a list of messages:
+//   <|start|>assistant to=self<|message|>REASONING<|eom|>
+//   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
+//   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
+//   <|start|>assistant to=user<|message|>CONTENT<|eom|>
+common_chat_params common_chat_params_init_muse(const common_chat_template &          tmpl,
+                                                const autoparser::generation_params & inputs) {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -19,8 +15,11 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
+    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
+
     data.preserved_tokens = {
-        "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+        "<|start|>", "<|message|>", "<|eom|>",
         // ATEM tool-call markup emitted on " to=<tool>" turns.
         "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
         "</atem:invoke>", "</atem:function_calls>",
@@ -51,35 +50,34 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto start = p.rule("start", p.literal("<|start|>assistant"));
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+        auto start_token = p.token("<|start|>");
+        auto message     = p.token("<|message|>");
+        auto eom         = p.token("<|eom|>");
+        auto start       = p.rule("start", start_token + p.literal("assistant"));
 
         if (!extract_reasoning && !include_grammar) {
             return start + p.content(p.rest());
         }
 
         if (extract_reasoning) {
-            p.rule("analysis", p.literal(" to=self<|message|>") + p.reasoning(p.until("<|eom|>")) + p.literal("<|eom|>"));
+            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
         } else {
-            p.rule("analysis", p.literal(" to=self<|message|>") + p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
         }
         auto analysis = p.ref("analysis");
 
-        // Commentary is user facing content emitted mid turn, so it reads as
-        // content and always ends on <|eom|>.
-        auto preamble = p.rule("preamble", p.literal(" to=commentary<|message|>") +
-                                               p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
 
         auto aside = p.rule("aside", analysis | preamble);
 
         auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
-                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
             auto response_format = p.rule("response-format",
-                recipient + p.literal("<|message|>") +
+                recipient + message +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
             return p.zero_or_more(start + analysis) + start + response_format;
@@ -87,7 +85,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                          p.tool_arg_close(p.literal("</atem:parameter>")));
+                                        p.tool_arg_close(p.literal("</atem:parameter>")));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -115,40 +113,37 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                     args = p.zero_or_more(p.choice(arg_rules) + p.space());
                 }
 
-                auto tool_parser = p.tool(
-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
-                                p.literal("<|message|><atem:function_calls>") + p.space() +
-                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
+                auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
+                auto body = p.rule("tool-" + std::to_string(tool_index),
+                    p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
                     << p.tool_args(args)
                     << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
 
-                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+                tool_choice |= open + body;
             });
 
-            auto tool_calls = inputs.parallel_tool_calls
-                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.literal("<|eom|>") + start + tool_choice))
-                : p.trigger_rule("tool-call", tool_choice);
-
+            auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
+            auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + aside) + start + tool_calls;
+                // Limit to a single analysis channel before a tool call.
+                return p.optional(start + analysis) + tool_calls;
             }
-            auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
-            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
+
+            auto trailing_calls = p.optional(eom + tool_calls);
+            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
         return p.zero_or_more(start + aside) + start + final_msg;
     });
 
     if (include_grammar) {
-        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+        // Every message starts with a recipient header, so the grammar is not lazy.
+        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
+        data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            data.parser.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder);
         });
-        data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
-              "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
-        };
     }
 
     return data;
