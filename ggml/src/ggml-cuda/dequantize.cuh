@@ -154,6 +154,15 @@ static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const in
     v.y = (v.y - 8.0f) * d;
 }
 
+static __device__ __forceinline__ void dequantize_fp4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_fp4 * x = (const block_fp4 *) vx;
+
+    const float d = x[ib].d;
+    const uint8_t q = x[ib].qs[iqs/2];
+    v.x = d * __half2float(__ushort_as_half(ggml_cuda_fp4_to_fp16_bits(q & 0x0F)));
+    v.y = d * __half2float(__ushort_as_half(ggml_cuda_fp4_to_fp16_bits(q >> 4)));
+}
+
 static __device__ __forceinline__ void dequantize_q4_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_1 * x = (const block_q4_1 *) vx;
 

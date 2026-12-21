@@ -83,6 +83,7 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     const ggml_tensor * V = dst->src[2];
 
     const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
+                          (GGML_CUDA_FA_FP4_FP4 && K->type == GGML_TYPE_FP4 && V->type == GGML_TYPE_FP4) ||
                           (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
     if (!compiled || K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
         return false;
@@ -148,6 +149,12 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
         if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
             if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_FP4_FP4) {
+            if (K->type == GGML_TYPE_FP4 && V->type == GGML_TYPE_FP4) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_FP4, GGML_TYPE_FP4>(ctx, dst);
                 return;
             }
         }

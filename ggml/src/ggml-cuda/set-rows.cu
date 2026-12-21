@@ -96,8 +96,9 @@ static void set_rows_cuda_quant(
 
     GGML_ASSERT(ne00 % qk == 0);
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
-    const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
-    const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
+    const int block_size_x = ne_total <= 32 ? 32 : ne_total <= 64 ? 64 : ne_total <= 128 ? 128 : CUDA_SET_ROWS_BLOCK_SIZE;
+    const int num_blocks = (ne_total + block_size_x - 1) / block_size_x;
+    const dim3 block_size(block_size_x);
     const dim3 grid_size(num_blocks);
 
     const int64_t s01 = nb01/sizeof(src_t);
@@ -283,6 +284,16 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     } else if (dst->type == GGML_TYPE_Q4_0) {
         set_rows_cuda_quant<src_t, idx_t, block_q4_0, QK4_0, quantize_f32_q4_0_block>(
             src0_d, src1_d, (block_q4_0*)dst->data,
+            ne00, ne01, ne02, ne03,
+            ne10, ne11, ne12, ne13,
+            nb01, nb02, nb03,
+            nb10, nb11, nb12,
+            nb1, nb2, nb3,
+            stream
+        );
+    } else if (dst->type == GGML_TYPE_FP4) {
+        set_rows_cuda_quant<src_t, idx_t, block_fp4, QK_FP4, quantize_f32_fp4_block>(
+            src0_d, src1_d, (block_fp4*)dst->data,
             ne00, ne01, ne02, ne03,
             ne10, ne11, ne12, ne13,
             nb01, nb02, nb03,

@@ -216,6 +216,15 @@ typedef struct {
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
 
+#define QK_FP4 64
+#define QR_FP4 1
+#define QI_FP4 (QK_FP4 / (4 * QR_FP4))
+typedef struct {
+    ggml_half d;            // FP16 scale
+    uint8_t qs[QK_FP4 / 2]; // E2M1 nibbles: low = 2j, high = 2j + 1
+} block_fp4;
+static_assert(sizeof(block_fp4) == sizeof(ggml_half) + QK_FP4 / 2, "wrong fp4 block size/padding");
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnested-anon-types"

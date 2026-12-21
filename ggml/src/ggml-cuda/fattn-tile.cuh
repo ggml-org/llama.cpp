@@ -332,6 +332,13 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q4_0, Q4_0, 256, 256, 16, 256, 5,  32, 128)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q4_0, Q4_0, 256, 256, 32, 256, 2,  64,  64)
 
+    // FP4 E2M1 KV cache, initially based on the Q4_0 RDNA configurations.
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(FP4, FP4, 128, 128,  4, 128, 6,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(FP4, FP4, 128, 128,  8, 128, 6,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(FP4, FP4, 128, 128, 16, 256, 4,  32,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(FP4, FP4, 128, 128, 32, 256, 3,  64,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(FP4, FP4, 128, 128, 64, 256, 3,  64,  64)
+
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0,  64,  64,  4, 128, 6, 128,  64)
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0, 128, 128,  4, 128, 6,  64,  64)
@@ -466,7 +473,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
     // Number of values per element of K, quantized data is addressed in blocks.
-    constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 : std::is_same_v<T_K, block_q8_0> ? QK8_0 : 2;
+    constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 : std::is_same_v<T_K, block_q8_0> ? QK8_0 :
+                         std::is_same_v<T_K, block_fp4> ? QK_FP4 : 2;
     if constexpr (nbatch_K % K_ne == 0) {
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
@@ -925,6 +933,13 @@ static __global__ void flash_attn_tile(
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
 
+    if constexpr (type_K == GGML_TYPE_FP4 || type_V == GGML_TYPE_FP4) {
+        if (threadIdx.y == 0 && threadIdx.x < 16) {
+            kfp4_shared_lut[threadIdx.x] = fp4_to_half_bits_fast(threadIdx.x);
+        }
+        __syncthreads();
+    }
+
     float KQ_max[cpw];
 #pragma unroll
     for (int j0 = 0; j0 < ncols; j0 += nwarps) {
@@ -1361,6 +1376,12 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     }
 
     if constexpr (DKQ <= 512 && DKQ != 320 && DKQ != 192) {
+        if constexpr (type_K == GGML_TYPE_FP4 && type_V == GGML_TYPE_FP4) {
+            if (use_gqa_opt && gqa_ratio % 16 == 0) {
+                launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
+                return;
+            }
+        }
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
             return;
@@ -1433,6 +1454,15 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+
+extern DECL_FATTN_TILE_CASE( 64,  64, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE( 96,  96, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(192, 128, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_FP4, GGML_TYPE_FP4);
 
 extern DECL_FATTN_TILE_CASE( 64,  64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 extern DECL_FATTN_TILE_CASE( 96,  96, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);

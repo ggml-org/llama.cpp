@@ -262,7 +262,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_TQ1_58  = 144, // ternary base-3, group 256, 53-byte blocks (Muse Glimmer 1.58-bit FFN)
-        GGML_TYPE_COUNT   = 145,
+        GGML_TYPE_FP4     = 145, // E2M1 FP4 with FP16 scale, group 64, 34-byte blocks (FP4 KV cache)
+        GGML_TYPE_COUNT   = 146,
     };
 
     // [TAG_GGML_PREC]

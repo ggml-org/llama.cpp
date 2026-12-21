@@ -100,6 +100,43 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
 }
 
 template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_fp4(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    const block_fp4 * K_fp4 = (const block_fp4 *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int ib = k_KQ / (QK_FP4/4);
+        const int iq = k_KQ % (QK_FP4/4);
+
+        uint16_t q16;
+        ggml_cuda_memcpy_1<2, 2>(&q16, K_fp4[ib].qs + 2*iq);
+
+        uint32_t v8 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t c = (q16 >> (4*l)) & 0x0F;
+            const int mag = (0xC8643210u >> (4*(c & 7))) & 0x0F;
+            const int val = (c & 8) ? -mag : mag;
+            v8 |= (uint32_t) (uint8_t) (int8_t) val << (8*l);
+        }
+
+        const int u = Q_q8[k_KQ_0/nthreads];
+        const int sumi = ggml_cuda_dp4a((int) v8, u, 0);
+        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+        sum += __half2float(K_fp4[ib].d) * 0.5f * sumi * Q_ds.x;
+    }
+
+    return sum;
+}
+
+template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
@@ -531,6 +568,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_FP4) {
+        return vec_dot_fattn_vec_KQ_fp4<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -555,6 +594,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_FP4) {
+        return dequantize_V_fp4<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

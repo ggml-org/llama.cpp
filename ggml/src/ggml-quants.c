@@ -2656,6 +2656,69 @@ static void tq1_58_encode_block(const uint8_t * GGML_RESTRICT codes, ggml_half d
     blk->d = d;
 }
 
+static inline uint8_t quantize_fp4_code(float v) {
+    uint8_t code = 0;
+    const float a = fabsf(v);
+    if (a > 0.25f) code = 1;
+    if (a > 0.75f) code = 2;
+    if (a > 1.25f) code = 3;
+    if (a > 1.75f) code = 4;
+    if (a > 2.5f)  code = 5;
+    if (a > 3.5f)  code = 6;
+    if (a > 5.0f)  code = 7;
+    if (v < 0.0f) code |= 8;
+    return code;
+}
+
+void quantize_row_fp4_ref(const float * GGML_RESTRICT x, block_fp4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FP4 == 0);
+    const int64_t nb = k / QK_FP4;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_FP4; ++j) {
+            amax = fmaxf(amax, fabsf(x[i*QK_FP4 + j]));
+        }
+
+        const float d = amax / 6.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+        const float df = GGML_FP16_TO_FP32(y[i].d);
+        const float id = df > 0.0f ? 1.0f/df : 0.0f;
+
+        for (int j = 0; j < QK_FP4/2; ++j) {
+            const uint8_t q0 = quantize_fp4_code(x[i*QK_FP4 + 2*j + 0] * id);
+            const uint8_t q1 = quantize_fp4_code(x[i*QK_FP4 + 2*j + 1] * id);
+            y[i].qs[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
+void dequantize_row_fp4(const block_fp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FP4 == 0);
+    const int64_t nb = k / QK_FP4;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_FP4/2; ++j) {
+            const uint8_t q = x[i].qs[j];
+            y[i*QK_FP4 + 2*j + 0] = d * (kvalues_fp4[q & 0x0F] * 0.5f);
+            y[i*QK_FP4 + 2*j + 1] = d * (kvalues_fp4[q >> 4] * 0.5f);
+        }
+    }
+}
+
+size_t quantize_fp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_FP4, n_per_row);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_fp4_ref(src, (block_fp4 *) qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
+}
+
 void quantize_row_tq1_58_ref(const float * GGML_RESTRICT x, block_tq1_58 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_TQ1_58 == 0);
     const int64_t nb = k / QK_TQ1_58;

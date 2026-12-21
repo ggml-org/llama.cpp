@@ -5,6 +5,7 @@
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
+#include "common-float.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -348,6 +349,15 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+static __shared__ uint16_t kfp4_shared_lut[16];
+
+static __device__ __forceinline__ uint16_t fp4_to_half_bits_fast(uint32_t c) {
+    const uint32_t m = c & 7u;
+    const uint64_t lut = (m < 4u) ? 0x3E003C0038000000ULL : 0x4600440042004000ULL;
+    const uint32_t h = (uint32_t) ((lut >> (16u * (m & 3u))) & 0xFFFFu);
+    return (uint16_t) (h | ((c & 8u) << 12));
+}
+
 typedef void (*dequantize_V_t)(const void *, void *, const int64_t);
 
 template <typename T, int ne>
@@ -389,6 +399,52 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_
 #pragma unroll
         for (int l = 0; l < ne; ++l) {
             ((float *) dst)[l] = d * q8[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
+    }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_fp4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_fp4 * x = (const block_fp4 *) vx;
+
+    const int64_t ib  = i0 / QK_FP4;
+    const int     iqs = (i0 % QK_FP4) / 2;
+    static_assert(ne == 2 || ne == 4, "bad ne");
+
+    uint8_t q8[2];
+    if constexpr (ne == 4) {
+        uint16_t q16;
+        ggml_cuda_memcpy_1<2, 2>(&q16, x[ib].qs + iqs);
+        q8[0] = (uint8_t) (q16 & 0xFF);
+        q8[1] = (uint8_t) (q16 >> 8);
+    } else {
+        q8[0] = x[ib].qs[iqs];
+    }
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+        const half2 d = __half2half2(x[ib].d);
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            const uint8_t q = q8[l0/2];
+            const half h0 = __ushort_as_half(kfp4_shared_lut[q & 0x0F]);
+            const half h1 = __ushort_as_half(kfp4_shared_lut[q >> 4]);
+            ((half2 *) dst)[l0/2] = __hmul2(d, make_half2(h0, h1));
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+        const float d = x[ib].d;
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            const uint8_t q = q8[l0/2];
+            ((float *) dst)[l0 + 0] = d * __half2float(__ushort_as_half(kfp4_shared_lut[q & 0x0F]));
+            ((float *) dst)[l0 + 1] = d * __half2float(__ushort_as_half(kfp4_shared_lut[q >> 4]));
         }
     } else {
         static_assert(std::is_same_v<T, void>, "bad type");
@@ -510,6 +566,14 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_fp4, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_fp4, half2, 4, dequantize_V_fp4<half, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_fp4, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_fp4, float, 4, dequantize_V_fp4<float, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 
@@ -537,6 +601,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return half2{};
     } else if constexpr (type == GGML_TYPE_Q4_0) {
         return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_FP4) {
+        return block_fp4{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
     } else {

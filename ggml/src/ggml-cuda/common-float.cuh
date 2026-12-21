@@ -2,6 +2,14 @@
 
 #include "common.cuh"
 
+static __device__ __forceinline__ uint16_t ggml_cuda_fp4_to_fp16_bits(uint32_t c) {
+    const uint32_t sign = (c & 8u) << 12;
+    const uint32_t e = (c >> 1) & 3u;
+    const uint32_t m = c & 1u;
+    const uint32_t mag = e ? (((e + 14u) << 10) | (m << 9)) : (m ? 0x3800u : 0u);
+    return (uint16_t) (sign | mag);
+}
+
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #if CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);

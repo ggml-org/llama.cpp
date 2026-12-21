@@ -136,6 +136,13 @@ static __global__ void flash_attn_ext_vec(
     __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #endif // V_DOT2_F32_F16_AVAILABLE
 
+    if constexpr (type_K == GGML_TYPE_FP4 || type_V == GGML_TYPE_FP4) {
+        if (threadIdx.y == 0 && threadIdx.x < 16) {
+            kfp4_shared_lut[threadIdx.x] = fp4_to_half_bits_fast(threadIdx.x);
+        }
+        __syncthreads();
+    }
+
     float KQ_max[ncols];
     float KQ_sum[ncols];
 #pragma unroll
@@ -659,6 +666,9 @@ EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_F8_E4M3)
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_FP4, GGML_TYPE_FP4);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_FP4, GGML_TYPE_FP4);
 
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q4_0)

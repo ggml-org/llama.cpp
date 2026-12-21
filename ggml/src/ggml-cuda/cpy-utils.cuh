@@ -43,6 +43,37 @@ static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, blo
     }
 }
 
+static __device__ __forceinline__ uint8_t quantize_fp4_code_dev(float v) {
+    uint8_t code = 0;
+    const float a = fabsf(v);
+    if (a > 0.25f) code = 1;
+    if (a > 0.75f) code = 2;
+    if (a > 1.25f) code = 3;
+    if (a > 1.75f) code = 4;
+    if (a > 2.5f)  code = 5;
+    if (a > 3.5f)  code = 6;
+    if (a > 5.0f)  code = 7;
+    if (v < 0.0f) code |= 8;
+    return code;
+}
+
+static __device__ void quantize_f32_fp4_block(const float * __restrict__ x, block_fp4 * __restrict__ y) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK_FP4; ++j) {
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+
+    const float d = amax / 6.0f;
+    const float id = d > 0.0f ? 1.0f/d : 0.0f;
+    y->d = d;
+
+    for (int j = 0; j < QK_FP4/2; ++j) {
+        const uint8_t q0 = quantize_fp4_code_dev(x[2*j + 0] * id);
+        const uint8_t q1 = quantize_fp4_code_dev(x[2*j + 1] * id);
+        y->qs[j] = q0 | (q1 << 4);
+    }
+}
+
 static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, block_q4_1 * __restrict__ y) {
     float vmin = FLT_MAX;
     float vmax = -FLT_MAX;
@@ -189,6 +220,10 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_fp4(const char * cxi, char * cdsti) {
+    quantize_f32_fp4_block((const float *)cxi, (block_fp4 *)cdsti);
 }
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {

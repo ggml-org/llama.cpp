@@ -11,6 +11,7 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   code = 0,1,2 -> -1,0,+1) followed by a fp16 scale
 - tensor shape: logical [K, N] (same as the other LLM weight tensors)
 - payload: 1.59375 bits/weight for trits, 1.65625 bits/weight including the fp16 scale
+- KV cache type: GGML_TYPE_FP4 = 145 (fp4), E2M1 values with a FP16 scale per 64-value block, 34 bytes per block (4.25 bits/weight)
 
 ## Implemented backends
 
@@ -80,13 +81,20 @@ Text-only GGUF, GPU offload all layers:
       -no-cnv -p "The capital of France is" -n 4 ^
       -c 512 -t 8 -ngl 99 --fit off
 
-4-bit KV cache on GPU (Q4_0 is compiled into the HIP FlashAttention
+4-bit KV cache on GPU (Q4_0 and FP4 are compiled into the HIP FlashAttention
 instances; use -fa on):
 
     build-hip\bin\llama-completion.exe ^
       -m Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf ^
       -no-cnv -p "Hello" -n 4 -c 512 -t 8 -ngl 99 --fit off ^
       -ctk q4_0 -ctv q4_0 -fa on
+
+Dedicated FP4 KV cache on GPU (E2M1 values with a FP16 scale per 64 values):
+
+    build-hip\bin\llama-completion.exe ^
+      -m Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf ^
+      -no-cnv -p "Hello" -n 4 -c 512 -t 8 -ngl 99 --fit off ^
+      -ctk fp4 -ctv fp4 -fa on
 
 Integrated vision GGUF (single file used as both model and projector):
 
@@ -124,8 +132,45 @@ LPDDR5 quad-channel integrated memory. The TQ2_0 shadow makes one decode pass
 read about 9 GB of weights, so the read-bandwidth ceiling is roughly 26.6 tok/s;
 the remaining gap is attention/Q4_1 layer overhead and kernel efficiency.
 
-## MTP / drafter
+## FP4 KV cache (GGML_TYPE_FP4)
 
+This branch implements a dedicated FP4 KV cache type for K and V caches:
+
+- GGML type: GGML_TYPE_FP4 = 145 (fp4)
+- block size: 64 values, 34 bytes per block: 32 bytes of packed E2M1 nibbles + 2-byte FP16 scale
+- E2M1 values: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign; low nibble = element 2j, high nibble = element 2j+1
+- quantization: FP16 scale = amax / 6, then nearest E2M1 code
+- rate: 4.25 bits/weight, 5.6% smaller than Q4_0 (4.5 bits/weight) and 73.4% smaller than F16
+- KV cache memory for Muse Glimmer 1.5: 14,144 bytes/token vs 14,976 bytes/token for Q4_0
+- CLI: -ctk fp4 -ctv fp4 -fa on
+
+Implementation:
+
+- CPU reference: quantize_row_fp4_ref, dequantize_row_fp4, and ggml_vec_dot_fp4_q8_0
+- CUDA/HIP: FP4 set_rows quantization; dedicated FP4 -> F16/BF16/F32 conversion kernel;
+  FP4/FP4 FlashAttention tile kernel with a shared-memory 16-entry half LUT, GQA
+  ncols2=16 decode path, and RDNA3.5 config (256 threads, occupancy 4, nbatch_fa=32,
+  nbatch_K=64); FP4/FP4 FlashAttention vector kernel
+- CMake: fp4-fp4 is included in the default GGML_CUDA_FA_QUANTS list
+
+Verification:
+
+- test-backend-ops: FLASH_ATTN_EXT 4722/4722 and SET_ROWS 212/212 tests passed
+- FP4 KV sample generation, integrated VL GGUF, and CPU fallback path tested
+
+Measured on this machine (same alternating-run setup as above):
+
+- short context (-p 128 -n 64): FP4 pp128 = 359.9 t/s, tg64 = 21.28 t/s vs Q4_0
+  pp128 = 360.9 t/s, tg64 = 21.15 t/s (TG +0.6%, PP within noise)
+- depth 2048 (-p 128 -n 64 -d 2048): FP4 pp128 = 326.6 t/s, tg64 = 20.61 t/s vs
+  Q4_0 pp128 = 326.3 t/s, tg64 = 20.26 t/s (TG +1.7%, PP within noise)
+- F16 reference: short pp128 = 372.6 t/s, tg64 = 21.53 t/s; depth 2048 pp128 = 345.4 t/s,
+  tg64 = 21.01 t/s (faster, but uses 3.76x the KV memory of FP4)
+
+PP variance is about +/-10-15 t/s between runs, so the FP4 PP difference is within noise.
+The FP4 cache is lossy and can slightly change greedy continuations.
+
+## MTP / drafter
 Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The separate
 DFlash-2 drafter checkpoint and its local files have been removed; inference
 uses the target model alone.
