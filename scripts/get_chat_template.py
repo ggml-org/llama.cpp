@@ -16,22 +16,33 @@ import re
 import sys
 
 
-def get_chat_template(model_id, variant=None):
+def get_model_file(model_id, filename):
     try:
         # Use huggingface_hub library if available.
         # Allows access to gated models if the user has access and ran `huggingface-cli login`.
         from huggingface_hub import hf_hub_download
-        with open(hf_hub_download(repo_id=model_id, filename="tokenizer_config.json"), encoding="utf-8") as f:
-            config_str = f.read()
     except ImportError:
         import requests
         assert re.match(r"^[\w.-]+/[\w.-]+$", model_id), f"Invalid model ID: {model_id}"
-        response = requests.get(f"https://huggingface.co/{model_id}/resolve/main/tokenizer_config.json")
+        response = requests.get(f"https://huggingface.co/{model_id}/resolve/main/{filename}")
         if response.status_code == 401:
             raise Exception('Access to this model is gated, please request access, authenticate with `huggingface-cli login` and make sure to run `pip install huggingface_hub`')
+        if response.status_code == 404:
+            raise FileNotFoundError(f"{filename} not found in {model_id}")
         response.raise_for_status()
-        config_str = response.text
+        return response.content.decode("utf-8")
 
+    from huggingface_hub.utils import EntryNotFoundError
+    try:
+        path = hf_hub_download(repo_id=model_id, filename=filename)
+    except EntryNotFoundError as exc:
+        raise FileNotFoundError(f"{filename} not found in {model_id}") from exc
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def get_chat_template(model_id, variant=None):
+    config_str = get_model_file(model_id, "tokenizer_config.json")
     try:
         config = json.loads(config_str)
     except json.JSONDecodeError:
@@ -39,7 +50,11 @@ def get_chat_template(model_id, variant=None):
         # (Remove extra '}' near the end of the file)
         config = json.loads(re.sub(r'\}([\n\s]*\}[\n\s]*\],[\n\s]*"clean_up_tokenization_spaces")', r'\1', config_str))
 
-    chat_template = config['chat_template']
+    chat_template = config.get('chat_template')
+    if chat_template is None:
+        if variant not in (None, 'default'):
+            raise ValueError(f"Variant {variant} not found in tokenizer_config.json")
+        return get_model_file(model_id, "chat_template.jinja")
     if isinstance(chat_template, str):
         return chat_template
     else:
