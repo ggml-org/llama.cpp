@@ -90,6 +90,7 @@ class ServerProcess:
     model_draft_hf_repo: str | None = None
     n_threads: int | None = None
     n_gpu_layer: int | None = None
+    no_op_offload: bool = False
     n_batch: int | None = None
     n_ubatch: int | None = None
     n_ctx: int | None = None
@@ -148,6 +149,7 @@ class ServerProcess:
     cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
+    no_kv_unified_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
@@ -249,8 +251,10 @@ class ServerProcess:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.n_threads:
             server_args.extend(["--threads", self.n_threads])
-        if self.n_gpu_layer:
+        if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
+        if self.no_op_offload:
+            server_args.append("--no-op-offload")
         if self.server_continuous_batching:
             server_args.append("--cont-batching")
         if self.server_embeddings:
@@ -359,6 +363,8 @@ class ServerProcess:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
+        if self.no_kv_unified_preempt:
+            server_args.append("--no-kv-unified-preempt")
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
         if self.ui_mcp_proxy_allow_private_urls:
