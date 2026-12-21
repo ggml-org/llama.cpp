@@ -542,15 +542,15 @@ struct vk_fa_pipeline_state {
 };
 
 struct vk_xe_fa_pipeline_state {
-    uint32_t HSK, HSV;
-    uint32_t qk_ratio, pv_ratio;
-    uint32_t decode_n;
-    bool unaligned_seq_len;
-    bool unaligned_q;
-    bool partial_row_mask;
-    bool multi_head_mask;
-    uint32_t bias_bins;
-    bool kv_rows;
+    uint32_t HSK = 0, HSV = 0;
+    uint32_t qk_ratio = 0, pv_ratio = 0;
+    uint32_t decode_n = 0;
+    bool unaligned_seq_len = false;
+    bool unaligned_q = false;
+    bool partial_row_mask = false;
+    bool multi_head_mask = false;
+    uint32_t bias_bins = 0;
+    bool kv_rows = false;
     ggml_type k_type = GGML_TYPE_F16;
     ggml_type v_type = GGML_TYPE_F16;
     bool mask_enable = true;
@@ -1244,7 +1244,8 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
-    bool xe_fa_support {};
+    bool xe_fa_prefill_support {};
+    bool xe_fa_decode_support {};
     bool disable_narrow_mul_mat;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
