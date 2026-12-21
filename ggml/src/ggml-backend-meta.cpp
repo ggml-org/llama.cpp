@@ -494,6 +494,20 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     return it->second[index];
 }
 
+// [tp2-H1] 取 MIRRORED meta buffer 张量在某个 rank 上的 simple tensor。
+// simple tensor 是对应 simple 设备普通 buffer 上的完整副本（MIRRORED 语义：每卡一份全量），
+// 例如 rank0 = GPU0 CUDA buffer 里的完整副本；调用方（DFlash 草稿器读 target 的 layer_inp_dev）
+// 可直接把它当普通 CUDA 张量用，零拷贝、无 host 回读。非 MIRRORED 张量断言失败。
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
+
+ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank) {
+    GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
+    GGML_ASSERT(ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+    GGML_ASSERT(rank < GGML_BACKEND_META_MAX_DEVICES);
+    return ggml_backend_meta_buffer_simple_tensor(tensor, rank);
+}
+
 // bytes spanned by all dims except skip_dim
 static size_t ggml_backend_meta_inner_extent(const struct ggml_tensor * tensor, int skip_dim) {
     size_t extent = 0;

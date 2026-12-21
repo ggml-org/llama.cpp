@@ -1797,13 +1797,34 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
+// [tp2-H1] meta 后端导出（定义在 ggml/src/ggml-backend-meta.cpp，声明见 ggml-backend-impl.h；
+// src/ 的 include 路径不含 ggml/src，这里直接前向声明，extern "C" 匹配 C linkage 符号）
+extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
+
+// [tp2-H1] tensor-split（meta）target 下，layer_inp_dev 是 MIRRORED 的 meta buffer 张量（每卡一份完整副本）。
+// 取 rank0 的 simple tensor —— 它是草稿器所在卡（CUDA0）普通 CUDA buffer 上的普通张量，草稿图可直接读，
+// 零拷贝、无 host 回读；非 meta buffer（单卡 target）原样返回，行为与之前完全一致（eb5ae105 判定不受影响）。
+static ggml_tensor * llama_context_layer_inp_readable(const llama_context * ctx) {
+    ggml_tensor * t = ctx->get_layer_inp_dev();
+    if (t == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    if (ggml_backend_dev_type(ggml_backend_buft_get_device(buft)) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return ggml_backend_meta_get_rank_tensor(t, 0);
+    }
+    return t;
+}
+
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
     if (model.arch != LLM_ARCH_DFLASH) {
         return false;
     }
 
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    // [tp2-H1] meta（tensor-split）target 下取 rank0 simple tensor：buft 变成草稿器自己卡的默认 CUDA buft，
+    // 下面的 model.devices 判定自然通过 → device 路径启用（D2H 特征回读消失）；单卡 target 行为不变。
+    const ggml_tensor * src = cparams.ctx_other ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr;
     if (src == nullptr) {
         return false;
     }
@@ -3559,7 +3580,8 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        // [tp2-H1] meta target 下给草稿图 rank0 simple tensor（普通 CUDA buffer），GET_ROWS 直接在本卡执行
+        /*.layer_inp_src =*/ supports_embd_row() ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
