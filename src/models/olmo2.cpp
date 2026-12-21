@@ -1,5 +1,21 @@
 #include "models.h"
 
+float llama_model_olmo2::get_yarn_attn_factor(const llama_cparams & cparams) const {
+    // old OLMo 3 converters stored the final YaRN magnitude in rope.scaling.attn_factor, so skip the default magnitude
+    // ref: https://github.com/ggml-org/llama.cpp/issues/33191
+    const float rope_attn_factor = hparams.rope_attn_factor;
+    if (cparams.yarn_ext_factor == 0.0f || rope_attn_factor == 1.0f ||
+            hparams.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_YARN ||
+            cparams.rope_scaling_type != LLAMA_ROPE_SCALING_TYPE_YARN) {
+        return llama_model::get_yarn_attn_factor(cparams);
+    }
+
+    LLAMA_LOG_WARN("%s: applying legacy rope.scaling.attn_factor = %.4f as the final YaRN magnitude\n",
+            __func__, rope_attn_factor);
+
+    return 1.0f;
+}
+
 void llama_model_olmo2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 

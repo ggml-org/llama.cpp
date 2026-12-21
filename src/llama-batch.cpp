@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -11,6 +12,66 @@
 #include <cstring>
 #include <algorithm>
 #include <sstream>
+
+static void copy_embd_rows(const ggml_tensor * src, int64_t i_src, ggml_tensor * dst, int64_t i_dst, int64_t n) {
+    GGML_ASSERT(src->ne[0] == dst->ne[0] && src->type == dst->type);
+    const size_t size = n*src->nb[1];
+    if (!src->buffer || ggml_backend_buffer_is_host(src->buffer)) {
+        ggml_backend_tensor_set(dst, (const char *) src->data + i_src*src->nb[1], i_dst*dst->nb[1], size);
+    } else if (ggml_backend_buffer_is_host(dst->buffer)) {
+        ggml_backend_tensor_get(src, (char *) dst->data + i_dst*dst->nb[1], i_src*src->nb[1], size);
+    } else {
+        ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        auto * from = ggml_view_2d(ctx.get(), const_cast<ggml_tensor *>(src), src->ne[0], n, src->nb[1], i_src*src->nb[1]);
+        auto * to   = ggml_view_2d(ctx.get(), dst, dst->ne[0], n, dst->nb[1], i_dst*dst->nb[1]);
+        GGML_ASSERT(ggml_backend_view_init(from) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_view_init(to)   == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_copy(from, to);
+    }
+}
+
+void llama_ubatch::set_input_embd(ggml_tensor * dst) const {
+    if (embd) {
+        ggml_backend_tensor_set(dst, embd, 0, ggml_nbytes(dst));
+        return;
+    }
+
+    const auto & idxs = data->batch_idxs;
+    GGML_ASSERT(data->embd_tensor && idxs.size() == n_tokens);
+    for (uint32_t i = 0; i < n_tokens;) {
+        if (is_mixed() && !type[i]) {
+            ++i;
+            continue;
+        }
+        uint32_t end = i + 1;
+        while (end < n_tokens && (!is_mixed() || type[end]) && idxs[end] == idxs[end - 1] + 1) {
+            ++end;
+        }
+        copy_embd_rows(data->embd_tensor, idxs[i], dst, i, end - i);
+        i = end;
+    }
+}
+
+std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatch) {
+    std::vector<llama_ubatch_span> res;
+    if (ubatch.span == nullptr) {
+        return res;
+    }
+
+    const int32_t n_tokens = ubatch.n_tokens;
+    for (int32_t i = 0; i < n_tokens;) {
+        int32_t end = i + 1;
+        while (end < n_tokens && ubatch.span[end] == ubatch.span[i]) {
+            end++;
+        }
+        if (ubatch.span[i] != 0) {
+            res.push_back({ ubatch.span[i], ubatch.span_type[i], i, end });
+        }
+        i = end;
+    }
+
+    return res;
+}
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
@@ -145,7 +206,9 @@ bool llama_batch_allocr::init(
         }
     }
 
-    if (mixed) {
+    if (batch_inp.embd_tensor) {
+        embd_tensor = batch_inp.embd_tensor;
+    } else if (mixed) {
         embd_vec.assign((size_t) n_tok*n_embd, 0.0f);
         for (int32_t i = 0; i < n_tok; ++i) {
             if (is_embd_vec[i]) {
@@ -255,14 +318,42 @@ bool llama_batch_allocr::init(
 
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
-        if (batch_inp.tokens[i].decision_order != 0) {
-            decision_order.resize(n_tok, 0);
-            decision_order[i] = batch_inp.tokens[i].decision_order;
+        const auto & tok = batch_inp.tokens[i];
+        if (tok.span != 0) {
+            span.resize(n_tok, 0);
+            span_type.resize(n_tok, LLAMA_POOL_SPAN_TYPE_DEFAULT);
+            span[i] = tok.span;
+            const auto it = batch_inp.span_types.find(tok.span);
+            if (it != batch_inp.span_types.end()) {
+                span_type[i] = it->second;
+            }
         }
-        if (batch_inp.tokens[i].decision_group != 0) {
-            decision_group.resize(n_tok, 0);
-            decision_group[i] = batch_inp.tokens[i].decision_group;
+        if (tok.attn_scope != 0) {
+            attn_scope.resize(n_tok, 0);
+            attn_scope[i] = tok.attn_scope;
         }
+    }
+
+    // a span is one run of entries in one sequence
+    if (!span.empty()) {
+        std::unordered_set<int32_t> seen;
+        for (int32_t i = 0; i < n_tok; ++i) {
+            if (span[i] == 0) {
+                continue;
+            }
+            if (i > 0 && span[i - 1] == span[i]) {
+                if (batch_inp.tokens[i].seq_ids != batch_inp.tokens[i - 1].seq_ids) {
+                    LLAMA_LOG_ERROR("%s: the entries of span %d are not in the same sequence\n", __func__, span[i]);
+                    return false;
+                }
+                continue;
+            }
+            if (!seen.insert(span[i]).second) {
+                LLAMA_LOG_ERROR("%s: the entries of span %d are not next to each other\n", __func__, span[i]);
+                return false;
+            }
+        }
+        n_spans = seen.size();
     }
 
     //
@@ -271,7 +362,7 @@ bool llama_batch_allocr::init(
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    batch.embd     = embd_vec.empty() ? nullptr : embd_vec.data();
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -356,8 +447,9 @@ bool llama_batch_allocr::init(
             /*.seq_idx      =*/ this->seq_idx.data(),
             /*.output       =*/ batch.logits,
             /*.type         =*/ is_embd_vec.empty() ? nullptr : is_embd_vec.data(),
-            /*.decision_order =*/ decision_order.empty() ? nullptr : decision_order.data(),
-            /*.decision_group =*/ decision_group.empty() ? nullptr : decision_group.data(),
+            /*.span         =*/ span.empty() ? nullptr : span.data(),
+            /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
+            /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
             /*.data         =*/ {},
         };
 
@@ -583,8 +675,9 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ nullptr,
-        /*.decision_order =*/ nullptr,
-        /*.decision_group =*/ nullptr,
+        /*.span         =*/ nullptr,
+        /*.span_type    =*/ nullptr,
+        /*.attn_scope   =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -605,6 +698,14 @@ uint32_t llama_batch_allocr::get_n_outputs() const {
 
 uint32_t llama_batch_allocr::get_n_used() const {
     return n_used;
+}
+
+bool llama_batch_allocr::has_spans() const {
+    return !span.empty();
+}
+
+uint32_t llama_batch_allocr::get_n_spans() const {
+    return n_spans;
 }
 
 std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
@@ -879,6 +980,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     batch = {};
+    embd_tensor = nullptr;
 
     token_vec   .clear();
     embd_vec    .clear();
@@ -892,8 +994,10 @@ void llama_batch_allocr::clear() {
     seq_id      .clear();
     seq_id_unq  .clear();
     output      .clear();
-    decision_order.clear();
-    decision_group.clear();
+    span        .clear();
+    n_spans = 0;
+    span_type   .clear();
+    attn_scope  .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -929,6 +1033,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool mixed     = mixed_batch && n_embd_rows > 0 && n_embd_rows < n_tokens;
     const bool use_token = batch.token && !(mixed_batch && n_embd_rows == n_tokens);
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
+    if (embd_tensor && (!mixed_batch || n_embd_rows > 0)) {
+        udata->embd_tensor = embd_tensor;
+    }
     const bool has_state = !state_vec.empty();
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
@@ -949,8 +1056,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
     udata->type      .resize(mixed ? n_tokens : 0);
-    udata->decision_order.resize(decision_order.empty() ? 0 : n_tokens);
-    udata->decision_group.resize(decision_group.empty() ? 0 : n_tokens);
+    udata->span      .resize(span.empty() ? 0 : n_tokens);
+    udata->span_type .resize(span.empty() ? 0 : n_tokens);
+    udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.reserve(n_tokens);
@@ -989,11 +1097,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
 
-        if (!decision_order.empty()) {
-            udata->decision_order[i] = decision_order[idxs[i]];
+        if (!span.empty()) {
+            udata->span[i]      = span[idxs[i]];
+            udata->span_type[i] = span_type[idxs[i]];
         }
-        if (!decision_group.empty()) {
-            udata->decision_group[i] = decision_group[idxs[i]];
+        if (!attn_scope.empty()) {
+            udata->attn_scope[i] = attn_scope[idxs[i]];
         }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -1040,8 +1149,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
-        /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
-        /*.decision_group =*/ udata->decision_group.empty() ? nullptr : udata->decision_group.data(),
+        /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
+        /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
+        /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1213,7 +1323,7 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams) {
     if (ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-        return hparams.n_embd_out();
+        return hparams.n_embd_nextn();
     }
     // TODO: this probably should become a function of `llm_arch`
     if (hparams.lilicorr_candidate_topk > 0) {
@@ -1235,6 +1345,10 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         mem(llama_get_memory(ctx)),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
+    const auto * model = llama_get_model(ctx);
+    if (model->hparams.n_layer() > 0) {
+        embd_dev = model->dev_layer(0);
+    }
     clear();
 }
 
@@ -1261,7 +1375,9 @@ void llama_batch_ext::clear() {
     tokens.clear();
     embd  .clear();
     state .clear();
+    span_types.clear();
     n_embd = 0;
+    embd_tensor = nullptr;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1337,6 +1453,10 @@ bool llama_batch_ext::set_token_embd(int32_t idx, llama_embd embd_in) {
     }
 
     t.has_embd = true;
+    if (embd_tensor) {
+        ggml_backend_tensor_set(embd_tensor, embd_in.data, idx*embd_tensor->nb[1], embd_tensor->nb[1]);
+        return true;
+    }
     t.embd_off = embd.size();
     embd.insert(embd.end(), embd_in.data, embd_in.data + n_total);
 
@@ -1438,19 +1558,27 @@ bool llama_batch_ext::set_output(int32_t idx, bool output_last) {
     return true;
 }
 
-bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
-    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+bool llama_batch_ext::set_span(int32_t idx, int32_t span) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || span < 0) {
         return false;
     }
-    tokens[idx].decision_order = order;
+    tokens[idx].span = span;
     return true;
 }
 
-bool llama_batch_ext::set_decision_group(int32_t idx, int32_t group) {
-    if (idx < 0 || idx >= (int32_t) tokens.size() || group < 0) {
+bool llama_batch_ext::set_span_type(int32_t span, int32_t type) {
+    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
         return false;
     }
-    tokens[idx].decision_group = group;
+    span_types[span] = type;
+    return true;
+}
+
+bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || scope < 0) {
+        return false;
+    }
+    tokens[idx].attn_scope = scope;
     return true;
 }
 
@@ -1494,6 +1622,57 @@ int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, l
     return idx;
 }
 
+int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id seq_id, const ggml_tensor * src, int32_t offset, int32_t n_tokens) {
+    if (!src || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_matrix(src) ||
+            src->ne[0] != (int64_t) batch->n_embd_inp || src->nb[1] != batch->n_embd_inp*sizeof(float) || !ggml_is_contiguous(src) ||
+            (batch->n_embd && batch->n_embd != batch->n_embd_inp) ||
+            offset < 0 || n_tokens <= 0 || (int64_t) offset + n_tokens > src->ne[1]) {
+        return -2;
+    }
+    if (seq_id < 0 || seq_id >= batch->n_seq_max) {
+        return -3;
+    }
+    const int32_t first = batch->tokens.size();
+    if ((size_t) n_tokens > batch->n_tokens_max - first) {
+        return -1;
+    }
+
+    if (!batch->embd_buf) {
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, src->ne[0], batch->n_tokens_max);
+        auto * dev = batch->embd_dev;
+        auto * buft = dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META
+                ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        batch->embd_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!batch->embd_buf) {
+            batch->embd_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        }
+        if (!batch->embd_buf) {
+            return -4;
+        }
+        batch->embd_ctx = std::move(ctx);
+    }
+
+    // keep the same row indices as the batch, including gaps for text tokens
+    if (!batch->embd_tensor) {
+        auto * dst = ggml_get_first_tensor(batch->embd_ctx.get());
+        for (int32_t i = 0; i < first; ++i) {
+            const auto & t = batch->tokens[i];
+            if (t.has_embd) {
+                ggml_backend_tensor_set(dst, batch->embd.data() + t.embd_off, i*dst->nb[1], dst->nb[1]);
+            }
+        }
+        batch->embd_tensor = dst;
+        batch->n_embd = batch->n_embd_inp;
+    }
+    copy_embd_rows(src, offset, batch->embd_tensor, first, n_tokens);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = batch->add_token(seq_id);
+        batch->tokens[idx].has_embd = true;
+    }
+    return first;
+}
+
 int32_t llama_batch_ext_add_embd_row(llama_batch_ext * batch, llama_seq_id seq_id, int32_t row) {
     int32_t idx = batch->add_token(seq_id);
     if (idx < 0) {
@@ -1533,12 +1712,16 @@ bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, boo
     return batch->set_output(idx, value);
 }
 
-bool llama_batch_ext_set_decision_order(llama_batch_ext * batch, int32_t idx, llama_decision_order order) {
-    return batch->set_decision_order(idx, order);
+bool llama_batch_ext_set_pool_span(llama_batch_ext * batch, int32_t idx, int32_t span) {
+    return batch->set_span(idx, span);
 }
 
-bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, int32_t group) {
-    return batch->set_decision_group(idx, group);
+bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, llama_pool_span_type type) {
+    return batch->set_span_type(span, type);
+}
+
+bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
+    return batch->set_attn_scope(idx, scope);
 }
 
 // llama_batch_compat

@@ -8,21 +8,34 @@ import {
 import {
 	formatContextLength,
 	formatParameters,
-	formatRelativeTime
+	formatRelativeTime,
+	formatTokensPerSecond
 } from '#lib/utils/formatters.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 describe('formatContextLength', () => {
 	it('shows a dash when no value is known', () => {
-		expect(formatContextLength([])).toBe('-');
+		expect(formatContextLength(null)).toBe('-');
 	});
 
 	it('prints the value with thousands separators', () => {
-		expect(formatContextLength([8192])).toBe('8,192 tokens');
+		expect(formatContextLength(8192)).toBe('8,192 tokens');
 	});
 
-	it('pairs the configured context with the supported one', () => {
-		expect(formatContextLength([8192, 131072])).toBe('8,192 / 131,072 tokens');
+	it('marks an upper bound', () => {
+		expect(formatContextLength(131072, true)).toBe('up to 131,072 tokens');
+	});
+});
+
+describe('formatTokensPerSecond', () => {
+	it('reads a generating run to its decimal', () => {
+		expect(formatTokensPerSecond(84.93)).toBe('84.9');
+		expect(formatTokensPerSecond(99.96)).toBe('100.0');
+	});
+
+	it('drops the decimal once a reading prompt runs away from it', () => {
+		expect(formatTokensPerSecond(100)).toBe('100');
+		expect(formatTokensPerSecond(13381.4)).toBe('13,381');
 	});
 });
 

@@ -13,10 +13,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
-#if defined(DATA_A_BF16) && defined(COOPMAT)
+#if defined(DATA_A_BF16) && (defined(COOPMAT) || defined(USE_NATIVE_BF16))
 #extension GL_EXT_bfloat16 : enable
 #endif
-
 #ifdef COOPMAT
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_memory_scope_semantics : enable
@@ -50,6 +49,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
 layout (constant_id = 11) const uint ALIGNED = 0;
+const uint ALIGNED_K_TAIL = 2;
 
 #ifdef MULMAT_QUANT
 
@@ -86,7 +86,13 @@ layout (binding = 0) readonly buffer A_SCALAR {float data_a_scalar[];};
 #elif defined(DATA_A_F16)
 layout (binding = 0) readonly buffer A_SCALAR {float16_t data_a_scalar[];};
 #elif defined(DATA_A_BF16)
+#ifdef USE_NATIVE_BF16
+layout (binding = 0) readonly buffer A_SCALAR {bfloat16_t data_a_scalar[];};
+#else
 layout (binding = 0) readonly buffer A_SCALAR {uint16_t data_a_scalar[];};
+#endif
+#elif defined(DATA_A_F8_E4M3)
+layout (binding = 0) readonly buffer A_SCALAR {uint8_t data_a_scalar[];};
 #endif
 #if defined(A_TYPE_PACKED16)
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
@@ -123,12 +129,20 @@ layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifndef MUL_MAT_ID
-layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
+// Split-K / stream-K partial sums are always f32; the activation rounds to bf16 exactly once
+layout (binding = 3) writeonly buffer S {float data_s[];};
 #endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#if defined(DATA_D_BF16)
+layout (binding = 5) readonly buffer SCALE {float data_scale[];};
+#endif
+#else
+#if defined(DATA_D_BF16)
+layout (binding = 4) readonly buffer SCALE {float data_scale[];};
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -151,6 +165,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -159,6 +175,10 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    // weight scale for the bf16-dst variants, see mul_weight_scale.glsl;
+    // scale_ne0 == 0: no scale, 1: scalar, else per-channel
+    uint scale_per_expert;
+    uint scale_ne0;
     uint padded_N;
     uint k_units_per_tile;
     uint work_units_per_group;
@@ -205,10 +225,13 @@ layout(constant_id = 13) const bool APPLY_SLM_A_RESHAPE = false;
 const uint SHMEM_STRIDE_PAD = 1;
 const bool APPLY_SLM_A_RESHAPE = false;
 #endif
+
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
+
+#include "mul_weight_scale.glsl"
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
@@ -283,7 +306,7 @@ void main() {
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
 
-#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
     const uint LOAD_VEC_A_EFF = (ALIGNED != 0) ? LOAD_VEC_A : 1;
     const uint LOAD_VEC_BATCH_A = (ALIGNED != 0) ? 1 : 2;
 #elif !defined(MULMAT_QUANT)
@@ -523,7 +546,7 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, expert_idx));
                 }
             }
             barrier();
@@ -532,28 +555,41 @@ void main() {
 #else
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-            coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
+            coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
             if (stream_k) {
                 if (stream_k_store_scratch) {
                     const uint scratch_offset = group_idx * BM * BN + (warp_c * WN + cm_col * TN) * BM + warp_r * WM + cm_row * TM;
                     coopMatStore(cm_dtype, data_s, scratch_offset, BM, gl_CooperativeMatrixLayoutColumnMajor);
+#if !defined(DATA_D_BF16)
                 } else {
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
-                }
-            } else {
-                const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
-                const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
-
-                if (is_aligned && is_in_bounds) {
-                    // Full coopMat is within bounds and stride_d is aligned with 16B
-                    coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
-                } else if (is_in_bounds) {
-                    // Full coopMat is within bounds, but stride_d is not aligned
+#else
+                } else {
+                    // No bf16 coopmat result type: stage and convert on store
                     coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
 
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
-                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
+                }
+            } else {
+                const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
+
+#if !defined(DATA_D_BF16)
+                if (p.stride_d % 4 == 0 && is_in_bounds) {
+                    // Full coopMat is within bounds and stride_d is aligned with 16B
+                    coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+                } else
+#endif
+                if (is_in_bounds) {
+                    coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
@@ -563,7 +599,7 @@ void main() {
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
                         if (dr + cm_row * TM + store_r < p.M && dc + cm_col * TN + col + store_c < p.N) {
-                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, 0));
                         }
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -589,27 +625,27 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, expert_idx));
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, expert_idx));
                     }
 #else
                     if (stream_k) {
                         const uint scratch_offset = group_idx * BM * BN + (dc_warp + cc - ic * BN) * BM + dr_warp + 2 * cr - ir * BM;
                         if (stream_k_store_scratch) {
-                            data_s[scratch_offset] = D_TYPE(sums[sums_idx].x);
-                            data_s[scratch_offset + 1] = D_TYPE(sums[sums_idx].y);
+                            data_s[scratch_offset] = float(sums[sums_idx].x);
+                            data_s[scratch_offset + 1] = float(sums[sums_idx].y);
                         } else {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, 0));
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, 0));
                         }
                     } else {
                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].x), dr_warp + 2 * cr, 0));
                         }
                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, 0));
                         }
                     }
 #endif // MUL_MAT_ID

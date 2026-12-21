@@ -161,6 +161,7 @@ typedef struct VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT {
 #define VK_EXT_SHADER_FLOAT8_SPEC_VERSION 1
 #define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT ((VkStructureType)1000567000)
+#define VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ((VkComponentTypeKHR)1000491002)
 typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
     VkStructureType    sType;
     void*              pNext;
@@ -193,11 +194,56 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
 
 static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
+// mul_mat_vec_moe.comp
+struct vk_moe_vec_key {
+    ggml_type type;
+    uint32_t K;
+    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
+    int32_t glu;        // >= 0 for MOE_GATE_UP
+    bool bias;
+    uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
+
+    bool operator<(const vk_moe_vec_key & o) const {
+        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+    }
+};
+
+// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
+enum vk_moe_fusion {
+    VK_MOE_NONE,
+    VK_MOE_GATE_UP,
+    VK_MOE_DOWN_SUM,
+};
+
+// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
+// variable number of nodes, see vk_moe_down_sum.
+static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_edges {
+    { 2, 0, 0 }, // glu->src[0] == gate
+    { 2, 1, 1 }, // glu->src[1] == up
+};
+
+// with the experts' biases (gpt-oss)
+static constexpr std::initializer_list<ggml_op> moe_gate_up_bias_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edges {
+    { 1, 0, 0 }, // gate's add_id->src[0] == gate
+    { 3, 0, 2 }, // up's add_id->src[0]   == up
+    { 4, 0, 1 }, // glu->src[0]           == gate's add_id
+    { 4, 1, 3 }, // glu->src[1]           == up's add_id
+};
+
 #define VK_VENDOR_ID_AMD 0x1002
 
 #define VK_VENDOR_ID_APPLE 0x106b
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
 #define VK_VENDOR_ID_INTEL 0x8086
+
+#define VK_VENDOR_ID_IMAGINATION 0x1010
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
 
@@ -209,14 +255,18 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_CHECK(err, msg, dev)                                     \
     do {                                                            \
+        if ((dev)->device_lost) {                                   \
+            break;                                                  \
+        }                                                           \
         vk::Result err_;                                            \
         try {                                                       \
             err_ = (err);                                           \
         } catch (vk::DeviceLostError &) {                           \
-            ggml_vk_print_device_lost_info(dev);                    \
-            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
-                #err, __FILE__, __LINE__);                          \
-            throw;                                                  \
+            if (ggml_vk_set_device_lost(dev)) {                     \
+                GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",        \
+                    #err, __FILE__, __LINE__);                      \
+            }                                                       \
+            break;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
@@ -234,6 +284,13 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define MAX_PARAMETER_COUNT 12
 
+// binding of the IQ1/IQ2/IQ3 grid tables (see vk_iq_grids), after the regular parameters.
+// It is written once per descriptor set and never changes.
+#define IQ_GRID_BINDING MAX_PARAMETER_COUNT
+
+// bindings in the descriptor set layout shared by all pipelines
+#define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
+
 #define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
 
 #define GGML_VK_GDN_CM_V 64u
@@ -245,6 +302,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 struct vk_pipeline_struct;
 
 typedef std::shared_ptr<struct vk_pipeline_struct> vk_pipeline;
+using vk_mat_vec_pipelines = std::array<vk_pipeline, 2>; // F32 and BF16 dst
+using vk_mat_vec_input_pipelines = std::array<vk_mat_vec_pipelines, 2>; // F32 and BF16 src1
 
 struct vk_pipeline_struct {
     std::string name;
@@ -265,6 +324,15 @@ struct vk_pipeline_struct {
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
+    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    const char * shader_data {};
+    size_t shader_size {};
+    std::string entrypoint;
+    std::vector<uint32_t> specialization_constants;
+    bool disable_robustness {};
+    bool require_full_subgroups {};
+    uint32_t required_subgroup_size {};
+
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
 #endif
@@ -281,16 +349,18 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    ggml_type type_d = GGML_TYPE_F32;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d);
     }
 };
 
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
+    vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
 };
@@ -451,10 +521,11 @@ struct vk_fa_pipeline_state {
     ggml_type k_type;
     ggml_type v_type;
     uint32_t bias_bins;
+    uint32_t gqa_tok;
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins, b.gqa_tok);
     }
 };
 
@@ -467,24 +538,32 @@ struct vk_xe_fa_pipeline_state {
     bool partial_row_mask;
     bool multi_head_mask;
     uint32_t bias_bins;
+    bool kv_rows;
+    ggml_type k_type = GGML_TYPE_F16;
+    ggml_type v_type = GGML_TYPE_F16;
 
     bool operator<(const vk_xe_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins) <
-               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins);
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins, kv_rows, k_type, v_type) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins, b.kv_rows, b.k_type, b.v_type);
     }
 };
 
+// See vk_conv_halo_params::key() for the order of the specialization values.
+typedef std::array<uint32_t, 12> vk_conv_halo_key;
+
 struct vk_conv2d_pipeline_state {
-    vk_conv2d_pipeline_state(uint32_t s0, uint32_t s1, uint32_t p0, uint32_t p1, uint32_t d0, uint32_t d1, uint32_t KW, uint32_t KH, uint32_t aligned)
-        : s0(s0), s1(s1), p0(p0), p1(p1), d0(d0), d1(d1), KW(KW), KH(KH), aligned(aligned) {}
+    vk_conv2d_pipeline_state(uint32_t s0, uint32_t s1, uint32_t p0, uint32_t p1, uint32_t d0, uint32_t d1, uint32_t KW, uint32_t KH, uint32_t aligned, uint32_t split_k)
+        : s0(s0), s1(s1), p0(p0), p1(p1), d0(d0), d1(d1), KW(KW), KH(KH), aligned(aligned), split_k(split_k) {}
 
     uint32_t s0, s1, p0, p1, d0, d1, KW, KH;
     // when set, shader can skip K/CRS/NPQ bounds checks and address clamps
     uint32_t aligned;
+    // number of workgroups the CRS loop is split across (1 = no split)
+    uint32_t split_k;
 
     bool operator<(const vk_conv2d_pipeline_state &b) const {
-        return std::tie(s0, s1, p0, p1, d0, d1, KW, KH, aligned) <
-               std::tie(b.s0, b.s1, b.p0, b.p1, b.d0, b.d1, b.KW, b.KH, b.aligned);
+        return std::tie(s0, s1, p0, p1, d0, d1, KW, KH, aligned, split_k) <
+               std::tie(b.s0, b.s1, b.p0, b.p1, b.d0, b.d1, b.KW, b.KH, b.aligned, b.split_k);
     }
 };
 
@@ -527,6 +606,10 @@ static constexpr uint32_t num_topk_moe_pipelines = 10;
 
 static constexpr uint32_t num_topk_pipelines = 11;
 
+// top_k_rows: the workgroup size, and the most picks per row that the ungrouped path ranks in shared memory
+static constexpr uint32_t vk_top_k_rows_wg      = 256;
+static constexpr uint32_t vk_top_k_rows_max_top = 2048;
+
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
@@ -536,21 +619,24 @@ static constexpr uint32_t fwht_max_subgroup_n    = 512;
 static constexpr uint32_t fwht_max_subgroup_el_w = 64;
 static constexpr uint32_t fwht_rows              = 4;
 
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm{ GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
                                                                              GGML_OP_VIEW,     GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
-                                                                             GGML_OP_SUM_ROWS, GGML_OP_CLAMP,    GGML_OP_DIV,
+                                                                             GGML_OP_SUM_ROWS, NormOp,    GGML_OP_DIV,
                                                                              GGML_OP_RESHAPE };
 
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                             GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
-                                                                            GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
+                                                                            GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, NormOp,
                                                                             GGML_OP_DIV,      GGML_OP_RESHAPE };
 
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias{ GGML_OP_UNARY,    GGML_OP_SQRT,
                                                                                   GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                                   GGML_OP_ARGSORT,  GGML_OP_VIEW,
                                                                                   GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
-                                                                                  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
+                                                                                  GGML_OP_SUM_ROWS, NormOp,
                                                                                   GGML_OP_DIV,      GGML_OP_RESHAPE };
 
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax     { GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
@@ -597,6 +683,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -605,9 +699,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softma
     { 4, 1, 3 }, // get_rows->src[1] == view
     { 5, 0, 4 }, // reshape->src[0]  == get_rows
     { 6, 0, 5 }, // sum_rows->src[0] == reshape
-    { 7, 0, 6 }, // clamp->src[0]    == sum_rows
+    { 7, 0, 6 }, // denom->src[0]    == sum_rows
     { 8, 0, 5 }, // div->src[0]      == reshape
-    { 8, 1, 7 }, // div->src[1]      == clamp
+    { 8, 1, 7 }, // div->src[1]      == denom
     { 9, 0, 8 }, // reshape->src[0]  == div
 };
 
@@ -620,9 +714,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_sigmoid_norm
     { 5, 1, 4 }, // get_rows->src[1] == view
     { 6, 0, 5 }, // reshape->src[0]  == get_rows
     { 7, 0, 6 }, // sum_rows->src[0] == reshape
-    { 8, 0, 7 }, // clamp->src[0]    == sum_rows
+    { 8, 0, 7 }, // denom->src[0]    == sum_rows
     { 9, 0, 6 }, // div->src[0]      == reshape
-    { 9, 1, 8 }, // div->src[1]      == clamp
+    { 9, 1, 8 }, // div->src[1]      == denom
     {10, 0, 9 }, // reshape->src[0]  == div
 };
 
@@ -636,9 +730,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_sqrt_softplu
     { 6, 1, 5 }, // get_rows->src[1] == view
     { 7, 0, 6 }, // reshape->src[0]  == get_rows
     { 8, 0, 7 }, // sum_rows->src[0] == reshape
-    { 9, 0, 8 }, // clamp->src[0]    == sum_rows
+    { 9, 0, 8 }, // denom->src[0]    == sum_rows
     {10, 0, 7 }, // div->src[0]      == reshape
-    {10, 1, 9 }, // div->src[1]      == clamp
+    {10, 1, 9 }, // div->src[1]      == denom
     {11, 0,10 }, // reshape->src[0]  == div
 };
 
@@ -729,7 +823,6 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
-    bool external_semaphore {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -797,6 +890,7 @@ struct vk_device_struct {
     bool coopmat_m1_per_element_ops {};
     bool coopmat_m1_get_coordinate {};
     bool coopmat_support_16x16x16_f16acc {};
+    bool coopmat_support_16x8x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
     bool coopmat1_fa_support {};
     uint32_t coopmat_m;
@@ -807,15 +901,24 @@ struct vk_device_struct {
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
+    bool coopmat_fp8_support {};
+    uint32_t coopmat_fp8_m {};
+    uint32_t coopmat_fp8_n {};
+    uint32_t coopmat_fp8_k {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
+    bool coopmat2_fp8_support {};
+    uint32_t coopmat2_fp8_k {};
     bool coopmat2_gdn_support {};
+    bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
     uint32_t coopmat2_reserved_shmem {};
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
+    bool float8_native {};
+    bool bf16_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -824,6 +927,9 @@ struct vk_device_struct {
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
+
+    // sticky, the backend has to be recreated
+    std::atomic<bool> device_lost {false};
 
     bool serialize_submissions {};
 
@@ -857,16 +963,24 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
+    vk_pipeline pipeline_matmul_split_k_reduce_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
+    vk_pipeline pipeline_mul_mat_scale_f32;
+    vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
+    std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-
-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_fa_kv_rows_copy;
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -890,7 +1004,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_rms_norepeat[2][2][2];
 
     // indexed by num_additional_fused_ops == num_adds - 1
-    vk_pipeline pipeline_multi_add[MAX_FUSED_ADDS];
+    vk_pipeline pipeline_multi_add[3][MAX_FUSED_ADDS];
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
@@ -914,15 +1028,16 @@ struct vk_device_struct {
     vk_pipeline pipeline_roll_f32;
     vk_pipeline pipeline_repeat_i32, pipeline_repeat_back_f32;
     vk_pipeline pipeline_repeat_i16;
-    vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
-    vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
+    vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_8, pipeline_cpy_f8_e4m3_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
+    vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_8, pipeline_contig_cpy_f8_e4m3_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
+    vk_pipeline pipeline_cpy_transpose_f32_f16;
     vk_pipeline pipeline_cpy_transpose_02_16, pipeline_cpy_transpose_02_32;
-    // [src0 0=fp32,1=fp16][dst]
-    vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // [src0 0=fp32,1=fp16,2=bf16][dst]
+    vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -937,6 +1052,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -954,6 +1071,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_fill_f32;
     vk_pipeline pipeline_fill_f16;
+    vk_pipeline pipeline_fill_bf16;
 
     vk_pipeline pipeline_sleep;
 
@@ -962,6 +1080,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_silu_back_f32;
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
+    vk_pipeline pipeline_soft_max_short_f32, pipeline_soft_max_short_f32_f16;
     vk_pipeline pipeline_soft_max_f32_wg512, pipeline_soft_max_f32_f16_wg512;
     vk_pipeline pipeline_soft_max_back_f32;
 
@@ -973,12 +1092,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_rope_neox_f32, pipeline_rope_neox_f16, pipeline_rope_neox_f32_f16;
     vk_pipeline pipeline_rope_multi_f32, pipeline_rope_multi_f16, pipeline_rope_multi_f32_f16;
     vk_pipeline pipeline_rope_vision_f32, pipeline_rope_vision_f16;
+    vk_pipeline pipeline_rope_norm_bf16, pipeline_rope_norm_bf16_f16;
+    vk_pipeline pipeline_rope_neox_bf16, pipeline_rope_neox_bf16_f16;
+    vk_pipeline pipeline_rope_multi_bf16, pipeline_rope_multi_bf16_f16;
+    vk_pipeline pipeline_rope_vision_bf16;
     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
+    vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
@@ -997,6 +1121,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1010,6 +1135,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
+    vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
@@ -1024,19 +1150,27 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_f32_d96;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d96;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d128;
+    vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
+    vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
+    vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
+    std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv2d_halo_f16_f32;
+    std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv3d_halo_f16_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f16_f32[CONV_SHAPE_COUNT];
-    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32;
-    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32;
+    vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32, pipeline_conv2d_dw_whcn_bf16_f32;
+    vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32, pipeline_conv2d_dw_cwhn_bf16_f32;
 
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
 
@@ -1050,14 +1184,23 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_count_experts_bf16;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
+    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature.
+    std::mutex generated_pipelines_mutex;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
+    size_t generated_pipeline_count {};
+
     vk::Fence fence;
     vk_buffer sync_staging;
+
+    vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
 
@@ -1065,6 +1208,7 @@ struct vk_device_struct {
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
+    bool avoid_8bit_vectors;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
     bool disable_stream_k;
@@ -1150,9 +1294,6 @@ struct vk_submission {
     vk_command_buffer* buffer = nullptr;
     std::vector<vk_semaphore> wait_semaphores;
     std::vector<vk_semaphore> signal_semaphores;
-    // submit waits until *ready >= ready_value
-    const std::atomic<uint64_t> * ready = nullptr;
-    uint64_t ready_value = 0;
 };
 
 typedef std::vector<vk_submission> vk_sequence;
@@ -1164,6 +1305,10 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1217,7 +1362,6 @@ typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
 struct ggml_vk_garbage_collector {
     std::vector<vk_semaphore> tl_semaphores;
-    std::vector<vk_semaphore> semaphores;
     std::vector<vk::Event> events;
     std::vector<vk_context> contexts;
 };
@@ -1303,6 +1447,78 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_epilogue;
+struct vk_epilogue_cache;
+
+// The arguments of an epilogue dispatch: the anchor's push constants and buffers, then the epilogue's.
+struct vk_epilogue_dispatch_args {
+    std::vector<uint32_t>                 push_constants;
+    std::vector<vk::DescriptorBufferInfo> buffers;
+    std::vector<size_t>                   misalign; // per epilogue buffer, the bytes from the descriptor offset to the tensor
+};
+
+// Command buffer reuse: a repeated graph replays the command buffers captured on its second run.
+struct vk_graph_node_properties {
+    ggml_tensor node;
+    void * src_data_ptrs[GGML_MAX_SRC];
+    // data pointers are offsets from a fake base shared by all buffers, so they don't identify the buffer
+    ggml_backend_buffer_t src_buffers[GGML_MAX_SRC];
+    int64_t src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+    size_t src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+    ggml_type src_types[GGML_MAX_SRC];
+    // fusion checks whether a source is a leaf, which the node itself doesn't record
+    ggml_op src_ops[GGML_MAX_SRC];
+    // fusion checks use counts, and a scheduler split takes them from the whole graph
+    int32_t use_count;
+};
+
+// everything one capture owns; the descriptor sets and command buffers are freed with their pools
+struct vk_graph_resources {
+    vk_command_pool cmd_pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    // in submission order
+    std::vector<vk::CommandBuffer> cmd_buffers;
+    // the almost-ready fence is signaled after this many command buffers (0 for none)
+    size_t almost_ready_count = 0;
+
+    void destroy(vk::Device & dev) {
+        if (cmd_pool.pool) {
+            cmd_pool.destroy(dev);
+        }
+        for (auto & pool : descriptor_pools) {
+            dev.destroyDescriptorPool(pool);
+        }
+        descriptor_pools.clear();
+        descriptor_sets.clear();
+        cmd_buffers.clear();
+        almost_ready_count = 0;
+    }
+};
+
+struct vk_cached_graph {
+    uint64_t uid = 0;
+    // a capture was started for the current graph
+    bool warmup_complete = false;
+    // submitted and not waited on yet; without SIMULTANEOUS_USE the command buffers can't be resubmitted until then
+    bool in_flight = false;
+    // the graph does something a replay can't repeat, so don't capture it until the graph changes
+    bool disabled = false;
+    // the capture missed part of the graph; try again on the next computation
+    bool capture_aborted = false;
+    // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
+    bool disable_fusion = false;
+    // the context's lookup count at this graph's last lookup, to find the least recently used graph
+    uint64_t last_use = 0;
+
+    std::vector<vk_graph_node_properties> node_props;
+
+    vk_graph_resources resources;
+
+    // buffer_destroy_count when the capture started; any destroy since then may have freed a buffer the capture uses
+    uint64_t destroy_count_at_capture = 0;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1312,7 +1528,7 @@ struct ggml_backend_vk_context {
     std::promise<void> keepalive_stop;
     std::thread keepalive_thread;
 
-    size_t semaphore_idx, binary_semaphore_idx, event_idx;
+    size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
@@ -1326,15 +1542,19 @@ struct ggml_backend_vk_context {
 
     uint64_t last_total_flops {UINT64_MAX};
 
-    // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
+    // Cache the last conversion into prealloc_y.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
     const ggml_tensor * prealloc_y_last_tensor_used {};
+    const ggml_tensor * prealloc_y_last_input_scale {};
+    const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
+    // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
+    std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1359,9 +1579,24 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
+    // captured graphs, keyed by the graph's first node
+    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    uint64_t vk_graph_lookup_count = 0;
+    vk_cached_graph * active_capture_graph = nullptr;
+    // pools of dropped captures, freed after the next synchronize
+    std::vector<vk_graph_resources> vk_graphs_retired;
+
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
+    // the generated epilogue fused into the current node, or nullptr. num_additional_fused_ops then
+    // counts its nodes, so the code for hand-written fusions must check this first.
+    vk_epilogue * epilogue {};
+    // with codegen: the epilogues of recent graphs, and those of the current graph
+    std::shared_ptr<vk_epilogue_cache> epilogue_cache;
+    std::vector<vk_epilogue> * graph_epilogues {};
+    // with codegen: the arguments of the current epilogue dispatch
+    vk_epilogue_dispatch_args epilogue_args;
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
@@ -1372,6 +1607,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -1452,13 +1688,14 @@ struct vk_fa_tuning_params {
     bool q_in_regs;
     bool flip;
     bool flip_direct;
+    bool kv_rows;
     uint32_t limit_occupancy_shmem;
 
     void print() const {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
     }
 };
 
@@ -1508,8 +1745,8 @@ static constexpr uint32_t RDNA_DEFAULT_SUBGROUP_SIZE = 32;
 
 struct CompileTask {
     vk_pipeline pipeline;
-    size_t spv_size;
-    const void * spv_data;
+    size_t shader_size;
+    const char * shader_data;
     std::string entrypoint;
     uint32_t parameter_count;
     std::array<uint32_t, 3> wg_denoms;

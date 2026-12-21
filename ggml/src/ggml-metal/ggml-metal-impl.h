@@ -15,6 +15,7 @@
 #define N_MM_SIMD_GROUP_Y 2
 
 #define N_ARGMAX_NPART_MAX 256
+#define N_SHORT_ROW_NCOLS 8
 #define N_ARGMAX_CHUNK 4096
 
 #define N_SG_CONV_2D 4
@@ -52,6 +53,9 @@
 
 #define N_R0_NVFP4 2
 #define N_SG_NVFP4 2
+
+#define N_R0_F8_E4M3 2
+#define N_SG_F8_E4M3 4
 
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
@@ -102,8 +106,17 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
+
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
+
+#define N_R0_TQ1_0 4
+#define N_SG_TQ1_0 2
 
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
@@ -301,6 +314,7 @@ typedef struct {
     uint64_t ids_nb0;
     uint64_t ids_nb1;
     int32_t  use_ids;
+    int32_t  has_ids;
 } ggml_metal_kargs_mul_mat_scale;
 
 typedef struct {

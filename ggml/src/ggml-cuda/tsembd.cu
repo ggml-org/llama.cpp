@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "tsembd.cuh"
 
 static __global__ void timestep_embedding_f32(const float * timesteps, float * dst, const int nb1, const int dim, const int max_period) {

@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,9 +349,49 @@ static bool test_tensor_n_mixed_buft(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify buffer-type metadata queries and planner allocation before device init
+static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        return false;
+    }
+
+    const size_t max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size == 0) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * tensors[] = {
+        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 64, 64),
+    };
+    for (const ggml_tensor * t : tensors) {
+        if (ggml_backend_buft_get_alloc_size(buft, t) < ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) == 0) {
+        return false;
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
 }
 
 //
@@ -493,7 +534,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
 }
 
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    return alignof(std::max_align_t);
 
     GGML_UNUSED(buft);
 }
@@ -735,6 +776,66 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static bool test_async_copy(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*8 + ggml_graph_overhead() + 1024;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n = 1024*1024;
+    ggml_tensor * src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * dst = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * out = ggml_scale(ctx.get(), dst, 2.0f);
+    if (!ggml_backend_supports_op(backend.get(), out)) {
+        return true;
+    }
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+
+    // Unpinned uploads can synchronize internally and hide missing queue dependencies.
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr host_buffer(host_buft ? ggml_backend_buft_alloc_buffer(host_buft, n*sizeof(float)) : nullptr);
+    if (host_buft && !host_buffer) {
+        return false;
+    }
+    std::vector<float> input_storage(host_buft ? 0 : n), output(n);
+    float * input = host_buffer ? (float *) ggml_backend_buffer_get_base(host_buffer.get()) : input_storage.data();
+    for (bool compute : {false, true}) {
+        for (int run = 0; run < 8; ++run) {
+            for (int64_t i = 0; i < n; ++i) {
+                input[i] = float(1 + run + i % 127);
+            }
+            // The upload uses the transfer queue on some backends, while the copy uses the compute queue.
+            ggml_backend_tensor_set_async(backend.get(), src, input, 0, ggml_nbytes(src));
+            ggml_backend_tensor_copy_async(backend.get(), backend.get(), src, dst);
+            if (compute && ggml_backend_graph_compute_async(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_synchronize(backend.get());
+            ggml_backend_tensor_get(compute ? out : dst, output.data(), 0, ggml_nbytes(dst));
+            const float scale = compute ? 2.0f : 1.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                if (output[i] != scale*input[i]) {
+                    fprintf(stderr, "async copy: compute=%d run=%d index=%lld got=%g expected=%g\n", compute, run, (long long) i, output[i], scale*input[i]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -747,7 +848,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_async_copy(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

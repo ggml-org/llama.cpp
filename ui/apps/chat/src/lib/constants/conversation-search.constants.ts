@@ -3,8 +3,14 @@
  * before the slower searches (message content, Hugging Face) run.
  */
 
-/** Recent chats shown before typing, so the actions stay in view below them. */
-export const CONVERSATION_SEARCH_RECENT_LIMIT = 5;
+/** Recent chats kept before typing; the section caps what it shows, so the rest wait behind it. */
+export const CONVERSATION_SEARCH_RECENT_LIMIT = 12;
+
+/**
+ * Results a category shows while the others sit beside it. The rest wait behind "Show more", which
+ * leaves room for them: a category on its own lists every result it has.
+ */
+export const CONVERSATION_SEARCH_SECTION_LIMIT = 4;
 
 /** Title matches kept while typing; the rest stays reachable by typing more. */
 export const CONVERSATION_SEARCH_MATCH_LIMIT = 50;

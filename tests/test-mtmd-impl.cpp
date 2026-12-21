@@ -5,6 +5,7 @@
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
+#include "mtmd-helper-impl.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
 #include "models/models.h"
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -83,6 +85,48 @@ MAKE_TEST(test_image_preprocessor_longest_edge) {
     }
 }
 
+MAKE_TEST(test_pixtral_resize_opencv) {
+    mtmd_model model = {};
+    auto & hp = model.hparams;
+    hp.image_longest_edge = 1540;
+    hp.patch_size = 14;
+    hp.n_merge = 2;
+    hp.image_floor_before_align = true;
+    auto target = [&](int w, int h) {
+        return mtmd_image_preprocessor_longest_edge::get_target_size(hp, {w, h});
+    };
+    t.assert_equal("floor before alignment", 84, target(2000, 110).height);
+    hp.image_floor_before_align = false;
+    hp.image_round_half_even = true;
+    t.assert_equal("round before alignment", 112, target(2000, 110).height);
+    t.assert_equal("round 84.5 to even", 84, target(3080, 169).height);
+    t.assert_equal("thin image", 28, target(4000, 1).height);
+
+    hp.patch_size = 2;
+    hp.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+    for (int c = 0; c < 3; ++c) {
+        hp.image_mean[c] = 0.0f;
+        hp.image_std[c] = 1.0f;
+    }
+
+    mtmd_image_preprocessor_longest_edge preproc(&model);
+    mtmd_image_u8 img;
+    img.set_size({2, 2}, false);
+    img.set_pixel(1, 0, {255, 0, 0});
+    img.set_pixel(0, 1, {255, 0, 0});
+    const auto out = preproc.preprocess(img);
+    const auto & pixels = out.entries.at(0).get_ro_buf();
+    // cv2.resize(..., interpolation=cv2.INTER_CUBIC) on a float32 checkerboard
+    const float expected[] = {-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
+    for (int x = 0; x < 4; ++x) {
+        t.assert_true("red " + std::to_string(x), std::abs(pixels.at(3*x) - expected[x]) < 1e-6f);
+    }
+
+    img.set_size({2, 2}, true);
+    const auto placeholder = preproc.preprocess(img);
+    t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
+}
+
 MAKE_TEST(test_image_preprocessor_dyn_size) {
     // { patch_size, image size, expected size }
     // a side that is an even number plus .5 merged patches rounds down, like Python round() in smart_resize
@@ -137,6 +181,35 @@ MAKE_TEST(test_image_preprocessor_qwen3vl_video) {
 
 static std::string image_size_to_str(const mtmd_image_size & size) {
     return std::to_string(size.width) + "x" + std::to_string(size.height);
+}
+
+MAKE_TEST(test_image_preprocessor_lfm3vl_input_max_pixels) {
+    mtmd_hparams hparams;
+    hparams.patch_size       = 16;
+    hparams.n_merge          = 2;
+    hparams.image_resize_pad = PAD_NONE;
+    hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true);
+    hparams.set_limit_image_tokens(64, 4096);
+    hparams.image_input_max_pixels = 1638400;
+    const mtmd_image_preprocessor_lfm3vl preproc(hparams);
+
+    // { image size, expected size from the d1 reference: media.py cap_pixels, then its image processor }
+    const std::vector<std::pair<mtmd_image_size, mtmd_image_size>> cases = {
+        { { 2000, 1500 }, { 1472, 1120 } }, // capped to 1478x1108 first
+        { { 4032, 3024 }, { 1472, 1120 } },
+        { { 1280, 1280 }, { 1280, 1280 } }, // exactly the cap
+        { { 3000,  500 }, { 3008,  512 } },
+    };
+    for (const auto & [size, expected] : cases) {
+        mtmd_image_u8 img;
+        img.set_size(size, true);
+        const mtmd_image_preproc_out out = preproc.preprocess(img);
+        if (!t.assert_equal(image_size_to_str(size) + " entries", (size_t) 1, out.entries.size())) {
+            continue;
+        }
+        t.assert_equal(image_size_to_str(size), image_size_to_str(expected),
+            image_size_to_str({ out.entries[0].nx(), out.entries[0].ny() }));
+    }
 }
 
 static std::string resize_algo_to_str(resize_algo algo) {
@@ -396,6 +469,87 @@ MAKE_TEST(test_temporal_merge_grouping) {
 }
 
 //
+// mtmd decoder positions
+//
+
+MAKE_TEST(test_decoder_pos_minicpmv4_7) {
+    // transformers 5.19 MiniCPMV4_7Model.get_rope_index, five text tokens then <image>, so the chunk starts at pos_0 = 6.
+    // The chat template inserts "\n" after the image. llama.cpp does not, and these rows leave that token out.
+    struct test_case {
+        int ov_nx, ov_ny, n_col, n_row, nx, ny;
+        llama_pos pos_text; // T, H and W of the first text token after the image are all this value
+        std::vector<std::array<uint32_t, 3>> pos; // {Z, H, W} for every token of the chunk. Z is the RoPE origin, not the KV slot t
+    };
+    const llama_pos pos_0 = 6;
+    const std::vector<test_case> cases = {
+        // overview 5 wide by 2 high, four 7x2 crops, canvas 14 by 4. Text starts at 20.
+        { 5, 2, 2, 2, 7, 2, 20, {
+            {5, 5, 5}, {5, 5, 8}, {5, 5, 11}, {5, 5, 15}, {5, 5, 18}, // overview row 0
+            {5, 8, 5}, {5, 8, 8}, {5, 8, 11}, {5, 8, 15}, {5, 8, 18}, // overview row 1
+            {5, 9, 19}, {5, 5, 5},                                     // </image>, <slice>
+            {5, 5, 5}, {5, 5, 6}, {5, 5, 7}, {5, 5, 8}, {5, 5, 9}, {5, 5, 10}, {5, 5, 11}, // crop (0,0) row 0
+            {5, 6, 5}, {5, 6, 6}, {5, 6, 7}, {5, 6, 8}, {5, 6, 9}, {5, 6, 10}, {5, 6, 11}, // crop (0,0) row 1
+            {5, 6, 11}, {5, 5, 12},                                                        // </slice>, <slice>
+            {5, 5, 12}, {5, 5, 13}, {5, 5, 14}, {5, 5, 15}, {5, 5, 16}, {5, 5, 17}, {5, 5, 18}, // crop (0,1) row 0
+            {5, 6, 12}, {5, 6, 13}, {5, 6, 14}, {5, 6, 15}, {5, 6, 16}, {5, 6, 17}, {5, 6, 18}, // crop (0,1) row 1
+            {5, 6, 18}, {5, 6, 19}, {5, 7, 5},                                              // </slice>, newline, <slice>
+            {5, 7, 5}, {5, 7, 6}, {5, 7, 7}, {5, 7, 8}, {5, 7, 9}, {5, 7, 10}, {5, 7, 11}, // crop (1,0) row 0
+            {5, 8, 5}, {5, 8, 6}, {5, 8, 7}, {5, 8, 8}, {5, 8, 9}, {5, 8, 10}, {5, 8, 11}, // crop (1,0) row 1
+            {5, 8, 11}, {5, 7, 12},                                                        // </slice>, <slice>
+            {5, 7, 12}, {5, 7, 13}, {5, 7, 14}, {5, 7, 15}, {5, 7, 16}, {5, 7, 17}, {5, 7, 18}, // crop (1,1) row 0
+            {5, 8, 12}, {5, 8, 13}, {5, 8, 14}, {5, 8, 15}, {5, 8, 16}, {5, 8, 17}, {5, 8, 18}, // crop (1,1) row 1
+            {5, 8, 18},                                                                        // </slice>
+        } },
+        // overview 4 by 3, no crops. Text starts at 10.
+        { 4, 3, 0, 0, 0, 0, 10, {
+            {5, 5, 5}, {5, 5, 6}, {5, 5, 7}, {5, 5, 8}, // overview row 0
+            {5, 6, 5}, {5, 6, 6}, {5, 6, 7}, {5, 6, 8}, // overview row 1
+            {5, 7, 5}, {5, 7, 6}, {5, 7, 7}, {5, 7, 8}, // overview row 2
+            {5, 8, 9},                                 // </image>
+        } },
+    };
+
+    for (const auto & tc : cases) {
+        const std::string name = std::to_string(tc.ov_nx) + "x" + std::to_string(tc.ov_ny) + " overview, " +
+            std::to_string(tc.n_col) + "x" + std::to_string(tc.n_row) + " crops of " +
+            std::to_string(tc.nx) + "x" + std::to_string(tc.ny);
+        mtmd::input_chunk_ptr chunk(mtmd_test_create_canvas_chunk(tc.ov_nx, tc.ov_ny, tc.n_col, tc.n_row, tc.nx, tc.ny));
+        const mtmd_image_tokens * image_tokens = mtmd_input_chunk_get_tokens_image(chunk.get());
+        const size_t n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
+        t.assert_equal(name + " token count", tc.pos.size(), n_tokens);
+
+        // The mask orders cells by t, then (y, x) (llama_kv_cell_ext::is_2d_gt). Text must start after the last t.
+        mtmd_decoder_pos prev{};
+        for (size_t i = 0; i < n_tokens; i++) {
+            const mtmd_decoder_pos got = mtmd_image_tokens_get_decoder_pos(image_tokens, pos_0, i);
+            const auto & want = tc.pos[i];
+            t.assert_equal(name + " Z " + std::to_string(i), want[0], got.z);
+            t.assert_equal(name + " H " + std::to_string(i), want[1], got.y);
+            t.assert_equal(name + " W " + std::to_string(i), want[2], got.x);
+            if (i > 0) {
+                t.assert_true(name + " order " + std::to_string(i),
+                    std::tie(prev.t, prev.y, prev.x) < std::tie(got.t, got.y, got.x));
+            }
+            prev = got;
+        }
+        const llama_pos n_pos = mtmd_image_tokens_get_n_pos(image_tokens);
+        t.assert_equal(name + " text position", tc.pos_text, pos_0 + n_pos);
+        t.assert_true(name + " text is after the chunk", n_tokens > 0 && (llama_pos) prev.t < pos_0 + n_pos);
+    }
+
+    // one 1x1 slice: the markers need more KV positions than the 1x1 canvas, so the text starts one position after the last t
+    {
+        mtmd::input_chunk_ptr chunk(mtmd_test_create_canvas_chunk(1, 1, 1, 1, 1, 1));
+        const mtmd_image_tokens * image_tokens = mtmd_input_chunk_get_tokens_image(chunk.get());
+        const llama_pos n_pos = mtmd_image_tokens_get_n_pos(image_tokens);
+        t.assert_equal("1x1 slice: text starts after the last KV position", (llama_pos) 4, n_pos);
+        const size_t n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
+        const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(image_tokens, pos_0, n_tokens - 1);
+        t.assert_true("1x1 slice: the chunk ends before the text", (llama_pos) last.t < pos_0 + n_pos);
+    }
+}
+
+//
 // mtmd_helper video
 //
 
@@ -476,6 +630,32 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
     return out;
 }
 
+MAKE_TEST(test_video_frame_indices_muse_glimmer) {
+    // { source frames, fps, sample count, sample position, expected index from torch.linspace(...).long() }
+    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
+        {     1, 30.0f,   1,   0,     0 },
+        {   360, 60.0f,  12,   2,    65 },
+        {   456, 24.0f,  38,  18,   221 },
+        {  2000, 25.0f, 160,  80,  1005 },
+        {   706, 24.0f,  58,  19,   234 },
+        {   344, 30.0f,  22,  15,   245 },
+        { 25339, 30.0f, 600, 396, 16750 },
+    };
+
+    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
+        const mtmd_helper_video_stream_info src = { 64, 64, fps, n_frames, -1.0f, 0, 0 };
+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, nullptr, src.width, src.height, n_frames, fps);
+        test_video_source video(n_frames);
+        video.configure(cfg, src, 0.0f);
+        const std::string name = std::to_string(n_frames) + " frames";
+        if (t.assert_equal(name + " sample count", (size_t) n, video.frame_indices.size())) {
+            t.assert_equal(name + " first", 0, video.frame_indices.front());
+            t.assert_equal(name + " last", n_frames - 1, video.frame_indices.back());
+            t.assert_equal(name + " sample " + std::to_string(pos), expected, video.frame_indices[pos]);
+        }
+    }
+}
+
 MAKE_TEST(test_video_sequence_qwen3vl) {
     mtmd_hparams hparams;
     hparams.patch_size = 16;
@@ -484,16 +664,16 @@ MAKE_TEST(test_video_sequence_qwen3vl) {
 
     // { source video, expected frame size and sequence from Qwen3VLProcessor (transformers 4.57.1) }
     const std::vector<std::tuple<mtmd_helper_video_stream_info, mtmd_image_size, std::string>> cases = {
-        { {  720, 358, 24.0f, 240, -1.0f }, { 704, 352 },
+        { {  720, 358, 24.0f, 240, -1.0f, 0, 0 }, { 704, 352 },
             "<0.3 seconds>[0][13]<1.3 seconds>[25][38]<2.4 seconds>[50][63]<3.4 seconds>[75][88]<4.5 seconds>[101][113]"
             "<5.5 seconds>[126][138]<6.6 seconds>[151][164]<7.6 seconds>[176][189]<8.6 seconds>[201][214]<9.7 seconds>[226][239]" },
         // odd frame count: the last group repeats its last frame
-        { {  640, 480, 10.0f,  35, -1.0f }, { 640, 480 },
+        { {  640, 480, 10.0f,  35, -1.0f, 0, 0 }, { 640, 480 },
             "<0.3 seconds>[0][6]<1.4 seconds>[11][17]<2.5 seconds>[23][28]<3.4 seconds>[34]" },
         // fewer frames than the minimum of 4
-        { {  320, 240, 30.0f,   3, -1.0f }, { 320, 256 },
+        { {  320, 240, 30.0f,   3, -1.0f, 0, 0 }, { 320, 256 },
             "<0.0 seconds>[0][1]<0.1 seconds>[2]" },
-        { { 1280, 720, 30000.0f / 1001.0f, 300, -1.0f }, { 1280, 704 },
+        { { 1280, 720, 30000.0f / 1001.0f, 300, -1.0f, 0, 0 }, { 1280, 704 },
             "<0.3 seconds>[0][16]<1.3 seconds>[31][47]<2.4 seconds>[63][79]<3.4 seconds>[94][110]<4.5 seconds>[126][142]"
             "<5.5 seconds>[157][173]<6.6 seconds>[189][205]<7.6 seconds>[220][236]<8.7 seconds>[252][268]<9.7 seconds>[283][299]" },
     };
@@ -516,7 +696,7 @@ MAKE_TEST(test_video_sequence_lfm3_omni) {
     hparams.n_merge = 2;
     const mtmd_image_preprocessor_lfm3vl preproc(hparams);
 
-    const mtmd_helper_video_stream_info src = { 64, 64, 2.0f, 9, -1.0f };
+    const mtmd_helper_video_stream_info src = { 64, 64, 2.0f, 9, -1.0f, 0, 0 };
     const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_LFM3_OMNI, &preproc, src.width, src.height, src.n_frames, src.fps);
     test_video_source video(src.n_frames);
     video.configure(cfg, src, 0.0f);
@@ -536,9 +716,9 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 
     // { source video, frames in the source, expected sequence, expected number of skipped frames }
     const std::vector<std::tuple<mtmd_helper_video_stream_info, int32_t, std::string, int32_t>> cases = {
-        { { 64, 64, 8.0f, 16, -1.0f }, 16, "Video:[0][0m0.00s][4][8][0m1.00s][12]", 9 },
+        { { 64, 64, 8.0f, 16, -1.0f, 0, 0 }, 16, "Video:[0][0m0.00s][4][8][0m1.00s][12]", 9 },
         // unknown length: every frame is kept
-        { { 64, 64, 8.0f, -1, -1.0f },  3, "Video:[0][0m0.00s][1][2]", 0 },
+        { { 64, 64, 8.0f, -1, -1.0f, 0, 0 },  3, "Video:[0][0m0.00s][1][2]", 0 },
     };
 
     for (const auto & [src, n_frames, expected, expected_skipped] : cases) {
@@ -554,8 +734,220 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 }
 
 //
+// mtmd_helper image
+//
+
+MAKE_TEST(test_helper_image_formats) {
+    struct image_case {
+        std::string name;
+        std::vector<unsigned char> data;
+        uint32_t width;
+        uint32_t height;
+    };
+
+    // 2x1 images with pixels (10, 20, 30) and (40, 50, 60)
+    const std::vector<image_case> cases = {
+        {
+            "png",
+            {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
+                0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x93,
+                0x93, 0x93, 0x03, 0x00, 0x01, 0xda, 0x00, 0x98, 0xd4, 0x83, 0x6e, 0xe9,
+                0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            },
+            2,
+            1,
+        },
+        {
+            "png alpha",
+            {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+                0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe4, 0x12, 0x91, 0x63,
+                0x90, 0x93, 0x93, 0x6b, 0x00, 0x00, 0x03, 0x30, 0x01, 0x18, 0x67, 0x1a,
+                0x0c, 0x7b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+                0x60, 0x82,
+            },
+            2,
+            1,
+        },
+        {
+            "gif",
+            {
+                0x47, 0x49, 0x46, 0x38, 0x37, 0x61, 0x02, 0x00, 0x01, 0x00, 0x81, 0x00,
+                0x00, 0x28, 0x32, 0x3c, 0x0a, 0x14, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x08,
+                0x05, 0x00, 0x03, 0x00, 0x08, 0x08, 0x00, 0x3b,
+            },
+            2,
+            1,
+        },
+        {
+            "bmp",
+            {
+                0x42, 0x4d, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00,
+                0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+                0x00, 0x00, 0xc4, 0x0e, 0x00, 0x00, 0xc4, 0x0e, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x14, 0x0a, 0x3c, 0x32, 0x28,
+                0x00, 0x00,
+            },
+            2,
+            1,
+        },
+        {
+            "tga",
+            {
+                0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0x00, 0x01, 0x00, 0x18, 0x00, 0x1e, 0x14, 0x0a, 0x3c, 0x32, 0x28,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x52, 0x55, 0x45,
+                0x56, 0x49, 0x53, 0x49, 0x4f, 0x4e, 0x2d, 0x58, 0x46, 0x49, 0x4c, 0x45,
+                0x2e, 0x00,
+            },
+            2,
+            1,
+        },
+        {
+            "pnm",
+            {
+                0x50, 0x36, 0x0a, 0x32, 0x20, 0x31, 0x0a, 0x32, 0x35, 0x35, 0x0a,
+                0x0a, 0x14, 0x1e, 0x28, 0x32, 0x3c,
+            },
+            2,
+            1,
+        },
+    };
+
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    for (const auto & c : cases) {
+        mtmd_helper_media_meta meta = {};
+        t.assert_equal(c.name + " metadata status",
+            0, mtmd_helper_get_media_meta(c.data.data(), c.data.size(), opt, &meta));
+        t.assert_equal(c.name + " metadata type", (int) MTMD_HELPER_MEDIA_TYPE_IMAGE, (int) meta.type);
+        t.assert_equal(c.name + " metadata width", c.width, meta.width);
+        t.assert_equal(c.name + " metadata height", c.height, meta.height);
+
+        auto result = mtmd_helper_bitmap_init_from_buf(nullptr, c.data.data(), c.data.size(), false, opt);
+        if (!t.assert_true(c.name + " decode", result.bitmap != nullptr && result.video_ctx == nullptr)) {
+            mtmd_helper_video_free(result.video_ctx);
+            mtmd_bitmap_free(result.bitmap);
+            continue;
+        }
+        t.assert_equal(c.name + " width", c.width, mtmd_bitmap_get_nx(result.bitmap));
+        t.assert_equal(c.name + " height", c.height, mtmd_bitmap_get_ny(result.bitmap));
+        const size_t n_bytes = mtmd_bitmap_get_n_bytes(result.bitmap);
+        t.assert_equal(c.name + " bytes", (size_t) 6, n_bytes);
+        const unsigned char * data = mtmd_bitmap_get_data(result.bitmap);
+        const std::array<unsigned char, 6> expected = { 10, 20, 30, 40, 50, 60 };
+        if (n_bytes == expected.size()) {
+            t.assert_true(c.name + " RGB", memcmp(data, expected.data(), expected.size()) == 0);
+        }
+        const char * id = mtmd_bitmap_get_id(result.bitmap);
+        t.assert_true(c.name + " id", id != nullptr);
+        if (id) {
+            t.assert_equal(c.name + " id length", (size_t) 64, strlen(id));
+        }
+        mtmd_bitmap_free(result.bitmap);
+    }
+}
+
+MAKE_TEST(test_helper_image_jpeg) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../tools/mtmd/test-1.jpeg";
+    std::ifstream fs(path, std::ios_base::binary);
+    if (!t.assert_true("JPEG fixture is readable: " + path, fs.is_open())) {
+        return;
+    }
+    const std::vector<unsigned char> data((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    mtmd_helper_media_meta meta = {};
+    t.assert_equal("JPEG metadata status", 0, mtmd_helper_get_media_meta(data.data(), data.size(), opt, &meta));
+    t.assert_equal("JPEG metadata type", (int) MTMD_HELPER_MEDIA_TYPE_IMAGE, (int) meta.type);
+    t.assert_equal("JPEG metadata width", (uint32_t) 640, meta.width);
+    t.assert_equal("JPEG metadata height", (uint32_t) 488, meta.height);
+
+    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, data.data(), data.size(), false, opt);
+    if (!t.assert_true("JPEG decode", result.bitmap != nullptr && result.video_ctx == nullptr)) {
+        mtmd_helper_video_free(result.video_ctx);
+        mtmd_bitmap_free(result.bitmap);
+        return;
+    }
+    t.assert_equal("JPEG width", (uint32_t) 640, mtmd_bitmap_get_nx(result.bitmap));
+    t.assert_equal("JPEG height", (uint32_t) 488, mtmd_bitmap_get_ny(result.bitmap));
+    t.assert_equal("JPEG bytes", (size_t) 640 * 488 * 3, mtmd_bitmap_get_n_bytes(result.bitmap));
+    mtmd_bitmap_free(result.bitmap);
+}
+
+static void * reject_video_open(void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info *) {
+    return nullptr;
+}
+
+static bool reject_video_read_frame(void *, unsigned char *, uint32_t, uint32_t) {
+    return false;
+}
+
+static void reject_video_close(void *) {
+}
+
+MAKE_TEST(test_helper_image_malformed) {
+    const std::array<unsigned char, 24> truncated_png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+    };
+
+    // video_open requires the full decoder interface before open() rejects the fallback
+    static const mtmd_helper_video_decoder reject_video_decoder = {
+        reject_video_open,
+        nullptr,
+        reject_video_read_frame,
+        nullptr,
+        reject_video_close,
+        nullptr,
+    };
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    opt.video_params.decoder = &reject_video_decoder;
+    mtmd_helper_media_meta meta = {};
+    t.assert_equal("truncated PNG metadata status", 1,
+        mtmd_helper_get_media_meta(truncated_png.data(), truncated_png.size(), opt, &meta));
+
+    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, truncated_png.data(), truncated_png.size(), false, opt);
+    t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+    mtmd_helper_video_free(result.video_ctx);
+    mtmd_bitmap_free(result.bitmap);
+}
+
+//
 // mtmd_audio
 //
+
+MAKE_TEST(test_audio_resample_sinc) {
+    // { source rate, { index, expected sample at 16 kHz from the d1 reference: media.py resampled } }
+    const std::vector<std::pair<int32_t, std::vector<std::pair<size_t, float>>>> cases = {
+        { 24000, { { 0, 0.03031061f }, { 1, 0.3568525f }, { 7, 0.745156f  }, { 100, -0.8002395f }, { 401, 0.3633046f }, { 798, -0.3846135f }, { 799, -0.3568525f } } },
+        { 44100, { { 0, 0.04311183f }, { 1, 0.3561076f }, { 7, 0.7451321f }, { 100, -0.8002676f }, { 401, 0.363288f  }, { 798, -0.3847996f }, { 799, -0.3561094f } } },
+    };
+    for (const auto & [rate, expected] : cases) {
+        // 50 ms of 440 Hz and 3 kHz
+        const double pi = 3.14159265358979323846;
+        std::vector<float> pcm(rate / 20);
+        for (size_t i = 0; i < pcm.size(); i++) {
+            pcm[i] = (float) (0.5 * std::sin(2 * pi * 440 * i / rate) + 0.3 * std::sin(2 * pi * 3000 * i / rate));
+        }
+        const std::vector<float> out = mtmd_helper_resample_sinc(pcm, rate, 16000);
+        const std::string name = std::to_string(rate) + " Hz";
+        if (!t.assert_equal(name + " samples", (size_t) 800, out.size())) {
+            continue;
+        }
+        for (const auto & [i, value] : expected) {
+            t.assert_true(name + " sample " + std::to_string(i), std::fabs(out[i] - value) < 1e-5f);
+        }
+    }
+}
 
 MAKE_TEST(test_audio_preprocessor_whisper_chunks) {
     mtmd_hparams hparams;
@@ -650,6 +1042,53 @@ MAKE_TEST(test_audio_preprocessor_qwen3a_tail) {
             t.assert_equal("frames for " + name, expected[i], out.entries[i].nx());
             t.assert_equal("mel bins for " + name, 128, out.entries[i].ny());
         }
+    }
+}
+
+// audio rows are zero-padded to the (deepstack) vision width, e.g. Qwen3-Omni
+MAKE_TEST(test_audio_embd_pad_rows) {
+    {
+        // one row, 2 -> 8
+        std::vector<float> embd = {1.f, 2.f};
+        mtmd_audio_embd_pad_rows(embd, 1, 2, 8);
+        t.assert_equal("one row size", (size_t) 8, embd.size());
+        const std::vector<float> want = {1.f, 2.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        bool content = embd.size() == want.size();
+        for (size_t i = 0; i < embd.size() && i < want.size(); ++i) {
+            content = content && embd[i] == want[i];
+        }
+        t.assert_true("one row zero-padded", content);
+    }
+    {
+        // three rows, 4 -> 8: rows must keep their order and never leak into each other
+        const size_t n_tokens = 3, n_embd_row = 4, n_embd_out = 8;
+        std::vector<float> embd;
+        for (size_t i = 0; i < n_tokens * n_embd_row; ++i) {
+            embd.push_back((float) i);
+        }
+        mtmd_audio_embd_pad_rows(embd, n_tokens, n_embd_row, n_embd_out);
+        t.assert_equal("three rows size", n_tokens * n_embd_out, embd.size());
+        bool content = embd.size() == n_tokens * n_embd_out;
+        for (size_t i = 0; i < n_tokens && content; ++i) {
+            for (size_t j = 0; content && j < n_embd_out; ++j) {
+                const float want = j < n_embd_row ? (float) (i * n_embd_row + j) : 0.0f;
+                content = content && embd[i * n_embd_out + j] == want;
+            }
+        }
+        t.assert_true("three rows content", content);
+    }
+    {
+        // no-op when the widths match
+        std::vector<float> embd = {1.f, 2.f, 3.f, 4.f};
+        mtmd_audio_embd_pad_rows(embd, 2, 2, 2);
+        t.assert_equal("identity size", (size_t) 4, embd.size());
+        t.assert_true("identity content", embd == std::vector<float>({1.f, 2.f, 3.f, 4.f}));
+    }
+    {
+        // no rows: nothing to pad, and the row 0 fill must not touch out-of-bounds memory
+        std::vector<float> embd;
+        mtmd_audio_embd_pad_rows(embd, 0, 2, 8);
+        t.assert_equal("zero rows size", (size_t) 0, embd.size());
     }
 }
 
@@ -811,7 +1250,7 @@ MAKE_TEST(test_audio_log_mel_blocks) {
     const int n_mel    = 80;
     const int n_fft    = 400;
     const int hop      = 160;
-    const int n_frames = 8192 + 100; // long audio is split into blocks of 8192 frames
+    const int n_frames = 8192 + 100; // long audio is split into blocks, 8192 is a block boundary
 
     mtmd_audio_cache cache;
     cache.fill_sin_cos_table(n_fft);
@@ -1138,6 +1577,62 @@ MAKE_TEST(test_kokoro_tts_template) {
             t.log("Expected: " + c[2]);
             t.log("Actual  : " + out);
         }
+    }
+}
+
+MAKE_TEST(test_fish_dac_chunks) {
+    const auto drama = MTMD_GEN_AUDIO_TYPE_DRAMA3;
+    const auto fish  = MTMD_GEN_AUDIO_TYPE_FISH_S2;
+    struct test_case {
+        mtmd_gen_audio_type type;
+        bool stream;
+        size_t frames;
+        std::vector<size_t> before_eos;
+        std::vector<size_t> at_flush;
+    };
+    const std::vector<test_case> cases = {
+        { drama, true,   0, {},          {} },
+        { drama, true,   1, {1},         {} },
+        { drama, true,   2, {1},         {1} },
+        { drama, true,   7, {1},         {6} },
+        { drama, true,   8, {1, 7},      {} },
+        { drama, true,  17, {1, 7, 7},   {2} },
+        { fish,  true,   2, {},          {2} },
+        { fish,  true,   7, {7},         {} },
+        { fish,  true,  17, {7, 7},      {3} },
+        { drama, false,  2, {},          {2} },
+        { drama, false, 70, {},          {64, 6} },
+    };
+    for (const auto & c : cases) {
+        const std::string name = std::string(c.type == drama ? "Drama 3" : "Fish S2") +
+            (c.stream ? " stream " : " full ") + std::to_string(c.frames);
+        size_t n_decoded = 0;
+        std::vector<size_t> chunks;
+        std::vector<float> pcm;
+        // A frame contains its 2048 sample indices, so a skipped or repeated frame breaks the ramp.
+        auto decode = [&](size_t first, size_t n) {
+            chunks.push_back(n);
+            for (size_t i = first * 2048; i < (first + n) * 2048; ++i) {
+                pcm.push_back((float) i);
+            }
+            return true;
+        };
+        for (size_t frames = 1; frames <= c.frames; ++frames) {
+            mtmd_helper_fish_dac_decode(c.type, frames, n_decoded, c.stream, false, decode);
+        }
+        t.assert_true(name + " before EOS", chunks == c.before_eos);
+        chunks.clear();
+        mtmd_helper_fish_dac_decode(c.type, c.frames, n_decoded, c.stream, true, decode);
+        t.assert_true(name + " flush", chunks == c.at_flush);
+        chunks.clear();
+        mtmd_helper_fish_dac_decode(c.type, c.frames, n_decoded, c.stream, true, decode);
+        t.assert_true(name + " second flush", chunks.empty());
+        t.assert_equal(name + " samples", c.frames * 2048, pcm.size());
+        bool contiguous = true;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            contiguous = contiguous && pcm[i] == (float) i;
+        }
+        t.assert_true(name + " sample order", contiguous);
     }
 }
 

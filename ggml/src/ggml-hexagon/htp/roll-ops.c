@@ -422,15 +422,5 @@ static int execute_op_roll(struct htp_ops_context * octx) {
 }
 
 int op_roll(struct htp_ops_context * octx) {
-    if (octx->src[0]->type != octx->dst->type) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-    switch (octx->src[0]->type) {
-        case HTP_TYPE_F32:
-        case HTP_TYPE_F16:
-            return execute_op_roll(octx);
-
-        default:
-            return HTP_STATUS_NO_SUPPORT;
-    }
+    return execute_op_roll(octx);
 }

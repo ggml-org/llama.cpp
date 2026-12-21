@@ -46,7 +46,14 @@ ggml_tensor * mtmd_graph_snake_vae::build_snake_vae(ggml_tensor * x, const mtmd_
             const int64_t OC = blk.up_w->ne[1];
             ggml_tensor * w2  = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, blk.up_w, K * OC, blk.up_w->ne[2])));
             ggml_tensor * col = ggml_mul_mat(ctx0, w2, ggml_cont(ctx0, ggml_transpose(ctx0, x))); // [K * OC, T]
-            x = ggml_col2im_1d(ctx0, col, stride, (int) OC, pad);
+            if (vae.out_pad && stride % 2 == 1) {
+                // output_padding = 1: crop one less on the right, T * stride samples
+                const int64_t T = x->ne[0];
+                x = ggml_col2im_1d(ctx0, col, stride, (int) OC, 0);
+                x = ggml_cont(ctx0, ggml_view_2d(ctx0, x, T * stride, OC, x->nb[1], (size_t) pad * x->nb[0]));
+            } else {
+                x = ggml_col2im_1d(ctx0, col, stride, (int) OC, pad);
+            }
         }
         x = ggml_add(ctx0, x, ggml_reshape_2d(ctx0, blk.up_b, 1, blk.up_b->ne[0]));
         for (size_t ir = 0; ir < blk.res.size(); ir++) {

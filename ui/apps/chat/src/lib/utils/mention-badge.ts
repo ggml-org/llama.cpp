@@ -17,9 +17,8 @@ export {
 	MENTION_BADGE_FOLDER_ICON_PATHS
 } from '#lib/constants/index.ts';
 
-// `)` is allowed in a path only when not followed by whitespace or `[`,
-// so macOS paths parse while adjacent badges still terminate the match.
-const FILE_MENTION_LINK_SOURCE = String.raw`\[([^\]\n]+?)\]\(file:\/\/((?:[^)\n]|\)(?![\s[]))+)\)`;
+// Parens in a path must be balanced (as in CommonMark), so `Pic (1).png` parses and the first `)` after it ends the link.
+const FILE_MENTION_LINK_SOURCE = String.raw`\[([^\]\n]+?)\]\(file:\/\/((?:[^()\n]|\([^()\n]*\))+)\)`;
 
 export function fileMentionLinkRe(flags = ''): RegExp {
 	return new RegExp(FILE_MENTION_LINK_SOURCE, flags);
@@ -34,8 +33,12 @@ export function containsFileMentionLink(value: string): boolean {
 export function encodeFileLinkPath(path: string): string {
 	return path
 		.split('/')
-		.map((segment) => encodeURIComponent(segment))
+		.map((segment) => encodeURIComponent(segment).replace(/[()]/g, encodeParen))
 		.join('/');
+}
+
+function encodeParen(paren: string): string {
+	return `%${paren.charCodeAt(0).toString(16).toUpperCase()}`;
 }
 
 // Malformed escape sequences fall back to the input unchanged.
@@ -85,25 +88,26 @@ export function splitMentionSegments(value: string): MentionTextSegment[] {
 	return segments;
 }
 
+/**
+ * Collapse every `[name](file://path)` mention to its `name`, dropping the
+ * path. Used where a mention must read as plain text (a conversation title)
+ * rather than render as a badge.
+ */
+export function stripMentionLinks(value: string): string {
+	return value.replace(fileMentionLinkRe(MENTION_LINK_SCAN_FLAGS), (_match, name: string) => name);
+}
+
 export function getMentionBadgeIconPaths(path: string): readonly string[] {
 	return path.endsWith(DIRECTORY_PATH_SUFFIX)
 		? MENTION_BADGE_FOLDER_ICON_PATHS
 		: MENTION_BADGE_FILE_ICON_PATHS;
 }
 
-export function getMentionBadgeLabel(
-	name: string,
-	path: string,
-	showFullPath: boolean,
-	home?: string | null
-): string {
-	if (!showFullPath) return name;
-
+/** The full path a mention badge shows on hover, with a known home as a tilde. */
+export function getMentionBadgeTitle(path: string, home?: string | null): string {
 	const decoded = decodeFileLinkPath(path.replace(/\/+$/, ''));
 
-	if (!decoded) return name;
-
-	return abbreviateHome(decoded, home);
+	return decoded ? abbreviateHome(decoded, home) : path;
 }
 
 /**

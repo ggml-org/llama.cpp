@@ -28,6 +28,9 @@ namespace fs = std::experimental::filesystem;
 #    error "cannot include the filesystem library"
 #endif
 
+// Define to fill newly allocated device buffers with a byte value (e.g. 0x00, 0xCD, or 0xFF for NaN) when debugging.
+// #define GGML_ET_DEBUG_ALLOC_FILL 0xFF
+
 /*
  * ggml_et_dump_tensor_metadata
  * @brief prints the metadata of a single tensorf
@@ -254,38 +257,6 @@ static void * ggml_backend_et_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->data;
 }
 
-static ggml_status ggml_backend_et_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
-    // View tensors share buffer with their view_src, no additional initialization needed
-    if (tensor->view_src != NULL) {
-        return GGML_STATUS_SUCCESS;
-    }
-
-    const size_t original_size = ggml_nbytes(tensor);
-    const size_t padded_size   = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
-
-    // Clear padding bytes to avoid NaN values
-    // XXX: Martin - do we need this?
-    if (padded_size > original_size) {
-        const size_t padding_size = padded_size - original_size;
-
-        // Get device context to access memops kernel
-        ggml_backend_et_device_context * dev_ctx = (ggml_backend_et_device_context *) buffer->buft->device->context;
-        if (!dev_ctx) {
-            GGML_LOG_ERROR("ET: Failed to get device context for padding clear");
-            return GGML_STATUS_FAILED;
-        }
-
-        // Use device-side memset kernel for efficient padding clear
-        std::byte * padding_ptr = static_cast<std::byte *>(tensor->data) + original_size;
-        if (!ggml_et_memset(dev_ctx, padding_ptr, 0, padding_size)) {
-            GGML_LOG_ERROR("ET: Failed to clear padding using memset kernel for tensor %s", tensor->name);
-            return GGML_STATUS_FAILED;
-        }
-    }
-
-    return GGML_STATUS_SUCCESS;
-}
-
 static void ggml_backend_et_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                               ggml_tensor *         tensor,
                                               const void *          data,
@@ -364,7 +335,7 @@ static void ggml_backend_et_buffer_clear(ggml_backend_buffer_t buffer, uint8_t v
 static const struct ggml_backend_buffer_i ggml_backend_et_buffer_i = {
     /* .free_buffer     = */ ggml_backend_et_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_et_buffer_get_base,
-    /* .init_tensor     = */ ggml_backend_et_buffer_init_tensor,
+    /* .init_tensor     = */ NULL,
     /* .memset_tensor   = */ NULL,
     /* .set_tensor      = */ ggml_backend_et_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_et_buffer_get_tensor,
@@ -409,7 +380,13 @@ static ggml_backend_buffer_t ggml_backend_et_buffer_type_alloc_buffer(ggml_backe
         return nullptr;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_et_buffer_i, ctx, size);
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, ggml_backend_et_buffer_i, ctx, size);
+#ifdef GGML_ET_DEBUG_ALLOC_FILL
+    if (buf != nullptr && buft->device != nullptr) {
+        ggml_backend_et_buffer_clear(buf, (uint8_t) (GGML_ET_DEBUG_ALLOC_FILL));
+    }
+#endif
+    return buf;
 }
 
 static size_t ggml_backend_et_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -431,11 +408,6 @@ static size_t ggml_backend_et_buffer_type_get_max_size(ggml_backend_buffer_type_
     return SIZE_MAX;
 }
 
-static size_t ggml_backend_et_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    GGML_UNUSED(buft);
-    return ggml_nbytes_pad(tensor);
-}
-
 static bool ggml_backend_et_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return false;
@@ -447,7 +419,7 @@ static const struct ggml_backend_buffer_type_i ggml_backend_et_buffer_type_i = {
     /* .alloc_buffer_n      = */ NULL,
     /* .get_alignment       = */ ggml_backend_et_buffer_type_get_alignment,
     /* .get_max_size        = */ ggml_backend_et_buffer_type_get_max_size,
-    /* .get_alloc_size      = */ ggml_backend_et_buffer_type_get_alloc_size,
+    /* .get_alloc_size      = */ NULL,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ ggml_backend_et_buffer_type_is_host,
 };
@@ -901,11 +873,10 @@ static bool ggml_backend_et_device_supports_op(ggml_backend_dev_t dev, const ggm
                         ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]);
             break;
         case GGML_OP_UNARY:
-            // Only require dim-0 contiguity (nb[0] == sizeof(float)). Higher
-            // dims may be arbitrarily strided views; the kernel walks per-row
-            // using all four nb[] values. See unary_f32.c entry_point.
+            // Require only dim-0 contiguity (nb[0] == sizeof(float)).
+            // unary_f32.c masks arbitrary tails, so element count is unconstrained.
             if (op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
-                ggml_nelements(op) % 16 == 0 && op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float)) {
+                op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float)) {
                 switch (ggml_get_unary_op(op)) {
                     case GGML_UNARY_OP_ABS:
                     case GGML_UNARY_OP_SGN:
@@ -1281,7 +1252,7 @@ static bool ggml_backend_et_device_supports_op(ggml_backend_dev_t dev, const ggm
             if (op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[1] &&
                 (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) && op->src[2] &&
                 (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) && op->src[4] == nullptr && op->src[5] == nullptr &&
-                !ggml_flash_attn_ext_has_indexed_bias(op) &&
+                !ggml_flash_attn_ext_has_bias(op) &&
                 ggml_is_contiguous_rows(op) && ggml_is_contiguous_rows(op->src[0])) {
                 float max_bias      = 0.0f;
                 float logit_softcap = 0.0f;

@@ -20,6 +20,9 @@
 #ifdef DATA_A_BF16
 #extension GL_EXT_bfloat16 : enable
 #endif
+#ifdef DATA_B_F8_E4M3
+#extension GL_EXT_float_e4m3 : require
+#endif
 
 #include "ggml_type_ids.glsl"
 
@@ -30,6 +33,9 @@ layout (constant_id = 8) const uint MmABlockBytes = 2;
 
 #include "types.glsl"
 #include "utils.glsl"
+#ifndef MUL_MAT_ID
+#include "mul_mm_schedule.glsl"
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -47,7 +53,6 @@ const uint BNover2 = BN / 2 >= BNmin ? BN / 2 : BNmin;
 const uint BNover4 = enable_smaller_matrices ? (BN / 4 >= BNmin ? BN / 4 : BNmin) : BNover2;
 layout (constant_id = 5) const uint ALIGNED = 0;
 layout (constant_id = 6) const uint subgroup_size = 32;
-#define GROUP_A_BUDGET (8u * 1024u * 1024u)
 
 #ifdef MULMAT_QUANT
 
@@ -85,6 +90,14 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
+#ifdef DATA_B_F8_E4M3
+    uint stride_a_k;
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
+#endif
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -93,6 +106,15 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    // weight scale for the bf16-dst variants, see mul_weight_scale.glsl;
+    // scale_ne0 == 0: no scale, 1: scalar, else per-channel
+#ifdef DATA_B_F8_E4M3
+    uint stride_a_k;
+    uint stride_a_3;
+#else
+    uint scale_per_expert;
+    uint scale_ne0;
+#endif
     // N dimension for the B matrix can be >= p.N
     uint padded_N;
     uint k_units_per_tile;
@@ -106,25 +128,60 @@ layout (push_constant) uniform parameter
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
+#ifdef DATA_B_F8_E4M3
+    uint stride_scale;
+    uint a_index_size;
+#endif
 #endif
 } p;
 
 
-#ifndef MULMAT_QUANT
-layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
-#else
+#if defined(DATA_B_F8_E4M3)
+// e4m3 weights are addressed in 16-byte units, so that expert tensors larger than 2 GB can be indexed.
+layout (binding = 0) readonly buffer A {uvec4 data_a[];};
+#elif defined(MULMAT_QUANT)
 layout (binding = 0) readonly buffer A {uint8_t data_a[];};
+#else
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #endif
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
-layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
-#ifndef MUL_MAT_ID
-layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
+#ifdef DATA_B_F8_E4M3
+// Each quantized activation row ends with 16 bytes that hold the row's scale.
+layout (binding = 1) readonly buffer BScale {float data_b_scale[];};
 #endif
+layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#ifdef DATA_B_F8_E4M3
+layout (binding = 3) readonly buffer Scales { float data_scale[]; };
+#ifndef MUL_MAT_ID
+layout (binding = 4) writeonly buffer S { float data_s[]; };
+#endif
+#else
+#ifndef MUL_MAT_ID
+// Stream-K partial sums are always f32; the activation rounds to bf16 exactly once
+layout (binding = 3) writeonly buffer S {float data_s[];};
+#endif
+#endif
+
+#if defined(DATA_D_BF16) && !defined(MUL_MAT_ID)
+layout (binding = 4) readonly buffer SCALE {float data_scale[];};
+#endif
+#if defined(DATA_D_BF16) && defined(MUL_MAT_ID)
+layout (binding = 5) readonly buffer SCALE {float data_scale[];};
+#endif
+
+#if defined(DATA_D_BF16)
+#if defined(MUL_MAT_ID)
+// Expert of the current tile, read by apply_weight_scale in the per-element store
+uint scale_expert_idx;
+#endif
+#endif
+#include "mul_weight_scale.glsl"
+
 #if defined(MUL_MAT_ID) && defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR)
 layout (binding = 1) readonly buffer B4 {B_TYPEV4 data_b_v4[];};
 #endif
 
-#if defined(MULMAT_QUANT) || QUANT_K > 1
+#if (defined(MULMAT_QUANT) || QUANT_K > 1 || defined(DATA_A_F8_E4M3)) && !defined(DATA_B_F8_E4M3)
 #include "dequant_funcs_cm2.glsl"
 #ifndef MULMAT_QUANT
 // Per-type path: use the alias set by dequant_funcs_cm2.glsl
@@ -190,14 +247,25 @@ f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], con
 #define store_scales(a)
 #endif
 
-#if defined(DATA_A_BF16)
+// The number of B elements in 16 bytes, for the alignment hints.
+#if defined(DATA_B_F8_E4M3)
+const uint B_ELEMS_16B = 16;
+#else
+const uint B_ELEMS_16B = 8;
+#endif
+
+#if defined(DATA_B_F8_E4M3)
+#define MAT_TYPE floate4m3_t
+#elif defined(DATA_A_BF16)
 #define MAT_TYPE bfloat16_t
 #else
 #define MAT_TYPE FLOAT_TYPE
 #endif
 
 #ifdef MUL_MAT_ID
+#ifndef DATA_B_F8_E4M3
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
+#endif
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
 
 shared u16vec4 row_ids[BN];
@@ -240,15 +308,15 @@ B_TYPEV4 decodeFuncB_v(const in decodeBufB bl, const in uint blockCoords[2], con
 #define DECODEFUNCB , decodeFuncB
 #endif
 
-D_TYPE perElemOpD(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t ir, const in uint32_t ic)
+float perElemOpD(const in uint32_t r, const in uint32_t c, const in float elem, const in uint32_t row_base, const in uint32_t store_m, const in uint32_t ic)
 {
-    uint dr = ir * BM + r;
+    uint dr = row_base + r;
     uint dc = ic * BN + c;
 
-    if (dr < p.M && dc < _ne1) {
+    if (dr < store_m && dc < _ne1) {
         uint row_i = c;
         const u16vec4 row_idx = row_ids[row_i];
-        data_d[row_idx.y * p.batch_stride_d + row_idx.z * p.stride_d + dr] = elem;
+        data_d[row_idx.y * p.batch_stride_d + row_idx.z * p.stride_d + dr] = FLOAT_TO_D(apply_weight_scale(elem, dr, scale_expert_idx));
     }
     return elem;
 }
@@ -264,6 +332,57 @@ void load_row_ids(uint row_begin) {
 }
 #endif
 
+#ifdef DATA_B_F8_E4M3
+float activation_scale(const uint b_row) {
+    return data_b_scale[(b_row + p.stride_b) / 4 - 4];
+}
+
+#ifdef MUL_MAT_ID
+D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t row_base, const in uint32_t expert)
+{
+    const uint dr = row_base + r;
+    if (dr >= p.M) {
+        return elem;
+    }
+    const u16vec4 row_idx = row_ids[c];
+    const float weight_scale = data_scale[expert * p.stride_scale_expert + dr * p.stride_scale];
+    return elem * activation_scale(row_idx.y * p.batch_stride_b + row_idx.x * p.stride_b) * weight_scale;
+}
+// The e4m3 products are scaled by the activation row's scale and the weight row's scale.
+#define APPLY_SCALES(mat) coopMatPerElementNV(mat, mat, scaleElemOp, row_base, expert_idx)
+#else
+D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t m0, const in uint32_t n0, const in uint32_t b_offset)
+{
+    const uint m = m0 + r;
+    const uint n = n0 + c;
+    if (m >= p.M || n >= p.N) {
+        return elem;
+    }
+    // stride_scale is ~0 when the caller applies the weight scale.
+    const float weight_scale = p.stride_scale != ~0u ? data_scale[m * p.stride_scale] : 1.0;
+    return elem * activation_scale(b_offset + n * p.stride_b) * weight_scale;
+}
+// The e4m3 products are scaled by the activation row's scale and the weight row's scale. With split K or Stream-K,
+// the scales are applied after the partial sums are combined.
+#define APPLY_SCALES(mat) if (!stream_k && p.k_split == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
+#endif
+#else
+#define APPLY_SCALES(mat)
+#endif
+
+#if defined(DATA_D_BF16) && !defined(MUL_MAT_ID)
+float perElemOpDst(const in uint32_t r, const in uint32_t c, const in float elem, const in uint32_t pos_d, const in uint32_t row_base, const in uint32_t store_m, const in uint32_t ic)
+{
+    const uint dr = row_base + r;
+    const uint dc = ic * BN + c;
+
+    if (dr < store_m && dc < p.N) {
+        data_d[pos_d + dc * p.stride_d + dr] = FLOAT_TO_D(apply_weight_scale(elem, dr, 0));
+    }
+    return elem;
+}
+#endif
+
 #ifdef MULMAT_QUANT
 #include "iq_shmem_init.glsl"
 #endif
@@ -276,6 +395,9 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+#if defined(DATA_D_BF16)
+    scale_expert_idx = expert_idx;
+#endif
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
@@ -329,26 +451,21 @@ void main() {
         ic = outer_tile - batch_idx * blocks_n;
     } else {
         const uint blocks_m = (p.M + BM - 1) / BM;
-        // L2-friendly workgroup scheduling
         const uint blocks_n = (p.N + BN - 1) / BN;
 #if defined(MULMAT_QUANT)
         const uint a_panel_bytes = (BM * p.K / mm_quant_k()) * MmABlockBytes;
 #elif defined(DATA_A_F32)
         const uint a_panel_bytes = BM * p.K * 4;
+#elif defined(DATA_B_F8_E4M3)
+        const uint a_panel_bytes = BM * p.K;
 #elif QUANT_K == 1
         const uint a_panel_bytes = BM * p.K * 2;
 #else
         const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 16;
 #endif
-        const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
-        const uint tiles_per_group = group_m * blocks_n;
-        const uint lin = gl_WorkGroupID.y * blocks_m + (gl_WorkGroupID.x % blocks_m);
-        const uint group_id = lin / tiles_per_group;
-        const uint first_m = group_id * group_m;
-        const uint gsize = min(blocks_m - first_m, group_m);
-        const uint in_group = lin - group_id * tiles_per_group;
-        ir = first_m + in_group % gsize;
-        ic = in_group / gsize;
+        const uvec2 tile = remap_matmul_tile(blocks_m, blocks_n, a_panel_bytes, GROUP_A_BUDGET);
+        ir = tile.x;
+        ic = tile.y;
         batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
         ik = group_idx / blocks_m;
     }
@@ -363,6 +480,11 @@ void main() {
     const uint ik = gl_WorkGroupID.x / blocks_m;
     const uint ir = gl_WorkGroupID.x % blocks_m;
 #endif
+
+    // A partial last tile row would take the slow clamped path, so move it back to end at M.
+    // It then overlaps the previous tile row, so that tile row stops storing where the moved tile row starts.
+    const uint row_base = ((ir + 1) * BM > p.M && p.M >= BM) ? p.M - BM : ir * BM;
+    const uint store_m = ((ir + 1) * BM < p.M && (ir + 2) * BM > p.M) ? p.M - BM : p.M;
 
 #ifdef MUL_MAT_ID
     load_row_ids(row_begin);
@@ -393,7 +515,11 @@ void main() {
     uint pos_a = expert_idx * (p.batch_stride_a / qk);
     uint pos_b = 0;
 #else
+#ifdef DATA_B_F8_E4M3
+    uint pos_a = i02 * (p.batch_stride_a / qk) + i03 * p.stride_a_3;
+#else
     uint pos_a = batch_idx_a * (p.batch_stride_a / qk);
+#endif
     uint pos_b = batch_idx * p.batch_stride_b;
     uint pos_d = batch_idx * p.batch_stride_d;
     if (!stream_k) {
@@ -405,8 +531,17 @@ void main() {
     // pos_a is a byte offset into the raw buffer; strides stay in block units
     pos_a *= MmABlockBytes;
 #endif
+#if defined(DATA_B_F8_E4M3) && !defined(MUL_MAT_ID)
+    // Dense e4m3 B is bound as uvec4, so that its loads are 16 bytes wide.
+    pos_b /= 16;
+#endif
 
+#ifdef DATA_B_F8_E4M3
+    // The A strides are in 16-byte units, and the layout stride is in e4m3 elements.
+    uint stride_a = p.stride_a * 16;
+#else
     uint stride_a = p.stride_a / qk;
+#endif
     uint stride_b = p.stride_b;
 
     // Hint to the compiler that values are aligned (want 16B alignment).
@@ -415,7 +550,7 @@ void main() {
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
         stride_a &= ~7;
 #endif
-        stride_b &= ~7;
+        stride_b &= ~(B_ELEMS_16B - 1);
     }
 
     // Create layouts for both clamped and unclamped accesses
@@ -443,7 +578,7 @@ void main() {
     // Bounds check B against padded_N, but bounds check D against N.
     tensorLayoutB = setTensorLayoutDimensionNV(tensorLayoutB, p.padded_N, end_k);
 #endif
-    tensorLayoutD = setTensorLayoutDimensionNV(tensorLayoutD, p.N, p.M);
+    tensorLayoutD = setTensorLayoutDimensionNV(tensorLayoutD, p.N, store_m);
     tensorLayoutAClamp = setTensorLayoutDimensionNV(tensorLayoutAClamp, p.M, end_k);
 #ifndef MUL_MAT_ID
     tensorLayoutBClamp = setTensorLayoutDimensionNV(tensorLayoutBClamp, p.padded_N, end_k);
@@ -463,16 +598,20 @@ void main() {
 
     bool fast_path = stream_k;
     if (!stream_k) {
-        fast_path = (ir + 1) * BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
+        fast_path = row_base + BM <= p.M && (ic + 1) * BN <= p.padded_N && (start_k % START_ALIGN_K) == 0 && (end_k % BK) == 0 &&
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
-                    (stride_a % 8) == 0 &&
+                    (stride_a % 8) == 0 && (pos_a % 8) == 0 &&
 #endif
-                    (stride_b % 8) == 0;
+                    // FP8 pos_b is already in 16-byte uvec4 units.
+#ifndef DATA_B_F8_E4M3
+                    (pos_b % B_ELEMS_16B) == 0 &&
+#endif
+                    (stride_b % B_ELEMS_16B) == 0;
     }
     if (fast_path) {
         // Hint to the compiler that values are aligned (want 16B alignment)
         start_k &= ~(START_ALIGN_K-1);
-        stride_b &= ~7;
+        stride_b &= ~(B_ELEMS_16B - 1);
 #if !defined(MULMAT_QUANT) && QUANT_K == 1
         stride_a &= ~7;
 #endif
@@ -485,7 +624,7 @@ void main() {
 
         // fetch scale values for a tile of quants. These will be copied into shared memory.
         // The fetches and stores are pipelined to hide the latency.
-        fetch_scales(ir * BM, pos_a, stride_a, start_k, tid, true);
+        fetch_scales(row_base, pos_a, stride_a, start_k, tid, true);
 
         if (!stream_k && enable_smaller_matrices && ic * BN + BNover4 >= p.N) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(0.0);
@@ -493,7 +632,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -501,7 +640,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover4, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -516,7 +655,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover4, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -526,9 +665,14 @@ void main() {
             [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-            coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            APPLY_SCALES(mat_d);
 
-            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover4, ir * BM, BM), tensorViewTranspose);
+#if defined(DATA_D_BF16)
+            coopMatPerElementNV(mat_d, mat_d, perElemOpDst, pos_d, row_base, store_m, ic);
+#else
+            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover4, row_base, BM), tensorViewTranspose);
+#endif
             return;
         } else if (!stream_k && enable_smaller_matrices && ic * BN + BNover2 >= p.N) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(0.0);
@@ -536,7 +680,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -544,7 +688,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover2, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -559,7 +703,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BNover2, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -569,9 +713,14 @@ void main() {
             [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-            coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            APPLY_SCALES(mat_d);
 
-            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover2, ir * BM, BM), tensorViewTranspose);
+#if defined(DATA_D_BF16)
+            coopMatPerElementNV(mat_d, mat_d, perElemOpDst, pos_d, row_base, store_m, ic);
+#else
+            coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover2, row_base, BM), tensorViewTranspose);
+#endif
             return;
         } else {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
@@ -580,7 +729,7 @@ void main() {
 
                 store_scales(tid);
                 if (block_k + UNROLL_K < end_k) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + UNROLL_K, tid, true);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + UNROLL_K, tid, true);
                 }
 
                 // Manually partial unroll
@@ -588,7 +737,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BN, block_k, BK), tensorViewTranspose);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -603,7 +752,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BN, block_k, BK), tensorViewTranspose);
 
                 sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -613,26 +762,45 @@ void main() {
             [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-            coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+            coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+            APPLY_SCALES(mat_d);
 
             if (stream_k) {
-                if (stream_k_tile_k_unit + stream_k_tile_k_units != p.k_units_per_tile) {
+                const bool incomplete = stream_k_tile_k_unit + stream_k_tile_k_units != p.k_units_per_tile;
+                uint scratch_group = group_idx;
+#if defined(DATA_D_BF16)
+                const bool completes_split = !incomplete && stream_k_tile_k_unit != 0;
+                // A workgroup can finish one split tile and start another.
+                if (completes_split) {
+                    scratch_group += gl_NumWorkGroups.x;
+                }
+#else
+                const bool completes_split = false;
+#endif
+                if (incomplete || completes_split) {
                     tensorLayoutNV<2> tensorLayoutS = createTensorLayoutNV(2);
                     tensorLayoutS = setTensorLayoutDimensionNV(tensorLayoutS, BN, BM);
                     tensorLayoutS = setTensorLayoutStrideNV(tensorLayoutS, BM, 1);
-                    coopMatStoreTensorNV(mat_d, data_s, group_idx * BM * BN, tensorLayoutS, tensorViewTranspose);
+                    coopMatStoreTensorNV(mat_d, data_s, scratch_group * BM * BN, tensorLayoutS, tensorViewTranspose);
                 } else {
-                    coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+#if defined(DATA_D_BF16)
+                    coopMatPerElementNV(mat_d, mat_d, perElemOpDst, pos_d, row_base, store_m, ic);
+#else
+                    coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
+#endif
                 }
             } else {
-                coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+#if defined(DATA_D_BF16)
+                coopMatPerElementNV(mat_d, mat_d, perElemOpDst, pos_d, row_base, store_m, ic);
+#else
+                coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
+#endif
             }
         }
     } else
 #endif // !defined(MUL_MAT_ID)
     {
         tensorLayoutA = setTensorLayoutStrideNV(tensorLayoutA, stride_a, 1);
-
         tensorLayoutAClamp = setTensorLayoutStrideNV(tensorLayoutAClamp, stride_a, 1);
 
         tensorLayoutB = setTensorLayoutStrideNV(tensorLayoutB, stride_b, 1);
@@ -643,7 +811,7 @@ void main() {
 
         uint k_iters = (end_k - start_k + BK - 1) / BK;
 
-        fetch_scales(ir * BM, pos_a, stride_a, start_k, tid, false);
+        fetch_scales(row_base, pos_a, stride_a, start_k, tid, false);
         store_scales(tid);
 
 #ifdef MUL_MAT_ID
@@ -658,14 +826,14 @@ void main() {
                     store_scales(tid);
                 }
                 if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
                 }
 
-                if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+                if (row_base + BM <= p.M && block_k + BK <= end_k) {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover4, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -673,7 +841,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover4, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover4, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -683,12 +851,13 @@ void main() {
             [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-            // Convert from ACC_TYPE to D_TYPE
-            coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d;
-            mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            // Convert to f32 for the output store.
+            coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d;
+            mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            APPLY_SCALES(mat_d);
 
             // Call callback to store each element, remapping row through shared memory
-            coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+            coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
             return;
         }
         if (ic * BN + BNover2 >= _ne1) {
@@ -702,14 +871,14 @@ void main() {
                     store_scales(tid);
                 }
                 if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                    fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                    fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
                 }
 
-                if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+                if (row_base + BM <= p.M && block_k + BK <= end_k) {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover2, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -717,7 +886,7 @@ void main() {
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                     coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BNover2, gl_MatrixUseB> mat_b;
 
-                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                    coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
                     coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BNover2, block_k, BK), tensorViewTranspose DECODEFUNCB);
 
                     sum = coopMatMulAdd(mat_a, mat_b, sum);
@@ -727,12 +896,13 @@ void main() {
             [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-            // Convert from ACC_TYPE to D_TYPE
-            coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d;
-            mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            // Convert to f32 for the output store.
+            coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d;
+            mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            APPLY_SCALES(mat_d);
 
             // Call callback to store each element, remapping row through shared memory
-            coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+            coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
             return;
         }
 #endif
@@ -746,14 +916,14 @@ void main() {
                 store_scales(tid);
             }
             if (block_k + BK < end_k && ((block_k + BK) % qk) == 0) {
-                fetch_scales(ir * BM, pos_a, stride_a, block_k + BK, tid, false);
+                fetch_scales(row_base, pos_a, stride_a, block_k + BK, tid, false);
             }
 
-            if ((ir + 1) * BM <= p.M && block_k + BK <= end_k) {
+            if (row_base + BM <= p.M && block_k + BK <= end_k) {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, row_base, BM, block_k, BK) DECODEFUNCA);
 #ifdef MUL_MAT_ID
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BN, block_k, BK), tensorViewTranspose DECODEFUNCB);
 #else
@@ -765,7 +935,7 @@ void main() {
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
                 coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
 
-                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, ir * BM, BM, block_k, BK) DECODEFUNCA);
+                coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutAClamp, row_base, BM, block_k, BK) DECODEFUNCA);
 #ifdef MUL_MAT_ID
                 coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, 0, BN, block_k, BK), tensorViewTranspose DECODEFUNCB);
 #else
@@ -779,15 +949,20 @@ void main() {
         [[unroll]] for (uint i = 0; i < sum.length(); ++i) { sum[i] = clamp(sum[i], -ACC_TYPE_MAX, ACC_TYPE_MAX); }
 #endif
 
-        // Convert from ACC_TYPE to D_TYPE
-        coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d;
-        mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+        // Convert to f32 for the output store.
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d;
+        mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+        APPLY_SCALES(mat_d);
 
 #ifdef MUL_MAT_ID
         // Call callback to store each element, remapping row through shared memory
-        coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
+        coopMatPerElementNV(mat_d, mat_d, perElemOpD, row_base, store_m, ic);
 #else
-        coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
+#if defined(DATA_D_BF16)
+        coopMatPerElementNV(mat_d, mat_d, perElemOpDst, pos_d, row_base, store_m, ic);
+#else
+        coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, row_base, BM), tensorViewTranspose);
+#endif
 #endif
     }
 #ifndef MUL_MAT_ID

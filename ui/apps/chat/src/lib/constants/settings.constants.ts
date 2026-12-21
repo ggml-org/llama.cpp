@@ -11,7 +11,6 @@ import { TOOL_CALL_SHOWN_ARG_DEFAULT } from '@ggml-org/llama-harness';
 import { VOICE_MICROPHONE_AUTO } from '@ggml-org/llama-voice';
 import AudioLines from '@lucide/svelte/icons/audio-lines';
 import Code from '@lucide/svelte/icons/code';
-import Database from '@lucide/svelte/icons/database';
 import Funnel from '@lucide/svelte/icons/funnel';
 import ListRestart from '@lucide/svelte/icons/list-restart';
 import Mic from '@lucide/svelte/icons/mic';
@@ -20,8 +19,16 @@ import Moon from '@lucide/svelte/icons/moon';
 import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SlidersVertical from '@lucide/svelte/icons/sliders-vertical';
 import Sun from '@lucide/svelte/icons/sun';
+import Tags from '@lucide/svelte/icons/tags';
 import TextCursorInput from '@lucide/svelte/icons/text-cursor-input';
-import { SettingsPlatform, SyncableParameterType, VoiceInputMode } from '#lib/enums/index.ts';
+import Type from '@lucide/svelte/icons/type';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
+import {
+	ModelNameStyle,
+	SettingsPlatform,
+	SyncableParameterType,
+	VoiceInputMode
+} from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import { ColorMode } from '#lib/enums/ui.enums.ts';
 import type {
@@ -34,11 +41,18 @@ import type {
 
 /** Settings sections — slug is the routing identity, title is the display label. */
 export const SETTINGS_SECTIONS = {
-	AGENTIC: { slug: 'agentic', title: 'Agentic' },
+	AGENTIC: { slug: 'agentic', title: 'Agent' },
+	// what is sent and read: the advanced settings' Writing and Messages, together
+	CHAT: { slug: 'chat', title: 'Chat' },
+	COMPOSER: { slug: 'composer', title: 'Writing' },
 	DEVELOPER: { slug: 'developer', title: 'Developer' },
 	DISPLAY: { slug: 'display', title: 'Display' },
+	// the slug stays: it is the routing identity, the title is what the user reads
+	EXTENSIONS: { slug: 'extensions', title: 'MCP' },
 	GENERAL: { slug: 'general', title: 'General' },
-	IMPORT_EXPORT: { slug: 'import-export', title: 'Import/Export' },
+	IMPORT_EXPORT: { slug: 'import-export', title: 'Data' },
+	MESSAGES: { slug: 'messages', title: 'Messages' },
+	MODELS: { slug: 'models', title: 'Models' },
 	SAMPLING_PENALTIES: { slug: 'sampling-penalties', title: 'Sampling & Penalties' },
 	TOOLS: { slug: 'tools', title: 'Tools' },
 	VOICE: { slug: 'voice', title: 'Voice' }
@@ -46,10 +60,15 @@ export const SETTINGS_SECTIONS = {
 
 export const SETTINGS_SECTION_SLUGS = {
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.slug,
+	CHAT: SETTINGS_SECTIONS.CHAT.slug,
+	COMPOSER: SETTINGS_SECTIONS.COMPOSER.slug,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.slug,
 	DISPLAY: SETTINGS_SECTIONS.DISPLAY.slug,
+	EXTENSIONS: SETTINGS_SECTIONS.EXTENSIONS.slug,
 	GENERAL: SETTINGS_SECTIONS.GENERAL.slug,
 	IMPORT_EXPORT: SETTINGS_SECTIONS.IMPORT_EXPORT.slug,
+	MESSAGES: SETTINGS_SECTIONS.MESSAGES.slug,
+	MODELS: SETTINGS_SECTIONS.MODELS.slug,
 	SAMPLING_PENALTIES: SETTINGS_SECTIONS.SAMPLING_PENALTIES.slug,
 	TOOLS: SETTINGS_SECTIONS.TOOLS.slug,
 	VOICE: SETTINGS_SECTIONS.VOICE.slug
@@ -57,17 +76,19 @@ export const SETTINGS_SECTION_SLUGS = {
 
 export const SETTINGS_SECTION_TITLES = {
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.title,
+	CHAT: SETTINGS_SECTIONS.CHAT.title,
+	COMPOSER: SETTINGS_SECTIONS.COMPOSER.title,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.title,
 	DISPLAY: SETTINGS_SECTIONS.DISPLAY.title,
+	EXTENSIONS: SETTINGS_SECTIONS.EXTENSIONS.title,
 	GENERAL: SETTINGS_SECTIONS.GENERAL.title,
 	IMPORT_EXPORT: SETTINGS_SECTIONS.IMPORT_EXPORT.title,
+	MESSAGES: SETTINGS_SECTIONS.MESSAGES.title,
+	MODELS: SETTINGS_SECTIONS.MODELS.title,
 	SAMPLING_PENALTIES: SETTINGS_SECTIONS.SAMPLING_PENALTIES.title,
 	TOOLS: SETTINGS_SECTIONS.TOOLS.title,
 	VOICE: SETTINGS_SECTIONS.VOICE.title
 } as const;
-
-/** The action that opens the MCP servers, under the Enable MCP setting. */
-export const MANAGE_MCP_SERVERS_LABEL = 'Manage MCP servers';
 
 export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 	// General
@@ -77,6 +98,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			{
 				defaultValue: ColorMode.SYSTEM,
 				help: 'Choose the color theme for the interface. You can choose between System (follows your device settings), Light, or Dark.',
+				isEssential: true,
 				key: SETTINGS_KEYS.THEME,
 				label: 'Theme',
 				options: [
@@ -95,10 +117,32 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				defaultValue: false,
+				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
+				key: SETTINGS_KEYS.ENABLE_MCP,
+				label: 'Enable MCP and browser tools',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Adds Models to the sidebar, to load and configure models.',
+				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
+				label: 'Enable Models Manager',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Let the search look for models on Hugging Face too, besides the suggested ones.',
+				key: SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS,
+				label: 'Search Hugging Face models',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
 				defaultValue: '',
-				help: 'The starting message that defines how model should behave.',
+				help: 'Tells the model how to respond.',
+				isEssential: true,
 				key: SETTINGS_KEYS.SYSTEM_MESSAGE,
-				label: 'System Message',
+				label: 'System message',
 				placeholder:
 					'You are a helpful assistant. Answer briefly and ask when something is unclear.',
 				type: SettingsFieldType.TEXTAREA
@@ -112,7 +156,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: 2500,
+				defaultValue: 3000,
 				help: 'On pasting long text, it will be converted to a file. You can control the file length by setting the value of this parameter. Value 0 means disable.',
 				key: SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN,
 				label: 'Paste long text to file length',
@@ -120,7 +164,8 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: true,
-				help: 'Use Enter to send messages, and Shift + Enter or Ctrl/Cmd + Enter for new lines. When disabled, and always on a touch screen, Enter adds a line and Ctrl/Cmd + Enter sends.',
+				help: 'When off, Enter adds a new line and Ctrl/Cmd + Enter sends.',
+				isEssential: true,
 				key: SETTINGS_KEYS.SEND_ON_ENTER,
 				label: 'Send message on Enter',
 				platform: SettingsPlatform.DESKTOP,
@@ -131,42 +176,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Render the markdown in the message input as you write it: every line but the one you are on shows as it will look in the conversation. When disabled, the input shows the plain markdown text.',
 				key: SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
 				label: 'Live markdown preview in the message input',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Show the microphone beside the send button while the message is empty, whenever voice input is available (see Voice).',
-				key: SETTINGS_KEYS.AUTO_MIC_ON_EMPTY,
-				label: 'Show microphone on empty input',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Enable "Continue" button for assistant messages, including reasoning models.',
-				isExperimental: true,
-				key: SETTINGS_KEYS.ENABLE_CONTINUE_GENERATION,
-				label: 'Enable "Continue" button',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Show Models in the sidebar and "Manage models" in the model selector, to see, load and configure the models on the server.',
-				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
-				label: 'Show Models',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Show Discover Models on the Models page, to browse and download HuggingFace GGUF models. Turns Models and the Hugging Face Hub API on while it is enabled. Only available in router mode.',
-				key: SETTINGS_KEYS.ENABLE_DISCOVER_MODELS,
-				label: 'Enable Discover Models',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Fetch model display data (avatars, context length, chat template) and everything in the Discover Models view from the Hugging Face Hub API. Locked on while Discover Models is enabled; can be turned on alone for just the display data.',
-				key: SETTINGS_KEYS.USE_HUGGING_FACE_HUB,
-				label: 'Use the Hugging Face Hub API',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -214,21 +223,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: COMPACTION.DEFAULT_PRESERVED_STEPS,
-				help: 'Last steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results.',
+				help: `Last steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results. Past ${COMPACTION.RETAINED_CONTEXT_PERCENT}% of the model context, the older ones are summarized too.`,
 				isPositiveInteger: true,
 				key: SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS,
 				label: 'Compaction preserved steps',
 				type: SettingsFieldType.INPUT
 			},
 			{
-				defaultValue: false,
-				help: 'When copying a message with text attachments, combine them into a single plain text string instead of a special format that can be pasted back as attachments.',
-				key: SETTINGS_KEYS.COPY_TEXT_ATTACHMENTS_AS_PLAIN_TEXT,
-				label: 'Copy text attachments as plain text',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
+				defaultValue: true,
 				help: 'Parse PDF as image instead of text. Automatically falls back to text processing for non-vision models.',
 				key: SETTINGS_KEYS.PDF_AS_IMAGE,
 				label: 'Parse PDF as image',
@@ -247,11 +249,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
-				defaultValue: 0,
-				help: 'Images larger than this will be resized before sending to server. Set to 0 to disable.',
-				key: SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
-				label: 'Maximum image resolution (megapixels)',
-				type: SettingsFieldType.INPUT
+				defaultValue: false,
+				help: '',
+				isEssential: true,
+				key: SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
+				label: 'Show advanced settings',
+				// the phone's sheet has an Advanced page of its own instead
+				platform: SettingsPlatform.DESKTOP,
+				type: SettingsFieldType.CHECKBOX
 			}
 		],
 		slug: SETTINGS_SECTION_SLUGS.GENERAL,
@@ -263,76 +268,34 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: true,
-				help: 'Display generation statistics (tokens/second, token count, duration) below each assistant message.',
+				help: 'Speed and token counts under each reply.',
+				isEssential: true,
 				key: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				label: 'Show message generation statistics',
+				label: 'Show statistics',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
 				dependsOn: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				help: 'Display per-turn statistics (tokens, duration) under each turn in agentic responses. Shown only when "Show message generation statistics" is enabled.',
+				help: 'Display per-turn statistics (tokens, duration) under each turn in agentic responses. Shown only when "Show statistics" is on.',
 				key: SETTINGS_KEYS.SHOW_AGENTIC_TURN_STATS,
 				label: 'Show statistics for individual agentic turns',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
-				dependsOn: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				help: 'Keep the generation statistics under every message in view. When off, they show under the latest exchange and appear on earlier messages when you point at them. Message actions always work that way.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS,
-				label: 'Always show message statistics',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Expand thought process by default when generating messages.',
-				key: SETTINGS_KEYS.SHOW_THOUGHT_IN_PROGRESS,
-				label: 'Show thought in progress',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Expand tool call details while the call is being generated and executed, and collapse them again once its result is in. Mirrors "Show thought in progress". Tool calls you expand or collapse by hand keep your choice.',
-				key: SETTINGS_KEYS.SHOW_TOOL_CALL_IN_PROGRESS,
-				label: 'Show tool call in progress',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep tool call details expanded after completion. Takes precedence over "Show tool call in progress", which only covers the in-flight phases.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_TOOL_CALL_CONTENT,
-				label: 'Always show tool call content',
+				help: 'Expand the thought process and the tool calls of a reply while it generates, and fold them again once it is done. Sections you expand or collapse by hand keep your choice.',
+				key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
+				label: 'Show work in progress',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: TOOL_CALL_SHOWN_ARG_DEFAULT,
-				help: 'A tool call\'s line shows this argument when the call has it, for any tool, built-in or MCP. Calls without it read as a plain sentence, e.g. "Read package.json". Settings > Tools can pick another argument for each tool. Leave it empty to always use the sentence.',
+				help: 'A tool call\'s line shows this argument when the call has it, for any tool, built-in or MCP. Calls without it read as a plain sentence, e.g. "Read package.json". The tools panel beside the chat form can pick another argument for each tool. Leave it empty to always use the sentence.',
 				key: SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG,
 				label: 'Tool call argument to show',
 				placeholder: 'None',
 				type: SettingsFieldType.INPUT
-			},
-			{
-				defaultValue: true,
-				help: 'Render user messages using markdown formatting in the chat. Turn this off to keep a message exactly as typed; @-mention badges show either way.',
-				key: SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-				label: 'Render user content as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Render the reasoning/thinking block content as formatted Markdown instead of plain text.',
-				key: SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-				label: 'Render thinking as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Always display code blocks at their full natural height, overriding any height limits.',
-				key: SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS,
-				label: 'Use full height code blocks',
-				type: SettingsFieldType.CHECKBOX
 			},
 			{
 				defaultValue: false,
@@ -342,49 +305,24 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: true,
-				help: 'On desktop, keep a one-line message on the same row as the + button, the model selector and the send button. A second line, or a line too long for the row, brings back the two-row form.',
-				key: SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM,
-				label: 'Single-row chat form for short messages',
-				platform: SettingsPlatform.DESKTOP,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
-				help: 'Always keep the sidebar visible on desktop instead of auto-hiding it.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
-				label: 'Always show sidebar on desktop',
-				platform: SettingsPlatform.DESKTOP,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Show open chats as browser-style tabs above the conversation, one per open chat. When disabled, only one chat is shown at a time.',
+				help: 'Show open chats as tabs above the conversation.',
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',
 				platform: SettingsPlatform.DESKTOP,
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: false,
-				help: 'Display full raw model identifiers (e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0") instead of parsed names with badges.',
-				key: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				label: 'Show raw model names',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Display quantization badges (e.g. Q8_0, Q4_K_M) next to model names throughout the interface.',
-				key: SETTINGS_KEYS.SHOW_MODEL_QUANTIZATION,
-				label: 'Show model quantization information',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Display model tags (e.g. "vision", "reasoning") next to model names throughout the interface.',
-				key: SETTINGS_KEYS.SHOW_MODEL_TAGS,
-				label: 'Show model tags',
-				type: SettingsFieldType.CHECKBOX
+				defaultValue: ModelNameStyle.SHORT,
+				help: 'Short: the name alone. Detailed: the organization and every badge too. Raw: the full identifier, e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0".',
+				key: SETTINGS_KEYS.MODEL_NAME_STYLE,
+				label: 'Model names',
+				options: [
+					{ icon: Type, label: 'Short', value: ModelNameStyle.SHORT },
+					{ icon: Tags, label: 'Detailed', value: ModelNameStyle.DETAILED },
+					{ icon: Code, label: 'Raw', value: ModelNameStyle.RAW }
+				],
+				type: SettingsFieldType.SELECT
 			},
 			{
 				defaultValue: false,
@@ -394,32 +332,10 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: true,
-				help: 'Display the organization name alongside model names in the model selector, in the trigger and in the model rows.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
-				label: 'Show organization name in model selector',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep the organization name on a phone too, where the model selector is narrow. Applies only while the organization name is shown.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-				label: 'Show organization name on mobile',
-				platform: SettingsPlatform.MOBILE,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
 				help: 'Display the current build version in the bottom-right corner of the interface.',
 				key: SETTINGS_KEYS.SHOW_BUILD_VERSION,
 				label: 'Show build version information',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display the full file system path inside file and folder @-mention badges instead of just the file or folder name.',
-				key: SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS,
-				label: 'Show full path in mentions',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -439,7 +355,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: VoiceInputMode.AUTO,
-				help: 'Automatic sends your voice to a model that understands audio, as a voice message with its transcript, and turns it into text in the message input for any other model. Always dictate turns it into text for every model, so only the text reaches the chat.',
+				details:
+					'Automatic sends your voice to a model that understands audio, as a voice message with its transcript, and turns it into text in the message input for any other model. Always dictate turns it into text for every model, so only the text reaches the chat.',
+				help: 'How your voice reaches the chat.',
 				key: SETTINGS_KEYS.VOICE_INPUT_MODE,
 				label: 'Voice input',
 				options: [
@@ -450,7 +368,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: VOICE_TRANSCRIPTION_MODEL_AUTO,
-				help: 'The model that turns speech into text when the chat model has no audio input. Automatic uses a model with audio input that is already loaded, so dictating loads nothing.',
+				details:
+					'Automatic uses a model with audio input that is already loaded, so dictating loads nothing. Only models with audio input are listed. A model you pick is loaded when you dictate, alongside the chat model; a server that keeps one model at a time (--models-max 1) unloads the chat model to do it.',
+				help: 'Turns speech into text for a chat model without audio input.',
 				key: SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL,
 				label: 'Transcription model',
 				standaloneField: false,
@@ -458,7 +378,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: VOICE_MICROPHONE_AUTO,
-				help: "The microphone you record from. Automatic takes the system's default one, unless that is a Bluetooth headset's: recording from it switches the headset to its call mode, which plays music in low quality, so the built-in microphone is used instead.",
+				details:
+					"Automatic takes the system's default microphone, unless that is a Bluetooth headset's: recording from it switches the headset to its call mode, which plays music in low quality, so the built-in microphone is used instead.",
+				help: 'The microphone you record from.',
 				key: SETTINGS_KEYS.VOICE_MICROPHONE,
 				label: 'Microphone',
 				standaloneField: false,
@@ -469,13 +391,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Write down what was said in each voice message, to read under its waveform. The chat model writes it, and a model without audio input gets it in place of the audio.',
 				key: SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES,
 				label: 'Transcribe voice messages',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Show the transcript of a voice message folded under its waveform, to open on hover or with a tap, instead of open.',
-				key: SETTINGS_KEYS.VOICE_COLLAPSE_TRANSCRIPTS,
-				label: 'Collapse transcripts',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -524,7 +439,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: '[]',
-				help: `Configure MCP servers as a JSON list. Edit them with ${MANAGE_MCP_SERVERS_LABEL}.`,
+				help: `Configure MCP servers as a JSON list. Edit them in the ${SETTINGS_SECTION_TITLES.EXTENSIONS} section.`,
 				key: SETTINGS_KEYS.MCP_SERVERS,
 				label: 'MCP servers',
 				standaloneField: false,
@@ -548,10 +463,21 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: false,
-				help: 'Let chats use the tools, prompts and resources of MCP servers. While it is off, no MCP server is connected.',
-				key: SETTINGS_KEYS.ENABLE_MCP,
-				label: 'Enable MCP',
+				help: 'Summarize an agentic conversation once it reaches the budget below: before a message goes out, between the steps of a run, and when a run ends. A run that overflows the model context is compacted and runs again once.',
+				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
+				label: 'Compact automatically',
 				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: COMPACTION.DEFAULT_BUDGET_PERCENT,
+				help: 'The percentage of the model context an agentic conversation may hold, keeping room for a response of Max tokens when that is set. Past it the conversation is compacted; below it nothing is summarized.',
+				isPositiveInteger: true,
+				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
+				label: 'Auto-compact context budget (%)',
+				max: COMPACTION.MAX_BUDGET_PERCENT,
+				min: COMPACTION.MIN_BUDGET_PERCENT,
+				placeholder: `${COMPACTION.DEFAULT_BUDGET_PERCENT}`,
+				type: SettingsFieldType.INPUT
 			},
 			{
 				defaultValue: DEFAULT_AGENTIC_CONFIG.maxTurns,
@@ -584,13 +510,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		slug: SETTINGS_SECTION_SLUGS.AGENTIC,
 		title: SETTINGS_SECTION_TITLES.AGENTIC
 	},
-	// Import/Export
+	// MCP: the servers come from the extension registry, not from settings
 	{
-		icon: Database,
+		icon: McpLogo,
 		settings: [],
-		slug: SETTINGS_SECTION_SLUGS.IMPORT_EXPORT,
-		title: SETTINGS_SECTION_TITLES.IMPORT_EXPORT
+		slug: SETTINGS_SECTION_SLUGS.EXTENSIONS,
+		title: SETTINGS_SECTION_TITLES.EXTENSIONS
 	},
+
 	// Sampling
 	{
 		icon: Funnel,
@@ -876,6 +803,11 @@ export const SETTING_CONFIG_INFO: Record<string, string> = Object.fromEntries(
 	getAllSettings().map((s) => [s.key, s.help])
 ) as Record<string, string>;
 
+/** The longer explanation of the settings that have one, for the info tooltip beside the title. */
+export const SETTING_CONFIG_DETAILS: Record<string, string> = Object.fromEntries(
+	getAllSettings().flatMap((s) => (s.details ? [[s.key, s.details]] : []))
+);
+
 /** Sidebar sections + field configs (as consumed by UI). */
 function toSettingsSection(section: SettingsSectionEntry): SettingsSection {
 	return {
@@ -883,12 +815,15 @@ function toSettingsSection(section: SettingsSectionEntry): SettingsSection {
 			.filter((s) => s.standaloneField !== false)
 			.map((s) => ({
 				dependsOn: s.dependsOn,
+				details: s.details,
 				help: s.help,
+				isEssential: s.isEssential,
 				isExperimental: s.isExperimental,
 				isPositiveInteger: s.isPositiveInteger,
 				isPrivate: s.isPrivate,
 				key: s.key,
 				label: s.label,
+				lockedBy: s.lockedBy,
 				max: s.max,
 				min: s.min,
 				options: s.options as SettingsFieldConfig['options'],
@@ -906,16 +841,25 @@ function toSettingsSection(section: SettingsSectionEntry): SettingsSection {
 /** Sidebar sections in custom display order (the registry array order). */
 export const SETTINGS_CHAT_SECTIONS: SettingsSection[] = SETTINGS_REGISTRY.map(toSettingsSection);
 
-/** The sections to show: without the agentic features there are no tools, no loop and no MCP to set up, which are all in Tools and Agentic. */
-export function settingsChatSections(agentic: boolean): SettingsSection[] {
-	if (agentic) return SETTINGS_CHAT_SECTIONS;
+/** General lists the essential settings by kind: the choices, the switches, then the texts. */
+const ESSENTIAL_TYPE_ORDER: readonly SettingsFieldType[] = [
+	SettingsFieldType.SELECT,
+	SettingsFieldType.CHECKBOX,
+	SettingsFieldType.TEXTAREA
+];
+const FIRST_LEVEL_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
+	(section) => section.fields ?? []
+).filter((field) => field.isEssential);
 
-	return SETTINGS_CHAT_SECTIONS.filter(
-		(section) =>
-			section.slug !== SETTINGS_SECTION_SLUGS.TOOLS &&
-			section.slug !== SETTINGS_SECTION_SLUGS.AGENTIC
-	);
-}
+/** The switch that lists the advanced sections in the menu, at the bottom of General. */
+export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
+	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
+);
+
+/** The few settings most people change, from every section, as General lists them. */
+export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
+	(field) => !SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
+).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
 
 /** INPUT-type settings whose value is a number. */
 export const NUMERIC_FIELDS = getAllSettings()
