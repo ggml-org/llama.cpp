@@ -156,6 +156,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", env_type::INT},
     {"GGML_OPENVINO_PROFILING", env_type::INT},
     {"GGML_OPENVINO_GDN_DECOMPOSE_CHUNK", env_type::INT},
+    {"GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
     // Switches
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},

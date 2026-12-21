@@ -102,8 +102,10 @@ ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
     // rare with 256 experts, so the pool is off by default.
     moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
     // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); a
-    // 128-token chunk gives each of 256 experts about 4 tokens, so one small size is enough.
-    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", "16"});
+    // 128-token chunk gives each of 256 experts about 4 tokens, so one small size is enough. The size can be changed
+    // with GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK; GGML_OPENVINO_NPU_CONFIG still wins.
+    const int token_chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", 16);
+    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", std::to_string(token_chunk > 0 ? token_chunk : 16)});
     // tags are appended to the ones that are set
     auto append_tag = [&](const char * key, const std::string & tag) {
         auto it = moe_config.find(key);

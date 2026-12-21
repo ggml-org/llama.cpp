@@ -457,6 +457,9 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, "GGML_OPENVINO_DEBUG_NODE", sizeof("GGML_OPENVINO_DEBUG_NODE"));
         h = fnv1a(h, debug_nodes, strlen(debug_nodes) + 1);
     }
+    if (const int moe_chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", 16); moe_chunk != 16) {
+        h = fnv1a_u64(h, static_cast<uint64_t>(moe_chunk));
+    }
     if (ggml_openvino_is_gpu() && ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) == 0) {
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
     }
