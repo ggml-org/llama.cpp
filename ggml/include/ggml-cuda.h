@@ -38,6 +38,10 @@ GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char 
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
+
+// host memory registered with the device, which the kernels read and write in place; the caller keeps the memory
+// (ptr == NULL and size == 0: an empty buffer of the type, for measuring)
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_from_ptr(int device, void * ptr, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
