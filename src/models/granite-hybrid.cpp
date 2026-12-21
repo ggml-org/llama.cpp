@@ -85,6 +85,9 @@ void llama_model_granite_hybrid::load_arch_tensors(llama_model_loader &) {
             layer.ssm_a = create_tensor(tn(LLM_TENSOR_SSM_A, i), {1, n_ssm_head}, 0);
             layer.ssm_d = create_tensor(tn(LLM_TENSOR_SSM_D, i), {1, n_ssm_head}, 0);
 
+            if (n_group == 0) {
+                throw std::runtime_error(arch_name() + " ssm.group_count must be > 0");
+            }
             layer.ssm_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", i), {d_inner / n_group, n_group}, 0);
 
             // out_proj

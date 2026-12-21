@@ -6611,7 +6611,7 @@ static void ggml_compute_forward_rope_flt(
                 if (!is_vision) {
                     // fill the remain channels with data from src tensor
                     for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
-                        if (i0 == n_offs) {
+                        if (n_dims > 0 && i0 == n_offs) {
                             i0 += n_dims - 2; // skip the rotated channels
                             continue;
                         }

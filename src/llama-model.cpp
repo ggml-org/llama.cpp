@@ -1783,6 +1783,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         hparams.n_embd_head_v_full = hparams.n_embd / hparams.n_head();
         ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full, false);
 
+        if (hparams.n_embd_head_k_full == 0 || hparams.n_embd_head_v_full == 0) {
+            throw std::runtime_error(format("invalid attention head size: key_length = %u, value_length = %u",
+                    hparams.n_embd_head_k_full, hparams.n_embd_head_v_full));
+        }
+
         // sanity check for n_rot (optional)
         hparams.n_rot_full = hparams.n_embd_head_k_full;
 
