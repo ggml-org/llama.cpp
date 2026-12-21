@@ -25,7 +25,9 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
                  uint32_t   n_ubatch,
     const layer_filter_cb & filter_mla,
     const layer_filter_cb & filter_lid,
-    const  layer_reuse_cb & reuse) : unified(unified) {
+    const  layer_reuse_cb & reuse,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap) : unified(unified) {
 
     const auto & hparams = model.hparams;
 
@@ -65,7 +67,7 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
     kv_dsa = std::make_unique<llama_kv_cache_dsa>(
             model, no_alloc, type_k, type_v,
             v_trans, offload, unified, size_dsa, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse);
+            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap);
 
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 

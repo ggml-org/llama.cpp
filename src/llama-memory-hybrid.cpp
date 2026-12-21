@@ -30,7 +30,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+               const char * attn_mmap_dir,
+    const layer_filter_cb & filter_attn_mmap) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -50,7 +52,11 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        attn_mmap_dir,
+        filter_attn_mmap
     )),
     mem_recr(new llama_memory_recurrent(
         model,

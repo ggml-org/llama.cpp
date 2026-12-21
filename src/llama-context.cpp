@@ -404,6 +404,23 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#ifdef _WIN32
+        throw std::runtime_error("kv_offload_dir is not supported on Windows");
+#endif
+        const bool supported =
+            model.arch == LLM_ARCH_QWEN4EXP ||
+            model.arch == LLM_ARCH_DEEPSEEK32 ||
+            model.arch == LLM_ARCH_GLM_DSA ||
+            model.arch == LLM_ARCH_MISTRAL_LARGE4 ||
+            model.arch == LLM_ARCH_DOTS3NOTE ||
+            (model.arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0);
+        if (!supported) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
+        cparams.kv_offload_dir = params.kv_offload_dir;
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -4874,6 +4891,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
