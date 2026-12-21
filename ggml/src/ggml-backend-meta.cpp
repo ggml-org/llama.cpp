@@ -961,6 +961,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return ret;
         }
 
+        if (tensor->op == GGML_OP_NONE) {
+            if (tensor->view_src != nullptr) {
+                // full-tensor view created with ggml_view_tensor (including scheduler alloc_dep nodes),
+                // transparent for the split state regardless of any dummy src[] entries
+                return ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }
+
         std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
@@ -1011,14 +1020,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
         ggml_backend_meta_split_state split_state;
         switch (tensor->op) {
-            case GGML_OP_NONE: {
-                if (tensor->view_src != nullptr) {
-                    // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
-                } else {
-                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-                }
-            } break;
             case GGML_OP_DUP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1493,6 +1494,22 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
             if (ne_sum == 0) {
                 simple_tensors[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
+    }
+
+    if (tensor->extra != nullptr) {
+        // remap .extra links between compute tensors (e.g. scratch tensors from graph_optimize add_scratch)
+        auto it = stc.simple_tensors.find((const ggml_tensor *) tensor->extra);
+        if (it != stc.simple_tensors.end()) {
+            const ggml_tensor * extra_meta = (const ggml_tensor *) tensor->extra;
+            for (size_t j = 0; j < n_simple_bufs; j++) {
+                if (simple_tensors[j]->extra == nullptr) {
+                    simple_tensors[j]->extra = it->second[j];
+                    if (extra_meta->extra == tensor && it->second[j]->extra == nullptr) {
+                        it->second[j]->extra = simple_tensors[j];
+                    }
+                }
             }
         }
     }
@@ -2720,6 +2737,29 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_graph_optimize(
+        ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if (n_backends == 0) {
+        return;
+    }
+
+    ggml_backend_t simple_0 = ggml_backend_meta_simple_backend(backend, 0);
+    auto graph_optimize_0 = simple_0->iface.graph_optimize;
+    if (graph_optimize_0 == nullptr) {
+        return;
+    }
+
+    for (size_t j = 1; j < n_backends; j++) {
+        if (ggml_backend_meta_simple_backend(backend, j)->iface.graph_optimize != graph_optimize_0) {
+            return;
+        }
+    }
+
+    graph_optimize_0(simple_0, cgraph, params);
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2736,7 +2776,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {
