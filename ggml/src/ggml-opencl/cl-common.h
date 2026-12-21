@@ -452,14 +452,16 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+    // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
+    bool sparse_kernels_attempted = false;
+    cl_kernel kernel_flash_attn_sparse_compact = nullptr;
+    cl_kernel kernel_flash_attn_sparse_gather = nullptr;
     // generic prefill tile dims (f16 / f32 paths)
     std::map<std::pair<int, int>, int>       bm;
     std::map<std::pair<int, int>, int>       bn;
     // attempted (variant, (dk, dv))
     // all attempted FA kernels appear here, but those not registered failed compilation
     std::set<std::pair<int, std::pair<int, int>>> variant_attempted;
-    cl_kernel kernel_fa_sparse_compact = nullptr; // FLASH_ATTN_EXT with n_kv_max: union of visible cells
-    cl_kernel kernel_fa_sparse_gather  = nullptr; // ... gathered into dense K/V/mask
 };
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -523,7 +525,6 @@ struct ggml_backend_opencl_context {
     // argmax and argsort are loaded in supports_op; argsort availability depends on the compiled kernel's workgroup limit.
     bool kernels_loaded_argmax = false;
     bool kernels_loaded_argsort = false;
-    bool kernels_loaded_fa_sparse = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
@@ -604,7 +605,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
-    ggml_cl_buffer prealloc_fa_sparse; // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+    // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+    ggml_cl_buffer prealloc_flash_attn_sparse;
     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
     ggml_cl_buffer prealloc_moe_qa;   // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da;   // per-block d  [tok_slots * ne00/32] (half)

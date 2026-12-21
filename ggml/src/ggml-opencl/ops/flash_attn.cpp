@@ -3763,39 +3763,30 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     return true;
 }
 
-static void load_cl_kernels_fa_sparse(ggml_backend_opencl_context * backend_ctx) {
-    if (backend_ctx->kernels_loaded_fa_sparse) {
+static void ggml_opencl_ensure_fa_sparse_kernels(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->fa.sparse_kernels_attempted) {
         return;
     }
-    backend_ctx->kernels_loaded_fa_sparse = true;
+    backend_ctx->fa.sparse_kernels_attempted = true;
+    cl_int err;
+    // no fast math: the visibility test checks for -inf
+    const std::string compile_opts = std::string("-cl-std=CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." +
+        std::to_string(backend_ctx->opencl_c_version.minor);
 
 #ifdef GGML_OPENCL_EMBED_KERNELS
     const std::string kernel_src {
-        #include "fa_sparse.cl.h"
+        #include "flash_attn_sparse.cl.h"
     };
 #else
-    const std::string kernel_src = read_file("fa_sparse.cl");
+    const std::string kernel_src = read_file("flash_attn_sparse.cl");
 #endif
-
-    // no fast math: visibility is a test for -inf
-    const std::string opts = std::string("-cl-std=CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." +
-        std::to_string(backend_ctx->opencl_c_version.minor);
-    cl_program prog = build_program_from_source_ex(
-        backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts, /*fatal=*/false, "fa_sparse");
-    if (!prog) {
-        return;
+    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
+                                                  compile_opts, /*fatal=*/false);
+    if (prog != nullptr) {
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_compact = clCreateKernel(prog, "kernel_flash_attn_sparse_compact", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_gather = clCreateKernel(prog, "kernel_flash_attn_sparse_gather", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
     }
-    cl_int err;
-    cl_kernel compact = clCreateKernel(prog, "kernel_fa_sparse_compact", &err);
-    if (err != CL_SUCCESS) {
-        return;
-    }
-    cl_kernel gather = clCreateKernel(prog, "kernel_fa_sparse_gather", &err);
-    if (err != CL_SUCCESS) {
-        return;
-    }
-    backend_ctx->fa.kernel_fa_sparse_compact = compact;
-    backend_ctx->fa.kernel_fa_sparse_gather  = gather;
 }
 
 // FLASH_ATTN_EXT with n_kv_max (op param 4): every mask row sees at most n_kv_max cells, so the
@@ -3837,8 +3828,8 @@ static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor 
     }
 
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
-    load_cl_kernels_fa_sparse(backend_ctx);
-    if (backend_ctx->fa.kernel_fa_sparse_compact == nullptr || backend_ctx->fa.kernel_fa_sparse_gather == nullptr) {
+    ggml_opencl_ensure_fa_sparse_kernels(backend_ctx);
+    if (backend_ctx->fa.kernel_flash_attn_sparse_compact == nullptr || backend_ctx->fa.kernel_flash_attn_sparse_gather == nullptr) {
         return false;
     }
 
@@ -3855,8 +3846,8 @@ static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor 
     const size_t off_m   = GGML_PAD(off_v + cap*dv*n_hkv*sizeof(ggml_fp16_t), align);
     const size_t total   = off_m + cap*n_mrows*sizeof(ggml_fp16_t);
 
-    backend_ctx->prealloc_fa_sparse.allocate(backend_ctx->context, total);
-    cl_mem scratch = backend_ctx->prealloc_fa_sparse.buffer;
+    backend_ctx->prealloc_flash_attn_sparse.allocate(backend_ctx->context, total);
+    cl_mem scratch = backend_ctx->prealloc_flash_attn_sparse.buffer;
 
     // sub-buffers keep the kernels' pointer arithmetic local; origins honour the device alignment
     auto sub = [&](size_t off, size_t size) {
@@ -3883,26 +3874,25 @@ static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor 
     cl_ulong offm = extram->offset + mask->view_offs;
 
     {
-        cl_kernel kernel = backend_ctx->fa.kernel_fa_sparse_compact;
+        cl_kernel kernel = backend_ctx->fa.kernel_flash_attn_sparse_compact;
         const int      n_kv_i = (int) n_kv;
         const int      n_q_i  = (int) n_q;
         const int      cap_i  = (int) cap;
         const cl_ulong nbm1   = mask->nb[1];
-        int i = 0;
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &extram->data_device));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &offm));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_idx));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_count));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_kv_i));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_q_i));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbm1));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &cap_i));
-        size_t gws[] = { (size_t) (n_kv + 63) / 64 * 64 };
-        size_t lws[] = { 64 };
-        backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extram->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offm));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &m_idx));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &m_count));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(int),      &n_kv_i));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &n_q_i));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &nbm1));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &cap_i));
+        size_t global_work_size[] = { (size_t) (n_kv + 63) / 64 * 64 };
+        size_t local_work_size[] = { 64 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
     }
     {
-        cl_kernel kernel = backend_ctx->fa.kernel_fa_sparse_gather;
+        cl_kernel kernel = backend_ctx->fa.kernel_flash_attn_sparse_gather;
         const int      dk8      = (int) (dk/8);
         const int      dv8      = (int) (dv/8);
         const int      cap_i    = (int) cap;
@@ -3910,29 +3900,28 @@ static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor 
         const cl_ulong nbk1 = k->nb[1], nbk2 = k->nb[2];
         const cl_ulong nbv1 = v->nb[1], nbv2 = v->nb[2];
         const cl_ulong nbm1 = mask->nb[1];
-        int i = 0;
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &extrak->data_device));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &offk));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &extrav->data_device));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &offv));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &extram->data_device));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &offm));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_idx));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_count));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_k));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_v));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_m));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &dk8));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &dv8));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &cap_i));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(int),      &n_mrow_i));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbk1));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbk2));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbv1));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbv2));
-        CL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &nbm1));
-        size_t gws[] = { (size_t) std::max(dk8, dv8), (size_t) cap, (size_t) n_hkv };
-        backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, nullptr, dst);
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extrak->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extrav->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &offv));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extram->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offm));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_mem),   &m_idx));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_mem),   &m_count));
+        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_mem),   &m_k));
+        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_mem),   &m_v));
+        CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &m_m));
+        CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &dk8));
+        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &dv8));
+        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &cap_i));
+        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &n_mrow_i));
+        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nbv1));
+        CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nbv2));
+        CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nbm1));
+        size_t global_work_size[] = { (size_t) std::max(dk8, dv8), (size_t) cap, (size_t) n_hkv };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, nullptr, dst);
     }
 
     // dense stand-ins over the gathered cells; they share the originals' types and backend buffer.

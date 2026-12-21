@@ -6,13 +6,13 @@
 // which the ordinary flash attention kernels then consume.
 
 // a mask entry hides its cell when it is -inf
-static inline bool fa_sparse_visible(half v) {
+static inline bool flash_attn_sparse_visible(half v) {
     return !(isinf(v) && v < 0.0h);
 }
 
 // one work item per KV cell: append the cell when any of the n_q rows sees it.
 // count must be zero on entry; cells past cap are dropped (n_kv_max bounds the union by cap).
-kernel void kernel_fa_sparse_compact(
+kernel void kernel_flash_attn_sparse_compact(
         global const char * mask, ulong offm,
         global       int  * idx,
         global       int  * count,
@@ -29,7 +29,7 @@ kernel void kernel_fa_sparse_compact(
 
     bool vis = false;
     for (int iq = 0; iq < n_q && !vis; ++iq) {
-        vis = fa_sparse_visible(((global const half *)(mask + iq*nbm1))[c]);
+        vis = flash_attn_sparse_visible(((global const half *)(mask + iq*nbm1))[c]);
     }
     if (vis) {
         const int i = atomic_inc(count);
@@ -42,7 +42,7 @@ kernel void kernel_fa_sparse_compact(
 // grid (row chunks of 8 halves, cap slots, n_head_kv): copy the selected cells' K and V rows into
 // dense [d, cap, n_head_kv] buffers; padding slots get zero rows. Work items of chunk 0 and head 0
 // also write the compact mask, -inf for the padding slots.
-kernel void kernel_fa_sparse_gather(
+kernel void kernel_flash_attn_sparse_gather(
         global const char * k,    ulong offk,
         global const char * v,    ulong offv,
         global const char * mask, ulong offm,
