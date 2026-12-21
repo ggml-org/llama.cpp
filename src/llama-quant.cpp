@@ -3505,8 +3505,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str());
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
 
+    // output always pads to GGUF_DEFAULT_ALIGNMENT, so drop copied alignment metadata
+    gguf_remove_key(ctx_out.get(), GGUF_KEY_GENERAL_ALIGNMENT);
+
     if (params->kv_overrides) {
         for (const llama_model_kv_override * kvo = params->kv_overrides; kvo->key[0] != 0; ++kvo) {
+            if (std::strcmp(kvo->key, GGUF_KEY_GENERAL_ALIGNMENT) == 0) {
+                LLAMA_LOG_WARN("%s: ignoring KV override for %s\n", __func__, kvo->key);
+                continue;
+            }
             if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_FLOAT) {
                 gguf_set_val_f32(ctx_out.get(), kvo->key, kvo->val_f64);
             } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_INT) {
