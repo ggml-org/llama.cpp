@@ -1310,6 +1310,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             }
     };
 
+    // Wave64 dense decode. Each SIMD group reads two complete rows before storing.
+    // Keep the original schedule for large Q4_K matrices (e.g. 14336 x 4096 on RX 580).
+    const bool split_q4_k = tsrc0 == GGML_TYPE_Q4_K && int64_t(ne00)*ne01 <= 32LL*1024*1024;
+    if ((split_q4_k || tsrc0 == GGML_TYPE_Q6_K) && ne11 == 1 && ne01 % 2 == 0 &&
+            ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width == 64) {
+        split = true;
+        nsg = 1;
+        nr0 = 2;
+    }
+
     GGML_ASSERT(ne12 <= INT16_MAX && ne13 <= INT16_MAX);
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
