@@ -6,23 +6,8 @@
 #include "common-reduce.cuh"
 #include "sum.cuh"
 
-static __global__ void argmax_f32(
-        const float * __restrict__ x, int32_t * __restrict__ dst,
-        const int32_t ncols, const int64_t s00, const int64_t s01) {
-    const int64_t row = blockIdx.x;
-
-    float maxval = -INFINITY;
-    int   argmax = -1;
-    const float * rowx = x + row * s01;
-
-    for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
-        const float val = rowx[col * s00];
-        if (val > maxval || (argmax < 0 && val == maxval)) {
-            maxval = val;
-            argmax = col;
-        }
-    }
-
+// reduces (maxval, argmax) over the block, the result is valid in thread 0
+static __device__ __forceinline__ void argmax_block_reduce(float & maxval, int & argmax) {
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
@@ -63,8 +48,80 @@ static __global__ void argmax_f32(
             }
         }
     }
+}
 
-    if (warp_id == 0 && lane_id == 0) {
+static __global__ void argmax_f32(
+        const float * __restrict__ x, int32_t * __restrict__ dst,
+        const int32_t ncols, const int64_t s00, const int64_t s01) {
+    const int64_t row = blockIdx.x;
+
+    float maxval = -INFINITY;
+    int   argmax = -1;
+    const float * rowx = x + row * s01;
+
+    for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
+        const float val = rowx[col * s00];
+        if (val > maxval || (argmax < 0 && val == maxval)) {
+            maxval = val;
+            argmax = col;
+        }
+    }
+
+    argmax_block_reduce(maxval, argmax);
+
+    if (threadIdx.x == 0) {
+        dst[row] = argmax;
+    }
+}
+
+// long rows with few rows: the block (blockIdx.x, blockIdx.y) finds the maximum of the chunk blockIdx.x of the row blockIdx.y
+static __global__ void argmax_f32_chunk(
+        const float * __restrict__ x, float * __restrict__ chunk_max, int32_t * __restrict__ chunk_arg,
+        const int32_t ncols, const int64_t s00, const int64_t s01, const int32_t chunk) {
+    const int64_t row  = blockIdx.y;
+    const int32_t col0 = blockIdx.x * chunk;
+    const int32_t col1 = min(ncols, col0 + chunk);
+
+    float maxval = -INFINITY;
+    int   argmax = -1;
+    const float * rowx = x + row * s01;
+
+    for (int32_t col = col0 + threadIdx.x; col < col1; col += blockDim.x) {
+        const float val = rowx[col * s00];
+        if (val > maxval || (argmax < 0 && val == maxval)) {
+            maxval = val;
+            argmax = col;
+        }
+    }
+
+    argmax_block_reduce(maxval, argmax);
+
+    if (threadIdx.x == 0) {
+        chunk_max[row * gridDim.x + blockIdx.x] = maxval;
+        chunk_arg[row * gridDim.x + blockIdx.x] = argmax;
+    }
+}
+
+// the maximum of the nchunks chunk maxima of the row blockIdx.x
+static __global__ void argmax_f32_combine(
+        const float * __restrict__ chunk_max, const int32_t * __restrict__ chunk_arg, int32_t * __restrict__ dst,
+        const int32_t nchunks) {
+    const int64_t row = blockIdx.x;
+
+    float maxval = -INFINITY;
+    int   argmax = -1;
+
+    for (int32_t i = threadIdx.x; i < nchunks; i += blockDim.x) {
+        const float val = chunk_max[row * nchunks + i];
+        if (val > maxval || (argmax < 0 && val == maxval)) {
+            maxval = val;
+            argmax = chunk_arg[row * nchunks + i];
+        }
+    }
+
+    argmax_block_reduce(maxval, argmax);
+
+    if (threadIdx.x == 0) {
         dst[row] = argmax;
     }
 }
@@ -85,6 +142,22 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int32_t     * dst_d  = (int32_t     *) dst->data;
 
     cudaStream_t stream = ctx.stream();
+
+    // with fewer rows than SMs one block per row leaves the GPU mostly idle: split long rows into chunks
+    const int32_t chunk   = 4096;
+    const int64_t nchunks = (ne00 + chunk - 1) / chunk;
+    if (nchunks > 1 && nrows < ggml_cuda_info().devices[ggml_cuda_get_device()].nsm && nrows <= 65535) {
+        GGML_ASSERT(ne00 <= INT32_MAX - chunk);
+        ggml_cuda_pool_alloc<float>   max_alloc(ctx.pool(), nchunks * nrows);
+        ggml_cuda_pool_alloc<int32_t> arg_alloc(ctx.pool(), nchunks * nrows);
+
+        argmax_f32_chunk<<<dim3(nchunks, nrows, 1), 256, 0, stream>>>(
+            src0_d, max_alloc.get(), arg_alloc.get(), ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float), chunk);
+
+        const int combine_threads = std::min<int64_t>(1024, (nchunks + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
+        argmax_f32_combine<<<nrows, combine_threads, 0, stream>>>(max_alloc.get(), arg_alloc.get(), dst_d, nchunks);
+        return;
+    }
 
     const int64_t num_blocks = nrows;
     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
