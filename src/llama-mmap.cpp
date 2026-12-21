@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -36,6 +39,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <mach/mach.h>
 #endif
 
 #ifdef _WIN32
@@ -706,19 +710,23 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    bool populate_enabled = false;
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
+        populate_enabled = !numa;
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
-        // MAP_POPULATE would fault in the lazy ranges too
+#ifndef MADV_POPULATE_READ
+        // without MADV_POPULATE_READ (libc headers older than Linux 5.14), prefault the files that have no lazy ranges
         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+#endif
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {
@@ -727,10 +735,7 @@ struct llama_mmap::impl {
 
         // page-aligned madvise over [beg, end), clamped to the file
         auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
-            const size_t page_size = sysconf(_SC_PAGESIZE);
-            beg = beg & ~(page_size - 1);
-            end = std::min((end + page_size - 1) & ~(page_size - 1), file->size());
-            if (beg >= end) {
+            if (!page_align(beg, end)) {
                 return;
             }
             if (posix_madvise((char *) addr + beg, end - beg, advice)) {
@@ -754,6 +759,39 @@ struct llama_mmap::impl {
         }
 
         mapped_fragments.emplace_back(0, file->size());
+    }
+
+    // clamp [beg, end) to the file and widen it to whole pages; false if empty
+    bool page_align(size_t & beg, size_t & end) const {
+        end = std::min(end, size);
+        if (beg >= end) {
+            return false;
+        }
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        beg = beg & ~(page_size - 1);
+        end = std::min((end + page_size - 1) & ~(page_size - 1), size);
+        return true;
+    }
+
+    bool populate(size_t first, size_t last) {
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+        if (!populate_enabled || !page_align(first, last)) {
+            return false;
+        }
+        if (madvise((char *) addr + first, last - first, MADV_POPULATE_READ)) {
+            if (errno == EINVAL) {
+                LLAMA_LOG_DEBUG("madvise(.., MADV_POPULATE_READ) failed: %s (kernel older than 5.14?)\n", strerror(errno));
+            } else {
+                LLAMA_LOG_WARN("warning: madvise(.., MADV_POPULATE_READ) failed: %s\n", strerror(errno));
+            }
+            return false;
+        }
+        return true;
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return false;
+#endif
     }
 
     static void align_range(size_t * first, size_t * last, size_t page_size) {
@@ -863,6 +901,12 @@ struct llama_mmap::impl {
         }
     }
 
+    bool populate(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return false;
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -892,6 +936,13 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
+    bool populate(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+
+        throw std::runtime_error("mmap not supported");
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -911,6 +962,7 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
+bool llama_mmap::populate(size_t first, size_t last) { return pimpl->populate(first, last); }
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
@@ -1136,5 +1188,82 @@ void llama_prefetch(llama_memory_ranges mr) {
 #endif
 #else
     GGML_UNUSED(mr);
+#endif
+}
+
+// llama_mem_available
+
+size_t llama_mem_available() {
+#if defined(__linux__)
+    size_t avail = 0;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t kib;
+        std::string unit;
+        while (f >> key >> kib) {
+            std::getline(f, unit);
+            if (key == "MemAvailable:") {
+                avail = kib * 1024;
+                break;
+            }
+        }
+    }
+    std::string cg;
+    {
+        std::ifstream f("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("0::", 0) == 0) {
+                cg = line.substr(3);
+            }
+        }
+    }
+    auto read_file = [](const std::string & path) {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
+    while (!cg.empty()) {
+        const std::string dir = "/sys/fs/cgroup" + cg;
+        const std::string max = read_file(dir + "/memory.max");
+        if (!max.empty() && max.rfind("max", 0) != 0) {
+            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
+            const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
+            size_t file = 0;
+            std::istringstream stat(read_file(dir + "/memory.stat"));
+            std::string key;
+            size_t val;
+            while (stat >> key >> val) {
+                if (key == "file") {
+                    file = val;
+                    break;
+                }
+            }
+            const size_t used     = current > file ? current - file : 0;
+            const size_t cg_avail = limit > used ? limit - used : 0;
+            avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
+        }
+        const size_t pos = cg.find_last_of('/');
+        cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+    }
+    return avail;
+#elif defined(__APPLE__)
+    // free pages, plus the file pages and purgeable pages that can be reclaimed
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    const size_t pages = (size_t) vm.free_count + vm.speculative_count + vm.external_page_count + vm.purgeable_count;
+    return pages * (size_t) sysconf(_SC_PAGESIZE);
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+#else
+    return 0;
 #endif
 }

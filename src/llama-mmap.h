@@ -57,6 +57,9 @@ struct llama_mmap {
     size_t size() const;
     void * addr() const;
 
+    // fault in [first, last) and wait for the reads; false if it did not (no MADV_POPULATE_READ, or NUMA)
+    bool populate(size_t first, size_t last);
+
     void unmap_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;
@@ -89,3 +92,6 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+size_t llama_mem_available();
