@@ -1816,6 +1816,31 @@ void llama_context::layer_inp_dev_alloc() {
         return;
     }
 
+    layer_inp_dev_dev = model.dev_output();
+    auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
+
+    auto supports_type = [&](ggml_type type) {
+        ggml_backend_dev_t dev = layer_inp_dev_dev ? layer_inp_dev_dev
+                               : (backend_cpu ? ggml_backend_get_device(backend_cpu) : nullptr);
+        if (!dev) {
+            return false;
+        }
+        ggml_context_ptr        ctx(ggml_init({ ggml_tensor_overhead() * 8, nullptr, true }));
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, 0));
+
+        ggml_tensor * dev_buf = ggml_new_tensor_2d(ctx.get(), type,          1, 1);
+        ggml_tensor * src     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1, 1);
+        ggml_tensor * idx_set = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+        ggml_tensor * idx_get = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+        for (ggml_tensor * t : { dev_buf, src, idx_set, idx_get }) {
+            t->buffer = buf.get();
+        }
+        return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dev_buf, src, idx_set)) &&
+               ggml_backend_dev_supports_op(dev, ggml_get_rows(ctx.get(), dev_buf, idx_get));
+    };
+
+    const ggml_type layer_inp_type = supports_type(GGML_TYPE_BF16) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
@@ -1823,11 +1848,8 @@ void llama_context::layer_inp_dev_alloc() {
     };
     ctx_layer_inp_dev.reset(ggml_init(params));
 
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
+    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), layer_inp_type, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
-
-    layer_inp_dev_dev = model.dev_output();
-    auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
@@ -1840,8 +1862,9 @@ void llama_context::layer_inp_dev_alloc() {
         return;
     }
 
-    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
-            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers, %s)\n", __func__,
+            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp,
+            ggml_type_name(layer_inp_dev->type));
 
     layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
     if (layer_inp_backend && !ev_layer_inp_written) {
