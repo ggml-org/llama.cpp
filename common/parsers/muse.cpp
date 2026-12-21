@@ -5,9 +5,8 @@ namespace {
 struct muse_dialect final : common_chat_dialect {
     bool is_freeform_reasoning;
 
-    explicit muse_dialect(const std::string & src)
-        : is_freeform_reasoning(src.find("reasoning_strength") != std::string::npos &&
-                                src.find("reasoning_effort_map") == std::string::npos) {}
+    explicit muse_dialect(bool is_freeform_reasoning)
+        : is_freeform_reasoning(is_freeform_reasoning) {}
 
     const char * name() const override { return "Muse"; }
 
@@ -180,7 +179,10 @@ std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_
     const auto & src = tmpl.source();
     // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
     if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
-        return std::make_unique<muse_dialect>(src);
+        const bool is_freeform_reasoning =
+            src.find("reasoning_strength") != std::string::npos &&
+            src.find("reasoning_effort_map") == std::string::npos;
+        return std::make_unique<muse_dialect>(is_freeform_reasoning);
     }
     return nullptr;
 }
