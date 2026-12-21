@@ -5708,6 +5708,8 @@
 "CUDA0","SCALE","type=f32,ne=[10,10,10,10],scale=2.000000,bias=1.000000,inplace=1","support","1","yes","CUDA"
 "CUDA0","SCALE","type=f32,ne=[100,10,10,10],scale=2.000000,bias=1.000000,inplace=0","support","1","yes","CUDA"
 "CUDA0","SILU_BACK","type=f32,ne=[64,5,4,3],eps=0.000001","support","1","yes","CUDA"
+"CUDA0","SIGMOID_BACK","type=f32,ne=[64,5,4,3]","support","1","yes","CUDA"
+"CUDA0","SIGMOID_BACK","type=f16,ne=[64,5,4,3]","support","1","yes","CUDA"
 "CUDA0","NORM","type=f32,ne=[64,5,4,3],v=0,eps=0.000000","support","1","yes","CUDA"
 "CUDA0","RMS_NORM","type=f32,ne=[64,5,4,3],v=0,eps=0.000000,inplace=0","support","1","yes","CUDA"
 "CUDA0","NORM","type=f32,ne=[64,5,4,3],v=1,eps=0.000000","support","1","yes","CUDA"
