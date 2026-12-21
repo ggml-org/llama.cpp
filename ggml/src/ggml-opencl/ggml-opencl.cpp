@@ -151,9 +151,11 @@ static ADRENO_GPU_GEN get_adreno_gpu_gen(const char *device_name) {
         return ADRENO_GPU_GEN::A6X;
     }
 
-    if (strstr(device_name, "730") ||
-        strstr(device_name, "740") ||
-        strstr(device_name, "750")) {
+    if (strstr(device_name, "710") || strstr(device_name, "720") ||
+        strstr(device_name, "722") || strstr(device_name, "725") ||
+        strstr(device_name, "730") || strstr(device_name, "732") ||
+        strstr(device_name, "735") || strstr(device_name, "740") ||
+        strstr(device_name, "750") || strstr(device_name, "753")) {
         return ADRENO_GPU_GEN::A7X;
     }
 
