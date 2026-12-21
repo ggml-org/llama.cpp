@@ -3855,6 +3855,11 @@ bool llama_model_tensor_is_quantizable(const llama_model * model, const char * n
         quantizable &= tn.find("attn_rel_bias.weight")  == std::string::npos;
     }
 
+    // a ggml_add operand
+    if (arch == LLM_ARCH_QUARK) {
+        quantizable &= tn.find("attn_value_res_lambda") == std::string::npos;
+    }
+
     // ggml_mul and ggml_add operands
     if (arch == LLM_ARCH_METIS16) {
         quantizable &= tn != "depth_mem_stream_gate.weight";
