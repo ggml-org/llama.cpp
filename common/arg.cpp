@@ -740,9 +740,40 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // CLI argument parsing functions
 //
 
+// one-time move of config.ini out of the old config directory
+// its service files stay: a service of an older build may still use them, a new one writes its own
+static void migrate_legacy_config(const std::filesystem::path & from, const std::filesystem::path & to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(from, ec)) {
+        return;
+    }
+    // check symlink_status so a dangling symlink at the destination is not overwritten
+    if (fs::exists(fs::symlink_status(to, ec))) {
+        return;
+    }
+    ec.clear();
+    common_create_directories(to.parent_path(), ec);
+    if (ec) {
+        LOG_WRN("failed to create %s: %s\n", to.parent_path().string().c_str(), ec.message().c_str());
+        return;
+    }
+    fs::rename(from, to, ec);
+    if (!ec) {
+        LOG_INF("moved %s to %s\n", from.string().c_str(), to.string().c_str());
+        return;
+    }
+    // another process starting at the same time may have moved it already
+    std::error_code to_ec;
+    if (fs::exists(to, to_ec)) {
+        return;
+    }
+    LOG_WRN("failed to move %s to %s: %s\n", from.string().c_str(), to.string().c_str(), ec.message().c_str());
+}
+
 // apply config files (if present), a later file overrides an earlier one:
-// 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
-// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
+// 1. system-wide: /etc/llama/config.ini (%PROGRAMDATA%\llama\config.ini on windows), after the old llama.cpp folder
+// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows)
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
     std::vector<std::filesystem::path> paths;
 
@@ -750,13 +781,24 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     const std::filesystem::path program_data = common_get_env("PROGRAMDATA");
     if (!program_data.empty()) {
         paths.push_back(program_data / "llama.cpp" / "config.ini");
+        paths.push_back(program_data / "llama" / "config.ini");
     }
 #else
     paths.push_back("/etc/llama.cpp/config.ini");
+    paths.push_back("/etc/llama/config.ini");
 #endif
 
     try {
-        paths.push_back(fs_get_config_directory() / "config.ini");
+        const std::filesystem::path legacy = fs_get_legacy_config_directory() / "config.ini";
+        const std::filesystem::path user   = fs_get_config_directory() / "config.ini";
+        migrate_legacy_config(legacy, user);
+        std::error_code ec;
+        if (std::filesystem::exists(user, ec)) {
+            paths.push_back(user);
+        } else if (std::filesystem::exists(legacy, ec)) {
+            // fallback if the move failed (e.g. read-only mount or cross-device rename)
+            paths.push_back(legacy);
+        }
     } catch (const std::exception & e) {
         LOG_DBG("cannot read user-level config file, skipping: %s\n", e.what());
     }

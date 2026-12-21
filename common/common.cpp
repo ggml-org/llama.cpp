@@ -914,7 +914,7 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only) {
     // a random suffix gives every writer its own temporary file, across processes and containers
     std::random_device rd;
     const uint64_t id = ((uint64_t) rd() << 32) | rd();
@@ -928,6 +928,17 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     }
 
     std::ofstream file(path_tmp, std::ios::binary);
+#if !defined(_WIN32)
+    if (owner_only && file.is_open()) {
+        // before the data is written, the rename keeps the permissions
+        std::filesystem::permissions(path_tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+        if (ec) {
+            file.setstate(std::ios::failbit);
+        }
+    }
+#else
+    (void) owner_only;
+#endif
     file << data;
     file.close();
 
@@ -998,7 +1009,7 @@ std::filesystem::path fs_get_cache_directory() {
     return cache_directory / "llama.cpp";
 }
 
-std::filesystem::path fs_get_config_directory() {
+static std::filesystem::path fs_get_config_root() {
     std::filesystem::path config_directory;
 #if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
@@ -1011,7 +1022,31 @@ std::filesystem::path fs_get_config_directory() {
         config_directory = get_home_directory() / ".config";
     }
 #endif
-    return config_directory / "llama.cpp";
+    return config_directory;
+}
+
+std::filesystem::path fs_get_legacy_config_directory() {
+    return fs_get_config_root() / "llama.cpp";
+}
+
+std::filesystem::path fs_get_config_directory() {
+    return fs_get_config_root() / "llama";
+}
+
+std::filesystem::path fs_get_data_directory() {
+    std::filesystem::path data_directory = common_get_env("LLAMA_HOME");
+    if (!data_directory.empty()) {
+        return data_directory;
+    }
+#if defined(_WIN32)
+    data_directory = common_get_env("LOCALAPPDATA");
+    if (data_directory.empty()) {
+        throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
+    }
+    return data_directory / "llama";
+#else
+    return get_home_directory() / ".llama";
+#endif
 }
 
 std::filesystem::path fs_get_cache_file(const std::string & filename) {

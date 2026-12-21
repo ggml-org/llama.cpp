@@ -164,8 +164,8 @@ class ServerProcess:
     cors_origins: str | None = None
     cors_credentials: bool | None = None
     llama_cache: str | None = None
+    llama_home: str | None = None  # where the service keeps its files
     service_sock: str | None = None
-    config_dir: str | None = None  # where the service keeps its lock file
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
     # keep the process running after the test, a later start() with the same config uses it again
     # set per test by conftest.py from the reuse_server / fresh_server markers
@@ -193,10 +193,9 @@ class ServerProcess:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
             env["LLAMA_CACHE"] = "tmp"
-        if self.config_dir is not None:
-            os.makedirs(self.config_dir, exist_ok=True)
-            env["XDG_CONFIG_HOME"] = os.path.abspath(self.config_dir)
-            env["APPDATA"] = os.path.abspath(self.config_dir)
+        if self.llama_home is not None:
+            os.makedirs(self.llama_home, exist_ok=True)
+            env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
