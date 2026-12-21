@@ -187,7 +187,7 @@ We measured the paired-row matvec on a Radeon 8065S (`gfx1151`). For 8192 × 819
 
 #### Give each weight format its own kernel
 
-With two seperate kernels for **Q5_K** and **Q2_K** kernels the loom code would look like the follow. Each schedule is capable of optimal load-reuse and can re-use shared motifs for common compute operations.
+With two separate kernels for **Q5_K** and **Q2_K** kernels the loom code would look like the follow. Each schedule is capable of optimal load-reuse and can re-use shared motifs for common compute operations.
 
 **Q5_K.** Four packets share one block header and one word of high bits. Follow `%low01` into the first two decodes and `%low23` into the last two. Each pair takes different nibbles from the same loaded bytes.
 
