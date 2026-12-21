@@ -1592,7 +1592,7 @@ bool llama_memory_recurrent_context::writes_state(int i) const {
 bool llama_memory_recurrent_context::needs_state_output() const {
     // With one sequence the GPU can fuse the copy and skip the store using the per-sequence mask.
     // Keep the same graph across flushes instead of rebuilding it when the window fills.
-    if (is_full || !mem->mamba_window || (mem->mamba_on_device && get_ubatch().n_seqs == 1)) {
+    if (is_full || !mem->mamba_window || mem->mamba_on_device) {
         return true;
     }
     for (uint32_t i = 0; i < get_ubatch().n_seqs; ++i) {
