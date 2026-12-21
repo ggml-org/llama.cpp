@@ -1180,8 +1180,10 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     auto is_opt = [rq](const char * name) {
         return rq && strcmp(rq, name) == 0;
     };
+    const bool sym128_all = is_opt("q4_sym128_all");
     const bool asym64_all = is_opt("q4_asym64_all");
-    if (asym64_all && tensor->type == GGML_TYPE_Q8_0 && !ggml_openvino_is_npu()) {
+    const bool expert = is_moe_expert(tensor);
+    if ((sym128_all || asym64_all) && tensor->type == GGML_TYPE_Q8_0 && !expert && !ggml_openvino_is_npu()) {
         return ExtraQuantType::Q8_0_C;
     }
 
@@ -1215,14 +1217,13 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
     // is the group size. Embedding and output have separate rules above.
     //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
-    //   q4_sym128_all  and Q4_K too -- drops Q4_K's per-32 zero point, which costs some accuracy
+    //   q4_sym128_all  and Q4_K too, which drops its per-32 zero point
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
-    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q3_K/Q5_1/Q5_0 -> Q4_1_64, Q8_0 -> Q8_0_C
+    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q3_K/Q5_1/Q5_0 -> Q4_1_64
     //   native         no requantization at all (keep Q6_K/Q5_K as they are)
     //
-    // q4_asym64 leaves Q4_K at its native group 32. Use q4_asym64_all to keep the group size uniform.
+    // Both _all policies use Q8_0_C for non-expert Q8_0 weights.
     const bool sym128 = is_opt("q4_sym128");
-    const bool sym128_all = is_opt("q4_sym128_all");
     const bool asym64 = is_opt("q4_asym64");
     // A group of 64 must fit within each row; other widths keep channel-wise INT8.
     auto group64 = [tensor](ExtraQuantType type) {
@@ -1232,7 +1233,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
     // Q4_1_64 experts let the plugin fuse the MoE into MOECompressed.
     // Q8_0 experts too: kept at 8 bits, Nemotron-3 30B-A3B fills a 32 GB card and runs ~30% slower.
-    if (ggml_openvino_is_gpu() && is_moe_expert(tensor) &&
+    if (ggml_openvino_is_gpu() && expert &&
         (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K ||
          ((tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0) && tensor->ne[0] % 64 == 0))) {
         return ExtraQuantType::Q4_1_64;
@@ -1254,11 +1255,11 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
     // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
     // (704/64 = 11) and 128 does not.
-    if (is_moe_expert(tensor) && is_8bit_layout(tensor->type)) {
+    if (expert && is_8bit_layout(tensor->type)) {
         if (sym128 || sym128_all) {
             return group64(ExtraQuantType::Q4_0_64);
         }
-        if (asym64) {
+        if (asym64 || asym64_all) {
             return group64(ExtraQuantType::Q4_1_64);
         }
     }
