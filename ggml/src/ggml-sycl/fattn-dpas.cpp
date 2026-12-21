@@ -30,6 +30,19 @@ static bool fattn_dpas_support_arch(gpu_arch arch) {
 static bool fattn_dpas_head_ok(int64_t d) {
     return d == 64 || d == 96 || d == 128 || d == 256 || d == 512;
 }
+
+// F16 K/V: single-token decode at head size 128, read in 16-key blocks of adjacent rows (no kv_rows).
+// Shorter caches are faster on the tile kernel. On Arc B60 the crossover is at 8192 keys for multiples of 16 query heads per KV head and at 16384 for other multiples of 4.
+// It is at 1024 keys for other counts, which the tile kernel handles at most two at a time.
+// With one sequence, one KV head and at most 16 query heads, the keys split into too many slices and the tile kernel is faster.
+static bool fattn_dpas_f16_decode_ok(const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * kv_rows) {
+    if (K->ne[0] != 128 || Q->ne[1] != 1 || K->ne[1] % 16 != 0 || V->ne[1] != K->ne[1] || kv_rows) {
+        return false;
+    }
+    const int64_t G      = Q->ne[2] / K->ne[2];
+    const int64_t min_kv = G % 4 != 0 ? 1024 : G % 16 == 0 ? 8192 : 16384;
+    return G >= 4 && K->ne[1] >= min_kv && K->ne[2] * K->ne[3] * ((G + 15) / 16) >= 2;
+}
 #endif // GGML_SYCL_FA_DPAS_BUILD
 
 bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst) {
@@ -75,10 +88,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     if (f16kv && Q->ne[1] == 1) {
-        // single-token F16 decode stays behind the experimental knob (D=256, G >= 6);
+        // single-token F16 decode: D=128 where it beats the tile kernel, D=256 with G >= 6 behind the experimental knob;
         // multi-query F16 slices (2..31, e.g. QSA) always use DPAS
         const int64_t G = Q->ne[2] / K->ne[2];
-        if (!g_ggml_sycl_fa_dpas_f16_kv || K->ne[0] != 256 || G < 6) {
+        if (!(g_ggml_sycl_fa_dpas_f16_kv && K->ne[0] == 256 && G >= 6) && !fattn_dpas_f16_decode_ok(Q, K, V, kv_rows)) {
             return false;
         }
     }
@@ -709,7 +722,141 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
     });
 }
 
-template <int D, int NR16, int KG, int TC, int ST, bool Q8, bool F16 = false>
+// F16 K/V decode at head size 128. One sub-group per KV split and per group of up to 16 query heads of one KV head.
+// Each lane keeps one query head and its online softmax, so all heads of the group share each K and V load.
+// S = K Q^T and O^T += V^T P^T by f16 DPAS, f32 softmax and accumulation.
+static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
+    constexpr int D    = 128;
+    const int     ngrp = (p.G + 15) / 16;
+
+    stream->submit([&](sycl::handler & cgh) {
+        const sycl::nd_range<3> ndr({ (size_t) ne03, (size_t) nkvh * ngrp, (size_t) p.nsplit * 16 }, { 1, 1, 16 });
+
+        auto kern_raw = [=](sycl::nd_item<3> it) {
+            const int  lane  = it.get_local_id(2);
+            const int  seq   = it.get_group(0);
+            const int  kvh   = it.get_group(1) / ngrp;
+            const int  hq    = (it.get_group(1) % ngrp) * 16 + lane;
+            const bool live  = hq < p.G;
+            const int  head  = kvh * p.G + (live ? hq : 0);
+            const int  split = it.get_group(2);
+            const int  begin = split * p.chunk;
+            const int  end   = sycl::min(begin + p.chunk, p.ne11);
+            const int  kr    = p.nb11 / 2;
+            const int  vr    = p.nb21 / 2;
+
+            const float *      q    = (const float *) (p.Q + seq * p.nb03 + head * p.nb02);
+            const short *      kb   = (const short *) (p.K + seq * p.nb13 + kvh * p.nb12) + (int64_t) begin * kr;
+            const short *      vb   = (const short *) (p.V + seq * p.nb23 + kvh * p.nb22) + (int64_t) begin * vr;
+            const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+
+            // K is read as pairs of adjacent elements, so Q is packed in the same even / odd order
+            fa_dpas_int8 query[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sycl::half16 f;
+#pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    f[d] = live ? sycl::half(q[(j / 2) * 32 + 2 * d + j % 2]) : sycl::half(0.0f);
+                }
+                __builtin_memcpy(&query[j], &f, sizeof(f));
+            }
+
+            // the sink is one more key with logit sinks[head] and no value; the first key slice owns it
+            const bool     sink = p.sinks && split == 0;
+            float          mx   = sink ? p.sinks[head] : FA_DPAS_MINF;
+            float          sum  = sink ? 1.0f : 0.0f;
+            fa_dpas_float8 acc[D / 8] = {};
+
+            for (int i = begin; i < end; i += 16, kb += 16 * kr, vb += 16 * vr) {
+                fa_dpas_float8 s[2] = {};
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        fa_dpas_short8 even, odd;
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            uint32_t pair;
+                            __builtin_memcpy(&pair, kb + (t * 8 + r) * kr + j * 16 + 2 * lane, sizeof(pair));
+                            even[r] = (short) pair;
+                            odd[r]  = (short) (pair >> 16);
+                        }
+                        fa_dpas_f16(even, query[j], s[t]);
+                        fa_dpas_f16(odd, query[j + 1], s[t]);
+                    }
+                }
+
+                float next = mx;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const float x = s[r / 8][r % 8] * p.scale + (mrow ? (float) mrow[i + r] : 0.0f);
+                    s[r / 8][r % 8] = x;
+                    next = sycl::fmax(next, x);
+                }
+                const float alpha = sycl::native::exp(mx - next);
+                mx = next;
+                sum *= alpha;
+                sycl::half16 probs;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const float w = sycl::native::exp(s[r / 8][r % 8] - mx);
+                    sum += w;
+                    probs[r] = sycl::half(w);
+                }
+
+                // lane r loads the values of key r
+                fa_dpas_int8 b;
+                __builtin_memcpy(&b, &probs, sizeof(b));
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+                    fa_dpas_short8 a;
+                    __builtin_memcpy(&a, vb + lane * vr + d * 8, sizeof(a));
+                    acc[d] *= alpha;
+                    fa_dpas_f16(a, b, acc[d]);
+                }
+            }
+
+            if (!live) {
+                return;
+            }
+            const int64_t jdu = (int64_t) seq * p.ne02 + head;
+            if (p.nsplit == 1) {
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        p.dst[jdu * D + d * 8 + m] = acc[d][m] * inv;
+                    }
+                }
+            } else {
+                p.meta[jdu * p.nsplit + split] = sycl::float2(mx, sum);
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+                    __builtin_memcpy(p.parts + (jdu * p.nsplit + split) * D + d * 8, &acc[d], sizeof(acc[d]));
+                }
+            }
+        };
+
+        struct kern_props {
+            decltype(kern_raw) k;
+            void               operator()(sycl::nd_item<3> it) const { k(it); }
+            auto               get(sycl::ext::oneapi::experimental::properties_tag) const {
+                return sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<256>,
+                    sycl::ext::oneapi::experimental::sub_group_size<16>
+                };
+            }
+        };
+
+        kern_props kern{ kern_raw };
+        cgh.parallel_for(ndr, kern);
+    });
+}
+
+// DEC: launch fattn_dpas_f16_decode, NR16, TC and ST do not apply
+template <int D, int NR16, int KG, int TC, int ST, bool Q8, bool F16 = false, bool DEC = false>
 static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     constexpr int TK = 16 * KG;
 
@@ -755,9 +902,11 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     // split the keys so that all work-groups run in one wave
     // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
     const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
-    const int wave     = xe_cores * (NR16 == 1 ? 4 : 2);
+    // DEC: one sub-group per work-group, four 256-register threads per EU
+    const int wave     = xe_cores * (DEC ? 32 : NR16 == 1 ? 4 : 2);
+    const int nwg      = nkvh * ne03 * (DEC ? (p.G + 15) / 16 : p.nqc);
     const int ntiles   = (ne11 + TK - 1) / TK;
-    int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
+    int nsplit = std::max(1, std::min(wave / nwg, ntiles));
     p.chunk    = ((ntiles + nsplit - 1) / nsplit) * TK;
     nsplit     = (ne11 + p.chunk - 1) / p.chunk;
     p.nsplit   = nsplit;
@@ -780,8 +929,11 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
             fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false>(p, nkvh, ne03, stream);
         }
     };
-    // the large register file pays off for 32-row launches from about 4K keys
-    if constexpr (NR16 == 2) {
+    if constexpr (DEC) {
+        static_assert(D == 128 && F16 && KG == 1, "unsupported decode layout");
+        fattn_dpas_f16_decode(p, nkvh, ne03, stream);
+    } else if constexpr (NR16 == 2) {
+        // the large register file pays off for 32-row launches from about 4K keys
         if (ne11 >= 4096) {
             launch(std::true_type{});
         } else {
@@ -870,8 +1022,8 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 #undef FATTN_DPAS_D
 }
 
-// F16-KV arm: multi-query batches (2..31) at all DPAS head sizes, plus experimental single-token D=256 decode
-// (GGML_SYCL_FA_DPAS_F16_KV=1). supported() guarantees 16-byte alignment of K/V rows.
+// F16-KV arm: multi-query batches (2..31) at all DPAS head sizes, single-token D=128 decode, plus experimental
+// single-token D=256 decode (GGML_SYCL_FA_DPAS_F16_KV=1). supported() guarantees 16-byte alignment of K/V rows.
 static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -897,7 +1049,9 @@ static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor
             }
             break;
         case 128:
-            if (rows16) {
+            if (ne01 == 1) {
+                fattn_dpas_case<128, 1, 1, 1, 0, false, true, true>(ctx, dst);
+            } else if (rows16) {
                 fattn_dpas_case<128, 1, 8, 1, 1, false, true>(ctx, dst);
             } else {
                 fattn_dpas_case<128, 2, 4, 1, 1, false, true>(ctx, dst);
