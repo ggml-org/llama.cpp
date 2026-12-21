@@ -1976,8 +1976,17 @@ static void ggml_backend_cuda_mapped_buffer_free_buffer(ggml_backend_buffer_t bu
         cudaError_t err = cudaHostUnregister(buffer->context);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
+            GGML_LOG_ERROR("%s: failed to unregister %.2f MiB of host memory at %p: %s\n", __func__,
+                    buffer->size/1024.0/1024.0, buffer->context, cudaGetErrorString(err));
         }
     }
+}
+
+// a mapped buffer only wraps memory of the caller: ggml_backend_cuda_mapped_buffer_from_ptr
+static ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    GGML_UNUSED(buft);
+    GGML_UNUSED(size);
+    return nullptr;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int device) {
@@ -1994,7 +2003,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int devic
             ggml_backend_cuda_mapped_buffer_types[i] = {
                 /* .iface    = */ {
                     /* .get_name            = */ ggml_backend_cuda_mapped_buffer_type_name,
-                    /* .alloc_buffer        = */ NULL,
+                    /* .alloc_buffer        = */ ggml_backend_cuda_mapped_buffer_type_alloc_buffer,
                     /* .alloc_buffer_n      = */ NULL,
                     /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
                     /* .get_max_size        = */ NULL,
@@ -2013,7 +2022,19 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int devic
 }
 
 ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_from_ptr(int device, void * ptr, size_t size) {
-    GGML_ASSERT(device >= 0 && device < ggml_backend_cuda_get_device_count());
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    // not ported: HIP and MUSA would need their own mapped registration and host pointer checks
+    GGML_UNUSED(device);
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    GGML_UNUSED(ggml_backend_cuda_mapped_buffer_type);
+    GGML_UNUSED(ggml_backend_cuda_mapped_buffer_free_buffer);
+    return nullptr;
+#else
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || (ptr == nullptr) != (size == 0) ||
+            (uintptr_t) ptr % ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()) != 0) {
+        return nullptr;
+    }
 
     // pinned memory turned off: GGML_CUDA_NO_PINNED, or GGML_CUDA_REGISTER_HOST=0 given explicitly
     const char * env_register = getenv("GGML_CUDA_REGISTER_HOST");
@@ -2021,7 +2042,7 @@ ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_from_ptr(int device, void 
         return nullptr;
     }
 
-    if (ptr != nullptr && size > 0) {
+    if (ptr != nullptr) {
         ggml_cuda_set_device(device);
         cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | cudaHostRegisterMapped);
         if (err != cudaSuccess) {
@@ -2030,13 +2051,17 @@ ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_from_ptr(int device, void 
                     size/1024.0/1024.0, cudaGetErrorString(err));
             return nullptr;
         }
-        int host_ptr_ok = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&host_ptr_ok, cudaDevAttrCanUseHostPointerForRegisteredMem, device));
-        void * dev_ptr = nullptr;
-        CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, ptr, 0));
-        if (!host_ptr_ok || dev_ptr != ptr) {
-            // the kernels get tensor->data, which must be valid on the device as it is
-            cudaHostUnregister(ptr);
+
+        // the kernels get tensor->data, which must be valid on the device as it is
+        int    host_ptr_ok = 0;
+        void * dev_ptr     = nullptr;
+        if (cudaDeviceGetAttribute(&host_ptr_ok, cudaDevAttrCanUseHostPointerForRegisteredMem,
+                    ggml_cuda_get_physical_device(device)) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dev_ptr, ptr, 0) != cudaSuccess || !host_ptr_ok || dev_ptr != ptr) {
+            (void) cudaGetLastError();
+            if (cudaHostUnregister(ptr) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
             GGML_LOG_WARN("%s: the device cannot use the host address of registered memory\n", __func__);
             return nullptr;
         }
@@ -2048,6 +2073,7 @@ ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_from_ptr(int device, void 
     buffer->iface.free_buffer = ggml_backend_cuda_mapped_buffer_free_buffer;
 
     return buffer;
+#endif
 }
 
 //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
@@ -3469,6 +3495,12 @@ struct ggml_backend_cuda_device_context {
     int op_offload_min_batch_size;
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static ggml_backend_buffer_t ggml_backend_cuda_dev_mapped_buffer_from_ptr(ggml_backend_dev_t dev, void * ptr, size_t size) {
+    return ggml_backend_cuda_mapped_buffer_from_ptr(((ggml_backend_cuda_device_context *) dev->context)->device, ptr, size);
+}
+#endif
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -4385,9 +4417,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
-    if (strcmp(name, "ggml_backend_mapped_buffer_from_ptr") == 0) {
-        return (void *)ggml_backend_cuda_mapped_buffer_from_ptr;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_dev_mapped_buffer_from_ptr") == 0) {
+        return (void *)ggml_backend_cuda_dev_mapped_buffer_from_ptr;
     }
+#endif
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }
