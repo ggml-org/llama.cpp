@@ -922,7 +922,7 @@ The defaults fit most models. Pick the setting for your case. The values and the
 
 | Case | Setting |
 |---|---|
-| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K` and dense `Q8_0`, `Q5_1`, `Q5_0` weights in 4 bits (group size 64) | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` |
+| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K`, `Q5_1`, `Q5_0` weights in 4 bits (group size 64), `Q8_0` in channel-wise INT8 | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
 | GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |

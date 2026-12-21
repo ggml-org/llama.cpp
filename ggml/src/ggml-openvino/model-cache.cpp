@@ -447,7 +447,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 23 uses the tanh GELU for GEGLU (was erf).
     // Version 24 loads MXFP4 MoE experts as i4 on GPU (were raw blocks on the CPU).
     // Version 25 fuses the gpt-oss MoE block into MOECompressed on GPU.
-    h = fnv1a_u64(h, 25);
+    // Version 26 keeps Q8_0 at channel-wise INT8 under q4_asym64_all.
+    h = fnv1a_u64(h, 26);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

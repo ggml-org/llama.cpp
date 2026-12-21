@@ -1176,6 +1176,15 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     if (ggml_openvino_u2_group_size(tensor->type) != 0) {
         return std::nullopt;
     }
+    const char * rq = ggml_openvino_getenv_str("GGML_OPENVINO_REQUANT_KQUANT");
+    auto is_opt = [rq](const char * name) {
+        return rq && strcmp(rq, name) == 0;
+    };
+    const bool asym64_all = is_opt("q4_asym64_all");
+    if (asym64_all && tensor->type == GGML_TYPE_Q8_0 && !ggml_openvino_is_npu()) {
+        return ExtraQuantType::Q8_0_C;
+    }
+
     const bool is_token_embd = strncmp(tensor->name, "token_embd.weight", 17) == 0;
     const bool is_output = strncmp(tensor->name, "output.weight", 13) == 0;
     // Q8_0_C keeps one scale per row: an 8-bit table with a scale per 32 weights loses accuracy there
@@ -1204,23 +1213,16 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     //
     // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead. Names are
     // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
-    // is the group size. The _all suffix includes Q4_K; q4_asym64_all also includes
-    // ordinary Q8_0/Q5_1/Q5_0 linear weights, matching the INT4_ASYM/group-64 primary precision
-    // used by NNCF with ratio=1.0. Embedding/output retain the channel-wise INT8 overrides above:
+    // is the group size. Embedding and output have separate rules above.
     //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
     //   q4_sym128_all  and Q4_K too -- drops Q4_K's per-32 zero point, which costs some accuracy
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
-    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1/Q5_0 -> Q4_1_64 (u4, group 64, asymmetric)
+    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q3_K/Q5_1/Q5_0 -> Q4_1_64, Q8_0 -> Q8_0_C
     //   native         no requantization at all (keep Q6_K/Q5_K as they are)
     //
     // q4_asym64 leaves Q4_K at its native group 32. Use q4_asym64_all to keep the group size uniform.
-    const char * rq = ggml_openvino_getenv_str("GGML_OPENVINO_REQUANT_KQUANT");
-    auto is_opt = [rq](const char * name) {
-        return rq && strcmp(rq, name) == 0;
-    };
     const bool sym128 = is_opt("q4_sym128");
     const bool sym128_all = is_opt("q4_sym128_all");
-    const bool asym64_all = is_opt("q4_asym64_all");
     const bool asym64 = is_opt("q4_asym64");
     // A group of 64 must fit within each row; other widths keep channel-wise INT8.
     auto group64 = [tensor](ExtraQuantType type) {
@@ -1244,11 +1246,8 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return ExtraQuantType::Q4_1_64;
         }
     }
-    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy.
-    if (asym64_all && is_8bit_layout(tensor->type)) {
-        // A group must fit within each row. Use backup channel-wise INT8 for incompatible
-        // widths (Q8_0/Q5_1/Q5_0 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
-        return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+    if (asym64_all && (tensor->type == GGML_TYPE_Q5_0 || tensor->type == GGML_TYPE_Q5_1)) {
+        return group64(ExtraQuantType::Q4_1_64);
     }
     // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0/Q5_0 are the expert-side
     // equivalent of Q6_K/Q5_K: kept at 8 bits by default while the rest of the model is at 4
@@ -1259,7 +1258,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         if (sym128 || sym128_all) {
             return group64(ExtraQuantType::Q4_0_64);
         }
-        if (asym64 || asym64_all) {
+        if (asym64) {
             return group64(ExtraQuantType::Q4_1_64);
         }
     }
