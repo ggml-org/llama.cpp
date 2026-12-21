@@ -27,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 // dedup helpers
 
@@ -716,60 +717,32 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
         bool filled = false;
         if (!hparams.use_alibi && !scope && swa_type == LLAMA_SWA_TYPE_NONE && n_tokens > 0 && n_tokens <= n_kv && n_tokens*n_kv <= ne) {
-            bool fast = true;
+            // Each sequence must form one span with non-decreasing positions for causal masks.
+            bool seen[LLAMA_MAX_SEQ] = {};
+            int64_t ends[LLAMA_MAX_SEQ];
+            int n_spans = 0;
 
-            int64_t end0 = 1;
-            const llama_seq_id s0 = ubatch->seq_id[0][0];
-            while (end0 < n_tokens && ubatch->seq_id[end0][0] == s0) {
-                if (causal && ubatch->pos[end0] < ubatch->pos[end0 - 1]) {
-                    fast = false;
+            int64_t i = 0;
+            for (; i < n_tokens; ++i) {
+                const llama_seq_id sid = ubatch->seq_id[i][0];
+                if (i == 0 || sid != ubatch->seq_id[i - 1][0]) {
+                    if (sid < 0 || sid >= LLAMA_MAX_SEQ || std::exchange(seen[sid], true)) {
+                        break;
+                    }
+                    ++n_spans;
+                } else if (causal && ubatch->pos[i] < ubatch->pos[i - 1]) {
                     break;
                 }
-                ++end0;
+                ends[n_spans - 1] = i + 1;
             }
 
-            if (fast && end0 == n_tokens) {
-                fill_span(0, n_tokens);
-                filled = true;
-            } else if (fast) {
-                std::vector<std::pair<int64_t, int64_t>> spans;
-                spans.emplace_back(0, end0);
-
-                std::unordered_set<llama_seq_id> seen;
-                seen.insert(s0);
-
-                int64_t begin = end0;
-                while (begin < n_tokens) {
-                    const llama_seq_id sid = ubatch->seq_id[begin][0];
-                    if (!seen.insert(sid).second) {
-                        fast = false;
-                        break;
-                    }
-                    int64_t end = begin + 1;
-                    while (end < n_tokens && ubatch->seq_id[end][0] == sid) {
-                        if (causal && ubatch->pos[end] < ubatch->pos[end - 1]) {
-                            fast = false;
-                            break;
-                        }
-                        ++end;
-                    }
-                    if (!fast) {
-                        break;
-                    }
-                    spans.emplace_back(begin, end);
-                    begin = end;
+            if (i == n_tokens) {
+                // Each span writes full rows including padded columns. Mask any remaining rows.
+                for (int j = 0; j < n_spans; ++j) {
+                    fill_span(j == 0 ? 0 : ends[j - 1], ends[j]);
                 }
-
-                if (fast) {
-                    for (const auto & [b, e] : spans) {
-                        fill_span(b, e);
-                    }
-                    filled = true;
-                }
-            }
-
-            if (filled && n_tokens*n_kv < ne) {
                 std::fill(data + n_tokens*n_kv, data + ne, neg_inf);
+                filled = true;
             }
         }
 
