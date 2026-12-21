@@ -1657,7 +1657,14 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_fa_pipeline_state& s
     };
 }
 
-static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * device, const vk_xe_fa_pipeline_state& pipeline_state, bool use_prefill) {
+// Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
+// Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
+static bool ggml_vk_intel_alchemist(const vk_device& device) {
+    const uint32_t id = device->properties.deviceID;
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
+}
+
+static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, const vk_xe_fa_pipeline_state& pipeline_state, bool use_prefill) {
     vk_xe_fa_tuning_params params {};
     size_t shmem_sz = 0;
     uint32_t sg_sz = 32u;
@@ -1692,9 +1699,8 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
         uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
-        // Xe1 dGPU (Alchemist), 65-256 dim heads: 32 KV rows per step spills ~175 registers; 16 spills less
-        // and runs 20-28% faster. 64-dim heads are fastest at 32. Must stay a multiple of TK (16).
-        if (device->architecture == INTEL_XE1 && !device->uma && hsk > 64 && hsk <= 256) {
+        // Alchemist, 65-256 dim heads: 16 KV rows per step spill less than 32
+        if (ggml_vk_intel_alchemist(device) && hsk > 64 && hsk <= 256) {
             p_per_iter = 16;
         }
         uint32_t q_in_shmem = hsk - q_in_reg;
@@ -1752,6 +1758,10 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 
         if (intel_gpu) {
             pipeline_flag |= 1 << 3;
+        }
+
+        if (pipeline_state.mask_enable) {
+            pipeline_flag |= 1 << 4;
         }
 
         params.workgroup_size = { wg_sz };
@@ -2206,13 +2216,6 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
             k_type == GGML_TYPE_Q8_0);
-}
-
-// Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
-// Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
-static bool ggml_vk_intel_alchemist(const vk_device& device) {
-    const uint32_t id = device->properties.deviceID;
-    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
 }
 
 static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT, bool is_int = false) {
@@ -4228,7 +4231,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (auto& it : device->pipeline_xe_fa_decode_dual_phases) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
-            xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, false);
+            xe_fa_params = get_xe_fa_tuning_params(device, pipeline_state, false);
             std::vector<uint32_t> sc_ph1 = { xe_fa_params.workgroup_size[0], pipeline_state.qk_ratio, pipeline_state.HSK,
                                              xe_fa_params.subgroup_size[0], xe_fa_params.decode_params.p_chunk_ph1,
                                              xe_fa_params.decode_params.out_per_wg_ph1, xe_fa_params.decode_params.p_chunk_ph1 / xe_fa_params.tm,
@@ -4259,7 +4262,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (auto& it : device->pipeline_xe_fa_prefill) {
             auto pipeline_state = it.first;
             auto& pipelines = it.second;
-            xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, true);
+            xe_fa_params = get_xe_fa_tuning_params(device, pipeline_state, true);
 
             std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
                                          pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
@@ -11042,14 +11045,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         GGML_ASSERT(t != nullptr && in != 0);
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
-    auto vk_dev = ctx->device.get();
-    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    const bool xe_fa_supported_platform = ctx->device->xe_fa_support && ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
     const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
                              ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-                              (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2));
+                              (xe_fa_decode && !kv_rows && ctx->device->architecture == INTEL_XE2));
     auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
         if (t->type == GGML_TYPE_F16) {
             return tensor_aligned_with(t, 16u);
@@ -11057,10 +11059,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const size_t ts = ggml_type_size(t->type);
         return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
     };
-    // Alchemist: prefill only (the Xe decode shader is slower there than the scalar one), and also
-    // mask-less prefill such as vision encoders; the shader treats rows past nem1 as unmasked.
+    // Xe decode is not enabled on Alchemist
     const bool xe_fa_alchemist = ggml_vk_intel_alchemist(ctx->device);
-    const bool xe_fa_mask_ok = mask != nullptr || (xe_fa_alchemist && neq1 > 8 && !kv_rows);
+    const bool xe_fa_mask_ok = mask != nullptr || (!xe_fa_decode && !kv_rows);
     const bool xe_fa_usage = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                              q->type == GGML_TYPE_F32 && !(xe_fa_alchemist && xe_fa_decode) &&
                              xe_fa_mask_ok && (mask == nullptr || mask->type == GGML_TYPE_F16) &&
@@ -11313,8 +11314,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    // quantized K/V prefill reads the f16 copy written by the dequant pass (masked prefill only)
-    const bool xe_fa_dequant_prefill = xe_fa_usage && mask != nullptr && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
+    // quantized K/V prefill reads the f16 copy written by the dequant pass
+    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
     bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
@@ -11336,8 +11337,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
                 prefill_state.partial_row_mask = neq1 > nem1;
                 prefill_state.multi_head_mask = nem2 > 1;
-                xe_fa_params = get_xe_fa_tuning_params(vk_dev, prefill_state, true);
-                if (xe_fa_params.shmem_sz <= vk_dev->properties.limits.maxComputeSharedMemorySize) {
+                prefill_state.mask_enable = mask != nullptr;
+                xe_fa_params = get_xe_fa_tuning_params(ctx->device, prefill_state, true);
+                if (xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize) {
                     auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
                     auto it = xe_fa_pipelines.find(prefill_state);
                     if (it != xe_fa_pipelines.end()) {
@@ -11351,7 +11353,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             } else {
                 vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k->type, v->type };
                 decode_state.unaligned_seq_len = KV % 256 != 0;
-                xe_fa_params = get_xe_fa_tuning_params(vk_dev, decode_state, false);
+                xe_fa_params = get_xe_fa_tuning_params(ctx->device, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
                 const size_t max_dim = std::max<size_t>(CEIL_DIV(KV, split_p_size), 1);
                 const size_t p_dim = max_dim * split_p_size;
@@ -11361,7 +11363,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 size_group_max = neq1 * neq2 * max_dim * neq3 * sizeof(float);
                 size_decode_temp = size_q_staging + size_p + size_group_max;
                 uint32_t ph1_wg1 = CEIL_DIV(KV, xe_fa_params.decode_params.p_chunk_ph1);
-                if (xe_fa_params.shmem_sz <= vk_dev->properties.limits.maxComputeSharedMemorySize &&
+                if (xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
                     ph1_wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                     size_decode_temp <= ctx->device->properties.limits.maxStorageBufferRange) {
                     auto& pipelines = ctx->device->pipeline_xe_fa_decode_dual_phases;
