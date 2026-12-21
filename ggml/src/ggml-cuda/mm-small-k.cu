@@ -59,10 +59,6 @@ bool ggml_cuda_should_use_mm_small_k(const ggml_tensor * src0, const ggml_tensor
     if (src0->nb[1] % ggml_type_size(src0->type) != 0 || src1->nb[1] % sizeof(float) != 0 || dst->nb[1] % sizeof(float) != 0) {
         return false;
     }
-    // the weight scale is applied by the other paths
-    if (ggml_get_src_scale(dst, 0) != NULL) {
-        return false;
-    }
     return true;
 }
 
