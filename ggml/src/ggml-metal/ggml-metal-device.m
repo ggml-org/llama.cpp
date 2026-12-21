@@ -1242,12 +1242,19 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.device_phys = 0;
                 dev->props.device_virt = device;
 
-                dev->props.has_simdgroup_reduction  = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
-                dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                const int probed_simd_width = ggml_metal_device_probe_simd_width(dev->mtl_device);
+
+                // simdgroup reductions work on any Metal GPU with a probeable simdgroup width;
+                // the kernels are width-agnostic via N_SIMDWIDTH. 64 on Polaris (wave64), 32 on Apple.
+                dev->props.simd_width = probed_simd_width;
+                dev->props.has_simdgroup_reduction  = probed_simd_width > 0;
+                // env kill-switch: GGML_METAL_SIMDGROUP_REDUCTION=0 disables the wave64 paths
+                if (getenv("GGML_METAL_SIMDGROUP_REDUCTION") != NULL) {
+                    dev->props.has_simdgroup_reduction = atoi(getenv("GGML_METAL_SIMDGROUP_REDUCTION")) != 0;
+                }
 
                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
 
-                dev->props.simd_width = ggml_metal_device_probe_simd_width(dev->mtl_device);
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
@@ -1742,6 +1749,7 @@ static bool ggml_metal_supports_mul_mat_wide(const struct ggml_tensor * op) {
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQ1_0:
             return true;
         default:
             return false;
@@ -1923,8 +1931,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
         case GGML_OP_SOFT_MAX:
-            // the reduce kernels use the device simdgroup width, so they do not need the simdgroup reduction hardware check (AMD eGPUs report that as false)
-            return (has_simdgroup_reduction || dev->props.simd_width > 0) && ggml_is_contiguous_rows(op->src[0]);
+            return dev->props.simd_width > 0 && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_GROUP_NORM:
@@ -1940,9 +1947,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ARGMAX:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_NORM:
-            return (has_simdgroup_reduction || dev->props.simd_width > 0) && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
+            return dev->props.simd_width > 0 && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_RMS_NORM:
-            return (has_simdgroup_reduction || dev->props.simd_width > 0) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
+            return dev->props.simd_width > 0 && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
                    op->type == op->src[0]->type && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
@@ -2083,8 +2090,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
             }
-            if (!has_simdgroup_mm ||
-                op->src[0]->type != GGML_TYPE_F32 ||
+            // the scalar fallback fails most test-backend-ops cases (ERR ~1, inf mismatches);
+            // keep it opt-in until it is actually fixed. Set =1 to enable.
+            if (!has_simdgroup_mm &&
+                !(getenv("GGML_METAL_LIGHTNING_INDEXER_SCALAR") != NULL &&
+                  atoi(getenv("GGML_METAL_LIGHTNING_INDEXER_SCALAR")) != 0)) {
+                return false;
+            }
+            if (op->src[0]->type != GGML_TYPE_F32 ||
                 op->src[2]->type != GGML_TYPE_F32 ||
                 op->src[3]->type != GGML_TYPE_F16 ||
                 op->type         != GGML_TYPE_F32 ||
@@ -2693,6 +2706,12 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
                                                                length:size
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        if (buf_src == nil) {
+            // no-copy needs a page aligned address, tensor data is not always aligned
+            buf_src = [buf->dev->mtl_device newBufferWithBytes:data_ptr
+                                                        length:size
+                                                       options:MTLResourceStorageModeShared];
+        }
 
         GGML_ASSERT(buf_src);
 

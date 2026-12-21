@@ -588,3 +588,112 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+
+// scalar fallback for devices without simdgroup matrix (AMD/Intel): same math, no MMA.
+// One thread per (batch, key); the K tile is staged in threadgroup memory exactly as above.
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
+kernel void kernel_lightning_indexer_scalar(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
+    const     short NH    = FC_lightning_indexer_nh;
+    constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG;
+    constexpr short NSG   = OP_LIGHTNING_INDEXER_NSG;
+    constexpr short NBPTG = OP_LIGHTNING_INDEXER_NBPTG;
+
+    constexpr short DK16 = DK/16;
+    constexpr short NK   = NKPSG*NSG;
+    constexpr short NTG  = 32*NSG;
+
+    const int i_stream = tgpig.z;
+    const int i_kv_0   = tgpig.x*NK;
+
+    threadgroup half sk[NK * DK16 * 16];
+    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
+
+    for (short i = tiitg; i < NK*DK16; i += NTG) {
+        const short ik  = i/DK16;
+        const short i16 = i%DK16;
+
+        half4x4 tmp;
+
+        if (i_kv_0 + ik < args.n_kv) {
+            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+
+            deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+        } else {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                tmp[j] = half4(0.0h);
+            }
+        }
+
+        sk4x4[i] = tmp;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int i_batch_0 = tgpig.y*NBPTG;
+    const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
+
+    for (short ib = 0; ib < n_batch; ++ib) {
+        const int i_batch = i_batch_0 + ib;
+
+        device const float * pq = (device const float *) (q + i_batch*args.nbq2 + i_stream*args.nbq3);
+        device const float * pw = (device const float *) (w + i_batch*args.nbw1 + i_stream*args.nbw3);
+
+        device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+        device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
+
+        for (int ikl = tiitg; ikl < NK; ikl += NTG) {
+            const int ik = i_kv_0 + ikl;
+            if (ik >= args.n_kv) {
+                continue;
+            }
+
+            threadgroup const half * pk = sk + ikl*DK;
+
+            float score = 0.0f;
+
+            for (short ih = 0; ih < NH; ++ih) {
+                device const float * qh = pq + ih*args.nbq1;
+
+                float d = 0.0f;
+                for (short t = 0; t < DK; ++t) {
+                    d += (float) pk[t] * qh[t];
+                }
+
+                score += max(d, 0.0f) * pw[ih];
+            }
+
+            pd[ik] = score + (float) pm[ik];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_scalar<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_scalar_t;
+
+template [[host_name("kernel_lightning_indexer_scalar_f32")]]  kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<float4x4, 1, dequantize_f32>;
+template [[host_name("kernel_lightning_indexer_scalar_f16")]]  kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<half4x4,  1, dequantize_f16>;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_lightning_indexer_scalar_bf16")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<bfloat4x4, 1, dequantize_bf16>;
+#endif
+
+template [[host_name("kernel_lightning_indexer_scalar_q4_0")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<block_q4_0, 2, dequantize_q4_0>;
+template [[host_name("kernel_lightning_indexer_scalar_q4_1")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<block_q4_1, 2, dequantize_q4_1>;
+template [[host_name("kernel_lightning_indexer_scalar_q5_0")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<block_q5_0, 2, dequantize_q5_0>;
+template [[host_name("kernel_lightning_indexer_scalar_q5_1")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<block_q5_1, 2, dequantize_q5_1>;
+template [[host_name("kernel_lightning_indexer_scalar_q8_0")]] kernel kernel_lightning_indexer_scalar_t kernel_lightning_indexer_scalar<block_q8_0, 2, dequantize_q8_0>;

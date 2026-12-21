@@ -520,7 +520,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
     const int16_t nh = op->src[0]->ne[1];
 
-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
+    // devices without simdgroup matrix (AMD/Intel) use the scalar kernel
+    const bool has_mm = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_simdgroup_mm;
+
+    snprintf(base, 256, "kernel_lightning_indexer%s_%s", has_mm ? "" : "_scalar", ggml_type_name(op->src[1]->type));
     snprintf(name, 256, "%s_nh=%d", base, nh);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -693,7 +696,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_me
     char base[256];
     char name[256];
 
-    const int nsg = (ne00 + 31)/32;
+    const int sw = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
+    const int nw = sw > 0 ? sw : 32;
+    const int nsg = (ne00 + nw - 1)/nw;
 
     snprintf(base, 256, "kernel_ssm_scan_%s%s", ggml_type_name(op->src[0]->type), tail ? "_tail" : "");
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
@@ -703,12 +708,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_me
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
     }
 
-    // Shared memory layout:
-    // - sgptg * NW floats for partial sums (nsg * 32)
-    // - sgptg floats for shared_x_dt (nsg)
-    // - sgptg floats for shared_dA (nsg)
-    // Total: nsg * (32 + 2) floats
-    res.smem = GGML_PAD((32 + 2)*sizeof(float)*nsg, 16);
+    // Shared memory layout (NW = device simdgroup width):
+    // - sgptg * NW floats for partial sums
+    // - sgptg floats for shared_x_dt
+    // - sgptg floats for shared_dA
+    // Total: nsg * (NW + 2) floats
+    res.smem = GGML_PAD((nw + 2)*sizeof(float)*nsg, 16);
 
     return res;
 }
@@ -838,8 +843,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
         ggml_metal_cv_free(cv);
     }
 
+    const int sw = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
     res.nsg  = nsg;
-    res.smem = GGML_PAD(GGML_PAD(n, 32)*nsg*sizeof(float), 16);
+    res.smem = GGML_PAD(GGML_PAD(n, sw > 0 ? sw : 32)*nsg*sizeof(float), 16);
 
     return res;
 }
@@ -1172,7 +1178,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_F8_E4M3;
                 nr0 = N_R0_F8_E4M3;
-                smem = 32*sizeof(float)*nr0 + 256*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float)*nr0 + 256*sizeof(float);
             } break;
         case GGML_TYPE_Q2_K:
             {
@@ -1285,13 +1291,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_IQ4_NL;
                 nr0 = N_R0_IQ4_NL;
-                smem = 32*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
                 nr0 = N_R0_IQ4_XS;
-                smem = 32*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
             {
@@ -1505,7 +1511,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_F8_E4M3;
                 nr0 = N_R0_F8_E4M3;
-                smem = 32*sizeof(float)*nr0 + 256*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float)*nr0 + 256*sizeof(float);
             } break;
         case GGML_TYPE_Q2_K:
             {
@@ -1631,13 +1637,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ4_NL;
                 nr0 = N_R0_IQ4_NL;
-                smem = 32*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:
             {
                 nsg = N_SG_IQ4_XS;
                 nr0 = N_R0_ID_IQ4_XS;
-                smem = 32*sizeof(float);
+                smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
             } break;
         case GGML_TYPE_TQ2_0:
             {
@@ -1698,7 +1704,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_meta
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
     }
 
-    res.smem = 32*(sizeof(float) + sizeof(int32_t));
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*(sizeof(float) + sizeof(int32_t));
 
     return res;
 }
@@ -1709,7 +1715,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part(ggml
         res = ggml_metal_library_compile_pipeline(lib, "kernel_argmax_part_f32", "kernel_argmax_part_f32", nullptr);
     }
 
-    res.smem = 32*(sizeof(float) + sizeof(int32_t));
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*(sizeof(float) + sizeof(int32_t));
 
     return res;
 }
@@ -1720,7 +1726,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final(ggm
         res = ggml_metal_library_compile_pipeline(lib, "kernel_argmax_final_f32", "kernel_argmax_final_f32", nullptr);
     }
 
-    res.smem = 32*(sizeof(float) + sizeof(int32_t));
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*(sizeof(float) + sizeof(int32_t));
 
     return res;
 }
@@ -2401,7 +2407,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
     }
 
     res.c4   = is_c4;
-    res.smem = 32*sizeof(float);
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
 
     return res;
 }
@@ -2439,7 +2445,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = 32*sizeof(float);
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
 
     return res;
 }
@@ -2533,7 +2539,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = 32*sizeof(float);
+    res.smem = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width*sizeof(float);
 
     return res;
 }
@@ -3038,8 +3044,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml
     char base[256];
     char name[256];
 
+    const int sw_ce = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
+    const int nw = sw_ce > 0 ? sw_ce : 32;
+
     int nsg = 1;
-    while (32*nsg < ne00 && nsg < 32) {
+    while (nw*nsg < ne00 && nsg*nw < 1024) {
         nsg *= 2;
     }
 
@@ -3057,7 +3066,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = 32 * sizeof(int32_t);
+    res.smem = nsg * sizeof(int32_t);
     res.nsg  = nsg;
 
     return res;

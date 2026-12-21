@@ -185,6 +185,7 @@ kernel void kernel_ssm_scan_impl(
         threadgroup float * shared [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgptg[[simdgroups_per_threadgroup]],
@@ -199,7 +200,10 @@ kernel void kernel_ssm_scan_impl(
     threadgroup float * shared_x_dt = shared + sgptg * NW;
     threadgroup float * shared_dA   = shared + sgptg * NW + sgptg;
 
-    shared_sums[tpitg.x] = 0.0f;
+    // the final reduce reads sgptg*NW slots; zero them all (ntg.x can be < sgptg*NW on wide simdgroups)
+    for (int slot = tpitg.x; slot < sgptg*NW; slot += ntg.x) {
+        shared_sums[slot] = 0.0f;
+    }
 
     const int32_t i0 = tpitg.x;
     const int32_t i1 = tgpig.x;
