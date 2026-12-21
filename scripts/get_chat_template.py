@@ -28,21 +28,34 @@ def get_model_file(model_id, filename):
         if response.status_code == 401:
             raise Exception('Access to this model is gated, please request access, authenticate with `huggingface-cli login` and make sure to run `pip install huggingface_hub`')
         if response.status_code == 404:
-            raise FileNotFoundError(f"{filename} not found in {model_id}")
+            return None
         response.raise_for_status()
         return response.content.decode("utf-8")
 
     from huggingface_hub.utils import EntryNotFoundError
     try:
         path = hf_hub_download(repo_id=model_id, filename=filename)
-    except EntryNotFoundError as exc:
-        raise FileNotFoundError(f"{filename} not found in {model_id}") from exc
+    except EntryNotFoundError:
+        return None
     with open(path, encoding="utf-8") as f:
         return f.read()
 
 
 def get_chat_template(model_id, variant=None):
+    if variant in (None, "default"):
+        filename = "chat_template.jinja"
+    else:
+        if not re.fullmatch(r"[\w.-]+", variant):
+            raise ValueError(f"Invalid chat template variant: {variant}")
+        filename = f"additional_chat_templates/{variant}.jinja"
+
+    template = get_model_file(model_id, filename)
+    if template is not None:
+        return template
+
     config_str = get_model_file(model_id, "tokenizer_config.json")
+    if config_str is None:
+        raise FileNotFoundError(f"Neither {filename} nor tokenizer_config.json found in {model_id}")
     try:
         config = json.loads(config_str)
     except json.JSONDecodeError:
@@ -52,9 +65,7 @@ def get_chat_template(model_id, variant=None):
 
     chat_template = config.get('chat_template')
     if chat_template is None:
-        if variant not in (None, 'default'):
-            raise ValueError(f"Variant {variant} not found in tokenizer_config.json")
-        return get_model_file(model_id, "chat_template.jinja")
+        raise ValueError(f"No chat template found for {variant or 'default'} in {model_id}")
     if isinstance(chat_template, str):
         return chat_template
     else:
