@@ -86,8 +86,8 @@ kernel void kernel_rope_norm(
             const float x0 = src[0];
             const float x1 = src[1];
 
-            dst_data[0] = x0*cos_theta - x1*sin_theta;
-            dst_data[1] = x0*sin_theta + x1*cos_theta;
+            dst_data[0] = (T)(x0*cos_theta - x1*sin_theta);
+            dst_data[1] = (T)(x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
@@ -144,8 +144,8 @@ kernel void kernel_rope_neox(
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T)(x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T)(x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
@@ -232,8 +232,8 @@ kernel void kernel_rope_multi(
             const float x0 = src[0];
             const float x1 = src[args.n_dims/2];
 
-            dst_data[0]             = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims/2] = x0*sin_theta + x1*cos_theta;
+            dst_data[0]             = (T)(x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims/2] = (T)(x0*sin_theta + x1*cos_theta);
         } else {
             if (args.inplace) {
                 continue;
@@ -303,8 +303,8 @@ kernel void kernel_rope_vision(
             const float x0 = src[0];
             const float x1 = src[args.n_dims]; // different from kernel_rope_multi
 
-            dst_data[0]           = x0*cos_theta - x1*sin_theta;
-            dst_data[args.n_dims] = x0*sin_theta + x1*cos_theta; // different from kernel_rope_multi
+            dst_data[0]           = (T)(x0*cos_theta - x1*sin_theta);
+            dst_data[args.n_dims] = (T)(x0*sin_theta + x1*cos_theta); // different from kernel_rope_multi
         } else {
             device const T * const src = (device T *)(src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00);
             device       T * dst_data  = (device T *)( dst + i3*args.nb3  + i2*args.nb2  + i1*args.nb1  + i0*args.nb0);
@@ -331,3 +331,13 @@ template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kerne
 
 template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
 template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_rope_norm_bf16")]] kernel kernel_rope_norm_t kernel_rope_norm<bfloat>;
+
+template [[host_name("kernel_rope_neox_bf16")]] kernel kernel_rope_neox_t kernel_rope_neox<bfloat>;
+
+template [[host_name("kernel_rope_multi_bf16")]] kernel kernel_rope_multi_t kernel_rope_multi<bfloat>;
+
+template [[host_name("kernel_rope_vision_bf16")]] kernel kernel_rope_vision_t kernel_rope_vision<bfloat>;
+#endif

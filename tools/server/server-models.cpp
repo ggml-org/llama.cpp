@@ -303,6 +303,115 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_SERVICE_SOCK",
 };
 
+template<auto... fields>
+static bool same_option(const common_params & a, const common_params & b) {
+    return ((a.*fields == b.*fields) && ...);
+}
+
+template<std::string common_params::* field>
+static bool same_path(const common_params & a, const common_params & b) {
+    if (a.*field == b.*field) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::equivalent(a.*field, b.*field, ec);
+}
+
+struct router_option {
+    using compare_fn = bool (*)(const common_params &, const common_params &);
+    compare_fn matches;
+    bool is_path;
+
+    router_option(compare_fn matches, bool is_path = false) : matches(matches), is_path(is_path) {}
+};
+
+static const std::map<std::string, router_option> ROUTER_OPTIONS = {
+    {"LLAMA_ARG_SSL_KEY_FILE",                    {same_path<&common_params::ssl_file_key>, true}},
+    {"LLAMA_ARG_SSL_CERT_FILE",                   {same_path<&common_params::ssl_file_cert>, true}},
+    {"LLAMA_API_KEY",                             same_option<&common_params::api_keys>},
+    {"LLAMA_ARG_API_KEY_FILE",                    {same_option<&common_params::api_keys>, true}},
+    {"LLAMA_ARG_MODELS_DIR",                      {same_path<&common_params::models_dir>, true}},
+    {"LLAMA_ARG_MODELS_MAX",                      same_option<&common_params::models_max>},
+    {"LLAMA_ARG_MODELS_MEMORY_MARGIN",            same_option<&common_params::models_memory_margin>},
+    {"LLAMA_ARG_MODELS_PRESET",                   {same_path<&common_params::models_preset>, true}},
+    {"LLAMA_ARG_MODELS_AUTOLOAD",                 same_option<&common_params::models_autoload>},
+    {"LLAMA_ARG_CONNECT",                         same_option<&common_params::server_connect>},
+    {"LLAMA_ARG_CONNECT_CODE",                    same_option<&common_params::server_connect_code>},
+    {"LLAMA_ARG_MCP_SERVERS_CONFIG",              {same_path<&common_params::mcp_servers_config>, true}},
+    {"LLAMA_ARG_MCP_SERVERS_JSON",                same_option<&common_params::mcp_servers_json>},
+    {"LLAMA_ARG_HOST",                            same_option<&common_params::hostnames>},
+    {"LLAMA_ARG_PORT",                            same_option<&common_params::port>},
+    {"LLAMA_ARG_API_PREFIX",                      same_option<&common_params::api_prefix>},
+    {"LLAMA_ARG_THREADS_HTTP",                    same_option<&common_params::n_threads_http>},
+    {"LLAMA_ARG_TIMEOUT",                         same_option<&common_params::timeout_read>},
+    {"LLAMA_ARG_AGENT",                           same_option<&common_params::server_tools, &common_params::ui_mcp_proxy>},
+    {"LLAMA_ARG_TOOLS",                           same_option<&common_params::server_tools>},
+    {"LLAMA_ARG_TOOLS_RUNTIME",                   same_option<&common_params::server_tools_runtime>},
+    {"LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",     same_option<&common_params::server_tools_allow_unauth>},
+    {"LLAMA_ARG_CORS_ORIGINS",                    same_option<&common_params::cors_origins>},
+    {"LLAMA_ARG_CORS_HEADERS",                    same_option<&common_params::cors_headers>},
+    {"LLAMA_ARG_CORS_METHODS",                    same_option<&common_params::cors_methods>},
+    {"LLAMA_ARG_CORS_CREDENTIALS",                same_option<&common_params::cors_credentials>},
+    {"LLAMA_ARG_UI",                              same_option<&common_params::ui>},
+    {"LLAMA_ARG_UI_CONFIG",                       same_option<&common_params::ui_config_json>},
+    {"LLAMA_ARG_UI_CONFIG_FILE",                  {same_option<&common_params::ui_config_json>, true}},
+    {"LLAMA_ARG_UI_MCP_PROXY",                    same_option<&common_params::ui_mcp_proxy>},
+    {"LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS", same_option<&common_params::ui_mcp_proxy_allow_private_urls>},
+};
+
+common_preset server_models_router_options(const common_preset & preset) {
+    common_preset router;
+    for (const auto & [opt, value] : preset.options) {
+        if (opt.env && ROUTER_OPTIONS.count(opt.env)) {
+            router.options[opt] = value;
+        }
+    }
+    return router;
+}
+
+static void check_router_options(const common_preset & preset, const common_params & current,
+                                 const common_preset_context & ctx, const server_models::spawn_options & opts) {
+    auto router = server_models_router_options(preset);
+    common_preset auth;
+    for (const char * key : { "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE" }) {
+        auto it = opts.env.find(key);
+        if (it != opts.env.end()) {
+            auth.set_option(ctx, key, it->second);
+        }
+    }
+    if (router.options.empty() && auth.options.empty()) {
+        return;
+    }
+    common_params wanted;
+    try {
+        for (auto * source : { &auth, &router }) {
+            for (auto & [opt, value] : source->options) {
+                if (!opts.cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
+                    value = (std::filesystem::path(opts.cwd) / value).string();
+                }
+            }
+            source->apply_to_params(wanted);
+        }
+    } catch (const std::exception &) {
+        throw std::invalid_argument("invalid router options");
+    }
+    std::vector<std::string> differ;
+    for (const auto & [opt, value] : auth.options) {
+        if (!ROUTER_OPTIONS.at(opt.env).matches(current, wanted)) {
+            differ.push_back(opt.env);
+        }
+    }
+    for (const auto & [opt, value] : router.options) {
+        if (!ROUTER_OPTIONS.at(opt.env).matches(current, wanted)) {
+            differ.push_back(!opt.args_neg.empty() && value == "0" ? opt.args_neg.back() : opt.args.back());
+        }
+    }
+    if (!differ.empty()) {
+        throw std::invalid_argument("the running llama service uses other values for " + string_join(differ, ", ") +
+                                    "; restart it with 'llama service restart' and these options");
+    }
+}
+
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     for (const char * key : ROUTER_RESERVED_ARGS) {
         preset.unset_option(key);
@@ -1377,10 +1486,10 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         if (inst.log) {
             inst.log->close();
         }
-        // the name goes back to the entry the spawned model shadowed, before the status is broadcast
         if (inst.meta.evicted) {
             SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
         } else if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
+            // the name goes back to the entry the spawned model shadowed, before the status is broadcast
             SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
                 name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
             inst.meta = std::move(*inst.shadow);
@@ -1440,6 +1549,22 @@ static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::s
     return false;
 }
 
+std::map<std::string, std::string> server_models_spawn_env() {
+    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+    std::map<std::string, std::string> out;
+    for (const auto & kv : get_environment()) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            continue;
+        }
+        std::string key = kv.substr(0, eq);
+        if (is_spawn_env_allowed(ctx, key)) {
+            out[key] = kv.substr(eq + 1);
+        }
+    }
+    return out;
+}
+
 std::string server_models::spawn(const spawn_options & opts) {
     // parse the args the way the child will
     std::vector<std::string> args = { "llama-server" };
@@ -1454,14 +1579,17 @@ std::string server_models::spawn(const spawn_options & opts) {
     } catch (const std::exception & e) {
         throw std::invalid_argument(e.what());
     }
+    if (opts.check_router_options) {
+        check_router_options(preset, base_params, ctx_preset, opts);
+    }
     unset_reserved_args(preset, false);
 
     // a relative model path is relative to the cwd of the request
     if (!opts.cwd.empty()) {
         for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MMPROJ", "LLAMA_ARG_SPEC_DRAFT_MODEL" }) {
             std::string val;
-            if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
-                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+            if (preset.get_option(key, val) && !val.empty() && std::filesystem::path(val).is_relative()) {
+                preset.set_option(ctx_preset, key, (std::filesystem::path(opts.cwd) / val).string());
             }
         }
     }
@@ -1490,7 +1618,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         }
         name = p.model.get_name();
         if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
-            name = std::filesystem::u8path(p.model.path).stem().string();
+            name = std::filesystem::path(p.model.path).stem().string();
         }
         if (name.empty()) {
             throw std::invalid_argument("no model specified, use -m or -hf");
@@ -1504,6 +1632,9 @@ std::string server_models::spawn(const spawn_options & opts) {
 
     std::vector<std::string> env;
     for (const auto & [key, value] : opts.env) {
+        if (opts.check_router_options && (key == "LLAMA_API_KEY" || key == "LLAMA_ARG_API_KEY_FILE")) {
+            continue;
+        }
         if (is_spawn_env_allowed(ctx_preset, key)) {
             env.push_back(key + "=" + value);
         } else {
@@ -2365,6 +2496,84 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
+
+// parse an integer preset option, rejecting negative or out-of-range values and trailing characters that std::stoi would silently accept
+static bool parse_preset_int(const std::string & str, int64_t min_value, int64_t max_value, int64_t & value) {
+    try {
+        size_t pos = 0;
+        const int64_t parsed = std::stoll(str, &pos);
+        if (pos != str.size() || parsed < min_value || parsed > max_value) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// read an integer option from the model preset (the per-model values with the router's explicit CLI args applied on top); returns false when the option is set but invalid, and leaves value untouched when it is not set
+static bool read_preset_int(const common_preset & preset, const char * key, int64_t min_value, int64_t max_value, int64_t & value) {
+    std::string str;
+    if (!preset.get_option(key, str)) {
+        return true;
+    }
+    return parse_preset_int(str, min_value, max_value, value);
+}
+
+// the slot context a model will report once loaded, computed from its resolved configuration with the same steps the child applies when it starts (see server_context::n_ctx_slot): an auto --parallel becomes 4 slots over a unified KV cache, --kv-unified-per-slot sizes the KV pool when no ctx size is pinned, a ctx size of 0 allocates the trained maximum, the total is padded to a multiple of 256 and split by --parallel, and the result is capped by --kv-unified-per-slot and by the trained maximum
+static uint32_t resolve_slot_context_length(const server_model_meta & meta, const common_params & params) {
+    if (meta.n_ctx_train == 0) {
+        return 0;
+    }
+
+    int64_t n_ctx = params.n_ctx;
+    int64_t n_parallel = params.n_parallel;
+    int64_t kv_unified_per_slot = params.kv_unified_per_slot;
+    // the child parses these with std::stoi, so an invalid preset value makes it load with a different size or fail: report nothing rather than guess
+    if (!read_preset_int(meta.preset, "LLAMA_ARG_CTX_SIZE", 0, INT32_MAX, n_ctx) ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_N_PARALLEL", -1, INT32_MAX, n_parallel) || n_parallel == 0 ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, INT32_MAX, kv_unified_per_slot)) {
+        return 0;
+    }
+    // a ctx size set in the merged preset (per-model, or the router's CLI value applied on top) wins over the router params, including 0 (the trained maximum)
+    std::string ctx_size;
+    const bool ctx_size_resolved = meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size);
+    if (n_ctx < 0) {
+        n_ctx = 0;
+    }
+
+    std::string kv_unified_str;
+    bool kv_unified = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str)
+        ? common_arg_utils::is_truthy(kv_unified_str)
+        : params.kv_unified;
+
+    if (n_parallel < 0) {
+        // --parallel auto: the child starts 4 slots over a unified KV cache
+        n_parallel = 4;
+        kv_unified = true;
+    }
+    if (kv_unified_per_slot > 0 && n_ctx == 0 && !ctx_size_resolved) {
+        // no ctx size pinned: the child sizes the KV pool from the per-slot limit
+        n_ctx = n_parallel * kv_unified_per_slot;
+    }
+    if (n_ctx > INT32_MAX) {
+        return 0;
+    }
+
+    uint32_t total = n_ctx == 0 ? meta.n_ctx_train : uint32_t(n_ctx);
+    total = GGML_PAD(total, 256);
+
+    uint32_t slot = kv_unified
+        ? total
+        : GGML_PAD(total / uint32_t(std::max<int64_t>(1, n_parallel)), 256);
+
+    if (kv_unified_per_slot > 0) {
+        slot = std::min(slot, uint32_t(kv_unified_per_slot));
+    }
+    return std::min(slot, meta.n_ctx_train);
+}
+
 void server_models_routes::init_routes() {
     if (!common_subproc::is_supported()) {
         throw std::runtime_error("subprocess is not enabled on this build");
@@ -2515,6 +2724,9 @@ void server_models_routes::init_routes() {
                 status["exit_code"] = meta.exit_code;
                 status["failed"]    = true;
             }
+            if (meta.evicted) {
+                status["evicted"] = true; // unloaded to make room, the next request starts it again
+            }
 
             json model_info = json {
                 {"id",            meta.name},
@@ -2531,8 +2743,19 @@ void server_models_routes::init_routes() {
                 // TODO: add other fields from the GGUF metadata
             };
 
-            if (meta.n_ctx_train > 0) {
-                model_info["context_length"] = meta.n_ctx_train;
+            // context_length is the per-request usable context window, i.e. the value clients size their requests with
+            uint32_t context_length = 0;
+            if (meta.is_running() && meta.loaded_info.is_object()) {
+                // a running instance reports its slot context: the allocated ctx size split by --parallel
+                const json child_meta = json_value(meta.loaded_info, "meta", json::object());
+                context_length = json_value(child_meta, "n_ctx", uint32_t(0));
+            }
+            if (context_length == 0) {
+                // not loaded (or the child has not reported yet): compute the slot context the model will run with from its resolved configuration, so the value is the same in every load state
+                context_length = resolve_slot_context_length(meta, params);
+            }
+            if (context_length > 0) {
+                model_info["context_length"] = context_length;
             }
 
             if (models.sched->memory_enabled()) {
