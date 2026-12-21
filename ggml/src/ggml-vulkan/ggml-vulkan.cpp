@@ -12716,33 +12716,27 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
             return pipeline;
         }
         return nullptr;
-    case GGML_OP_CONV_2D_DW: {
-        const bool whcn = ggml_is_contiguous(src1) && ggml_is_contiguous(src0);
-        const bool cwhn = ggml_is_contiguous_channels(src1) &&
-                          src0->nb[3] == ggml_type_size(src0->type) &&
-                          src0->nb[0] == src0->ne[3] * src0->nb[3] &&
-                          src0->nb[1] == src0->ne[0] * src0->nb[0];
+    case GGML_OP_CONV_2D_DW:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            if (whcn) {
+            if (ggml_is_contiguous(src1)) {
                 return ctx->device->pipeline_conv2d_dw_whcn_f32;
-            } else if (cwhn) {
+            } else if (ggml_is_contiguous_channels(src1)) {
                 return ctx->device->pipeline_conv2d_dw_cwhn_f32;
             }
         } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-            if (whcn) {
+            if (ggml_is_contiguous(src1)) {
                 return ctx->device->pipeline_conv2d_dw_whcn_f16_f32;
-            } else if (cwhn) {
+            } else if (ggml_is_contiguous_channels(src1)) {
                 return ctx->device->pipeline_conv2d_dw_cwhn_f16_f32;
             }
         } else if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
-            if (whcn) {
+            if (ggml_is_contiguous(src1)) {
                 return ctx->device->pipeline_conv2d_dw_whcn_bf16_f32;
-            } else if (cwhn) {
+            } else if (ggml_is_contiguous_channels(src1)) {
                 return ctx->device->pipeline_conv2d_dw_cwhn_bf16_f32;
             }
         }
         return nullptr;
-    }
     case GGML_OP_CONV_3D:
         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             vk_conv_halo_params hp;
@@ -20309,8 +20303,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CONV_2D_DW:
-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16)
-                && op->src[1]->type == GGML_TYPE_F32;
+            {
+                const bool whcn = ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[0]);
+                const bool cwhn = ggml_is_contiguous_channels(op->src[1]) &&
+                                  op->src[0]->nb[3] == ggml_type_size(op->src[0]->type) &&
+                                  op->src[0]->nb[0] == op->src[0]->ne[3] * op->src[0]->nb[3] &&
+                                  op->src[0]->nb[1] == op->src[0]->ne[0] * op->src[0]->nb[0];
+                return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16)
+                    && op->src[1]->type == GGML_TYPE_F32
+                    && (whcn || cwhn);
+            }
         case GGML_OP_POOL_1D:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_2D:
