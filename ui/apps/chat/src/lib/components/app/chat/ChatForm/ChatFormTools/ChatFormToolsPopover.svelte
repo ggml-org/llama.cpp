@@ -5,7 +5,7 @@
 
 	interface Props {
 		/** The chat form's card: the panel opens under it, as wide as it is. */
-		anchor: HTMLElement | null | undefined;
+		anchor: HTMLElement | null;
 		open: boolean;
 	}
 

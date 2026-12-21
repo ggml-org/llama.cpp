@@ -1,5 +1,12 @@
 #include "cl-common.h"
 
+static size_t align_to(size_t value, size_t to_alignment) {
+    GGML_ASSERT(to_alignment && "Invalid alignment (must be non-zero)");
+    GGML_ASSERT((to_alignment & (to_alignment - 1)) == 0 && "to_alignment must be power-of-two");
+
+    return ((value + to_alignment - 1) / to_alignment) * to_alignment;
+}
+
 void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx) {
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
@@ -12,8 +19,14 @@ void ggml_cl_load_kernels_repack(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("cvt.cl");
 #endif
+        // On E17, a printf in one program slows down every kernel built after it
+        // (each launch gets a 1 MB printf buffer). E17 does not need cvt.cl's
+        // printf workaround, so leave it out.
+        const std::string cvt_opts =
+            backend_ctx->adreno_cl_compiler_version.type == E17
+                ? compile_opts + " -DGGML_CL_NO_PRINTF_WA" : compile_opts;
         cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), cvt_opts);
 
         CL_CHECK((backend_ctx->repack.kernel_convert_block_q1_0  = clCreateKernel(prog, "kernel_convert_block_q1_0", &err), err));
         CL_CHECK((backend_ctx->repack.kernel_restore_block_q1_0  = clCreateKernel(prog, "kernel_restore_block_q1_0", &err), err));
@@ -335,7 +348,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    if (tensor->type == GGML_TYPE_IQ3_S && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -424,7 +437,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_XXS) {
+    if (tensor->type == GGML_TYPE_IQ3_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -497,7 +510,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ1_M) {
+    if (tensor->type == GGML_TYPE_IQ1_M && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -643,7 +656,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_S) {
+    if (tensor->type == GGML_TYPE_IQ2_S && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -732,7 +745,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    if (tensor->type == GGML_TYPE_IQ2_XS && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -805,7 +818,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -932,6 +945,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1026,7 +1040,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
     // buffers for quantized bits and scales, which are then populated by the
     // conversion kernel.
     if (tensor->type == GGML_TYPE_Q4_0) {
-        // Views can't SoA-ify here — parent owns the layout (see q8_0 guard).
+        // Views can't SoA-ify here - parent owns the layout (see q8_0 guard).
         // A view of an AoS tensor (the KV cache, written by a state restore)
         // is written in place.
         if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
@@ -1112,6 +1126,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for Q
@@ -1151,6 +1166,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1266,6 +1282,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for Q
@@ -1304,6 +1321,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1392,6 +1410,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for Q
@@ -1409,7 +1428,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             {
                 static const char * q5dp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                 const bool q5dp4a = q5dp4a_env ? (atoi(q5dp4a_env) != 0)
-                                               : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                               : (backend_ctx->adreno_dp4a_moe());
                 if (q5dp4a && ne02 > 1 && (ne00 % 32 == 0)) {
                     size_t nb32 = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -1427,6 +1446,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                     cl_event evt;
                     CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
                     CL_CHECK(clWaitForEvents(1, &evt));
+                    CL_CHECK(clReleaseEvent(evt));
                 }
             }
 
@@ -1448,6 +1468,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             tensor->extra = extra;
@@ -1480,6 +1501,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1564,6 +1586,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for Q
@@ -1596,6 +1619,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             tensor->extra = extra;
@@ -1631,6 +1655,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1693,6 +1718,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
             tensor->extra = extra;
 
@@ -1723,6 +1749,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         // Create image for Q
@@ -1753,12 +1780,19 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             return;
         }
 
-        ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
-        GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
-
-        // Allocate the new extra and create aliases from the original.
         ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
-        ggml_tensor_extra_cl_q8_0 * extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q8_0();
+        const bool is_soa = ggml_cl_is_q8_0_soa(tensor);
+
+        // A partial write is merged into the whole tensor, which is then
+        // converted again.
+        std::vector<uint8_t> merged;
+        if (offset != 0 || size != ggml_nbytes(tensor)) {
+            merged.resize(ggml_nbytes(tensor));
+            ggml_backend_opencl_buffer_get_tensor(buffer, tensor, merged.data(), 0, merged.size());
+            memcpy(merged.data() + offset, data, size);
+            data   = merged.data();
+            offset = 0;
+        }
 
         size_t size_d = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*sizeof(ggml_fp16_t);
         size_t size_q = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*(ggml_blck_size(tensor->type)*sizeof(char));
@@ -1768,26 +1802,38 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
         GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
 
-        // The original tensor memory is divided into scales and quants, i.e.,
-        // we first store scales, then quants.
-        cl_buffer_region region;
+        ggml_tensor_extra_cl_q8_0 * extra;
+        if (is_soa) {
+            // already converted: reuse its scale and quant subbuffers
+            extra = (ggml_tensor_extra_cl_q8_0 *) tensor->extra;
+        } else {
+            ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
+            GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
 
-        // Create subbuffer for scales.
-        region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
-        region.size = size_d;
-        extra->d = clCreateSubBuffer(
-            extra_orig->data_device, CL_MEM_READ_WRITE,
-            CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        CL_CHECK(err);
-        auto previous_origin = region.origin;
+            // Allocate the new extra and create aliases from the original.
+            extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q8_0();
 
-        // Create subbuffer for quants.
-        region.origin = align_to(previous_origin + size_d, backend_ctx->alignment);
-        region.size = size_q;
-        extra->q = clCreateSubBuffer(
-            extra_orig->data_device, CL_MEM_READ_WRITE,
-            CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-        CL_CHECK(err);
+            // The original tensor memory is divided into scales and quants, i.e.,
+            // we first store scales, then quants.
+            cl_buffer_region region;
+
+            // Create subbuffer for scales.
+            region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+            region.size = size_d;
+            extra->d = clCreateSubBuffer(
+                extra_orig->data_device, CL_MEM_READ_WRITE,
+                CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+            CL_CHECK(err);
+            auto previous_origin = region.origin;
+
+            // Create subbuffer for quants.
+            region.origin = align_to(previous_origin + size_d, backend_ctx->alignment);
+            region.size = size_q;
+            extra->q = clCreateSubBuffer(
+                extra_orig->data_device, CL_MEM_READ_WRITE,
+                CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+            CL_CHECK(err);
+        }
 
         cl_kernel kernel = backend_ctx->repack.kernel_convert_block_q8_0;
 
@@ -1801,6 +1847,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1811,15 +1858,17 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         {
             static const char * q8dp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
             const bool q8dp4a = q8dp4a_env ? (atoi(q8dp4a_env) != 0)
-                                           : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                           : (backend_ctx->adreno_dp4a_moe());
             if (q8dp4a && tensor->ne[2] > 1 && (tensor->ne[0] % 32 == 0)) {
                 int ne00 = (int)tensor->ne[0];
                 int ne01 = (int)tensor->ne[1];
                 int ne02 = (int)tensor->ne[2];
                 size_t nb32 = (size_t)ne00 / 32;
                 size_t scale_elems = (size_t)ne02 * ne01 * nb32 * 2;   // 2 per-16-seg scales / 32-block
-                extra->scale = clCreateBuffer(context, CL_MEM_READ_WRITE, scale_elems * sizeof(cl_half), NULL, &err);
-                CL_CHECK(err);
+                if (extra->scale == nullptr) {
+                    extra->scale = clCreateBuffer(context, CL_MEM_READ_WRITE, scale_elems * sizeof(cl_half), NULL, &err);
+                    CL_CHECK(err);
+                }
                 cl_kernel ek = backend_ctx->repack.kernel_moe_expand_scale_q8_0;
                 CL_CHECK(clSetKernelArg(ek, 0, sizeof(cl_mem), &extra->d));
                 CL_CHECK(clSetKernelArg(ek, 1, sizeof(cl_mem), &extra->scale));
@@ -1830,6 +1879,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                 cl_event evt;
                 CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
                 CL_CHECK(clWaitForEvents(1, &evt));
+                CL_CHECK(clReleaseEvent(evt));
             }
         }
 #endif
@@ -1912,6 +1962,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra = extra;
@@ -1930,7 +1981,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
 #endif
         return;
     }
-    if (tensor->type == GGML_TYPE_IQ4_XS) {
+    if (tensor->type == GGML_TYPE_IQ4_XS && !ggml_cl_iq_moe_aos(tensor)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -2092,6 +2143,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             cl_image_format img_format_q = {CL_R, CL_UNSIGNED_INT32};
@@ -2136,6 +2188,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event tevt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, tk, 3, NULL, gws, lws, 0, NULL, &tevt));
             CL_CHECK(clWaitForEvents(1, &tevt));
+            CL_CHECK(clReleaseEvent(tevt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             extra->q_img = nullptr;
@@ -2168,6 +2221,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         tensor->extra  = extra;
@@ -2298,6 +2352,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             cl_image_format img_format_q = {CL_R, CL_UNSIGNED_INT32};
@@ -2315,7 +2370,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             {
                 static const char * q5kdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                 const bool q5kdp4a = q5kdp4a_env ? (atoi(q5kdp4a_env) != 0)
-                                                 : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                 : (backend_ctx->adreno_dp4a_moe());
                 if (q5kdp4a && ne02 > 1 && (ne00 % 256 == 0)) {
                     size_t nb32     = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -2335,6 +2390,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                     cl_event evt;
                     CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
                     CL_CHECK(clWaitForEvents(1, &evt));
+                    CL_CHECK(clReleaseEvent(evt));
                 }
             }
 
@@ -2369,6 +2425,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         extra->size_q  = size_q;
@@ -2493,6 +2550,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             // Create image for ql
@@ -2562,6 +2620,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
             extra->size_ql = size_ql;
@@ -2600,6 +2659,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
         extra->size_ql = size_ql;
@@ -2697,6 +2757,28 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
     CL_CHECK(clEnqueueWriteBuffer(
         queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
         size, data, 0, NULL, NULL));
-
-    GGML_UNUSED(buffer);
+    // X2E: keep an f16 copy of whole 2-D f32 weights for the single-token GEMV, which is
+    // memory bound and reads half the bytes from it (gemma-4 E4B/E2B per-layer inp_gate
+    // and proj). GGML_OPENCL_F32W_F16=0/1 forces either way.
+    {
+        static const int env = [] {
+            const char * e = getenv("GGML_OPENCL_F32W_F16");
+            return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+        }();
+        const bool on = env >= 0 ? env == 1 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+        if (on && tensor->type == GGML_TYPE_F32 && tensor->view_src == nullptr && offset == 0 &&
+            size == ggml_nbytes(tensor) && ggml_n_dims(tensor) == 2 && ggml_is_contiguous(tensor) &&
+            tensor->ne[0] % 8 == 0 && tensor->ne[1] >= 64 &&
+            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            const size_t n = (size_t) ggml_nelements(tensor);
+            std::vector<ggml_fp16_t> h16(n);
+            ggml_fp32_to_fp16_row((const float *) data, h16.data(), (int64_t) n);
+            cl_int err;
+            cl_mem sh = clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                       n * sizeof(ggml_fp16_t), h16.data(), &err);
+            CL_CHECK(err);
+            if (extra->f16_shadow) { CL_CHECK(clReleaseMemObject(extra->f16_shadow)); }
+            extra->f16_shadow = sh;
+        }
+    }
 }

@@ -24,9 +24,8 @@ import {
 	STORAGE_APP_NAME,
 	STORAGE_APP_NAME_DEPRECATED
 } from '#lib/constants/index.ts';
-import { BooleanString, MessageRole } from '#lib/enums/index.ts';
+import { BooleanString, MessageRole, ModelNameStyle } from '#lib/enums/index.ts';
 import type { McpServerOverride } from '#lib/types/database.js';
-import { withSearchChatsDisabled } from '#lib/utils/search-chats.ts';
 import Dexie from 'dexie';
 
 // Types
@@ -627,38 +626,15 @@ const configTypesMigration: Migration = {
 			console.log(`[Migration] Config types: coerced string booleans (changed=${changed})`);
 	}
 };
-const RENDER_KEYS_MIGRATION_ID = 'render-keys-unfold-v1';
-const LEGACY_RENDER_RAW_TEXT_KEY = 'renderContentAsRawText';
-const renderKeysMigration: Migration = {
-	description: 'Unfold the single raw text render toggle onto the per-surface render keys',
-	id: RENDER_KEYS_MIGRATION_ID,
-
-	async run(): Promise<void> {
-		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
-
-		if (configRaw === null) return;
-
-		const config = JSON.parse(configRaw);
-
-		if (!(LEGACY_RENDER_RAW_TEXT_KEY in config)) return;
-
-		// The toggle carried user content and thinking at once and cannot say which surface
-		// was chosen, so it only restores the user key and thinking keeps its own default.
-		if (!(SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN in config)) {
-			config[SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN] =
-				config[LEGACY_RENDER_RAW_TEXT_KEY] !== true;
-		}
-
-		// Dropped rather than preserved: the two render keys and the toggle describe the same
-		// surfaces, so leaving it behind would let a stale value fight the restored one.
-		delete config[LEGACY_RENDER_RAW_TEXT_KEY];
-		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
-
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG)
-			console.log('[Migration] Render keys: unfolded the raw text toggle');
-	}
-};
 const LEGACY_MODEL_ORG_NAME_KEY = 'showModelOrgNameInTrigger';
+/** The switches the Model names choice took over, as the config saved them. */
+const LEGACY_MODEL_NAME_KEYS = {
+	ALL_BADGES: 'showAllModelBadgesInSelector',
+	ORG_NAME: 'showModelOrgName',
+	ORG_NAME_ON_MOBILE: 'showModelOrgNameOnMobile',
+	RAW: 'showRawModelNames',
+	TRIGGER_BADGES: 'showModelBadgesInSelector'
+} as const;
 const MODEL_ORG_NAME_KEY_MIGRATION_ID = 'model-org-name-key-v1';
 /**
  * Renames the trigger-only org name key onto the selector-wide one. The persisted
@@ -678,8 +654,8 @@ const modelOrgNameKeyMigration: Migration = {
 
 		if (!(LEGACY_MODEL_ORG_NAME_KEY in config)) return;
 
-		if (!(SETTINGS_KEYS.SHOW_MODEL_ORG_NAME in config)) {
-			config[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME] = config[LEGACY_MODEL_ORG_NAME_KEY] === true;
+		if (!(LEGACY_MODEL_NAME_KEYS.ORG_NAME in config)) {
+			config[LEGACY_MODEL_NAME_KEYS.ORG_NAME] = config[LEGACY_MODEL_ORG_NAME_KEY] === true;
 		}
 
 		// Dropped rather than preserved: the new key covers the trigger too, so leaving the
@@ -812,7 +788,7 @@ const mcpServerOverridesToToolPolicyMigration: Migration = {
 			if (conv.disabledTools !== undefined) continue;
 
 			// A legacy per-conversation server disable becomes a server-scoped tool
-			// key (same format as toolsStore.getMcpServerToolsKey). Per-conversation
+			// key (same format as toolsStore.getGroupKey). Per-conversation
 			// enables are dropped: the global server flag governs now.
 			const serverGroupKeys = (conv.mcpServerOverrides ?? [])
 				.filter((o: McpServerOverride) => !o.enabled)
@@ -831,38 +807,48 @@ const mcpServerOverridesToToolPolicyMigration: Migration = {
 			);
 	}
 };
-const SEARCH_CHATS_DEFAULT_DISABLED_MIGRATION_ID = 'search-chats-default-disabled-v1';
-const searchChatsDefaultDisabledMigration: Migration = {
-	description: 'Disable the search_chats tool by default, globally and in existing conversations',
-	id: SEARCH_CHATS_DEFAULT_DISABLED_MIGRATION_ID,
+const SEARCH_CHATS_DEFAULT_ENABLED_MIGRATION_ID = 'search-chats-default-enabled-v1';
+/**
+ * search_chats is enabled by default. An earlier migration,
+ * search-chats-default-disabled-v1, had added its key to the global deny-list
+ * and to every conversation, where it cannot be told apart from a choice: the
+ * key is taken out of both once. That also turns the tool back on for anyone
+ * who had switched it off by hand, which is the known cost of the change;
+ * they switch it off again in Tools. A conversation imported from an export
+ * made before this ran keeps the key, and with it the tool off in that chat.
+ */
+const searchChatsDefaultEnabledMigration: Migration = {
+	description: 'Enable the search_chats tool by default, globally and in existing conversations',
+	id: SEARCH_CHATS_DEFAULT_ENABLED_MIGRATION_ID,
 
 	async run(): Promise<void> {
-		// tool policy is a deny-list, so a new tool is enabled everywhere unless its key is added to the defaults and to each conversation
-		let defaults: string[] = [];
+		const withoutSearchChats = (keys: unknown[]) =>
+			keys.filter((key) => key !== SEARCH_CHATS_TOOL_KEY);
 
 		try {
 			const raw = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
-			const parsed: unknown = raw ? JSON.parse(raw) : [];
+			const parsed: unknown = raw ? JSON.parse(raw) : null;
 
-			if (Array.isArray(parsed))
-				defaults = parsed.filter((k): k is string => typeof k === 'string');
+			if (Array.isArray(parsed) && parsed.includes(SEARCH_CHATS_TOOL_KEY)) {
+				localStorage.setItem(
+					DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+					JSON.stringify(withoutSearchChats(parsed))
+				);
+			}
 		} catch {
-			// unreadable defaults are replaced below
+			// unreadable defaults disable nothing, so there is no key to take out
 		}
-
-		localStorage.setItem(
-			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
-			JSON.stringify(withSearchChatsDisabled(defaults))
-		);
 
 		const db = await getDatabaseService();
 		const conversations = await db.getAllConversations();
 
 		for (const conv of conversations) {
-			if (conv.disabledTools?.includes(SEARCH_CHATS_TOOL_KEY)) continue;
+			if (!conv.disabledTools?.includes(SEARCH_CHATS_TOOL_KEY)) continue;
+
+			const disabledTools = withoutSearchChats(conv.disabledTools) as string[];
 
 			await db.updateConversation(conv.id, {
-				disabledTools: withSearchChatsDisabled(conv.disabledTools)
+				disabledTools: disabledTools.length ? disabledTools : undefined
 			});
 		}
 	}
@@ -936,7 +922,7 @@ const fullHeightBlocksRenameMigration: Migration = {
 		delete config.fullHeightCodeBlocks;
 
 		if (carried !== undefined && !('fullHeightBlocks' in config)) {
-			config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS] = carried;
+			config.fullHeightBlocks = carried;
 		}
 
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
@@ -983,9 +969,95 @@ const retiredSettingsKeysMigration: Migration = {
 
 		for (const key of RETIRED_KEYS) delete config[key];
 
-		if (carried === true && !('showModelBadgesInSelector' in config)) {
-			config[SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR] = true;
+		if (carried === true && !(LEGACY_MODEL_NAME_KEYS.TRIGGER_BADGES in config)) {
+			config[LEGACY_MODEL_NAME_KEYS.TRIGGER_BADGES] = true;
 		}
+
+		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
+	}
+};
+const RETIRED_DISPLAY_SETTINGS_MIGRATION_ID = 'retired-display-settings-v1';
+/**
+ * Display settings that became the app's own behaviour: user content and thinking render as
+ * Markdown, tool call, reasoning and code blocks keep their max height, and only the latest exchange
+ * keeps its stats in view. Their saved values have nothing to point at, so they drop.
+ */
+const retiredDisplaySettingsMigration: Migration = {
+	description: 'Drop the retired display settings keys',
+	id: RETIRED_DISPLAY_SETTINGS_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
+
+		if (configRaw === null) return;
+
+		let config: Record<string, unknown>;
+
+		try {
+			config = JSON.parse(configRaw);
+		} catch {
+			// an unreadable config has no saved value to drop; without this
+			// the migration would fail and run again on every start
+			return;
+		}
+
+		if (!config || typeof config !== 'object') return;
+
+		const RETIRED_KEYS = [
+			'alwaysShowMessageStats',
+			'fullHeightBlocks',
+			'renderContentAsRawText',
+			'renderThinkingAsMarkdown',
+			'renderUserContentAsMarkdown'
+		];
+
+		if (!RETIRED_KEYS.some((key) => key in config)) return;
+
+		for (const key of RETIRED_KEYS) delete config[key];
+
+		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
+	}
+};
+const MODEL_NAME_STYLE_MIGRATION_ID = 'model-name-style-v1';
+/**
+ * Folds the five model name switches into the one Model names choice: raw names stay raw, any
+ * other switch that was on makes the names detailed, and the rest stay short.
+ */
+const modelNameStyleMigration: Migration = {
+	description: 'Fold the model name switches into the Model names choice',
+	id: MODEL_NAME_STYLE_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
+
+		if (configRaw === null) return;
+
+		let config: Record<string, unknown>;
+
+		try {
+			config = JSON.parse(configRaw);
+		} catch {
+			// an unreadable config has no saved switch to carry
+			return;
+		}
+
+		if (!config || typeof config !== 'object') return;
+
+		const legacyKeys = Object.values(LEGACY_MODEL_NAME_KEYS);
+
+		if (!legacyKeys.some((key) => key in config)) return;
+
+		if (!(SETTINGS_KEYS.MODEL_NAME_STYLE in config)) {
+			const isOn = (key: string) => config[key] === true;
+
+			config[SETTINGS_KEYS.MODEL_NAME_STYLE] = isOn(LEGACY_MODEL_NAME_KEYS.RAW)
+				? ModelNameStyle.RAW
+				: legacyKeys.some(isOn)
+					? ModelNameStyle.DETAILED
+					: ModelNameStyle.SHORT;
+		}
+
+		for (const key of legacyKeys) delete config[key];
 
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
 	}
@@ -999,13 +1071,14 @@ const migrations: Migration[] = [
 	mcpDefaultEnabledMigration,
 	mcpDefaultOverridesMergeMigration,
 	configTypesMigration,
-	renderKeysMigration,
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
-	searchChatsDefaultDisabledMigration,
 	inProgressCollapsedMigration,
 	fullHeightBlocksRenameMigration,
-	retiredSettingsKeysMigration
+	retiredSettingsKeysMigration,
+	searchChatsDefaultEnabledMigration,
+	modelNameStyleMigration,
+	retiredDisplaySettingsMigration
 ];
 
 export const MigrationService = {

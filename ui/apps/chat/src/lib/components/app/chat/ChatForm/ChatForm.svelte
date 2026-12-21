@@ -1,6 +1,12 @@
 <script lang="ts">
 	import ContextGaugeDrawer from './ChatFormContextGauge/ContextGaugeDrawer.svelte';
-	import { microphoneUnavailableReason, warmUpVoiceCapture } from '@ggml-org/llama-voice';
+	import { VoiceSpokenText } from '@ggml-org/llama-ui/voice';
+	import {
+		microphoneUnavailableReason,
+		PauseDetector,
+		VOICE_LEVELS_INTERVAL_MS,
+		warmUpVoiceCapture
+	} from '@ggml-org/llama-voice';
 	import { VoiceRecorder } from '@ggml-org/llama-voice/svelte';
 	import { Maximize, Minimize } from '@lucide/svelte';
 	import {
@@ -13,56 +19,59 @@
 		ChatFormCurrentWorkingDirectory,
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
-		ChatFormMcpResourcesList,
 		ChatFormPermissionMode,
 		ChatFormPickers,
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
-		DialogMcpResourcesBrowser,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_ATTACHMENT_ENTER_CLASS,
+		CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS,
 		CHAT_FORM_CONTROLS_EASE,
 		CHAT_FORM_CONTROLS_FADE_MS,
 		CHAT_FORM_CONTROLS_GROW_MS,
 		CHAT_FORM_CONTROLS_SWAP_MS,
+		CHAT_FORM_HEIGHT_TRANSITION_MS,
 		CHAT_FORM_PLAIN_GAP_PX,
 		CHAT_FORM_ROW_HEIGHT_PX,
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
 		CLIPBOARD_CONTENT_QUOTE_PREFIX,
 		ICON_CLASS_DEFAULT,
-		INITIAL_FILE_SIZE,
 		OPEN_OVERLAY_SELECTOR,
-		PROMPT_CONTENT_SEPARATOR,
 		SETTING_CONFIG_DEFAULT,
 		SETTINGS_KEYS,
 		SYSTEM_MESSAGE_PLACEHOLDER,
+		UI_DATA_ATTRS,
+		VOICE_AUTO_SEND_PAUSE_MS,
 		VOICE_EDITOR_SELECTOR
 	} from '#lib/constants/index.ts';
 	import {
-		ContentPartType,
+		ChatFormVoiceState,
 		FileExtensionText,
+		FileMentionEntryType,
 		KeyboardKey,
 		MessageRole,
 		MimeTypeText,
 		SpecialFileType,
-		ToolSource
+		VoiceMode
 	} from '#lib/enums/index.ts';
+	import { type ComposerHandle, extensions } from '#lib/extensions/index.ts';
 	import { useChatFormExpansion } from '#lib/hooks/use-chat-form-expansion.svelte.ts';
 	import { useChatFormPickers } from '#lib/hooks/use-chat-form-pickers.svelte.ts';
 	import {
 		useChatFormVoice,
 		type VoiceRecorderLike
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { useSmoothHeight } from '#lib/hooks/use-smooth-height.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		backgroundTasksStore,
 		chatStore,
 		contextStatsStore,
 		conversationsStore,
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -70,13 +79,7 @@
 		uiStore,
 		voiceTranscriptsStore
 	} from '#lib/stores/index.ts';
-	import type {
-		FileMentionEntry,
-		GetPromptResult,
-		MCPPromptInfo,
-		MCPResourceInfo,
-		PromptMessage
-	} from '#lib/types/index.ts';
+	import type { FileMentionEntry } from '#lib/types/index.ts';
 	import {
 		buildMentionInsertion,
 		findMentionToken,
@@ -111,10 +114,14 @@
 
 		// Event Handlers
 		onAttachmentRemove?: (index: number) => void;
+		/** A file was picked with an `@` mention, by its path on the server. */
+		onFileMention?: (path: string) => void;
 		onFilesAdd?: (files: File[]) => void;
 		onStop?: () => void;
 		onSubmit?: () => void;
 		onSystemPromptClick?: (draft: { message: string; files: ChatUploadedFile[] }) => void;
+		/** Leaves system message mode from the mouse: the close button in the corner. */
+		onSystemModeExit?: () => void;
 		onUploadedFileRemove?: (fileId: string) => void;
 		onUploadedFilesChange?: (files: ChatUploadedFile[]) => void;
 		onValueChange?: (value: string) => void;
@@ -130,9 +137,11 @@
 		expandable = false,
 		isLoading = false,
 		onAttachmentRemove,
+		onFileMention,
 		onFilesAdd,
 		onStop,
 		onSubmit,
+		onSystemModeExit,
 		onSystemPromptClick,
 		onUploadedFileRemove,
 		onUploadedFilesChange,
@@ -152,11 +161,11 @@
 	let chatFormActionsRef: ChatFormActions | undefined = $state(undefined);
 	// under the form, with the context gauge, at all times
 	let modelSelectorRef: ModelsSelector | undefined = $state(undefined);
-	// without the agent features there is no row of agent controls under the form, so the model and
-	// its context sit in the form, before the microphone and send
+	// on a llama-server without --agent there is no row of agent controls under the form, so the
+	// model and its context sit in the form, before the microphone and send
 	// a phone keeps the model in the form whatever the mode: the row under it is too narrow for it,
 	// and the gauge has its own key in the screen's corner
-	let agentRowHidden = $derived(!agenticMode.enabled);
+	let agentRowHidden = $derived(!agentMode.fromServer);
 	let modelControlsInForm = $derived(deviceStore.isMobile || agentRowHidden);
 
 	function openSelector() {
@@ -218,7 +227,7 @@
 		const inForm = agentRowHidden;
 
 		// until the server has said what it offers, the form takes its place without easing
-		if (!agenticMode.settled) {
+		if (!agentMode.settled) {
 			swappedFrom = null;
 
 			return;
@@ -270,6 +279,26 @@
 		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
 	);
 
+	// what extensions add to the form: slash commands, the pickers they open, and
+	// attachments that wait outside the form's files
+	let contributedCommands = $derived(extensions.contributions('composerCommands'));
+	let contributedPickers = $derived(extensions.contributions('composerPickers'));
+	let contributedAttachments = $derived(extensions.contributions('composerAttachments'));
+
+	const composer: ComposerHandle = {
+		addUploadedFile(file) {
+			uploadedFiles = [...uploadedFiles, file];
+			onUploadedFilesChange?.(uploadedFiles);
+		},
+		closePicker: () => pickers.closePicker(),
+		focusInput: () => inputRef?.focus(),
+		openPicker: (id, query) => pickers.openPicker(id, query),
+		updateUploadedFile(id, update) {
+			uploadedFiles = uploadedFiles.map((f) => (f.id === id ? update(f) : f));
+			onUploadedFilesChange?.(uploadedFiles);
+		}
+	};
+
 	const pickers = useChatFormPickers({
 		canCompact: () => chatStore.canCompact(conversationsStore.activeMessages),
 		canEditSystemMessage: () => !!onSystemPromptClick && !systemMode,
@@ -278,23 +307,14 @@
 		editsCwdInline: () => !deviceStore.isMobile && !deviceStore.isTouch,
 		focusInput: refocusInput,
 		getCaretOffset: () => inputRef?.getCaretOffset(),
+		getComposer: () => composer,
+		getContributedCommands: () => contributedCommands,
 		getCwd: () => cwd,
 		getPickersRef: () => pickersRef,
 		getServerHome: () => toolsStore.serverHome ?? null,
 		getShowModelSelector: () => isModelSelectorShown,
 		getValue: () => value,
 		hasCwdTools: () => conversationsStore.preferences.hasEnabledCwdTools(),
-		// policy-aware, same rule as the agentic flow: MCP category on and at
-		// least one globally-enabled server whose group key is not disabled
-		hasPrompts: () => {
-			const prefs = conversationsStore.preferences;
-
-			if (!mcpStore.isFeatureEnabled || !prefs.isCategoryEnabled(ToolSource.MCP)) return false;
-
-			return mcpStore
-				.getServers()
-				.some((s) => s.enabled && prefs.isServerToolsEnabled(s.id) && s.url.trim());
-		},
 		onCompact: () => chatStore.compactConversation(),
 		onSystemMessage: () => onSystemPromptClick?.({ files: uploadedFiles, message: value }),
 		openModelSelector: openSelector,
@@ -344,12 +364,6 @@
 		}
 	}
 
-	// Resource Dialog State
-	let isResourceDialogOpen = $state(false);
-	let preSelectedResourceUri = $state<string | undefined>(undefined);
-
-	// MCP Servers Dialog State
-
 	let currentConfig = $derived(settingsStore.config);
 
 	let pasteLongTextToFileLength = $derived.by(() => {
@@ -380,6 +394,15 @@
 
 	// while a reply streams, sending what is recorded waits for its first words in the form
 	let hasVoiceText = $derived(!!value.trim() || !!voice.liveCaption);
+	// a recording can be sent as it is: the send button stops it and sends
+	let canSendRecording = $derived(voice.isActive && (!isLoading || hasVoiceText));
+	// what a voice message says beside typed text runs under the text; an empty message shows it
+	// in place of its placeholder
+	let voiceCaption = $derived(
+		voice.isActive && voice.mode === VoiceMode.VOICE_MESSAGE && !voicePlaceholder
+			? voice.liveCaption
+			: ''
+	);
 
 	const EXPANDED_SHEET_FILL = 'max-md:bg-(--chat-form-sheet-fill)';
 
@@ -412,7 +435,7 @@
 			!voice.isActive &&
 			!hasAttachments &&
 			!systemMessageAttachment &&
-			!mcpStore.resources.hasAttachments &&
+			!contributedAttachments.some((source) => source.hasPending()) &&
 			!value.includes('\n')
 	);
 	// starts as it will settle, so a phone never draws a frame of the single row
@@ -450,7 +473,7 @@
 	let isPickerOpen = $derived(
 		pickers.isCommandPickerOpen ||
 			pickers.isMentionPickerOpen ||
-			pickers.isPromptPickerOpen ||
+			pickers.openPickerId !== null ||
 			pickers.isWorkingDirectoryPickerOpen
 	);
 
@@ -536,6 +559,66 @@
 		return true;
 	}
 
+	// A mention and the attachment it added point at each other: hovering either one dims
+	// the rest of the message and the other attachments
+	let focusedMentionPath = $state<string | null>(null);
+
+	function handleMentionHover(event: MouseEvent) {
+		const target = event.target instanceof Element ? event.target : null;
+		const path =
+			target
+				?.closest(`[${UI_DATA_ATTRS.MENTION_PATH}]`)
+				?.getAttribute(UI_DATA_ATTRS.MENTION_PATH) ?? null;
+		const isAttached = uploadedFiles.some((file) => file.mentionPath === path);
+
+		focusedMentionPath = path && isAttached ? path : null;
+	}
+
+	$effect(() => {
+		const path = focusedMentionPath;
+
+		if (!cardEl || !path) return;
+
+		const card = cardEl;
+		const mark = () => {
+			for (const element of card.querySelectorAll(`[${UI_DATA_ATTRS.MENTION_PATH}]`)) {
+				element.toggleAttribute(
+					UI_DATA_ATTRS.MENTION_ACTIVE,
+					element.getAttribute(UI_DATA_ATTRS.MENTION_PATH) === path
+				);
+			}
+		};
+		// the editor redraws its badges as it likes: a new one is marked too
+		const observer = new MutationObserver(mark);
+
+		mark();
+		observer.observe(card, { childList: true, subtree: true });
+
+		return () => {
+			observer.disconnect();
+
+			for (const element of card.querySelectorAll(`[${UI_DATA_ATTRS.MENTION_ACTIVE}]`)) {
+				element.removeAttribute(UI_DATA_ATTRS.MENTION_ACTIVE);
+			}
+		};
+	});
+
+	// listened for on the card as a whole: the badges are drawn by the editor
+	$effect(() => {
+		if (!cardEl) return;
+
+		const card = cardEl;
+		const clear = () => (focusedMentionPath = null);
+
+		card.addEventListener('mouseover', handleMentionHover);
+		card.addEventListener('mouseleave', clear);
+
+		return () => {
+			card.removeEventListener('mouseover', handleMentionHover);
+			card.removeEventListener('mouseleave', clear);
+		};
+	});
+
 	function handleFileSelect(files: File[]) {
 		onFilesAdd?.(files);
 	}
@@ -587,7 +670,7 @@
 
 			event.preventDefault();
 
-			void submit();
+			void send();
 		}
 	}
 
@@ -674,72 +757,6 @@
 		}
 	}
 
-	function handlePromptLoadStart(
-		placeholderId: string,
-		promptInfo: MCPPromptInfo,
-		args?: Record<string, string>
-	) {
-		pickers.closePromptPicker();
-
-		const promptName = promptInfo.title || promptInfo.name;
-		const placeholder: ChatUploadedFile = {
-			file: new File([], 'loading'),
-			id: placeholderId,
-			isLoading: true,
-			mcpPrompt: {
-				arguments: args ? { ...args } : undefined,
-				promptName: promptInfo.name,
-				serverName: promptInfo.serverName
-			},
-			name: promptName,
-			size: INITIAL_FILE_SIZE,
-			type: SpecialFileType.MCP_PROMPT
-		};
-
-		uploadedFiles = [...uploadedFiles, placeholder];
-		onUploadedFilesChange?.(uploadedFiles);
-		inputRef?.focus();
-	}
-
-	function handlePromptLoadComplete(placeholderId: string, result: GetPromptResult) {
-		const promptText = result.messages
-			?.map((msg: PromptMessage) => {
-				if (typeof msg.content === 'string') {
-					return msg.content;
-				}
-
-				if (msg.content.type === ContentPartType.TEXT) {
-					return msg.content.text;
-				}
-
-				return '';
-			})
-			.filter(Boolean)
-			.join(PROMPT_CONTENT_SEPARATOR);
-
-		uploadedFiles = uploadedFiles.map((f) =>
-			f.id === placeholderId
-				? {
-						...f,
-						file: new File([promptText], `${f.name}${FileExtensionText.TXT}`, {
-							type: MimeTypeText.PLAIN
-						}),
-						isLoading: false,
-						size: promptText.length,
-						textContent: promptText
-					}
-				: f
-		);
-		onUploadedFilesChange?.(uploadedFiles);
-	}
-
-	function handlePromptLoadError(placeholderId: string, error: string) {
-		uploadedFiles = uploadedFiles.map((f) =>
-			f.id === placeholderId ? { ...f, isLoading: false, loadError: error } : f
-		);
-		onUploadedFilesChange?.(uploadedFiles);
-	}
-
 	// Deferred so the closing popover's focus scope tears down first -
 	// bits-ui yanks a synchronous focus() back into the still-mounted popover.
 	function refocusInput() {
@@ -770,10 +787,18 @@
 
 		// one undoable edit; the input reports the new value like typing
 		inputRef?.replaceText(built.newValue, built.caretOffset);
+
+		if (entry.type === FileMentionEntryType.FILE) onFileMention?.(entry.path);
 	}
 
 	function handleMicClick() {
 		// a phone shows no tooltip on a tap, so the reason comes as a toast
+		if (voice.isActive) {
+			void voice.stop();
+
+			return;
+		}
+
 		if (micUnavailableReason) {
 			toast.error(micUnavailableReason);
 
@@ -831,6 +856,76 @@
 		await submit();
 	}
 
+	/** Enter and the send button: a running recording stops and goes with the message. */
+	function send() {
+		return voice.isActive ? handleStopAndSend() : submit();
+	}
+
+	// recording, streaming, the caption, attachments and the switch between one row and two change
+	// the card's height: it eases from the old height to the new one instead of jumping. Typing is
+	// left out, so the text grows under the caret at once
+	let cardColumnEl: HTMLDivElement | undefined = $state();
+	const cardHeight = useSmoothHeight(() => cardEl, {
+		durationMs: CHAT_FORM_HEIGHT_TRANSITION_MS,
+		easing: CHAT_FORM_CONTROLS_EASE,
+		isEnabled: () => !isExpanded
+	});
+	let cardHeightKey = $derived(
+		[
+			voice.isActive,
+			voice.state,
+			isLoading,
+			isSingleRow,
+			!!voiceCaption,
+			(attachments?.length ?? 0) + uploadedFiles.length
+		].join()
+	);
+
+	// plays once every change of this update is drawn, the switch between one row and two included
+	$effect.pre(() => {
+		void cardHeightKey;
+
+		untrack(() => {
+			cardHeight.capture();
+
+			void tick().then(() => {
+				// the column's parts size to their content, unlike the column, which the card stretches
+				cardHeight.watch([...(cardColumnEl?.children ?? [])] as HTMLElement[]);
+
+				cardHeight.play();
+			});
+		});
+	});
+
+	// a voice message goes out by itself once the speaker pauses, as in a conversation; dictation
+	// stays in the input to be read over
+	let endOfTurn: PauseDetector | null = null;
+
+	$effect(() => {
+		const level = voice.levels.at(-1) ?? 0;
+
+		if (
+			voice.state !== ChatFormVoiceState.RECORDING ||
+			voice.mode !== VoiceMode.VOICE_MESSAGE ||
+			isLoading
+		) {
+			endOfTurn = null;
+
+			return;
+		}
+
+		endOfTurn ??= new PauseDetector({
+			intervalMs: VOICE_LEVELS_INTERVAL_MS,
+			maxSegmentMs: Infinity,
+			pauseMs: VOICE_AUTO_SEND_PAUSE_MS
+		});
+
+		if (!endOfTurn.push(level)) return;
+
+		endOfTurn = null;
+		untrack(() => void handleStopAndSend());
+	});
+
 	// Escape drops a recording, or else stops the reply, wherever the focus is. On the body, so it
 	// runs before the overlays' document listeners: a tooltip closing on Escape does not take the key
 	function handleBodyKeydown(event: KeyboardEvent) {
@@ -855,6 +950,17 @@
 
 <svelte:body onkeydown={handleBodyKeydown} />
 
+{#snippet recordingRow()}
+	<ChatFormActionsRecording
+		elapsedMs={voice.elapsedMs}
+		levels={voice.levels}
+		mode={voice.mode}
+		onCancel={voice.cancel}
+		quiet={voice.quiet}
+		state={voice.state}
+	/>
+{/snippet}
+
 {#snippet systemMessageLeading()}
 	{#if systemMessageAttachment}
 		<ChatFormSystemMessageAttachment content={systemMessageAttachment} {disabled} />
@@ -876,7 +982,7 @@
 	onfocusin={handleFocusIn}
 	onsubmit={(event) => {
 		event.preventDefault();
-		void submit();
+		void send();
 	}}
 >
 	<!-- the pickers' own triggers fill this box, so all of them share the anchor -->
@@ -891,20 +997,19 @@
 			anchor={activePickerAnchor}
 			commandQuery={pickers.commandQuery}
 			commands={pickers.availableCommands}
+			{composer}
 			isCommandPickerOpen={pickers.isCommandPickerOpen}
 			isMentionPickerOpen={pickers.isMentionPickerOpen}
-			isPromptPickerOpen={pickers.isPromptPickerOpen}
 			mentionQuery={pickers.mentionQuery}
 			onCommandPickerClose={pickers.handleCommandPickerClose}
 			onCommandSelect={pickers.handleCommandSelect}
 			onMentionOpened={() => inputRef?.focus()}
 			onMentionPickerClose={pickers.handleMentionPickerClose}
 			onMentionSelect={handleMentionSelect}
-			onPromptLoadComplete={handlePromptLoadComplete}
-			onPromptLoadError={handlePromptLoadError}
-			onPromptLoadStart={handlePromptLoadStart}
-			onPromptPickerClose={pickers.handlePromptPickerClose}
-			promptSearchQuery={pickers.promptSearchQuery}
+			onPickerClose={pickers.handlePickerClose}
+			openPickerId={pickers.openPickerId}
+			pickerQuery={pickers.pickerQuery}
+			pickers={contributedPickers}
 			scopePath={pickers.mentionScopePath}
 		/>
 	</div>
@@ -962,6 +1067,7 @@
 					'!bg-muted !outline-2 -outline-offset-2 !outline-dashed !outline-border/50 [--glass-edge-focus:transparent] [--glass-edge:transparent]',
 				disabled && 'cursor-not-allowed opacity-60'
 			]}
+			{...{ [UI_DATA_ATTRS.MENTION_FOCUS]: focusedMentionPath !== null || undefined }}
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
 		>
@@ -976,23 +1082,13 @@
 				/>
 			{/if}
 
-			<ChatAttachmentsList
-				bind:uploadedFiles
-				activeModelId={activeModelId ?? undefined}
-				{attachments}
-				class={isExpanded ? 'py-5 max-md:px-(--chat-form-side-inset)' : 'py-5'}
-				leading={systemMessageAttachment ? systemMessageLeading : undefined}
-				limitToSingleRow
-				onFileRemove={handleFileRemove}
-				style="scroll-padding: 1rem;"
-			/>
-
 			<div
+				bind:this={cardColumnEl}
 				class={[
 					'relative flex flex-1 shadow-(--elevation-control) transition-shadow focus-within:shadow-(--elevation-surface)',
 					// the add button, the text and the rest of the actions, or the text above them
 					isSingleRow
-						? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5'
+						? 'items-center gap-2 rounded-(--chat-form-single-row-radius) px-3 py-2.5 in-data-height-easing:mt-auto in-data-height-easing:flex-none'
 						: 'min-h-12 flex-col rounded-4xl py-2 pb-2.25 md:rounded-3xl md:py-3!',
 					// the phone sheet is wider than the collapsed card by the page's side inset: its
 					// content is inset by as much, so nothing reflows while it moves
@@ -1019,70 +1115,75 @@
 					placeholder={voicePlaceholder ?? placeholder}
 				/>
 
-				{#if mcpStore.resources.hasAttachments}
-					<ChatFormMcpResourcesList
-						class="mb-3"
-						onResourceClick={(uri) => {
-							preSelectedResourceUri = uri;
-							isResourceDialogOpen = true;
-						}}
-					/>
-				{/if}
+				{#each contributedAttachments as source (source)}
+					<source.component class="mb-3" />
+				{/each}
+
+				<!-- under the text, above the actions: the message reads first, what goes with it after.
+				     Never in a single row, which the form leaves while anything is attached -->
+				<ChatAttachmentsList
+					bind:uploadedFiles
+					activeModelId={activeModelId ?? undefined}
+					{attachments}
+					class="pt-2 pb-3 {CHAT_FORM_ATTACHMENT_ENTER_CLASS}"
+					imageHeight={CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS}
+					leading={systemMessageAttachment ? systemMessageLeading : undefined}
+					limitToSingleRow
+					onFileRemove={handleFileRemove}
+					style="scroll-padding: 1rem;"
+				/>
 
 				<!-- its own box, so the phone sheet can hold it by the bottom edge while it moves -->
 				<div bind:this={actionsEl} class={isSingleRow ? 'contents' : 'relative mt-auto'}>
-					{#if voice.isActive}
-						<ChatFormActionsRecording
-							class="px-3"
-							elapsedMs={voice.elapsedMs}
-							levels={voice.levels}
-							liveCaption={voicePlaceholder ? '' : voice.liveCaption}
-							mode={voice.mode}
-							onCancel={voice.cancel}
-							onSend={isLoading && !hasVoiceText ? undefined : () => void handleStopAndSend()}
-							onStop={() => void voice.stop()}
-							quiet={voice.quiet}
-							state={voice.state}
-						/>
+					{#if voiceCaption}
+						<p
+							aria-live="polite"
+							class="line-clamp-2 px-5 pb-2 text-body-sm break-words text-muted-foreground"
+							data-slot="voice-caption"
+						>
+							<VoiceSpokenText live text={voiceCaption} />
+						</p>
 					{/if}
 
-					<!-- kept while recording, so its selector and menus keep their state -->
-					<div class={voice.isActive ? 'hidden' : 'contents'}>
-						<ChatFormActions
-							bind:this={chatFormActionsRef}
-							canSend={canSubmit}
-							class={isSingleRow ? undefined : 'px-3'}
-							{disabled}
-							inline={isSingleRow}
-							isLoading={isLoading && !systemMode}
-							isReasoning={chatStore.isReasoning}
-							{isSendWaiting}
-							isVoiceRefining={voice.isRefining}
-							micWarning={micUnavailableReason ?? micError}
-							onFileUpload={handleFileUpload}
-							onFilesSelect={handleFileSelect}
-							onMicClick={handleMicClick}
-							{onStop}
-							onSystemPromptClick={() =>
-								onSystemPromptClick?.({ files: uploadedFiles, message: value })}
-							onToolsClick={() => (isToolsPanelOpen = true)}
-							onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
-								? pickers.handleWorkingDirectoryOpen
-								: undefined}
-							{showAddButton}
-							showModelControls={modelControlsInForm}
-							showModelSelector={isModelSelectorShown}
-							voice={{
-								action: voice.label,
-								hint: voice.hint,
-								prepare: voice.prepare,
-								show: voice.showButton,
-								unavailableReason: voice.unavailableReason,
-								unprepare: voice.unprepare
-							}}
-							workingDirectory={cwd}
-						/>
-					</div>
+					<ChatFormActions
+						bind:this={chatFormActionsRef}
+						canSend={canSubmit || canSendRecording}
+						class={isSingleRow ? undefined : 'px-3'}
+						{disabled}
+						inline={isSingleRow}
+						isLoading={isLoading && !systemMode}
+						isReasoning={chatStore.isReasoning}
+						{isSendWaiting}
+						isVoiceRefining={voice.isRefining}
+						micWarning={micUnavailableReason ?? micError}
+						onAddMenuOpen={() => (isToolsPanelOpen = false)}
+						onFileUpload={handleFileUpload}
+						onFilesSelect={handleFileSelect}
+						onMicClick={handleMicClick}
+						{onStop}
+						onSystemModeExit={systemMode ? onSystemModeExit : undefined}
+						onSystemPromptClick={() =>
+							onSystemPromptClick?.({ files: uploadedFiles, message: value })}
+						onToolsClick={() => (isToolsPanelOpen = true)}
+						onWorkingDirectoryChange={handleWorkingDirectoryChange}
+						onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
+							? pickers.handleWorkingDirectoryOpen
+							: undefined}
+						recording={voice.isActive ? recordingRow : undefined}
+						{showAddButton}
+						showModelControls={modelControlsInForm}
+						showModelSelector={isModelSelectorShown}
+						voice={{
+							action: voice.label,
+							hint: voice.hint,
+							prepare: voice.prepare,
+							recording: voice.isActive,
+							show: voice.showButton,
+							unavailableReason: voice.unavailableReason,
+							unprepare: voice.unprepare
+						}}
+						workingDirectory={cwd}
+					/>
 				</div>
 			</div>
 		</div>
@@ -1192,15 +1293,24 @@
 	{/if}
 </form>
 
-<DialogMcpResourcesBrowser
-	bind:open={isResourceDialogOpen}
-	onAttach={(resource: MCPResourceInfo) => {
-		mcpStore.attachResource(resource.uri);
-	}}
-	onOpenChange={(newOpen: boolean) => {
-		if (!newOpen) {
-			preSelectedResourceUri = undefined;
-		}
-	}}
-	preSelectedUri={preSelectedResourceUri}
-/>
+<style>
+	/* While a mention or the attachment it added is hovered (see handleMentionHover), the
+	   pair stays as it is and the rest of the message and the other attachments step back */
+	.chat-form-surface :global(.cm-content),
+	.chat-form-surface :global([data-mention-path]),
+	.chat-form-surface :global([data-attachment] > *) {
+		transition:
+			color 150ms ease-out,
+			opacity 150ms ease-out;
+	}
+
+	.chat-form-surface[data-mention-focus] :global(.cm-content) {
+		color: color-mix(in oklab, currentColor 40%, transparent);
+	}
+
+	.chat-form-surface[data-mention-focus]
+		:global(.cm-content [data-mention-path]:not([data-mention-active])),
+	.chat-form-surface[data-mention-focus] :global([data-attachment]:not([data-mention-active]) > *) {
+		opacity: 0.4;
+	}
+</style>

@@ -128,11 +128,6 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return this.contextSizeOf(this.activeModelId);
 	}
 
-	/** The context window of `model`, null while unknown. */
-	contextSizeOf(model: string | null | undefined): number | null {
-		return model ? this.props.getModelContextSize(model) : null;
-	}
-
 	/**
 	 * Model the active conversation view resolves to. Router mode: the user's
 	 * selection first, then the conversation's own model. Otherwise the single
@@ -219,6 +214,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return [...this.groupOpenState]
 			.filter(([id, open]) => !open && id.startsWith(head))
 			.map(([id]) => id.slice(head.length));
+	}
+
+	/** The context window of `model`, null while unknown. */
+	contextSizeOf(model: string | null | undefined): number | null {
+		return model ? this.props.getModelContextSize(model) : null;
 	}
 
 	/**
@@ -684,12 +684,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 						capabilities: rawCapabilities.filter((value: unknown): value is string =>
 							Boolean(value)
 						),
-						// 0 is the server's way of leaving the trained context unknown; a
-						// model-mode listing reports it as meta.n_ctx_train instead
+						// a model-mode listing only reports the usable context as meta.n_ctx
 						contextLength:
 							item.context_length ||
-							(typeof item.meta?.n_ctx_train === 'number' && item.meta.n_ctx_train > 0
-								? item.meta.n_ctx_train
+							(typeof item.meta?.n_ctx === 'number' && item.meta.n_ctx > 0
+								? item.meta.n_ctx
 								: undefined),
 						description: details?.description,
 						details: details?.details,

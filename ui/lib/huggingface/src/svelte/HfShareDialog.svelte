@@ -31,7 +31,7 @@
 		Share,
 		TriangleAlert
 	} from '@lucide/svelte';
-	import { tick, untrack } from 'svelte';
+	import { type Snippet, tick, untrack } from 'svelte';
 
 	interface Props {
 		account: HfAccount;
@@ -46,6 +46,13 @@
 		buildTrace: (scope: string, includeAttachments: boolean) => Promise<HfTraceFile>;
 		onShared?: (url: string) => void;
 		onCopyLink: (url: string) => void;
+		/** The app's own view of a shared scope's messages, shown once it is shared. */
+		sharedMessages?: Snippet<[string]>;
+		/**
+		 * The app's own way to sign in, shown in place of the account's panel while signed out, and
+		 * under it while the sign-in cannot share.
+		 */
+		signIn?: Snippet;
 	}
 
 	let {
@@ -56,6 +63,8 @@
 		onShared,
 		open = $bindable(),
 		scopes,
+		sharedMessages,
+		signIn,
 		subject
 	}: Props = $props();
 
@@ -73,7 +82,11 @@
 	let shareError = $state<string | null>(null);
 	let sharedUrl = $state<string | null>(null);
 	/** The file a finished share added, and the messages its preview shows. */
-	let sharedFile = $state<{ path: string; preview?: HfTracePreviewLine[] } | null>(null);
+	let sharedFile = $state<{
+		path: string;
+		preview?: HfTracePreviewLine[];
+		scope: string;
+	} | null>(null);
 
 	// a fresh form every time the dialog opens
 	$effect.pre(() => {
@@ -101,7 +114,7 @@
 
 	let user = $derived(account.user);
 	let datasets = $derived(account.datasets);
-	// the datasets this account can add to, shown as tiles; the rest of its datasets stay out of it
+	// the datasets a share is offered, shown as tiles
 	let writableDatasets = $derived(account.writableDatasets);
 	let tiles = $derived(
 		isShowingAllDatasets ? writableDatasets : writableDatasets.slice(0, HF_DATASET_TILES_SHOWN)
@@ -119,14 +132,14 @@
 			!writableDatasets.some((entry) => entry.id === datasetChoice)
 	);
 
-	// once the account's datasets are in, pick the one traces went to last, else the first one it
-	// can add to, else offer a new one, and again when the pick goes stale; this also covers a
+	// once the account's datasets are in, pick the one traces went to last, else another it is
+	// known to add to, else offer a new one, and again when the pick goes stale; this also covers a
 	// sign-in that finished elsewhere (a popup, another tab)
 	$effect(() => {
 		if (!open || !user || isListingDatasets || (datasetChoice && !isPickStale)) return;
 
 		untrack(() => {
-			datasetChoice = writableDatasets[0]?.id ?? HF_NEW_DATASET_VALUE;
+			datasetChoice = account.defaultDataset ?? HF_NEW_DATASET_VALUE;
 			newDataset = account.newDatasetStart;
 		});
 	});
@@ -171,7 +184,7 @@
 				repoId: dataset
 			});
 
-			sharedFile = { path: file.path, preview };
+			sharedFile = { path: file.path, preview, scope: scope.id };
 			sharedUrl = url;
 			onShared?.(url);
 		} catch (error) {
@@ -183,7 +196,8 @@
 </script>
 
 <AlertDialog.Root onOpenChange={handleOpenChange} {open}>
-	<AlertDialog.Content class="sm:max-w-lg">
+	<!-- the shared conversation shows as in the chat, which needs the room the import preview has -->
+	<AlertDialog.Content class={sharedUrl && sharedMessages ? 'sm:max-w-3xl' : 'sm:max-w-xl'}>
 		<AlertDialog.Header>
 			{#if sharedUrl}
 				<AlertDialog.Title class="flex items-center gap-2">
@@ -200,7 +214,7 @@
 				<AlertDialog.Title class="flex items-center gap-2">
 					<Share class="h-5 w-5" />
 
-					Share to Hugging Face
+					Share Llama Traces on Hugging Face
 				</AlertDialog.Title>
 
 				<AlertDialog.Description>
@@ -215,7 +229,15 @@
 		{#if sharedUrl}
 			{@const url = sharedUrl}
 
-			{#if sharedFile}
+			{#if sharedFile && sharedMessages}
+				{@const sharedScope = sharedFile.scope}
+
+				{#snippet messages()}
+					{@render sharedMessages(sharedScope)}
+				{/snippet}
+
+				<HfTracePreview {messages} path={sharedFile.path} />
+			{:else if sharedFile}
 				<HfTracePreview lines={sharedFile.preview} path={sharedFile.path} />
 			{/if}
 
@@ -234,7 +256,11 @@
 				</Button>
 			</AlertDialog.Footer>
 		{:else if !user}
-			<HfAccountPanel {account} />
+			{#if signIn}
+				{@render signIn()}
+			{:else}
+				<HfAccountPanel {account} />
+			{/if}
 
 			<AlertDialog.Footer>
 				<AlertDialog.Cancel type="button">Cancel</AlertDialog.Cancel>
@@ -243,6 +269,10 @@
 			<form class="contents" onsubmit={handleShare}>
 				<div class="flex flex-col gap-4">
 					<HfAccountPanel {account} disabled={isSharing} />
+
+					{#if account.isReadOnly && signIn}
+						{@render signIn()}
+					{/if}
 
 					{#if scopes.length > 1}
 						<RadioGroup.Root

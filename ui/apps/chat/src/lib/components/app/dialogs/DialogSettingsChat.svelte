@@ -1,8 +1,11 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { X } from '@lucide/svelte';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { PANEL_CLOSE_MOBILE_CLASS, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import {
+		SETTINGS_DIALOG_MAX_HEIGHT,
+		SETTINGS_DIALOG_MAX_WIDTH,
+		SETTINGS_KEYS
+	} from '#lib/constants/index.ts';
 	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -28,42 +31,38 @@
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<!-- the width travels between the two measures rather than jumping, so the menu's space
-		     and the fade have something to happen against -->
+		     and the fade have something to happen against. With the menu the height holds still
+		     between sections; General alone is as tall as its settings -->
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
-			? 'md:max-w-6xl!'
-			: 'md:max-w-180!'} flex flex-col p-0 md:p-6 gap-0"
+		class="{SETTINGS_DIALOG_MAX_HEIGHT} md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out backdrop-filter-none! {showMenu
+			? `md:h-[calc(100vh-4rem)]! ${SETTINGS_DIALOG_MAX_WIDTH.WITH_MENU}`
+			: SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}"
 		onOpenAutoFocus={(event) => {
 			// a phone keeps its keyboard down; a setting picked in the search takes the focus itself
 			if (deviceStore.isMobile || initialKey) event.preventDefault();
 		}}
+		variant="panel"
 	>
-		<!-- the header keeps the close at the top right, pinned as always; with General alone the
-		     title is not here but at the top of the scrolling content, so it travels with it -->
-		<Dialog.Header class="md:p-0 p-4" showCloseButton={false}>
-			{#if showMenu}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/if}
+		<!-- the dialog's own frosting, on a layer beside the content and not on the dialog: WebKit
+		     draws no backdrop blur inside an element that has one, and the back button of an MCP
+		     server's details needs its own over what scrolls under it -->
+		<div
+			aria-hidden="true"
+			class="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] backdrop-blur-(--blur-surface) backdrop-saturate-150"
+		></div>
 
-			<!-- the body is flush with the dialog, so the corner close needs its own inset -->
-			<Dialog.Close
-				class="absolute top-0 right-0 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden max-md:top-1 max-md:right-1 {PANEL_CLOSE_MOBILE_CLASS}"
-			>
-				<X class="size-4" />
-
-				<span class="sr-only">Close</span>
-			</Dialog.Close>
+		<!-- the title and the close stay put, the body scrolls on its own below them -->
+		<Dialog.Header variant="bar">
+			<Dialog.Title>{TITLE}</Dialog.Title>
 		</Dialog.Header>
 
-		<SettingsChat
-			{initialKey}
-			{initialSection}
-			onMenuVisibilityChange={(shown) => (showMenu = shown)}
-			onSectionChange={() => {}}
-		>
-			{#snippet title()}
-				<Dialog.Title>{TITLE}</Dialog.Title>
-			{/snippet}
-		</SettingsChat>
+		<Dialog.Body class="p-0 md:px-4">
+			<SettingsChat
+				{initialKey}
+				{initialSection}
+				onMenuVisibilityChange={(shown) => (showMenu = shown)}
+				onSectionChange={() => {}}
+			/>
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>

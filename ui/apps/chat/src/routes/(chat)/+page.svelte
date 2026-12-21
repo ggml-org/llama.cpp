@@ -17,10 +17,11 @@
 
 		conversationsStore.clearActiveConversation();
 
-		await modelsStore.fetch();
-
+		// handle() fetches the models first and drops the `?q=` prompt when that fails
 		if (deepLink.hasParams) {
 			await deepLink.handle();
+		} else {
+			await modelsStore.fetch();
 		}
 
 		await modelsStore.ensureFirstModelSelected();
