@@ -10,7 +10,20 @@
 #include <utility>
 
 
-// GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
+static ggml_tensor * set_rows_destination_metadata(ggml_context * ctx, ggml_tensor * dst, int metadata) {
+    switch (metadata) {
+        case 0:
+            return dst;
+        case 1:
+            return ggml_view_2d(ctx, dst, dst->ne[0], dst->ne[1], dst->nb[1], 0);
+        case 2:
+            return ggml_reshape_2d(ctx, dst, dst->ne[0], dst->ne[1]);
+        default:
+            GGML_ABORT("invalid SET_ROWS destination metadata");
+    }
+}
+
+// GGML_OP_ROPE + GGML_OP_VIEW/RESHAPE + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
     const ggml_type type_idx;
@@ -20,12 +33,17 @@ struct test_rope_set_rows : public test_case {
     const bool yarn;
     const bool truncate;
     const ggml_type type_a; // type of the rope input
+    const bool reshape;
+    const int metadata;
     const int n_ctx{512};
 
     std::string vars() override {
         std::string s = VARS_TO_STR7(type, type_idx, ne_a, mode, n_dims, yarn, truncate);
         if (type_a != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_a);
+        }
+        if (reshape || metadata != 0) {
+            s += "," + VARS_TO_STR2(reshape, metadata);
         }
         return s;
     }
@@ -51,8 +69,9 @@ struct test_rope_set_rows : public test_case {
             std::array<int64_t, 4> ne_a,
             int mode,
             int n_dims = 128, bool yarn = false, bool truncate = true,
-            ggml_type type_a = GGML_TYPE_F32)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a) {}
+            ggml_type type_a = GGML_TYPE_F32, bool reshape = false, int metadata = 0)
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a),
+          reshape(reshape), metadata(metadata) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -95,7 +114,8 @@ struct test_rope_set_rows : public test_case {
         }
         ggml_rope_set_truncate(rope, truncate);
 
-        ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
+        ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2]) :
+                                      ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
 
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type, ne_a[0] * ne_a[1], ne_a[2] * ne_a[3], 1, 1);
         ggml_set_name(dst, "dst");
@@ -103,6 +123,7 @@ struct test_rope_set_rows : public test_case {
         ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, type_idx, ne_a[2], 1, 1);
         ggml_set_name(row_idxs, "row_idxs");
 
+        dst = set_rows_destination_metadata(ctx, dst, metadata);
         ggml_tensor * out = ggml_set_rows(ctx, dst, view, row_idxs);
         ggml_set_name(out, "out");
 
@@ -155,6 +176,8 @@ struct test_rms_norm_mul_rope : public test_case {
     const ggml_op reused_op; // reuse RMS_NORM as the weight or MUL as the frequency factors
     const ggml_type type_cast; // the rope result is cast to this type, GGML_TYPE_COUNT = no cast
     const bool ff; // rope freq factors
+    const bool reshape;
+    const int metadata;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -180,6 +203,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (ff) {
             s += "," + VAR_TO_STR(ff);
         }
+        if (reshape || metadata != 0) {
+            s += "," + VARS_TO_STR2(reshape, metadata);
+        }
         return s;
     }
 
@@ -188,10 +214,10 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
                            int n_rot = 0, const std::string & layout = "contiguous", ggml_op reused_op = GGML_OP_NONE,
-                           ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false)
+                           ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false, bool reshape = false, int metadata = 0)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
           set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), layout(layout), reused_op(reused_op),
-          type_cast(type_cast), ff(ff) {}
+          type_cast(type_cast), ff(ff), reshape(reshape), metadata(metadata) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -292,7 +318,8 @@ struct test_rms_norm_mul_rope : public test_case {
         }
 
         if (set_rows) {
-            ggml_tensor * view = ggml_view_2d(ctx, a, ne[0] * ne[1], ne[2], a->nb[2], 0);
+            ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, a, ne[0] * ne[1], ne[2]) :
+                                          ggml_view_2d(ctx, a, ne[0] * ne[1], ne[2], a->nb[2], 0);
 
             ggml_tensor * dst = ggml_new_tensor_2d(ctx, set_rows_type, ne[0] * ne[1], ne[2] * 2);
             ggml_set_name(dst, "dst");
@@ -300,6 +327,7 @@ struct test_rms_norm_mul_rope : public test_case {
             ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ne[2]);
             ggml_set_name(row_idxs, "row_idxs");
 
+            dst = set_rows_destination_metadata(ctx, dst, metadata);
             a = ggml_set_rows(ctx, dst, view, row_idxs);
         }
 
@@ -4294,6 +4322,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 32, ne2, 3 }, mode));
             }
         }
+    }
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        for (bool reshape : {false, true}) {
+            for (int metadata : {1, 2}) {
+                const int n_tokens = reshape ? 8 : 1;
+                test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, {128, 2, n_tokens, 3}, mode,
+                                                              128, false, true, GGML_TYPE_F32, reshape, metadata));
+                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 2, n_tokens, 1}, 1e-6f, false, true, true, mode,
+                                                                  true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32,
+                                                                  0, "contiguous", GGML_OP_NONE, GGML_TYPE_COUNT, false,
+                                                                  reshape, metadata));
+            }
+        }
+        test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, {128, 2, 1, 3}, mode,
+                                                      128, false, true, GGML_TYPE_F16, true, 2));
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
