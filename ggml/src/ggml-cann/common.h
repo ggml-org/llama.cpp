@@ -572,6 +572,16 @@ struct ggml_backend_cann_context {
     ggml_cann_tensor_cache rms_norm_one_tensor_cache;
     ggml_cann_tensor_cache rms_norm_zero_tensor_cache;
 
+#ifdef GGML_CANN_QUANT_310P
+    ggml_cann_tensor_cache quant_tiling_device;
+    void * quant_tiling_host = nullptr;
+    size_t quant_tiling_slot = 0;
+#endif
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    ggml_cann_tensor_cache quant_activation;
+    const ggml_tensor * quant_activation_input = nullptr;
+#endif
+
     aclrtStream streams[GGML_CANN_MAX_STREAMS] = { nullptr }; /**< Array of streams for the device. */
 
     /**
@@ -597,6 +607,10 @@ struct ggml_backend_cann_context {
         if (copy_event != nullptr) {
             ACL_CHECK(aclrtDestroyEvent(copy_event));
         }
+#ifdef GGML_CANN_QUANT_310P
+        free(quant_tiling_host);
+        quant_tiling_host = nullptr;
+#endif
         for (int i = 0; i < GGML_CANN_MAX_STREAMS; ++i) {
             if (streams[i] != nullptr) {
                 ACL_CHECK(aclrtDestroyStream(streams[i]));
