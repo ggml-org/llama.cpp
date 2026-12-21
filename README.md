@@ -1,5 +1,7 @@
 # llama.cpp
 
+> **Unofficial fork:** This repository is a personal fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The [`muse-glimmer-ffn-1.58bit`](https://github.com/hanchangha1127/llama.cpp/tree/muse-glimmer-ffn-1.58bit) branch adds `GGML_TYPE_TQ1_58` ternary FFN quantization and Muse Glimmer 1.5 GPU optimizations. See [docs/muse-glimmer-tq1_58.md](docs/muse-glimmer-tq1_58.md) for details and the [quantized GGUF models](https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-GGUF). This fork is not affiliated with or endorsed by ggml-org.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
@@ -101,3 +103,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+## License
+
+This fork retains the upstream [MIT License](LICENSE) (Copyright (c) 2023-2026 The ggml authors). The TQ1_58 additions and fork documentation are distributed under the same MIT License. The `llama.cpp` name identifies the upstream project and this fork of it.

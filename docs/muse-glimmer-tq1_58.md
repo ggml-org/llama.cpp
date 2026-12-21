@@ -129,3 +129,9 @@ the remaining gap is attention/Q4_1 layer overhead and kernel efficiency.
 Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The separate
 DFlash-2 drafter checkpoint and its local files have been removed; inference
 uses the target model alone.
+
+## License and attribution
+
+This branch is an unofficial fork of ggml-org/llama.cpp. Upstream code and the
+TQ1_58 modifications are distributed under the MIT License. See LICENSE in the
+repository root. The llama.cpp name refers to the upstream project.
