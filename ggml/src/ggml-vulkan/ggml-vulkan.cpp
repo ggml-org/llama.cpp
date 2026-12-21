@@ -19207,15 +19207,38 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
         const int NUM_TO_CHECK = 20;
+        int add_epilogue_tail = -1;
+        auto const &feeds_next_rms_norm = [&](int tail) -> bool {
+            int next = tail + 1;
+            while (next < graph->n_nodes && used[next]) {
+                next++;
+            }
+            return next < graph->n_nodes && graph->nodes[next]->op == GGML_OP_RMS_NORM && graph->nodes[next]->src[0] == graph->nodes[tail];
+        };
         // Returns false if the anchor should wait for a later set.
         auto const &place_epilogue = [&](int anchor) {
             const vk_epilogue_planner::result r = epilogue_planner.plan(anchor, { used, current_set, first_unused });
             if (r.wait) {
                 return false;
             }
+            // Do not pull an ADD feeding RMS_NORM across unscheduled nodes, which would split them.
+            if (graph->nodes[anchor]->op == GGML_OP_ADD && anchor != first_unused) {
+                int tail = r.nodes.empty() ? anchor : r.nodes.back();
+                while (r.nodes.empty() && tail + 1 < graph->n_nodes && !used[tail + 1] && graph->nodes[tail + 1]->op == GGML_OP_ADD && is_src_of(graph->nodes[tail + 1], graph->nodes[tail])) {
+                    tail++;
+                }
+                for (int c = first_unused; feeds_next_rms_norm(tail) && c < anchor; ++c) {
+                    if (!used[c] && std::find(current_set.begin(), current_set.end(), c) == current_set.end()) {
+                        return false;
+                    }
+                }
+            }
             for (int k : r.nodes) {
                 current_set.push_back(k);
                 used[k] = true;
+            }
+            if (graph->nodes[anchor]->op == GGML_OP_ADD) {
+                add_epilogue_tail = current_set.back();
             }
             for (ggml_tensor * input : r.inputs) {
                 params->add_alloc_dep(params->user_data, input, r.last);
@@ -19223,7 +19246,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return true;
         };
         place_epilogue(first_unused);
+        auto const &at_add_before_rms_norm = [&]() -> bool {
+            return (graph->nodes[current_set.back()]->op == GGML_OP_ADD || current_set.back() == add_epilogue_tail) && feeds_next_rms_norm(current_set.back());
+        };
         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
+            if (at_add_before_rms_norm()) {
+                break;
+            }
             if (used[j]) {
                 continue;
             }
@@ -19409,7 +19438,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
         // Second pass grabs view nodes.
         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
-        if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
+        if (graph->nodes[current_set.back()]->op != GGML_OP_ADD && !at_add_before_rms_norm()) {
             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
                 if (used[j]) {
                     continue;
