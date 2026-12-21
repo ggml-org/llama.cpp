@@ -1549,11 +1549,12 @@ void common_moe_cache_fit(common_params & params) {
         lent = measure_lent(m);
     }
 
-    // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
+    // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA/ROCm)
     bool cuda = true;
     bool igpu = false;
     for (ggml_backend_dev_t dev : m.devs) {
-        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        cuda = cuda && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0);
         igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
@@ -1567,7 +1568,7 @@ void common_moe_cache_fit(common_params & params) {
                 llama_load_mode_name(params.load_mode), host_model/MiB, ram_avail/MiB);
         } else {
             line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
-                !cuda ? "pinned host experts only help the CUDA backend" :
+                !cuda ? "pinned host experts only help the CUDA/ROCm backend" :
                 params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
         }
     }

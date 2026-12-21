@@ -61,7 +61,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
 // the kernels read host memory at its host address and use warps of 32 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 
 #define CUDA_CACHE_BLOCK_SIZE 256
@@ -204,22 +204,22 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    const ggml_cuda_thread_mask_t m = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+        return __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, s, __ffs((unsigned int) m) - 1, WARP_SIZE);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+        const int64_t score_o = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, score, offset, WARP_SIZE);
+        const int     src_o   = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
 }
 
@@ -245,10 +245,12 @@ static __global__ void cache_assign(
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
+#if !defined(GGML_USE_HIP)
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
     }
+#endif
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
@@ -389,7 +391,7 @@ static __global__ void cache_assign(
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
             }
-            __syncwarp();
+            ggml_cuda_syncwarp();
         }
     }
     __syncthreads();
@@ -455,6 +457,9 @@ static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
+        return false;
+    }
     const ggml_tensor * ids = op->src[0];
     if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
         return false;
@@ -606,9 +611,12 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     as.fills.clear();
 }
 
-// the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
+    // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_set_device(ctx.device);
+#endif
     ggml_cuda_internal_async & as = *ctx.internal_async;
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -638,12 +646,18 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 // args: lru, the result of the assign (not read), crf, last_use, clock, decay
 // params: layer, n_slots, n_class
 static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
+        return false;
+    }
     return cache_state_supported(op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
 }
 
 // on a side stream until a node takes a tensor of the state that it updates
 static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_set_device(ctx.device);
+#endif
     ggml_cuda_internal_async & as = *ctx.internal_async;
     const int32_t il = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
 
@@ -827,6 +841,9 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
 }
 
 static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_set_device(ctx.device);
+#endif
     ggml_cuda_internal_async & as = *ctx.internal_async;
 
     host_call_args args = {};
@@ -970,7 +987,7 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // GGML_CUDA_INTERNAL_CACHE_OPS
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
@@ -992,6 +1009,9 @@ bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
 
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+#if defined(GGML_USE_HIP)
+    ggml_cuda_set_device(ctx.device);
+#endif
     ggml_cuda_internal_async & as = *ctx.internal_async;
 
     // the thread that queues the graph calls the functions of its host calls
