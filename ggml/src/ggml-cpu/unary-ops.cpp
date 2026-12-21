@@ -133,7 +133,7 @@ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst
     }
 }
 
-template <void (*vec_op)(const int, float *, const float *)>
+template <void (*vec_op)(const int64_t, float *, const float *)>
 static void apply_vec_unary_op_f32(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

@@ -533,8 +533,8 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     }
 }
 
-void ggml_vec_exp_f32(const int n, float * y, const float * x) {
-    int i = 0;
+void ggml_vec_exp_f32(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_expf(_mm512_loadu_ps(x + i)));
@@ -548,9 +548,9 @@ void ggml_vec_exp_f32(const int n, float * y, const float * x) {
         _mm_storeu_ps(y + i, ggml_v_expf(_mm_loadu_ps(x + i)));
     }
 #elif defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
-    const int vlen = svcntw();
+    const int64_t vlen = svcntw();
     for (; i < n; i += vlen) {
-        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
         svst1_f32(pg, y + i, ggml_v_expf(pg, svld1_f32(pg, x + i)));
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -574,8 +574,8 @@ void ggml_vec_exp_f32(const int n, float * y, const float * x) {
     }
 }
 
-void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
-    int i = 0;
+void ggml_vec_sigmoid_f32(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_sigmoid(_mm512_loadu_ps(x + i)));
@@ -589,9 +589,9 @@ void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
         _mm_storeu_ps(y + i, ggml_v_sigmoid(_mm_loadu_ps(x + i)));
     }
 #elif defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
-    const int vlen = svcntw();
+    const int64_t vlen = svcntw();
     for (; i < n; i += vlen) {
-        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
         svst1_f32(pg, y + i, ggml_v_sigmoid(pg, svld1_f32(pg, x + i)));
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -615,8 +615,8 @@ void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
     }
 }
 
-void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
-    int i = 0;
+void ggml_vec_tanh_f32(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_tanh(_mm512_loadu_ps(x + i)));
@@ -630,9 +630,9 @@ void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
         _mm_storeu_ps(y + i, ggml_v_tanh(_mm_loadu_ps(x + i)));
     }
 #elif defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
-    const int vlen = svcntw();
+    const int64_t vlen = svcntw();
     for (; i < n; i += vlen) {
-        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
         svst1_f32(pg, y + i, ggml_v_tanh(pg, svld1_f32(pg, x + i)));
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)

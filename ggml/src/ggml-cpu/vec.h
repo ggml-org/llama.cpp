@@ -73,9 +73,9 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
 void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
-void ggml_vec_tanh_f32(const int n, float * y, const float * x);
-void ggml_vec_sigmoid_f32(const int n, float * y, const float * x);
-void ggml_vec_exp_f32(const int n, float * y, const float * x);
+void ggml_vec_tanh_f32(const int64_t n, float * y, const float * x);
+void ggml_vec_sigmoid_f32(const int64_t n, float * y, const float * x);
+void ggml_vec_exp_f32(const int64_t n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max);
 ggml_float ggml_vec_log_soft_max_f32(const int n, float * y, const float * x, float max);
@@ -1184,13 +1184,13 @@ inline static svfloat32_t ggml_v_tanh(svbool_t pg, svfloat32_t x) {
     const svfloat32_t ax = svabs_f32_x(pg, x);
     const svfloat32_t e = ggml_v_expf(pg, svmul_n_f32_x(pg, ax, -2.0f));
     const svfloat32_t t = svdiv_f32_x(pg, svsub_f32_x(pg, one, e), svadd_f32_x(pg, one, e));
+    const svfloat32_t ax2 = svmul_f32_x(pg, ax, ax);
+    const svfloat32_t poly = svmla_n_f32_x(pg, svdup_n_f32_x(pg, -0.33333334f), ax2, 0.13333334f);
+    const svfloat32_t small = svmla_f32_x(pg, ax, svmul_f32_x(pg, ax, ax2), poly);
+    const svfloat32_t mag = svsel_f32(svcmplt_n_f32(pg, ax, 0.125f), small, t);
     const svfloat32_t sign_mask = svdup_n_f32_x(pg, -0.0f);
-    const svfloat32_t signed_t = svreinterpret_f32_u32(
-        svorr_u32_x(pg, svreinterpret_u32_f32(t), svand_u32_x(pg, svreinterpret_u32_f32(x), svreinterpret_u32_f32(sign_mask))));
-    const svfloat32_t x2 = svmul_f32_x(pg, x, x);
-    const svfloat32_t poly = svmla_n_f32_x(pg, svdup_n_f32_x(pg, -0.33333334f), x2, 0.13333334f);
-    const svfloat32_t small = svmla_f32_x(pg, x, svmul_f32_x(pg, x, x2), poly);
-    return svsel_f32(svcmplt_n_f32(pg, ax, 0.125f), small, signed_t);
+    return svreinterpret_f32_u32(
+        svorr_u32_x(pg, svreinterpret_u32_f32(mag), svand_u32_x(pg, svreinterpret_u32_f32(x), svreinterpret_u32_f32(sign_mask))));
 }
 
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -1250,12 +1250,12 @@ inline static float32x4_t ggml_v_tanh(float32x4_t x) {
     const float32x4_t ax = vabsq_f32(x);
     const float32x4_t e = ggml_v_expf(vmulq_n_f32(ax, -2.0f));
     const float32x4_t t = vdivq_f32(vsubq_f32(one, e), vaddq_f32(one, e));
+    const float32x4_t ax2 = vmulq_f32(ax, ax);
+    const float32x4_t poly = vfmaq_f32(vdupq_n_f32(-0.33333334f), ax2, vdupq_n_f32(0.13333334f));
+    const float32x4_t small = vfmaq_f32(ax, vmulq_f32(ax, ax2), poly);
+    const float32x4_t mag = vbslq_f32(vcltq_f32(ax, vdupq_n_f32(0.125f)), small, t);
     const uint32x4_t sign_bit = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000u));
-    const float32x4_t signed_t = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(t), sign_bit));
-    const float32x4_t x2 = vmulq_f32(x, x);
-    const float32x4_t poly = vfmaq_f32(vdupq_n_f32(-0.33333334f), x2, vdupq_n_f32(0.13333334f));
-    const float32x4_t small = vfmaq_f32(x, vmulq_f32(x, x2), poly);
-    return vbslq_f32(vcltq_f32(ax, vdupq_n_f32(0.125f)), small, signed_t);
+    return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), sign_bit));
 }
 
 #elif defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -1320,13 +1320,13 @@ inline static __m512 ggml_v_tanh(__m512 x) {
     const __m512 ax = _mm512_abs_ps(x);
     const __m512 e = ggml_v_expf(_mm512_mul_ps(ax, _mm512_set1_ps(-2.0f)));
     const __m512 t = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
-    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
-    const __m512 signed_t = _mm512_or_ps(t, _mm512_and_ps(x, sign_mask));
-    const __m512 x2 = _mm512_mul_ps(x, x);
-    const __m512 poly = _mm512_fmadd_ps(x2, _mm512_set1_ps(0.13333334f), _mm512_set1_ps(-0.33333334f));
-    const __m512 small = _mm512_fmadd_ps(_mm512_mul_ps(x, x2), poly, x);
+    const __m512 ax2 = _mm512_mul_ps(ax, ax);
+    const __m512 poly = _mm512_fmadd_ps(ax2, _mm512_set1_ps(0.13333334f), _mm512_set1_ps(-0.33333334f));
+    const __m512 small = _mm512_fmadd_ps(_mm512_mul_ps(ax, ax2), poly, ax);
     const __mmask16 is_small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.125f), _CMP_LT_OQ);
-    return _mm512_mask_blend_ps(is_small, signed_t, small);
+    const __m512 mag = _mm512_mask_blend_ps(is_small, t, small);
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    return _mm512_or_ps(mag, _mm512_and_ps(x, sign_mask));
 }
 
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -1404,12 +1404,12 @@ inline static __m256 ggml_v_tanh(__m256 x) {
     const __m256 ax = _mm256_andnot_ps(sign_mask, x);
     const __m256 e = ggml_v_expf(_mm256_mul_ps(ax, _mm256_set1_ps(-2.0f)));
     const __m256 t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
-    const __m256 signed_t = _mm256_or_ps(t, _mm256_and_ps(x, sign_mask));
-    const __m256 x2 = _mm256_mul_ps(x, x);
-    const __m256 poly = _mm256_fmadd_ps(x2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f));
-    const __m256 small = _mm256_fmadd_ps(_mm256_mul_ps(x, x2), poly, x);
+    const __m256 ax2 = _mm256_mul_ps(ax, ax);
+    const __m256 poly = _mm256_fmadd_ps(ax2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f));
+    const __m256 small = _mm256_fmadd_ps(_mm256_mul_ps(ax, ax2), poly, ax);
     const __m256 is_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.125f), _CMP_LT_OQ);
-    return _mm256_blendv_ps(signed_t, small, is_small);
+    const __m256 mag = _mm256_blendv_ps(t, small, is_small);
+    return _mm256_or_ps(mag, _mm256_and_ps(x, sign_mask));
 }
 
 #elif defined(__SSE2__) // __AVX2__ / __ARM_NEON
@@ -1486,12 +1486,12 @@ inline static __m128 ggml_v_tanh(__m128 x) {
     const __m128 ax = _mm_andnot_ps(sign_mask, x);
     const __m128 e = ggml_v_expf(_mm_mul_ps(ax, _mm_set1_ps(-2.0f)));
     const __m128 t = _mm_div_ps(_mm_sub_ps(one, e), _mm_add_ps(one, e));
-    const __m128 signed_t = _mm_or_ps(t, _mm_and_ps(x, sign_mask));
-    const __m128 x2 = _mm_mul_ps(x, x);
-    const __m128 poly = MADD128(x2, _mm_set1_ps(0.13333334f), _mm_set1_ps(-0.33333334f));
-    const __m128 small = MADD128(_mm_mul_ps(x, x2), poly, x);
+    const __m128 ax2 = _mm_mul_ps(ax, ax);
+    const __m128 poly = MADD128(ax2, _mm_set1_ps(0.13333334f), _mm_set1_ps(-0.33333334f));
+    const __m128 small = MADD128(_mm_mul_ps(ax, ax2), poly, ax);
     const __m128 is_small = _mm_cmplt_ps(ax, _mm_set1_ps(0.125f));
-    return _mm_or_ps(_mm_and_ps(is_small, small), _mm_andnot_ps(is_small, signed_t));
+    const __m128 mag = _mm_or_ps(_mm_and_ps(is_small, small), _mm_andnot_ps(is_small, t));
+    return _mm_or_ps(mag, _mm_and_ps(x, sign_mask));
 }
 
 #elif defined(__VXE__) || defined(__VXE2__)
@@ -1552,12 +1552,12 @@ inline static float32x4_t ggml_v_tanh(float32x4_t x) {
     const float32x4_t ax = vec_abs(x);
     const float32x4_t e = ggml_v_expf(vec_mul(ax, vec_splats(-2.0f)));
     const float32x4_t t = vec_div(vec_sub(one, e), vec_add(one, e));
+    const float32x4_t ax2 = vec_mul(ax, ax);
+    const float32x4_t poly = vec_madd(ax2, vec_splats(0.13333334f), vec_splats(-0.33333334f));
+    const float32x4_t small = vec_madd(vec_mul(ax, ax2), poly, ax);
+    const float32x4_t mag = vec_sel(t, small, (uint32x4_t)vec_cmplt(ax, vec_splats(0.125f)));
     const uint32x4_t sign_bit = vec_and((uint32x4_t)x, vec_splats(UINT32_C(0x80000000)));
-    const float32x4_t signed_t = (float32x4_t)vec_or((uint32x4_t)t, sign_bit);
-    const float32x4_t x2 = vec_mul(x, x);
-    const float32x4_t poly = vec_madd(x2, vec_splats(0.13333334f), vec_splats(-0.33333334f));
-    const float32x4_t small = vec_madd(vec_mul(x, x2), poly, x);
-    return vec_sel(signed_t, small, (uint32x4_t)vec_cmplt(ax, vec_splats(0.125f)));
+    return (float32x4_t)vec_or((uint32x4_t)mag, sign_bit);
 }
 
 #elif defined(__riscv_v)
@@ -1627,11 +1627,11 @@ inline static vfloat32m2_t ggml_v_tanh_m2(vfloat32m2_t x, int vl) {
     const vfloat32m2_t ax = __riscv_vfabs_v_f32m2(x, vl);
     const vfloat32m2_t e = ggml_v_expf_m2(__riscv_vfmul_vf_f32m2(ax, -2.0f, vl), vl);
     const vfloat32m2_t t = __riscv_vfdiv_vv_f32m2(__riscv_vfrsub_vf_f32m2(e, 1.0f, vl), __riscv_vfadd_vf_f32m2(e, 1.0f, vl), vl);
-    const vfloat32m2_t signed_t = __riscv_vfsgnj_vv_f32m2(t, x, vl);
-    const vfloat32m2_t x2 = __riscv_vfmul_vv_f32m2(x, x, vl);
-    const vfloat32m2_t poly = __riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(-0.33333334f, vl), 0.13333334f, x2, vl);
-    const vfloat32m2_t small = __riscv_vfmacc_vv_f32m2(x, __riscv_vfmul_vv_f32m2(x, x2, vl), poly, vl);
-    return __riscv_vmerge_vvm_f32m2(signed_t, small, __riscv_vmflt_vf_f32m2_b16(ax, 0.125f, vl), vl);
+    const vfloat32m2_t ax2 = __riscv_vfmul_vv_f32m2(ax, ax, vl);
+    const vfloat32m2_t poly = __riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(-0.33333334f, vl), 0.13333334f, ax2, vl);
+    const vfloat32m2_t small = __riscv_vfmacc_vv_f32m2(ax, __riscv_vfmul_vv_f32m2(ax, ax2, vl), poly, vl);
+    const vfloat32m2_t mag = __riscv_vmerge_vvm_f32m2(t, small, __riscv_vmflt_vf_f32m2_b16(ax, 0.125f, vl), vl);
+    return __riscv_vfsgnj_vv_f32m2(mag, x, vl);
 }
 
 #endif // __ARM_NEON / __AVX2__ / __SSE2__ / __VXE__ / __riscv_v
