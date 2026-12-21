@@ -3282,17 +3282,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
 
-    // file-backed host K/V with row lists: gather only the listed rows on the CPU as raw bytes,
+    // K/V in the --kv-offload-dir file with row lists: gather only the listed rows on the CPU as raw bytes,
     // then run regular flash attention on the device (when the gathered rows are fewer than the window)
     if (use_flash_attn && kv_rows != nullptr && !v_trans &&
             !cparams.kv_offload_dir.empty() && ggml_backend_sched_get_n_backends(sched) > 1 &&
             k->ne[3] == 1 && v->ne[3] == 1) {
         const ggml_tensor * k_base = k->view_src ? k->view_src : k;
         const ggml_tensor * v_base = v->view_src ? v->view_src : v;
-        const bool k_in_host = k_base->buffer != nullptr && ggml_backend_buffer_is_host(k_base->buffer);
+        const bool k_in_host = llama_kv_cache::tensor_in_file(k);
         const bool v_in_k    = v_base == k_base && v->type == k->type && v->nb[2] == k->nb[2] &&
                                v->view_offs >= k->view_offs && (v->view_offs - k->view_offs) < (size_t) k->nb[2];
-        const bool v_in_host = v_in_k || (v_base->buffer != nullptr && ggml_backend_buffer_is_host(v_base->buffer));
+        const bool v_in_host = v_in_k || llama_kv_cache::tensor_in_file(v);
         const size_t row_k   = ggml_row_size(k->type, k->ne[0]*k->ne[1]);
         const size_t row_v   = ggml_row_size(v->type, v->ne[0]*v->ne[1]);
 
@@ -3638,8 +3638,16 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+        ggml_tensor * top_k) const {
     GGML_ASSERT(v_mla == nullptr);
+
+    if (top_k) {
+        mask = mask ? mask : inp->self_attn_mask.raw;
+        if (cparams.training) {
+            mask = build_top_k_mask(mask, top_k, il);
+        }
+    }
 
     if (inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
@@ -3665,12 +3673,40 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k;
     ggml_tensor * v;
 
+    ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
 
         k = k_cur;
         v = v_cur;
     } else {
+        k = mctx_cur->get_k(ctx0, il);
+        v = mctx_cur->get_v(ctx0, il);
+
+        if (top_k) {
+            // K/V in the --kv-offload-dir file: the picked cells become kv_rows with a compact mask, so
+            // build_attn_mha reads only these rows on the CPU
+            const int64_t n_top = top_k->ne[0];
+            const bool gather_host_kv =
+                cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+                ggml_backend_sched_get_n_backends(sched) > 1 &&
+                k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) && llama_kv_cache::tensor_in_file(v) &&
+                mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
+
+            if (gather_host_kv) {
+                kv_rows = ggml_reshape_2d(ctx0, top_k, n_top, n_tokens);
+                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
+                mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
+
+                // finish the selection on the device before cpy_k so store + gather stay in one CPU split
+                ggml_build_forward_expand(gf, kv_rows);
+                ggml_build_forward_expand(gf, mask);
+            } else {
+                mask = build_top_k_mask(mask, top_k, il);
+            }
+        }
+
         {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
@@ -3678,13 +3714,9 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
-
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
@@ -3867,13 +3899,11 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
-    // file-backed host K: pass top_k as kv_rows + compact mask so build_attn_mha gathers only the selected rows on CPU
-    const ggml_tensor * k_base = k->view_src ? k->view_src : k;
-    const bool k_in_host = k_base->buffer != nullptr && ggml_backend_buffer_is_host(k_base->buffer);
+    // K in the --kv-offload-dir file: pass top_k as kv_rows + compact mask so build_attn_mha gathers only the selected rows on CPU
     const bool gather_host_kv =
         cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
         ggml_backend_sched_get_n_backends(sched) > 1 &&
-        k->ne[3] == 1 && k_in_host &&
+        k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) &&
         top_k->ne[0]*q_cur->ne[2] < k->ne[2];
 
     ggml_tensor * kv_rows = nullptr;

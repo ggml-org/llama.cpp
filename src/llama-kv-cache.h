@@ -128,6 +128,9 @@ public:
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
 
+    // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
+    static bool tensor_in_file(const ggml_tensor * t);
+
     //
     // llama_memory_i
     //
@@ -155,6 +158,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

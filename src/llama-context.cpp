@@ -408,16 +408,7 @@ llama_context::llama_context(
 #ifdef _WIN32
         throw std::runtime_error("kv_offload_dir is not supported on Windows");
 #endif
-        const bool supported =
-            model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_DEEPSEEK32 ||
-            model.arch == LLM_ARCH_GLM_DSA ||
-            model.arch == LLM_ARCH_MISTRAL_LARGE4 ||
-            model.arch == LLM_ARCH_DOTS3NOTE ||
-            (model.arch == LLM_ARCH_HY_V4 && hparams.indexer_top_k > 0);
-        if (!supported) {
-            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
-        }
+        // the memory of the model decides which layers go to the file, see the check after create_memory
         cparams.kv_offload_dir = params.kv_offload_dir;
     }
 
@@ -595,6 +586,12 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
     }
 
     // init backends
