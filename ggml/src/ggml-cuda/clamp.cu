@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "clamp.cuh"
 
 static __device__ __forceinline__ float op_clamp(float x, float min, float max) {

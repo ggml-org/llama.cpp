@@ -48,7 +48,7 @@ jobs:
     strategy:
       matrix:
         rocm_version: ['7.2.4']
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, Linux, devlab-dispatch]
     container: rocm/dev-ubuntu-22.04:${{ matrix.rocm_version }}
     env:
       HIP_BASELINE_CACHE_PREFIX: hf://buckets/ggml-org/cache/llama.cpp/hip-quality-check-yaml-device-rocm-${{ matrix.rocm_version }}-gfx908
@@ -81,7 +81,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/hip -p 'test_gcn_cdna_metrics.py'
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -107,7 +107,7 @@ jobs:
             -Rpass-analysis=kernel-resource-usage --save-temps \
             -Xarch_device -fsave-optimization-record=yaml \
             -Xarch_device -foptimization-record-passes=kernel-resource-usage
-          for metric in NumVGPR Occupancy VGPRSpill SGPRSpill; do
+          for metric in NumVGPR Occupancy VGPRSpill SGPRSpill ScratchSize; do
             grep -q "Name: *$metric$" probe.opt.yaml || { echo "Missing $metric in GPU optimization records"; exit 1; }
           done
           python3 ../scripts/hip/gcn-cdna-metrics.py vgpr probe.opt.yaml
@@ -319,3 +319,11 @@ jobs:
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
           save: true
+
+      # TODO: temporary workaround, remove once devlab handles this itself
+      # See https://github.com/ggml-org/llama.cpp/actions/runs/49756162526/job/153279390060
+      - name: Return workspace ownership to the runner account
+        if: always()
+        run: |
+          owner=$(stat -c %u:%g /__w)
+          chown -R "$owner" /__w

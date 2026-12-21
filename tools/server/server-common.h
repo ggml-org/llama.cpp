@@ -169,9 +169,7 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
-    static constexpr size_t hash_block_size = 64;
-
-    using prefix_hash = std::array<uint8_t, 32>; // SHA-256
+    using prompt_hash = std::array<uint8_t, 32>; // SHA-256
 
 private: // disallow accessing these members directly, risking out-of-sync
 
@@ -191,12 +189,6 @@ private: // disallow accessing these members directly, risking out-of-sync
     // idx  0   1   2   3   4   5      6      7      8      9      10
     // pos  0   1   2   3   4   5      5      5      7      7      7
     // map_idx_to_media will contain: {5, img0}, {8, img1}
-
-    // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
-    // set_token() drops the entries after the change, the next append brings them back
-    std::vector<prefix_hash> hashes;
-
-    void update_hashes();
 
 public:
     server_tokens() = default;
@@ -268,7 +260,6 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
-        hashes.clear();
     }
 
     void keep_first(size_t n);
@@ -277,11 +268,8 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
-    const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
-
-    // lower bound of get_common_prefix(), b is known only by its prefix hashes
-    // the result is less than one block plus one media chunk below the exact value
-    size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
+    // hash of the text tokens and the media ids
+    prompt_hash get_hash() const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -343,17 +331,20 @@ server_tokens process_mtmd_prompt(
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
 
-// same as process_mtmd_prompt(), but takes the prompt of the chat session
-// only the session's media marker is replaced by files, other markers are normal text
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder = false);
-
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+
+// tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
+// only the session's media marker is replaced by files, other markers are normal text
+// see process_mtmd_prompt() for is_placeholder
+server_tokens tokenize_chat_prompt(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const common_chat_session & session,
+                                        const std::vector<raw_buffer> & files,
+                                        bool chat_input_special,
+                                        const mtmd_helper_init_opt & init_opt,
+                                        bool is_placeholder = false);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -537,6 +528,25 @@ struct server_slot_stats {
     json to_json() const;
 };
 
+// for /metrics, the counters restart when the model is loaded again after sleeping
+struct server_prompt_cache_disk_stats {
+    uint64_t n_saves      = 0; // files written
+    uint64_t n_loads      = 0; // files read
+    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+
+    uint64_t n_skips_lora       = 0;
+    uint64_t n_skips_min_tokens = 0;
+    uint64_t n_skips_quota      = 0;
+    uint64_t size_saved   = 0; // in bytes
+    uint64_t size_loaded  = 0; // in bytes
+    uint64_t t_save       = 0; // in microseconds
+    uint64_t t_load       = 0; // in microseconds
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
+};
+
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {
@@ -575,6 +585,9 @@ struct server_metrics {
 
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;
+
+    uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
+    uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
 
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted

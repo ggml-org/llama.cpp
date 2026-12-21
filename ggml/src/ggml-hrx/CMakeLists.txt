@@ -1,5 +1,4 @@
-find_package(hrx CONFIG REQUIRED)
-find_package(loomc CONFIG REQUIRED)
+include(hrx.cmake)
 
 include(loomb.cmake)
 
@@ -13,6 +12,28 @@ ggml_add_backend_library(ggml-hrx
     ../../include/ggml-hrx.h
 )
 
-target_link_libraries(ggml-hrx PRIVATE hrx::hrx loomc::loomc)
-target_include_directories(ggml-hrx PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_features(ggml-hrx PRIVATE cxx_std_17)
+target_link_libraries(ggml-hrx PRIVATE libhrx_src_libhrx_hrx_static loom::binding::c::loomc loom::binding::c::target::amdgpu)
+target_include_directories(ggml-hrx PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>")
+target_compile_features(ggml-hrx PUBLIC cxx_std_17)
+
+# The build host runs the inventory generator, which links directly to the HRX backend.
+if (NOT GGML_BACKEND_DL AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(ggml-hrx-kernel-doc dev_doc/kernel-inventory.cpp)
+    target_link_libraries(ggml-hrx-kernel-doc PRIVATE ggml-hrx ggml-base)
+
+    set(inventory "${CMAKE_CURRENT_BINARY_DIR}/kernel-inventory.md")
+    add_custom_command(
+        OUTPUT "${inventory}"
+        COMMAND ggml-hrx-kernel-doc "${inventory}"
+        DEPENDS ggml-hrx-kernel-doc
+        VERBATIM)
+
+    # Include the comparison in the default build so HRX CI fails when the checked-in inventory is stale.
+    add_custom_target(ggml-hrx-check-kernel-doc ALL
+        COMMAND "${CMAKE_COMMAND}" -E compare_files "${inventory}" "${CMAKE_CURRENT_SOURCE_DIR}/dev_doc/kernel-inventory.md"
+        DEPENDS "${inventory}"
+        COMMENT "Checking the HRX kernel inventory against dev_doc/kernel-inventory.md"
+        VERBATIM)
+endif()

@@ -2,11 +2,13 @@
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as HoverCard from '@ggml-org/llama-ui/ui/hover-card';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { Mic, MicOff, Square } from '@lucide/svelte';
+	import { Circle, Mic, MicOff, Square } from '@lucide/svelte';
 	import {
 		ICON_CLASS_DEFAULT,
+		RECORDING_DOT_CLASS,
+		RECORDING_MIC_CLASS,
+		RECORDING_STOP_CLASS,
 		VOICE_MODE_MESSAGE,
-		VOICE_PRESS_CLICK_MS,
 		VOICE_SUGGESTION_TEXT
 	} from '#lib/constants/index.ts';
 	import { MouseButton, PointerType } from '#lib/enums/index.ts';
@@ -27,8 +29,6 @@
 		unavailableReason?: string | null;
 		/** A quieter (tertiary) button, beside the main one: send or stop. */
 		secondary?: boolean;
-		/** With `secondary`: filled like the stop button it stands beside, not bare. */
-		filled?: boolean;
 		onMicClick?: () => void;
 		/**
 		 * A mouse or the focus is on the button: a press may follow, the microphone can open
@@ -43,7 +43,6 @@
 		action = VOICE_MODE_MESSAGE.voiceMessage,
 		class: className = '',
 		disabled = false,
-		filled = false,
 		hint = null,
 		isLoading = false,
 		isRecording = false,
@@ -81,14 +80,21 @@
 		if (event.pointerType !== PointerType.TOUCH && !isRecording) onPrepare?.();
 	}
 
+	// a press that leaves the button or is cancelled ends with no click on it
+	function handlePressEnd() {
+		pressedAt = -Infinity;
+	}
+
 	function handlePointerLeave(event: PointerEvent) {
+		handlePressEnd();
+
 		if (event.pointerType !== PointerType.TOUCH) onPrepareEnd?.();
 	}
 
 	function handleClick() {
-		// the click that ends the press that already started it; the recording bar may have
-		// taken the button's place meanwhile, so this one can also never come
-		if (performance.now() - pressedAt < VOICE_PRESS_CLICK_MS) {
+		// the click that ends the press that already started it, however long the press: the
+		// button stays while it records, so this click would stop it at once
+		if (pressedAt !== -Infinity) {
 			pressedAt = -Infinity;
 
 			return;
@@ -157,7 +163,7 @@
 {#snippet micButton()}
 	<Button
 		class="group size-8 max-md:size-9 rounded-full p-0 {isRecording
-			? 'matte-orb orb-danger text-white! hover:bg-transparent'
+			? RECORDING_MIC_CLASS
 			: showWarning
 				? 'bg-surface-warning text-fg-warning hover:bg-surface-warning'
 				: ''}"
@@ -165,18 +171,13 @@
 		onblur={() => onPrepareEnd?.()}
 		onclick={handleClick}
 		onfocus={() => !isRecording && onPrepare?.()}
+		onpointercancel={handlePressEnd}
 		onpointerdown={handlePointerDown}
 		onpointerenter={handlePointerEnter}
 		onpointerleave={handlePointerLeave}
 		onpointermove={handlePointerMove}
 		type="button"
-		variant={isRecording || showWarning
-			? 'ghost'
-			: secondary
-				? filled
-					? 'secondary'
-					: 'tertiary'
-				: 'default'}
+		variant={isRecording || showWarning ? 'ghost' : secondary ? 'tertiary' : 'default'}
 	>
 		<span class="sr-only"
 			>{isRecording
@@ -187,7 +188,9 @@
 		>
 
 		{#if isRecording}
-			<Square class="{ICON_CLASS_DEFAULT} fill-white" />
+			<Circle class={RECORDING_DOT_CLASS} />
+
+			<Square class={RECORDING_STOP_CLASS} />
 		{:else if showWarning}
 			<MicOff class={ICON_CLASS_DEFAULT} />
 		{:else if secondary}
