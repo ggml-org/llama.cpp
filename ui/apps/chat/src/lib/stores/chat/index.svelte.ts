@@ -1213,7 +1213,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				}
 
 				// a run the context overflowed is compacted and runs again once it ends
-				if (this.canRecoverFromOverflow(convId, error)) {
+				if (
+					isContextOverflowError(error) &&
+					(await this.canRecoverFromOverflow(convId, error, effectiveModel))
+				) {
 					cleanupStreamingState();
 					this.clearPendingMessage(convId);
 
@@ -1354,8 +1357,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
 				}
 
-				if (this.canRecoverFromOverflow(convId, agenticResult.error)) {
-					await this.recoverFromOverflow(convId, currentMessageId, agenticResult.error);
+				const resultError = agenticResult.error;
+
+				if (
+					isContextOverflowError(resultError) &&
+					(await this.canRecoverFromOverflow(convId, resultError, effectiveModel))
+				) {
+					await this.recoverFromOverflow(convId, currentMessageId, resultError);
 
 					return;
 				}
@@ -1507,8 +1515,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (conversationsStore.activeConversation?.id !== convId) return;
 
 		const messages = [...conversationsStore.activeMessages];
+		const threshold = await this.autoCompactThreshold(model);
 
-		if (!shouldAutoCompact(contextTokensOf(messages), this.autoCompactThreshold(model))) return;
+		if (!shouldAutoCompact(contextTokensOf(messages), threshold)) return;
 
 		if (!this.canCompact(messages)) return;
 
@@ -1520,28 +1529,43 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * of the window of `model`, the run's, or else the active conversation's, leaving room for a
 	 * response of max_tokens. Null while auto-compact is off or the window is unknown.
 	 */
-	private autoCompactThreshold(model?: string | null): number | null {
+	private async autoCompactThreshold(model?: string | null): Promise<number | null> {
 		const config = settingsStore.config;
 
 		if (config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] !== true) return null;
 
-		return compactionThreshold(
-			model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize,
-			Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]),
+		const modelId = model || modelsStore.activeModelId;
+		const contextTotal = await modelsStore.ensureContextSizeOf(modelId);
+		const budgetPercent = Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]);
+		const threshold = compactionThreshold(
+			contextTotal,
+			budgetPercent,
 			Number(config.max_tokens) || 0
 		);
+
+		if (threshold === null) {
+			console.warn(
+				`Automatic compaction skipped: threshold unavailable for model ${modelId ?? '(unknown)'} (context size: ${contextTotal ?? 'unknown'}, budget: ${budgetPercent}%)`
+			);
+		}
+
+		return threshold;
 	}
 
 	/**
 	 * Whether a run the context overflowed is compacted and run again: with auto-compact on, for
 	 * the conversation on screen, once.
 	 */
-	private canRecoverFromOverflow(convId: string, error: unknown): error is ContextOverflowError {
+	private async canRecoverFromOverflow(
+		convId: string,
+		error: unknown,
+		model?: string | null
+	): Promise<boolean> {
 		return (
 			isContextOverflowError(error) &&
-			this.autoCompactThreshold() !== null &&
 			conversationsStore.activeConversation?.id === convId &&
-			!this.overflowRetries.has(convId)
+			!this.overflowRetries.has(convId) &&
+			(await this.autoCompactThreshold(model)) !== null
 		);
 	}
 
@@ -1562,12 +1586,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		if (context === null) return false;
 
-		if (
-			!shouldAutoCompact(
-				context + estimateTokens([{ content, extra: extras }]),
-				this.autoCompactThreshold()
-			)
-		)
+		const threshold = await this.autoCompactThreshold();
+
+		if (!shouldAutoCompact(context + estimateTokens([{ content, extra: extras }]), threshold))
 			return false;
 
 		if (!this.canCompact(messages)) return false;
@@ -1599,8 +1620,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const messages = [...conversationsStore.activeMessages];
 		const lastAssistant = messages.findLastIndex((m) => m.role === MessageRole.ASSISTANT);
 		const used = timingsTokens(lastTimings) + estimateTokens(messages.slice(lastAssistant + 1));
+		const threshold = await this.autoCompactThreshold(model);
 
-		if (!shouldAutoCompact(used, this.autoCompactThreshold(model))) return null;
+		if (!shouldAutoCompact(used, threshold)) return null;
 
 		if (!this.canCompact(messages)) return null;
 
