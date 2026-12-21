@@ -144,18 +144,22 @@ describe('agent mode', { timeout: 30_000 }, () => {
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.AGENTIC_MAX_TURNS);
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH);
 
-		expect(c.SETTINGS_FEATURE_FIELDS.map((field) => field.key)).toContain(
-			c.SETTINGS_KEYS.ENABLE_MCP
-		);
+		// MCP works in a plain chat too: its section, with its switch, is there for any server
+		expect(slugs(false)).toContain(c.SETTINGS_SECTION_SLUGS.EXTENSIONS);
+		expect(keys(false)).toContain(c.SETTINGS_KEYS.ENABLE_MCP);
 
 		expect(c.attachmentTooltipText(false)).not.toMatch(/tools|MCP/i);
 		expect(c.attachmentTooltipText(true, false)).not.toMatch(/MCP/i);
 	});
 
-	it('leaves the Agent settings out of a chat-only build', async () => {
+	it('leaves the Agent and MCP settings out of a chat-only build', async () => {
 		const c = await loadConstants('false');
-		const slugs = c.settingsAdvancedSections(true).map((section) => section.slug);
+		const sections = c.settingsAdvancedSections(true);
+		const slugs = sections.map((section) => section.slug);
+		const keys = sections.flatMap((section) => (section.fields ?? []).map((field) => field.key));
 
 		expect(slugs).not.toContain(c.SETTINGS_SECTION_SLUGS.AGENTIC);
+		expect(slugs).not.toContain(c.SETTINGS_SECTION_SLUGS.EXTENSIONS);
+		expect(keys).not.toContain(c.SETTINGS_KEYS.ENABLE_MCP);
 	});
 });

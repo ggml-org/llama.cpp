@@ -154,6 +154,48 @@ void llama_model_hy_v4::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (hparams.indexer_top_k == 0) {
+        // full-attention checkpoint: no indexer, so no indexer key cache
+        return new llama_kv_cache(
+                *this,
+                params.no_alloc,
+                hparams,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                hparams.n_swa,
+                hparams.swa_type,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr);
+    }
+
+    // only "full" layers own an indexer, so the shared layers need no indexer cache
+    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_dsa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            nullptr,
+            filter_lid,
+            nullptr);
+}
+
 llama_rope_params llama_model_hy_v4::get_rope_params_indexer(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params_indexer(cparams, il);
 

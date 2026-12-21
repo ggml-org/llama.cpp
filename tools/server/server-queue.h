@@ -62,9 +62,10 @@ public:
     // Get the next id for creating a new task
     int get_new_id();
 
-    // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // Call when the state of one slot is changed, it will move all the deferred tasks to the front of the main queue
+    // the first task that asks for the specified slot goes first, the others keep their order
+    // the tasks that still cannot start are deferred again in the same order
+    void pop_deferred_tasks(int id_slot);
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
