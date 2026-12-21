@@ -867,6 +867,14 @@ static bool ggml_cuda_bias_has_dst_strides(const ggml_tensor * bias, const ggml_
     return true;
 }
 
+static bool ggml_cuda_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const int64_t a_start = (int64_t) a->data;
+    const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+    const int64_t b_start = (int64_t) b->data;
+    const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+    return (b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end);
+}
+
 bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const int           node_idx,
                                           const int           node_count,
@@ -1240,6 +1248,48 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
         return false;
+    }
+
+    // RMS_NORM -> MUL -> ADD followed by RMS_NORM -> MUL (two consecutive norms, e.g. the post-attention norm+residual and the pre-FFN norm of muse-glimmer). The second norm also writes the q8_1 rows for the matmuls that read it (convert scratch).
+    std::initializer_list<enum ggml_op> rms_norm_mul_add_rms_norm_mul_ops = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+    if (is_equal(rms_norm_mul_add_rms_norm_mul_ops, ops) &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+        const ggml_tensor * norm1 = cgraph->nodes[node_idx];
+        const ggml_tensor * mul1  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add1  = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * norm2 = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * mul2  = cgraph->nodes[node_idx + 4];
+
+        const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+        const ggml_tensor * a1 = add1->src[0] == mul1  ? add1->src[1] : add1->src[0];
+        const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+
+        // the kernel reads a full row before it writes it (phase 1) and writes the second output only after phase 1 read all inputs of the row, so the chain tensors may alias each other; the two outputs add1 and mul2 must stay distinct
+        const bool aliasing_ok = !ggml_cuda_tensor_ranges_overlap(add1, mul2);
+
+        if (aliasing_ok &&
+            (mul1->src[0] == norm1 || mul1->src[1] == norm1) &&
+            (add1->src[0] == mul1  || add1->src[1] == mul1) &&
+            norm2->src[0] == add1 &&
+            (mul2->src[0] == norm2 || mul2->src[1] == norm2) &&
+            norm1->src[0]->type == GGML_TYPE_F32 && norm1->type == GGML_TYPE_F32 &&
+            mul1->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
+            norm2->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 &&
+            w1->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 && a1->type == GGML_TYPE_F32 &&
+            ggml_is_vector(w1) && ggml_is_vector(w2) &&
+            w1->ne[0] == norm1->ne[0] && w2->ne[0] == norm2->ne[0] &&
+            ggml_is_contiguous(w1) && ggml_is_contiguous(w2) &&
+            ggml_are_same_shape(norm1, mul1) && ggml_are_same_shape(norm1, add1) &&
+            ggml_are_same_shape(add1, norm2) && ggml_are_same_shape(norm2, mul2) &&
+            ggml_are_same_shape(a1, norm1) &&
+            norm1->ne[2] == 1 && norm1->ne[3] == 1 &&
+            norm1->ne[0] % 32 == 0 && norm1->ne[0] / 4 <= 4096 &&
+            ggml_is_contiguous(norm1->src[0]) && ggml_is_contiguous_rows(a1) &&
+            ggml_is_contiguous(add1) && ggml_is_contiguous(mul2)) {
+            return true;
+        }
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
@@ -2532,6 +2582,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        ggml_cuda_op_rms_norm_fused_add_mul(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+            cgraph->nodes[i + 3], cgraph->nodes[i + 4]);
+        return 4;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2791,8 +2847,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
-        int last; // the last node that may read the converted rows, -1 if none
+        int norm;  // the RMS_NORM, the MUL is norm + 1
+        int last;  // the last node that may read the converted rows, -1 if none
+        int first; // the node before which the scratch node is inserted (start of the fused chain)
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2810,7 +2867,18 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        // the second norm of a fused RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL chain: the scratch node is inserted before its first user, so put it before the first norm to not split the chain
+        int first = i;
+        if (i >= 3 &&
+            cgraph->nodes[i - 3]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i - 2]->op == GGML_OP_MUL &&
+            cgraph->nodes[i - 1]->op == GGML_OP_ADD &&
+            (cgraph->nodes[i - 2]->src[0] == cgraph->nodes[i - 3] || cgraph->nodes[i - 2]->src[1] == cgraph->nodes[i - 3]) &&
+            (cgraph->nodes[i - 1]->src[0] == cgraph->nodes[i - 2] || cgraph->nodes[i - 1]->src[1] == cgraph->nodes[i - 2]) &&
+            node->src[0] == cgraph->nodes[i - 1]) {
+            first = i - 3;
+        }
+        producers[mul] = { i, -1, first };
     }
 
     if (producers.empty()) {
@@ -2840,7 +2908,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
