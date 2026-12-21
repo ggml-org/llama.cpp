@@ -61,7 +61,7 @@ class MiniCPMModel(TextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
-@ModelBase.register("MiniCPM5MoEForCausalLM")
+@ModelBase.register("MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM")
 class MiniCPM5MoEModel(TextModel):
     model_arch = gguf.MODEL_ARCH.MINICPM5_MOE
 
