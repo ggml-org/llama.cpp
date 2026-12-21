@@ -11,7 +11,7 @@
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 #include "ggml-quants.h"  // block_q8_K for the layout static_assert below
-#include "../arch-fallback.h"  // GGML_CPU_TILED_NATIVE
+#include "../arch-fallback.h"  // renames the _generic names where no native kernel exists
 
 #include <stddef.h>
 #include <stdint.h>
@@ -66,7 +66,7 @@ static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
 // the driver's unpack loop takes no cross-TU call per 16-32 bytes of weights; on the other
 // arches only the declarations remain and arch-fallback.h routes the calls to the _generic
 // twins in the top-level tiled.cpp
-#if GGML_CPU_TILED_NATIVE && defined(__AVX2__)
+#if defined(__AVX2__)
 #include <immintrin.h>
 
 // packed 4-bit codes -> low nibbles (lo) + high nibbles (hi)
@@ -121,8 +121,9 @@ inline void ggml_tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * d
     const __m128i p = _mm_add_epi16(_mm_slli_epi16(v, 3), _mm_set1_epi16(128 + (int) delta));
     _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
 }
-#elif GGML_CPU_TILED_NATIVE
-// AVX-only x86 builds have no vector unpackers; the scalar bodies serve those builds
+#elif (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX__)
+// native without AVX2 (AVX-only, or VNNI without the AVX2 macro): no vector unpackers,
+// the scalar bodies serve those builds
 inline void ggml_tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }

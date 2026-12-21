@@ -15,8 +15,8 @@
 
 #include <mutex>
 
-// provides GGML_CPU_TILED_NATIVE; on arches without a native kernel set it also renames the
-// _generic tokens used by the GENERIC dispatch below to the plain names, so both link
+// on arches without a native kernel set, renames the _generic tokens used by the GENERIC
+// dispatch below to the plain names, so both link
 #include "arch-fallback.h"
 #define UNUSED GGML_UNUSED
 
@@ -608,7 +608,9 @@ static bool ggml_tiled_kernel_generic(void) {
 // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
 // entries' type switch
 
-#if !GGML_CPU_TILED_NATIVE
+// no native tiled kernels unless a vector ISA was compiled in (see arch/x86/tiled.cpp); on
+// other builds the gate declines at compile time and MUL_MAT stays on vec_dot
+#if !(((defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)))
 static bool ggml_tiled_supported(const ggml_tensor * dst) {
     UNUSED(dst);
     return false;

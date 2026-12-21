@@ -4,7 +4,6 @@
 
 // selects the tiled kernel set for this host; the parity section is compiled out where no
 // native set exists, as there is nothing to compare against there
-#include "../ggml/src/ggml-cpu/arch-fallback.h"
 #include "../ggml/src/ggml-cpu/tiled/tiled.h"
 
 // q8_K activations are filled with the ref quantizer directly: ggml_quantize_chunk has no q8_K case
@@ -15,6 +14,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// whether this build has a native tiled kernel set; the test is compiled with the
+// backend's arch flags, so the ISA macros match the library (see arch/x86/tiled.cpp)
+#if (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)
+#define TILED_NATIVE 1
+#else
+#define TILED_NATIVE 0
+#endif
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -224,7 +231,7 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
 
 // parity of the native kernels against the scalar reference kernels (GGML_CPU_TILED_KERNEL=generic),
 // same quantized inputs and op, only the kernel set differs; compiled out where no native set exists
-#if GGML_CPU_TILED_NATIVE
+#if TILED_NATIVE
 static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
     srand(0xBEEF);
 
@@ -297,7 +304,7 @@ static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int
     ggml_free(ctx);
     free(src1_ref); free(src0_ref); free(dst_auto); free(dst_gen);
 }
-#endif // GGML_CPU_TILED_NATIVE
+#endif // TILED_NATIVE
 
 // Higher-dim (ne[2], ne[3] > 1) check, std (ggml_mul_mat) is trusted as the reference
 //
@@ -360,7 +367,7 @@ static void test_matmul_highdim(ggml_backend_t backend, int64_t M, int64_t N, in
     // which path did the tiled op take (mirrors the hard-constraint gate; the
     // harness runs with force on, so the profitability check is bypassed). On arches without
     // a native kernel set the gate declines at compile time, so the run is stock
-    bool tiled_kernel = GGML_CPU_TILED_NATIVE && (N % 256 == 0) && (src0_2 > 0) && (src0_3 > 0)
+    bool tiled_kernel = TILED_NATIVE && (N % 256 == 0) && (src0_2 > 0) && (src0_3 > 0)
         && (src1_2 % src0_2 == 0) && (src1_3 % src0_3 == 0);
 
     printf("TEST %lldx%lldx%lldx%lld * %lldx%lldx%lldx%lld (%s, %s): %s (max_err: %f, rms: %f, scale: %f)\n",
@@ -915,7 +922,7 @@ int main(int argc, char ** argv) {
 
     // parity: all 13 types, native kernels vs the forced scalar reference kernels; compiles out
     // on arches without a native set. Two shapes per type: standard per-slab and narrow multi-slab
-#if GGML_CPU_TILED_NATIVE
+#if TILED_NATIVE
     {
         const ggml_type parity_types[] = { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q3_K,
                                            GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
@@ -1040,7 +1047,7 @@ int main(int argc, char ** argv) {
 
             const size_t w_ragged = cpu_tiled_wdata_size(backend, 8, dst_r);
             const size_t w_ok     = cpu_tiled_wdata_size(backend, 8, dst_o);
-            const bool ok = (w_ragged == 0) && (!GGML_CPU_TILED_NATIVE || w_ok > 0);
+            const bool ok = (w_ragged == 0) && (!TILED_NATIVE || w_ok > 0);
             printf("TEST ragged-K gate: wdata ragged=%zu ok=%zu: %s\n",
                    (size_t) w_ragged, (size_t) w_ok, ok ? "PASS" : "FAIL");
             if (!ok) ++n_failed;

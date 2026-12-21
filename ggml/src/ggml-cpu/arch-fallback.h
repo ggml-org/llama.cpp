@@ -87,7 +87,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC)
 // quants.c
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
@@ -111,7 +110,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // repack.cpp
@@ -146,7 +144,7 @@
 // tiled.cpp: the only per-ISA nesting in this file; a vector ISA provides the native
 // kernels, otherwise the scalar implementations are selected like on every other arch
 #if (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)
-#define GGML_CPU_TILED_NATIVE 1
+// vector ISA: arch/x86/tiled.cpp provides the plain names
 #else
 // tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
@@ -158,7 +156,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #endif
 #elif defined(__POWERPC__) || defined(__powerpc__)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
@@ -223,7 +220,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__loongarch64)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // quants.c
@@ -287,7 +283,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__riscv)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // quants.c
@@ -343,7 +338,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__s390x__)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // quants.c
@@ -409,7 +403,6 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #elif defined(__wasm__)
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
 // quants.c
@@ -480,5 +473,4 @@
 #define ggml_tiled_lut8_generic ggml_tiled_lut8
 #define ggml_tiled_unpk_sign32_generic ggml_tiled_unpk_sign32
 #define ggml_tiled_unpk_tern8_generic ggml_tiled_unpk_tern8
-#define GGML_CPU_TILED_NATIVE 0
 #endif
