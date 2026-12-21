@@ -116,6 +116,34 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 tool_choice |= open + body;
             });
 
+            // Lenient fallback, tried only after every declared tool failed to match. The model
+            // sometimes calls a tool that was not offered in this request (for example a deferred
+            // tool, or a tool collection name), adds an argument the schema does not declare, or
+            // writes the arguments as a JSON object, optionally prefixing the recipient with
+            // "functions.". Accept those as tool calls instead of failing the whole response.
+            {
+                auto any_name = p.rule("tool-lenient-name", p.until(message));
+
+                auto lenient_string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
+                                                      p.tool_arg_close(p.literal("</atem:parameter>")));
+                auto lenient_arg = p.tool_arg(
+                    p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.until("\"")) + p.literal("\">")) +
+                    lenient_string_value);
+                auto lenient_args = p.tool_args(p.zero_or_more(lenient_arg + p.space()));
+
+                auto lenient_atem_body = p.literal("<atem:function_calls>") + p.space() +
+                    p.literal("<atem:invoke name=\"") + p.until("\"") + p.literal("\">") + p.space()
+                    << lenient_args
+                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>"));
+
+                auto lenient_json_body = p.space() + p.tool_args(p.json()) + p.space() + p.tool_close(p.eps());
+
+                auto lenient_open = p.tool_open(start_token + p.literal("assistant to=") +
+                                                p.optional(p.literal("functions.")) + p.tool_name(any_name) + message);
+
+                tool_choice |= p.rule("tool-lenient", lenient_open + (lenient_atem_body | lenient_json_body));
+            }
+
             auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
