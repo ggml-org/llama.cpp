@@ -18,6 +18,7 @@
 #include <openvino/runtime/core.hpp>
 #include <openvino/runtime/infer_request.hpp>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,7 +26,8 @@
 #include <vector>
 
 // Cache key for a translated/compiled graph. Node count plus the two end node names identify a
-// graph during inference, where the same few graphs repeat for the whole session. The list of
+// graph during inference, where the same few graphs repeat for the whole session. The model inputs
+// and outputs take their names from the tensors, so a hash of all node and leaf names is included. The list of
 // external input names below tells those apart more precisely, but it walks every node and every
 // src slot, so it is built only when GGML_OPENVINO_FULL_GRAPH_KEY is set. Sampler row names are
 // always included, along with weight allocation generations. Static or unqualified image graphs
@@ -40,6 +42,8 @@ struct graph_key {
     std::vector<std::string> input_srcs;
     // Process-local identities used only by the private cache key.
     std::vector<size_t> weight_buffer_ids;
+    // ggml names an unnamed node by its graph index (node_<n>), so these names can differ between graphs with the same ends.
+    size_t names_hash = 0;
 
     graph_key(const ggml_cgraph * cgraph, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
@@ -53,8 +57,15 @@ struct graph_key {
 
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
         std::unordered_set<const ggml_tensor *> recorded_inp_raw;
+        auto add_name = [this](const char * name) {
+            names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
+        };
+        for (int i = 0; i < n_leaves; ++i) {
+            add_name(cgraph->leafs[i]->name);
+        }
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
+            add_name(node->name);
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
                 input_srcs.push_back("f32_matmul_" + std::to_string(i));
@@ -152,7 +163,7 @@ struct graph_key {
         return n_nodes == other.n_nodes && n_leaves == other.n_leaves &&
                first_node_name == other.first_node_name &&
                last_node_name == other.last_node_name && input_srcs == other.input_srcs &&
-               weight_buffer_ids == other.weight_buffer_ids;
+               weight_buffer_ids == other.weight_buffer_ids && names_hash == other.names_hash;
     }
 };
 
@@ -170,6 +181,7 @@ struct graph_key_hash {
         for (const auto id : key.weight_buffer_ids) {
             hash ^= std::hash<size_t>{}(id) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         }
+        hash ^= key.names_hash + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         return hash;
     }
 };
