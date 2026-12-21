@@ -1418,8 +1418,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
         if (table_id == MMVQ_PARAMETERS_GCN && type == GGML_TYPE_Q2_K) {
-            // On short grids, split long K loops across two waves and launch one block per row.
-            return !has_ids && blocks_per_row_x > 3 * blocks_per_iter_1warp && nrows_x <= (fusion.gate ? 1280 : 768);
+            // Gated projections compute two dot products per row, so split K on larger grids too.
+            const int max_rows = fusion.gate ? 1280 : 768;
+            if (!has_ids && nrows_x <= max_rows) {
+                return blocks_per_row_x > 3 * blocks_per_iter_1warp;
+            }
+            if (nsamples_dst != 1 || fusion.shared_up || (has_ids && !fusion.gate)) {
+                return false;
+            }
+
+            // Allow 64 more rows (tuned on MI50) only if both waves get two full iterations and work in the last one.
+            const int     iters = (blocks_per_row_x + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
+            const int64_t rows  = int64_t(nrows_x) * nchannels_dst;
+            return blocks_per_row_x >= 4 * blocks_per_iter_1warp && iters % 2 == 0 && rows <= max_rows + 64;
         }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
