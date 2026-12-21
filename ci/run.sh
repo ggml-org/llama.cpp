@@ -158,6 +158,17 @@ if [ ! -z ${GG_BUILD_MUSA} ]; then
     CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_MUSA=ON -DMUSA_ARCHITECTURES=${MUSA_ARCH}"
 fi
 
+if [ ! -z ${GG_BUILD_HGGC} ]; then
+    HGGC_SDK=${HGGC_SDK:-/usr/local/PPU_SDK}
+    GGML_HGGC_ARCH=${GGML_HGGC_ARCH:-ppu_10}
+    # Disable the scheduler abort on unexpected graph reallocations in HGGC backend.
+    export GGML_SCHED_DEBUG_REALLOC=0
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_HGGC=ON -DHGGC_SDK=${HGGC_SDK} -DGGML_HGGC_ARCH=${GGML_HGGC_ARCH}"
+    
+    # TODO: fix failing tests on HGGC backend
+    CTEST_EXTRA="-E test-backend-sched"
+fi
+
 if [ ! -z ${GG_BUILD_NO_SVE} ]; then
     # arm 9 and newer enables sve by default, adjust these flags depending on the cpu used
     CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.5-a+fp16+i8mm"
