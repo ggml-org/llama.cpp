@@ -5561,12 +5561,18 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                           (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                           (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
             break;
-        case GGML_OP_CONV_2D_DW:
+        case GGML_OP_CONV_2D_DW: {
+            const bool whcn = ggml_is_contiguous(src1) && ggml_is_contiguous(src0);
+            const bool cwhn = ggml_is_contiguous_channels(src1) &&
+                              src0->nb[3] == ggml_type_size(src0->type) &&
+                              src0->nb[0] == src0->ne[3] * src0->nb[3] &&
+                              src0->nb[1] == src0->ne[0] * src0->nb[0];
             supports_op = (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
                           (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                           (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) &&
-                          (ggml_is_contiguous(src1) || ggml_is_contiguous_channels(src1));
+                          (whcn || cwhn);
             break;
+        }
         case GGML_OP_IM2COL:
             supports_op = (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
                           (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);

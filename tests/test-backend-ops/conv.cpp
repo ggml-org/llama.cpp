@@ -396,32 +396,45 @@ struct test_conv_2d_dw : public test_case {
     const int padding;
     const int dilation;
     const bool cwhn;
+    const bool non_contiguous_kernel;
 
     std::string vars() override {
-        return VARS_TO_STR7(ne_input, ne_kernel, type_kernel, stride, padding, dilation, cwhn);
+        return VARS_TO_STR8(ne_input, ne_kernel, type_kernel, stride, padding, dilation, cwhn, non_contiguous_kernel);
     }
 
     test_conv_2d_dw(
             std::array<int64_t, 4> ne_input = {64, 64, 16, 1},
             std::array<int64_t, 4> ne_kernel = {3, 3, 1, 16},
             ggml_type type_kernel = GGML_TYPE_F32,
-            int stride = 1, int padding = 0, int dilation = 1, bool cwhn = false)
-        : ne_input(ne_input), ne_kernel(ne_kernel), type_kernel(type_kernel), stride(stride), padding(padding), dilation(dilation), cwhn(cwhn) {}
+            int stride = 1, int padding = 0, int dilation = 1, bool cwhn = false,
+            bool non_contiguous_kernel = false)
+        : ne_input(ne_input), ne_kernel(ne_kernel), type_kernel(type_kernel), stride(stride), padding(padding), dilation(dilation), cwhn(cwhn), non_contiguous_kernel(non_contiguous_kernel) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
         ggml_set_name(input, "input");
 
-        ggml_tensor * kernel = ggml_new_tensor(ctx, type_kernel, 4, ne_kernel.data());
-        ggml_set_name(kernel, "kernel");
+        ggml_tensor * kernel = nullptr;
+        if (non_contiguous_kernel) {
+            std::array<int64_t, 4> ne_kbase = { ne_kernel[0] + 2, ne_kernel[1] + 2, ne_kernel[2], ne_kernel[3] };
+            ggml_tensor * kbase = ggml_new_tensor(ctx, type_kernel, 4, ne_kbase.data());
+            ggml_set_name(kbase, "kernel");
+            kernel = ggml_view_4d(ctx, kbase, ne_kernel[0], ne_kernel[1], ne_kernel[2], ne_kernel[3],
+                                  kbase->nb[1], kbase->nb[2], kbase->nb[3], 0);
+        } else {
+            kernel = ggml_new_tensor(ctx, type_kernel, 4, ne_kernel.data());
+            ggml_set_name(kernel, "kernel");
+        }
 
         if (cwhn) {
             // change memory layout to channel-most-contiguous (CWHN),
             // then permute it back so NE matches the original input
             input = ggml_cont(ctx, ggml_permute(ctx, input, 1, 2, 0, 3));
             input = ggml_permute(ctx, input, 2, 0, 1, 3);
-            kernel = ggml_cont(ctx, ggml_permute(ctx, kernel, 2, 3, 1, 0));
-            kernel = ggml_permute(ctx, kernel, 3, 2, 0, 1);
+            if (!non_contiguous_kernel) {
+                kernel = ggml_cont(ctx, ggml_permute(ctx, kernel, 2, 3, 1, 0));
+                kernel = ggml_permute(ctx, kernel, 3, 2, 0, 1);
+            }
         }
 
         ggml_tensor * out = ggml_conv_2d_dw_direct(
@@ -833,6 +846,11 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // batched, fewer channels than HVX threads
     test_cases.emplace_back(new test_conv_2d_dw({16, 16, 2, 4},  {5, 5, 1, 2},  GGML_TYPE_F16, 1, 2, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({16, 16, 1, 4},  {5, 5, 1, 1},  GGML_TYPE_F16, 1, 2, 1, false));
+    // non-contiguous kernel views
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1},  {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false, true));
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1},  {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, true,  true));
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1},  {3, 3, 1, 9},  GGML_TYPE_F16, 1, 0, 1, false, true));
+    test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1},  {3, 3, 1, 9},  GGML_TYPE_F16, 1, 0, 1, true,  true));
     test_cases.emplace_back(new test_conv_2d_dw({104, 80, 32, 1}, {5, 5, 1, 32}, GGML_TYPE_F16, 1, 2, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 2, 1, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 2, 1, 1, true));

@@ -7824,14 +7824,14 @@ struct ggml_conv_2d_dw_params {
     int dilation_y;
 };
 
-static inline float ggml_conv_2d_dw_knl_f32(const char * data, int64_t i, ggml_type type) {
+static inline float ggml_conv_2d_dw_knl_f32(const char * ptr, ggml_type type) {
     if (type == GGML_TYPE_F16) {
-        return GGML_FP16_TO_FP32(((const ggml_fp16_t *)data)[i]);
+        return GGML_FP16_TO_FP32(*(const ggml_fp16_t *)ptr);
     }
     if (type == GGML_TYPE_BF16) {
-        return GGML_BF16_TO_FP32(((const ggml_bf16_t *)data)[i]);
+        return GGML_BF16_TO_FP32(*(const ggml_bf16_t *)ptr);
     }
-    return ((const float *)data)[i];
+    return *(const float *)ptr;
 }
 
 static void ggml_compute_forward_conv_2d_dw_cwhn(
@@ -7844,6 +7844,9 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
     const int64_t c = p.channels;
     const char * knl_data = (const char *)kernel->data;
     const ggml_type knl_type = kernel->type;
+    const size_t knl_nb0 = kernel->nb[0];
+    const size_t knl_nb1 = kernel->nb[1];
+    const size_t knl_nb3 = kernel->nb[3];
 
     const int64_t rows_total = p.dst_h * p.batch;
     const int64_t rows_per_thread = (rows_total + params->nth - 1) / params->nth;
@@ -7853,7 +7856,7 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
 #ifdef GGML_SIMD
     int64_t c_pkg_end = 0;
     int64_t pkg_size = GGML_F32_EPR;
-    if (knl_type == GGML_TYPE_F32) {
+    if (knl_type == GGML_TYPE_F32 && knl_nb3 == sizeof(float)) {
     #if defined(__ARM_FEATURE_SVE)
         pkg_size = svcntw();
     #else
@@ -7886,7 +7889,7 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
                         if (src_x < 0 || src_x >= p.src_w) {
                             continue;
                         }
-                        const float * kp = (const float *)knl_data + (knl_y * p.knl_w + knl_x) * c + c_i;
+                        const float * kp = (const float *)(knl_data + knl_y * knl_nb1 + knl_x * knl_nb0) + c_i;
                         GGML_F32_VEC k = GGML_F32_VEC_LOAD(kp);
                         GGML_F32_VEC s = GGML_F32_VEC_LOAD(src_data + (src_y * p.src_w + src_x) * c + c_i);
                         sum = GGML_F32_VEC_FMA(sum, k, s);
@@ -7907,7 +7910,7 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
                         if (src_x < 0 || src_x >= p.src_w) {
                             continue;
                         }
-                        sum += ggml_conv_2d_dw_knl_f32(knl_data, (knl_y * p.knl_w + knl_x) * c + c_i, knl_type)
+                        sum += ggml_conv_2d_dw_knl_f32(knl_data + knl_y * knl_nb1 + knl_x * knl_nb0 + c_i * knl_nb3, knl_type)
                              * src_data[(src_y * p.src_w + src_x) * c + c_i];
                     }
                 }
@@ -7930,9 +7933,12 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
     const int64_t end = MIN(start + per_thread, n);
     const char * knl_base = (const char *)kernel->data;
     const ggml_type knl_type = kernel->type;
+    const size_t knl_nb0 = kernel->nb[0];
+    const size_t knl_nb1 = kernel->nb[1];
+    const size_t knl_nb3 = kernel->nb[3];
 
     for (int64_t i = start; i < end; ++i) {
-        const int64_t knl_offset = (i % p.channels) * p.knl_w * p.knl_h;
+        const char * knl_c = knl_base + (i % p.channels) * knl_nb3;
         const float * src_data = (const float *)src->data + i * p.src_w * p.src_h;
         float * dst_data = (float *)dst->data + i * p.dst_w * p.dst_h;
 
@@ -7945,12 +7951,13 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
                     if (src_y < 0 || src_y >= p.src_h) {
                         continue;
                     }
+                    const char * knl_y_ptr = knl_c + knl_y * knl_nb1;
                     for (int64_t knl_x = 0; knl_x < p.knl_w; ++knl_x) {
                         const int64_t src_x = dst_x * p.stride_x + knl_x * p.dilation_x - p.pad_x;
                         if (src_x < 0 || src_x >= p.src_w) {
                             continue;
                         }
-                        sum += ggml_conv_2d_dw_knl_f32(knl_base, knl_offset + knl_y * p.knl_w + knl_x, knl_type)
+                        sum += ggml_conv_2d_dw_knl_f32(knl_y_ptr + knl_x * knl_nb0, knl_type)
                              * src_data[src_y * p.src_w + src_x];
                     }
                 }
@@ -7989,7 +7996,6 @@ void ggml_compute_forward_conv_2d_dw(
     if (ggml_is_contiguous(src)) {
         ggml_compute_forward_conv_2d_dw_whcn(params, src, kernel, dst, p);
     } else if (ggml_is_contiguous_channels(src)) {
-        GGML_ASSERT(kernel->nb[0] >= kernel->nb[2] && kernel->nb[1] >= kernel->nb[0]);
         ggml_compute_forward_conv_2d_dw_cwhn(params, src, kernel, dst, p);
     } else {
         GGML_ABORT("non-contiguous memory layout not supported");
