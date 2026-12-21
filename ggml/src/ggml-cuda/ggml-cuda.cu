@@ -1600,6 +1600,28 @@ static ggml_type ggml_cuda_ar_wire_type_from_env(ggml_type default_wire) {
     return t;
 }
 
+// [tp2-topk] 归约精度按张量大小分级：元素数 <= GGML_CUDA_AR_F32_MAX_NE 的 F32 张量走原生 F32 归约（无损），
+// 超过的按 GGML_CUDA_AR_COMPRESS 压缩。动机：decode 验证步的残差流张量 16×6656=106496 元素越过旧的
+// small 阈值 32768 走了压缩（f16/bf16 的千分之一级误差在难内容上翻转草稿器的预测，接受率掉到单卡 1/4）；
+// 而 prefill ubatch 1536-token 的张量 ~10M 元素必须保持压缩（带宽减半）。
+// 默认 0 = 不启用分级（保持旧行为，选项 B）；设 262144（=1MB F32，与现有 n_ranks>=4 的 small 阈值对齐）
+// 即 decode 全 F32 / prefill 压缩（选项 A，推荐）。单卡路径不经过本函数，零影响。
+static int64_t ggml_cuda_ar_f32_max_ne_from_env() {
+    static const int64_t v = [] () -> int64_t {
+        const char * env = getenv("GGML_CUDA_AR_F32_MAX_NE");
+        if (env) {
+            const int64_t n = atoll(env);
+            if (n < 0) {
+                GGML_LOG_WARN("GGML_CUDA_AR_F32_MAX_NE must be >= 0; using 0\n");
+                return 0;
+            }
+            return n;
+        }
+        return 0; // 选项 B：默认不启用，需显式开启
+    }();
+    return v;
+}
+
 static void ggml_cuda_ar_oneshot_state_free(ggml_cuda_ar_oneshot_state * st) {
     if (st == nullptr) {
         return;
@@ -1706,7 +1728,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
-    if (type != GGML_TYPE_F32 || small) {
+    // [tp2-topk] 分级：F32_MAX_NE 启用时，元素数不超过它的 F32 张量也走本分支（原生 F32 无损归约）。
+    // decode 验证步 106496 元素 ≤ 262144 → F32；prefill ~10M 元素 > 262144 → 仍按 GGML_CUDA_AR_COMPRESS 压缩。
+    const int64_t f32_max_ne = ggml_cuda_ar_f32_max_ne_from_env();
+    const bool lossless_f32 = (type == GGML_TYPE_F32 && f32_max_ne > 0 && ne <= f32_max_ne);
+    if (type != GGML_TYPE_F32 || small || lossless_f32) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
