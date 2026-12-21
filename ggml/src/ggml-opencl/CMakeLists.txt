@@ -48,10 +48,12 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/concat.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
+                         ops/flash_attn_gmem.cpp
                          ops/mul_mat.cpp
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
                          ops/conv_2d_dw.cpp
+                         ops/conv_3d.cpp
                          ops/mul_mat_id.cpp
                          ops/scale.cpp
                          ops/cpy.cpp
@@ -119,8 +121,8 @@ set(ADRENO_BIN_KERNELS_PACKAGE "")
 if (ADRENO_BIN_KERNELS_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     # Bump the version and hash together when a new library release is published.
     if (WIN32)
-        set(ADRENO_BIN_KERNELS_VERSION "0.0.15")
-        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "325c89a3bce51abe95f40c6bacece005d5ca9cf6166eb5f17d33592cd13ab795")
+        set(ADRENO_BIN_KERNELS_VERSION "0.0.16")
+        set(ADRENO_BIN_KERNELS_ZIP_SHA256 "88acdb76859b1a5ad8336429de7efa3459dc3f873fad0f1b30655feeb2da9ac4")
         set(ADRENO_BIN_KERNELS_PACKAGE_PREFIX "adreno-opencl-kernels-")
         set(ADRENO_BIN_KERNELS_URL_PLATFORM "Windows")
         set(ADRENO_BIN_KERNELS_LIB_NAME "adreno-opencl-kernels.dll")
@@ -270,6 +272,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
     mul_mv_f16_f32_l4
+    mul_mv_f16_f32_pl
     mul_mv_f16_f32
     mul_mv_f16_f32_mrow
     mul_mv_f32_f32
@@ -375,6 +378,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_id_f32_f32
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
+    mul_mv_id_f16_f32
     mul_mv_id_q8_0_f32_flat
     mul_mv_id_mxfp4_f32
     mul_mv_id_mxfp4_f32_flat
@@ -383,6 +387,7 @@ set(GGML_OPENCL_KERNELS
     gemm_moe_q4_0_q8_1_dp4a
     gemv_moe_q4_0_f32_ns
     gemm_moe_q8_0_f32_ns
+    gemm_moe_f16_f32_ns
     gemm_moe_q4_1_f32_ns
     gemv_moe_q4_1_f32_ns
     gemm_moe_q5_0_f32_ns
@@ -403,17 +408,21 @@ set(GGML_OPENCL_KERNELS
     gemm_noshuffle_iq4_nl_q8_1_dp4a
     gemm_noshuffle_q4_0_q8_1_dp4a
     gemm_coopk_q4_0_q8_1_dp4a
+    gemm_coopk_q4_0_q8_1_dp4a_bin_c8
     gemm_coopk_q4_k_q8_1_dp4a
     gemm_coopk_q4_k_q8_1_dp4a_bin_c8
     gemm_coopk_q6_k_q8_1_dp4a
     gemm_coopk_q6_k_q8_1_dp4a_bin_c8
     pack_b_f16_coopmat
     gemm_noshuffle_q4_0_f32_coopmat
+    gemm_noshuffle_q4_1_f32_coopmat
     gemm_noshuffle_q5_0_f32_coopmat
     gemm_noshuffle_q8_0_f32_coopmat
     gemm_noshuffle_q4_k_f32_coopmat
     gemm_noshuffle_q5_k_f32_coopmat
     gemm_noshuffle_q6_k_f32_coopmat
+    mul_mm_f16_f32_attn_coopmat
+    flash_attn_coopmat
     quant_a_q8_1
     gemv_moe_q4_k_f32_ns
     gemm_moe_q5_k_f32_ns
@@ -430,6 +439,7 @@ set(GGML_OPENCL_KERNELS
     moe_sort_by_expert
     mul_mm_f32_f32_l4_lm
     mul_mm_f16_f32_l4_lm
+    mul_mm_f16_f32_skinny
     mul_mm_q1_0_f32_l4_lm
     mul_mm_q4_0_f32_l4_lm
     mul_mm_q4_1_f32_l4_lm
@@ -491,6 +501,7 @@ set(GGML_OPENCL_KERNELS
     ssm_conv
     ssm_scan
     gated_delta_net
+    gated_delta_net_chunk
     sub
     sum_rows
     cumsum
@@ -517,6 +528,8 @@ set(GGML_OPENCL_KERNELS
     conv2d
     conv2d_f16_f32
     conv2_dw
+    conv3d
+    conv3d_f16_f32
     flash_attn_repack
     flash_attn_pre_f16
     flash_attn_pv_direct
@@ -529,11 +542,15 @@ set(GGML_OPENCL_KERNELS
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     list(APPEND GGML_OPENCL_KERNELS
+        flash_attn_gmem
+        flash_attn_gmem_decode
         gemm_xmem_f16_f32_os8
         gemm_moe_mxfp4_f32_ns_coopmat
+        gemm_moe_mxfp4_f32_ns_coopmat_rp
         gemm_moe_q4_0_f32_ns_coopmat
         gemm_moe_q4_1_f32_ns_coopmat
         gemm_moe_q4_k_f32_ns_coopmat
+        gemm_moe_f32_ns_coopmat2
         gemm_moe_q5_0_f32_ns_coopmat
         gemm_moe_q5_1_f32_ns_coopmat
         gemm_moe_q5_k_f32_ns_coopmat

@@ -259,7 +259,7 @@ static __global__ void mm_ids_helper(
 
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
     // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
+    while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
         tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
             = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
 

@@ -19,6 +19,7 @@ __all__ = [
 TEXT_MODEL_MAP: dict[str, str] = {
     "NEOChatModel": "sensenova_u1",
     "AfmoeForCausalLM": "afmoe",
+    "AionInstructForCausalLM": "aion",
     "LagunaForCausalLM": "laguna",
     "RicursiveForCausalLM": "ricursive",
     "FlintForCausalLM": "flint",
@@ -282,6 +283,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Plamo2ForCausalLM": "plamo",
     "Plamo3ForCausalLM": "plamo",
     "PlamoForCausalLM": "plamo",
+    "QuarkForCausalLM": "quark",
     "QWenLMHeadModel": "qwen",
     "Qwen2AudioForConditionalGeneration": "qwen",
     "Qwen2ForCausalLM": "qwen",
@@ -363,6 +365,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "XLMRobertaForSequenceClassification": "bert",
     "XLMRobertaModel": "bert",
     "XverseForCausalLM": "xverse",
+    "Y2kSwaForCausalLM": "aion",
     "YoutuForCausalLM": "deepseek",
     "YoutuVLForConditionalGeneration": "deepseek",
     "ZayaForCausalLM": "zaya1",
