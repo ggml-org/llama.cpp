@@ -9,12 +9,11 @@
 		DialogCodePreview,
 		DialogMermaidPreview
 	} from '#lib/components/app/index.ts';
-	import { AttachmentType, ColorMode } from '#lib/enums/index.ts';
+	import { AttachmentType } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
 	import { mediaGalleryStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
-	import { copyCodeToClipboard, copyToClipboard, loadHighlightTheme } from '#lib/utils/index.ts';
-	import { mode } from 'mode-watcher';
+	import { copyCodeToClipboard, copyToClipboard } from '#lib/utils/index.ts';
 
 	interface Props {
 		attachments?: DatabaseMessageExtra[];
@@ -116,10 +115,6 @@
 
 		return true;
 	}
-
-	$effect(() => {
-		loadHighlightTheme(mode.current === ColorMode.DARK);
-	});
 </script>
 
 <Markdown

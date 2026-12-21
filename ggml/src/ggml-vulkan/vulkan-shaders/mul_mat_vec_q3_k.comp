@@ -48,14 +48,14 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ix, co
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec2 b0 =   vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 +  0]);
-            vec2 b16 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 +  8]);
-            vec2 b32 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 16]);
-            vec2 b48 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 24]);
-            vec2 b64 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 32]);
-            vec2 b80 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 40]);
-            vec2 b96 =  vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 48]);
-            vec2 b112 = vec2(data_b_v2[(j*p.batch_stride_b + b_offset + y_idx) / 2 + 56]);
+            vec2 b0 =   load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 +  0);
+            vec2 b16 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 +  8);
+            vec2 b32 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 16);
+            vec2 b48 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 24);
+            vec2 b64 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 32);
+            vec2 b80 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 40);
+            vec2 b96 =  load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 48);
+            vec2 b112 = load_b_vec2((j*p.batch_stride_b + b_offset + y_idx) / 2 + 56);
 
             FLOAT_TYPE sum = FLOAT_TYPE(0.0);
             [[unroll]] for (int l = 0; l < 2; ++l) {
