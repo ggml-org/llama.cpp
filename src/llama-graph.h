@@ -1393,7 +1393,6 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
-    // with K/V in the --kv-offload-dir file, read only the kv_rows rows (see the definition)
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
@@ -1426,8 +1425,6 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * mask  = nullptr,
-            // cells picked by a sparse indexer [n_top, n_tokens]: with K/V in the --kv-offload-dir file only these
-            // rows are read, else they become a top-k mask over the cache
             ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;

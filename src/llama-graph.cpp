@@ -3254,8 +3254,7 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
-// the gather reads the rows in list order, which is the order of the attention sums: list the cells picked by an
-// indexer in cell order, as ggml_top_k returns them in no particular order
+// sort top_k cells ascending for deterministic attention summation order
 static ggml_tensor * build_rows_in_cell_order(ggml_context * ctx, ggml_tensor * top_k, int64_t n_tokens) {
     const int64_t n_top = top_k->ne[0];
 
@@ -3265,9 +3264,7 @@ static ggml_tensor * build_rows_in_cell_order(ggml_context * ctx, ggml_tensor * 
     return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, rows, 1, n_top, n_tokens), order), n_top, n_tokens);
 }
 
-// K/V in the --kv-offload-dir file with row lists: gather only the listed rows on the CPU as raw bytes, so regular
-// flash attention runs on the device over them. k, v and kv_rows are replaced, and kv_rows is cleared, when the
-// gathered rows are fewer than the window; else they are left as they are and the scheduler copies the window
+// gather listed rows from file-backed K/V on CPU when smaller than the window
 void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const {
     if (kv_rows == nullptr || cparams.kv_offload_dir.empty() || ggml_backend_sched_get_n_backends(sched) <= 1 ||
             k->ne[3] != 1 || v->ne[3] != 1) {
@@ -3283,7 +3280,6 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     const size_t row_k   = ggml_row_size(k->type, k->ne[0]*k->ne[1]);
     const size_t row_v   = ggml_row_size(v->type, v->ne[0]*v->ne[1]);
 
-    // the raw-byte view reads whole rows as f32, and fewer rows than the window must be listed
     const bool rows_ok = row_k % sizeof(float) == 0 && (size_t) k->nb[2] == row_k &&
                          (v_in_k || (row_v % sizeof(float) == 0 && (size_t) v->nb[2] == row_v));
     if (!k_in_host || !v_in_host || !rows_ok || kv_rows->ne[0]*kv_rows->ne[1] >= k->ne[2]) {
@@ -3294,7 +3290,7 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     const int64_t n_slices = kv_rows->ne[1];
     const int64_t n_rows   = n_sel*n_slices;
 
-    // clamp -1 dead slots to cell 0 (already masked to -inf in kq_mask) on the CPU so store + gather stay in one split
+    // clamp -1 slots to 0 on CPU so store + gather stay in one split
     ggml_tensor * rows_f32 = ggml_cast(ctx0, ggml_reshape_1d(ctx0, kv_rows, n_rows), GGML_TYPE_F32);
     ggml_tensor * rows_clp = ggml_clamp(ctx0, rows_f32, 0.0f, (float) (k->ne[2] - 1));
     ggml_tensor * rows_i32 = ggml_cast(ctx0, rows_clp, GGML_TYPE_I32);
@@ -3706,8 +3702,6 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
 
         if (top_k) {
-            // K/V in the --kv-offload-dir file: the picked cells become kv_rows with a compact mask, so
-            // build_attn_mha reads only these rows on the CPU
             const int64_t n_top = top_k->ne[0];
             const bool gather_host_kv =
                 cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
@@ -3720,7 +3714,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
                 mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
 
-                // finish the selection on the device before cpy_k so store + gather stay in one CPU split
+                // finish selection before cpy_k so store + gather stay in one CPU split
                 ggml_build_forward_expand(gf, kv_rows);
                 ggml_build_forward_expand(gf, mask);
             } else {
@@ -3920,7 +3914,6 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
-    // K in the --kv-offload-dir file: pass top_k as kv_rows + compact mask so build_attn_mha gathers only the selected rows on CPU
     const bool gather_host_kv =
         cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
         ggml_backend_sched_get_n_backends(sched) > 1 &&
@@ -3935,7 +3928,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, kq_mask, 1, kq_mask->ne[0], n_tokens), kv_rows);
         kq_mask_top_k = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, top_k->ne[0], 1, 1, n_tokens), GGML_TYPE_F16);
 
-        // finish the selection on the device before cpy_k so store + gather stay in one CPU split
+        // finish selection before cpy_k so store + gather stay in one CPU split
         ggml_build_forward_expand(gf, kv_rows);
         ggml_build_forward_expand(gf, kq_mask_top_k);
     }
