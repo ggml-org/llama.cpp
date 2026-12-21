@@ -37,7 +37,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                         const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
                         const uint elem = t * 32u + m;
                         const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(data_b[b_base + b_offset + b_idx]);
+                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
                     }
                 }
 
@@ -49,7 +49,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                         const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
                         const uint elem = 160u + t * 16u + m;
                         const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(data_b[b_base + b_offset + b_idx]);
+                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
                     }
                 }
 
@@ -61,7 +61,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                         const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
                         const uint elem = 240u + t * 4u + j;
                         const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(data_b[b_base + b_offset + b_idx]);
+                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
                     }
                 }
             }

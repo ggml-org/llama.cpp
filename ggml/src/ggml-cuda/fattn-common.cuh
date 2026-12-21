@@ -29,14 +29,18 @@ struct fattn_bias_indexed {
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+    }
+
+    __device__ float add_bin(float mask, int query, int bin) const {
+        return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
     }
 
     __device__ float add(float mask, int query, int key) const {
-        const int bin = bias_idxs[query*n_keys + key];
-        return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
+        return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
 };
 
@@ -236,8 +240,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*cpy_ne;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
@@ -311,8 +315,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*h2_per_chunk;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             if (indices) {
@@ -725,7 +729,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
         max_val = max_val_new;
 
         // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < tile_kbc0) {
+        if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < uint32_t(tile_kbc0)) {
             break;
         }
         bidx--;
@@ -1080,7 +1084,8 @@ void launch_fattn(
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
     );
     CUDA_CHECK(cudaGetLastError());
 

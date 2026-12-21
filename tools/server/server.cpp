@@ -730,7 +730,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     if (service.has_value()) {
         try {
-            service->write_lock(ctx_http.port, argc, argv);
+            service->write_lock(ctx_http, argc, argv);
         } catch (const std::exception & e) {
             SRV_ERR("failed to write the service lock file: %s\n", e.what());
             ctx_http.stop();

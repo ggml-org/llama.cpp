@@ -1011,6 +1011,9 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_t buf      = nullptr;
         const void *          data     = nullptr;
         size_t                buf_size = 0;
+
+        // size of the experts that the banks hold, without allocations: of those that a load would hold (see borrow)
+        size_t n_bytes = 0;
     };
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
@@ -1542,16 +1545,6 @@ struct llama_moe_cache::impl {
             in_graph = init_host_part(no_alloc);
         }
 
-        // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
-        for (size_t ig = 0; ig < groups.size(); ++ig) {
-            const group & g = groups[ig];
-            // the fill within the graph reads the data of the host experts
-            if (!in_graph || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
-                continue;
-            }
-            init_dev((int32_t) ig, no_alloc);
-        }
-
         // Alias virtual loop layers to their canonical physical layer's slot maps
         // (also with no_alloc, so --fit measures looped layers as cached)
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -1561,30 +1554,6 @@ struct llama_moe_cache::impl {
                 layers[il].slot_map      = layers[pil].slot_map;
                 layers[il].slot_map_cpu  = layers[pil].slot_map_cpu;
                 layers[il].cpu_map       = layers[pil].cpu_map;
-            }
-        }
-
-        // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
-        for (device & d : devices) {
-            if (d.buf) {
-                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            }
-        }
-        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
-        for (size_t id = 0; id < devices.size(); ++id) {
-            const device & d = devices[id];
-            if (d.host_bytes == 0) {
-                continue;
-            }
-            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
-                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
-            for (const group & g : groups) {
-                if (g.id == (int32_t) id) {
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
-                        (double) g.n_slots/(g.layers.size()*n_expert_used));
-                }
             }
         }
 
@@ -1658,6 +1627,41 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            // the fill within the graph reads the data of the host experts
+            if (!in_graph || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                continue;
+            }
+            init_dev((int32_t) ig, no_alloc);
+        }
+
+        // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+        for (device & d : devices) {
+            if (d.buf) {
+                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
+        }
+        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        for (size_t id = 0; id < devices.size(); ++id) {
+            const device & d = devices[id];
+            if (d.host_bytes == 0) {
+                continue;
+            }
+            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
+                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
+            for (const group & g : groups) {
+                if (g.id == (int32_t) id) {
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+                        (double) g.n_slots/(g.layers.size()*n_expert_used));
+                }
+            }
+        }
+
     }
 
     // the device that caches layer il
@@ -2119,7 +2123,8 @@ struct llama_moe_cache::impl {
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
+                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
+                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
@@ -2309,8 +2314,8 @@ struct llama_moe_cache::impl {
         return layers[il].cpu_map;
     }
 
-    // a device offloads the MUL_MAT_ID of n_tokens tokens from the host experts
-    bool offloads(int64_t n_tokens) const {
+    // device dev offloads the MUL_MAT_ID of n_tokens tokens from the host experts
+    static bool offloads(ggml_backend_dev_t dev, int64_t n_expert_used, int64_t n_tokens) {
         ggml_tensor probe = {};
         probe.op    = GGML_OP_MUL_MAT_ID;
         probe.type  = GGML_TYPE_F32;
@@ -2318,12 +2323,14 @@ struct llama_moe_cache::impl {
         probe.ne[1] = n_expert_used;
         probe.ne[2] = n_tokens;
         probe.ne[3] = 1;
-        for (const device & d : devices) {
-            if (ggml_backend_offload_op(d.backend, &probe)) {
-                return true;
-            }
-        }
-        return false;
+        return ggml_backend_dev_offload_op(dev, &probe);
+    }
+
+    // a device offloads the MUL_MAT_ID of n_tokens tokens from the host experts
+    bool offloads(int64_t n_tokens) const {
+        return std::any_of(devices.begin(), devices.end(), [&](const device & d) {
+            return offloads(ggml_backend_get_device(d.backend), n_expert_used, n_tokens);
+        });
     }
 
     // group ig is cached in the compute buffer of its device
@@ -2628,7 +2635,8 @@ struct llama_moe_cache::impl {
 
     // move the last layers of the largest group of device id to a new group in size bytes of its compute buffer
     // as many layers move as keep the share of cached experts of both groups about the same
-    void borrow_create(int32_t id, size_t size) {
+    // plan_only: only the size of the experts that would move is set
+    void borrow_create(int32_t id, size_t size, bool plan_only) {
         const char * name = ggml_backend_buft_name(devices[id].buft);
         // layers that share their experts (inkling2_loop, metis16) cannot be split
         auto shared = [&](const group & g) {
@@ -2675,12 +2683,17 @@ struct llama_moe_cache::impl {
                     size/1024.0/1024.0, (n_need + n_zero + 1)*slot_bytes/1024.0/1024.0);
             return;
         }
+        const int32_t n_slots = std::min(n_fit, n_move*n_expert);
+        devices[id].borrow.n_bytes = n_slots*slot_bytes;
+        if (plan_only) {
+            return;
+        }
 
         group gb;
         gb.id         = id;
         gb.ref        = gs.ref;
         gb.scale_rows = gs.scale_rows;
-        gb.n_slots    = std::min(n_fit, n_move*n_expert);
+        gb.n_slots    = n_slots;
         // the large ubatches run the final layer only for their outputs, so the last layers cost them the least
         for (auto it = gs.layers.rbegin(); it != gs.layers.rend() && (int32_t) gb.layers.size() < n_move; ++it) {
             if (*it < n_layer_main) {
@@ -2724,14 +2737,24 @@ struct llama_moe_cache::impl {
     }
 
     // once per context, before any graph is computed: the context does not create its scheduler again (see llama_context::sched_new)
-    void borrow(ggml_backend_t backend, size_t size) {
+    void borrow(ggml_backend_t backend, size_t size, bool plan_only) {
         const auto it = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
         if (it == devices.end()) {
             return;
         }
         const int32_t id = (int32_t) (it - devices.begin());
         GGML_ASSERT(devices[id].borrow.ig < 0);
-        borrow_create(id, size);
+        borrow_create(id, size, plan_only);
+    }
+
+    size_t borrow_size(ggml_backend_dev_t dev) const {
+        size_t res = 0;
+        for (const device & d : devices) {
+            if (dev == nullptr || ggml_backend_get_device(d.backend) == dev) {
+                res += d.borrow.n_bytes;
+            }
+        }
+        return res;
     }
 
     bool borrow_active() const {
@@ -3141,12 +3164,27 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
     return pimpl->borrow_n_tokens;
 }
 
+uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev) {
+    if (model.hparams.n_expert == 0 || ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) != SIZE_MAX) {
+        return 0;
+    }
+    uint32_t n_tokens = (uint32_t) impl::max_batch;
+    while (n_tokens > 0 && impl::offloads(dev, model.hparams.n_expert_used_max(), n_tokens)) {
+        n_tokens--;
+    }
+    return n_tokens;
+}
+
 std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
     return pimpl->borrow_backends();
 }
 
-void llama_moe_cache::borrow(ggml_backend_t backend, size_t size) {
-    pimpl->borrow(backend, size);
+void llama_moe_cache::borrow(ggml_backend_t backend, size_t size, bool plan_only) {
+    pimpl->borrow(backend, size, plan_only);
+}
+
+size_t llama_moe_cache::borrow_size(ggml_backend_dev_t dev) const {
+    return pimpl->borrow_size(dev);
 }
 
 bool llama_moe_cache::borrow_active() const {
@@ -3197,4 +3235,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     return res;
+}
+
+size_t llama_get_memory_available() {
+    return llama_moe_cache_mem_available();
+}
+
+uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
+    return llama_moe_cache::borrow_n_tokens(*model, dev);
 }
