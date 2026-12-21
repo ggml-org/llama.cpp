@@ -402,7 +402,6 @@ struct common_params_speculative_ngram_cache {
 };
 
 struct common_params_speculative {
-    std::string solo_adapter;
     bool solo_two_pass = false;
 
     int32_t solo_rows() const {
@@ -436,7 +435,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {
-        return !draft.mparams.empty();
+        // SoloSpec uses the draft path for an adapter on the target model.
+        return !draft.mparams.empty() && !use_solo();
     }
 
     bool has_synth() const {

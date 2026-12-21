@@ -72,7 +72,7 @@ static void spec_retune(
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
-    {"draft-solospec", COMMON_SPECULATIVE_TYPE_SOLOSPEC},
+    {"solospec",       COMMON_SPECULATIVE_TYPE_SOLOSPEC},
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
@@ -234,10 +234,10 @@ struct common_speculative_solo final : common_speculative_impl {
     common_speculative_solo(const common_params_speculative & p, uint32_t count)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SOLOSPEC, count, p.draft.n_max),
           ctx(p.draft.ctx_tgt), two_pass(p.solo_two_pass), rows(p.solo_rows()) {
-        if (!ctx || count != 1 || !rows || p.solo_adapter.empty() ||
+        if (!ctx || count != 1 || !rows || p.draft.mparams.path.empty() ||
                 llama_n_ubatch(ctx) < uint32_t(rows) || llama_n_batch(ctx) < uint32_t(rows) ||
                 llama_n_ctx_seq(ctx) < uint32_t(rows)) {
-            throw std::invalid_argument("SoloSpec needs -np 1, a positive depth fitting one microbatch and --spec-solospec-adapter");
+            throw std::invalid_argument("SoloSpec needs -np 1, a positive depth fitting one microbatch and --spec-draft-model");
         }
         auto * model = llama_get_model(ctx);
         auto * vocab = llama_model_get_vocab(model);
@@ -247,7 +247,7 @@ struct common_speculative_solo final : common_speculative_impl {
                 std::strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>")) {
             throw std::invalid_argument("SoloSpec requires the matching Muse Glimmer tokenizer");
         }
-        adapter.reset(llama_adapter_lora_init(const_cast<llama_model *>(model), p.solo_adapter.c_str()));
+        adapter.reset(llama_adapter_lora_init(const_cast<llama_model *>(model), p.draft.mparams.path.c_str()));
         if (!adapter) {
             throw std::runtime_error("cannot load SoloSpec adapter");
         }
@@ -3123,7 +3123,7 @@ const char * common_speculative_all_types_str() {
 std::string common_speculative_type_to_str(common_speculative_type type) {
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_NONE:           return "none";
-        case COMMON_SPECULATIVE_TYPE_SOLOSPEC:       return "draft-solospec";
+        case COMMON_SPECULATIVE_TYPE_SOLOSPEC:       return "solospec";
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
@@ -3541,7 +3541,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
         if (params.use_solo()) {
             const uint32_t allowed = (1u << COMMON_SPECULATIVE_TYPE_SOLOSPEC) | (1u << COMMON_SPECULATIVE_TYPE_NONE);
-            if ((enabled_configs & ~allowed) || params.has_synth() || params.has_dft() || params.draft.probabilistic) {
+            if ((enabled_configs & ~allowed) || params.has_synth() || params.draft.ctx_dft || params.draft.probabilistic) {
                 throw std::invalid_argument("SoloSpec requires standalone target verification");
             }
             add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SOLOSPEC);

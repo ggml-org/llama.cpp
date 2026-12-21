@@ -39,7 +39,10 @@ int main() {
         }
     }
     common_params_speculative p;
-    p.types = common_speculative_types_from_names({"draft-solospec"});
+    p.draft.mparams.path = "draft.gguf";
+    check(p.has_dft());
+    p.types = common_speculative_types_from_names({"solospec"});
+    check(!p.has_dft());
     p.draft.n_max = 12;
     check(p.solo_rows() == 38);
     p.solo_two_pass = true;
@@ -48,7 +51,7 @@ int main() {
     check(p.solo_rows() == 0);
     p.draft.n_max = 5;
     check(p.use_solo() && common_speculative_n_max(&p) == 5);
-    check(common_speculative_type_to_str(p.types.back()) == "draft-solospec");
+    check(common_speculative_type_to_str(p.types.back()) == "solospec");
     for (int n : { 1, 2 }) {
         bool rejected = false;
         try {
