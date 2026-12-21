@@ -56,23 +56,26 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
         auto eom         = p.token("<|eom|>");
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
+        // a new message needs <|eom|> first, so the grammar also ends the body at <|start|> and <|message|>
+        auto body_end = include_grammar ? eom | p.token({ "<|start|>", "<|message|>" }) : eom;
+
         if (!extract_reasoning && !include_grammar) {
             return start + p.content(p.rest());
         }
 
         if (extract_reasoning) {
-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(body_end)) + eom);
         } else {
-            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(body_end)) + eom);
         }
         auto analysis = p.ref("analysis");
 
-        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(body_end)) + eom);
 
         auto aside = p.rule("aside", analysis | preamble);
 
         auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
+        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(body_end)));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -84,8 +87,9 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            // the template escapes control tokens in arguments, so a real one never belongs in a value
+            auto string_end   = p.literal("</atem:parameter>") | p.token({ "<|start|>", "<|message|>", "<|eom|>" });
+            auto string_value = p.tool_arg_string_value(p.until(string_end)) + p.tool_arg_close(p.literal("</atem:parameter>"));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {

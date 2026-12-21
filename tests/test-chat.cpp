@@ -8075,6 +8075,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Muse Glimmer 1.5 without tools: no grammar holds the output, so a stray control token stays in the content
+    {
+        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+        tst.test(" to=user<|message|>Hello<|start|>assistant")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello<|start|>assistant")
+            .run();
+    }
+
     // Olala format tests
     {
         auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
@@ -8839,6 +8849,49 @@ static void test_media_marker_marks() {
         assert_equals(M + M, media);
         assert_equals(true, fake_is_text);
         assert_contains(prompt.str(), "fake " + FAKE + " here");
+    }
+}
+
+// Muse Glimmer: control tokens end a message body and a string argument, so the grammar rejects them inside either one
+static void test_muse_control_tokens() {
+    auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+
+    common_peg_tokens specials;
+    llama_token       id = FAKE_TEXT_TOKEN + 1;
+    for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>" }) {
+        specials.ids.emplace(piece, id);
+        specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+        id++;
+    }
+    common_chat_templates_set_specials(tmpls.get(), specials);
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user };
+    inputs.tools            = { python_tool };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+    auto accepts = [&](const std::string & output) {
+        auto grammar = build_grammar(params.grammar);
+        return match_string_detailed(fake_tokenize(specials, params.generation_prompt + output), grammar.get()).success;
+    };
+    auto call = [](const std::string & code) {
+        return " to=python<|message|><atem:function_calls>\n<atem:invoke name=\"python\">\n"
+               "<atem:parameter name=\"code\">" + code + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    };
+
+    assert_equals(true, accepts(call("print(1)")));
+    assert_equals(true, accepts(" to=self<|message|>thinking<|eom|><|start|>assistant" + call("print(1)")));
+    assert_equals(true, accepts(" to=user<|message|>Hello"));
+
+    // a new message needs <|eom|> first
+    assert_equals(false, accepts(" to=self<|message|>thinking<|start|>assistant" + call("print(1)") + "<|eom|><|start|>assistant to=user<|message|>Hello"));
+    assert_equals(false, accepts(" to=commentary<|message|>working<|start|>assistant" + call("print(1)") + "<|eom|><|start|>assistant to=user<|message|>Hello"));
+    assert_equals(false, accepts(" to=user<|message|>Hello<|start|>assistant" + call("print(1)")));
+
+    // no control token inside a string argument
+    for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>" }) {
+        assert_equals(false, accepts(call("a" + piece + "b")));
     }
 }
 
@@ -10263,6 +10316,7 @@ int main(int argc, char ** argv) {
         test_inkling2_media_blocks();
         test_media_marker_marks();
         test_raon_prompt();
+        test_muse_control_tokens();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
