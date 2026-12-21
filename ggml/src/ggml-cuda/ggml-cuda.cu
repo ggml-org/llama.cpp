@@ -1487,6 +1487,135 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     return &ggml_backend_cuda_buffer_types[device];
 }
 
+// ---------------------------------------------------------------------------
+// One-shot AllReduce (exactly 2 ranks, P2P DMA) -- GGML_CUDA_ALLREDUCE=oneshot.
+//
+// Per call, all work is enqueued on the local streams (no host sync, no spin
+// protocol -- every wait is a cross-device cudaStreamWaitEvent that the driver
+// schedules):
+//   Phase 0 (lossy wire only): compress local partial into tmp slot 0
+//   Phase A: record(ev_sub[i]) on stream[i]          (subgraph + compress done)
+//   Phase B: stream[i] waits ev_sub[1-i]             (peer subgraph done)
+//   Phase C: peer partial -> local receive slot via cudaMemcpyPeerAsync
+//   Phase D: record(ev_cpy[i]) on stream[i]          (own copy done)
+//   Phase E: stream[i] waits ev_cpy[1-i]             (peer copy done)
+//   Phase F: tensors[i] += receive slot              (local ADD kernel)
+//
+// Phase E is required for correctness: the peer's Phase-C copy reads
+// tensors[i], while the local Phase-F ADD writes it. Without the
+// copy-completion handshake the read and the write can race (the meta
+// backend's allreduce_fallback has this latent race; oneshot closes it).
+//
+// cudaEventRecord requires the event and the stream to live on the same
+// device (an event handle is bound to the device it was created on);
+// cudaStreamWaitEvent may cross devices once peer access is enabled.
+// ---------------------------------------------------------------------------
+
+struct ggml_cuda_ar_oneshot_state {
+    // Wire type for F32 partials on the wire: F32 (lossless, default),
+    // BF16 or F16 (halves the P2P bytes; F16 keeps 3 more mantissa bits
+    // than BF16).  Parsed once from GGML_CUDA_AR_COMPRESS.
+    ggml_type wire = GGML_TYPE_F32;
+
+    cudaEvent_t ev_sub[GGML_CUDA_MAX_DEVICES] = {};
+    cudaEvent_t ev_cpy[GGML_CUDA_MAX_DEVICES] = {};
+
+    // Reused scratch, one buffer per device of ne*sizeof(float) bytes:
+    //   wire == F32: [0, ne*4)                = received peer partial
+    //   wire == F16/BF16: [0, ne*2)           = my compressed partial
+    //                    [ne*2, ne*4)         = received peer partial
+    // Grow-only; allocated on first use.
+    void *   tmp[GGML_CUDA_MAX_DEVICES] = {};
+    size_t   tmp_size[GGML_CUDA_MAX_DEVICES] = {};
+};
+
+// dst += src, F32, float4-vectorized
+__global__ void ggml_cuda_ar_oneshot_add_f32_k(float * dst, const float * src, const int64_t ne) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t ne4 = ne / 4;
+    for (int64_t j = i; j < ne4; j += stride) {
+        float4 d = ((float4 *) dst)[j];
+        const float4 s = ((const float4 *) src)[j];
+        d.x += s.x; d.y += s.y; d.z += s.z; d.w += s.w;
+        ((float4 *) dst)[j] = d;
+    }
+    for (int64_t j = ne4 * 4 + i; j < ne; j += stride) {
+        dst[j] += src[j];
+    }
+}
+
+// dst += (float) src, F16, half2-vectorized
+__global__ void ggml_cuda_ar_oneshot_add_f16_k(float * dst, const half * src, const int64_t ne) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t ne2 = ne / 2;
+    for (int64_t j = i; j < ne2; j += stride) {
+        float2 d = ((float2 *) dst)[j];
+        const float2 s = __half22float2(((const half2 *) src)[j]);
+        d.x += s.x; d.y += s.y;
+        ((float2 *) dst)[j] = d;
+    }
+    for (int64_t j = ne2 * 2 + i; j < ne; j += stride) {
+        dst[j] += __half2float(src[j]);
+    }
+}
+
+// dst += (float) src, BF16, nv_bfloat162-vectorized
+__global__ void ggml_cuda_ar_oneshot_add_bf16_k(float * dst, const nv_bfloat16 * src, const int64_t ne) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t ne2 = ne / 2;
+    for (int64_t j = i; j < ne2; j += stride) {
+        float2 d = ((float2 *) dst)[j];
+        const float2 s = __bfloat1622float2(((const nv_bfloat162 *) src)[j]);
+        d.x += s.x; d.y += s.y;
+        ((float2 *) dst)[j] = d;
+    }
+    for (int64_t j = ne2 * 2 + i; j < ne; j += stride) {
+        dst[j] += __bfloat162float(src[j]);
+    }
+}
+
+// Wire type for lossy reduction of large F32 tensors, from GGML_CUDA_AR_COMPRESS
+// (f32|bf16|f16; default bf16 for the NCCL path to keep previous behaviour).
+static ggml_type ggml_cuda_ar_wire_type_from_env(ggml_type default_wire) {
+    static const ggml_type t = [default_wire] {
+        const char * env = getenv("GGML_CUDA_AR_COMPRESS");
+        if (env) {
+            const std::string s(env);
+            if (s == "f32" || s == "none") {
+                return GGML_TYPE_F32;
+            }
+            if (s == "f16" || s == "fp16") {
+                return GGML_TYPE_F16;
+            }
+            if (s == "bf16") {
+                return GGML_TYPE_BF16;
+            }
+            GGML_LOG_WARN("unknown GGML_CUDA_AR_COMPRESS value: %s; using default\n", env);
+        }
+        return default_wire;
+    }();
+    return t;
+}
+
+static void ggml_cuda_ar_oneshot_state_free(ggml_cuda_ar_oneshot_state * st) {
+    if (st == nullptr) {
+        return;
+    }
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        if (st->ev_sub[i]) {
+            cudaEventDestroy(st->ev_sub[i]);
+            cudaEventDestroy(st->ev_cpy[i]);
+        }
+        if (st->tmp[i]) {
+            cudaFree(st->tmp[i]);
+        }
+    }
+    delete st;
+}
+
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
 // Created once per meta backend instance.  Resources for the selected mode
@@ -1507,6 +1636,7 @@ struct ggml_backend_cuda_comm_context {
     try_allreduce_fn            try_allreduce = nullptr;
 
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
+    ggml_cuda_ar_oneshot_state * oneshot   = nullptr;  // GGML_CUDA_ALLREDUCE=oneshot
 
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
@@ -1531,6 +1661,7 @@ struct ggml_backend_cuda_comm_context {
         }
 #endif // GGML_USE_NCCL
         ggml_cuda_ar_pipeline_free(ar_pipeline);
+        ggml_cuda_ar_oneshot_state_free(oneshot);
     }
 };
 
@@ -1592,9 +1723,18 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         return true;
     }
 
-    // For large F32 tensors it's faster to compress them to BF16 for the reduction:
+    // For large F32 tensors it's faster to compress them for the reduction
+    // (bandwidth-bound).  The wire type is parameterized via
+    // GGML_CUDA_AR_COMPRESS (f32|bf16|f16); the default keeps the previous
+    // BF16 behaviour.  F16 halves the wire bytes like BF16 but keeps 3 more
+    // mantissa bits (10 vs 7), at ~2x the relative error of neither: see
+    // GLIMMER-TP2-AR.md for the accuracy discussion.
+    const ggml_type wire = ggml_cuda_ar_wire_type_from_env(GGML_TYPE_BF16);
+    const bool use_f16 = (wire == GGML_TYPE_F16);
+    to_fp16_cuda_t to_f16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
     to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
-    to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
+    to_fp32_cuda_t to_fp32_from_f16 = ggml_get_to_fp32_cuda(GGML_TYPE_F16);
+    to_fp32_cuda_t to_fp32_from_bf16 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
 
     ggml_cuda_pool_alloc<nv_bfloat16> tmp[GGML_CUDA_MAX_DEVICES];
     for (size_t i = 0; i < n_backends; ++i) {
@@ -1604,7 +1744,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 
         ggml_cuda_set_device(cuda_ctx->device);
         if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
-            to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
+            if (use_f16) {
+                to_f16(tensors[i]->data, (half *) tmp[i].get(), ne, cuda_ctx->stream());
+            } else {
+                to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
+            }
         } else {
             CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
         }
@@ -1614,7 +1758,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     NCCL_CHECK(ncclGroupStart());
     for (size_t i = 0; i < n_backends; ++i) {
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), ne, ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
+        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), ne, use_f16 ? ncclHalf : ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
     }
     NCCL_CHECK(ncclGroupEnd());
 
@@ -1622,13 +1766,196 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
 
         ggml_cuda_set_device(cuda_ctx->device);
-        to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+        if (use_f16) {
+            to_fp32_from_f16(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+        } else {
+            to_fp32_from_bf16(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
     return true;
 }
 #endif // GGML_USE_NCCL
+
+static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * ret);
+
+// ---------------------------------------------------------------------------
+// One-shot AllReduce (2 ranks): see the phase diagram above the state struct.
+// Returns false on unsupported / failed input; the caller falls back to the
+// meta backend's generic implementation.
+// ---------------------------------------------------------------------------
+static bool ggml_backend_cuda_comm_allreduce_oneshot(
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    ggml_cuda_ar_oneshot_state & st = *comm_ctx->oneshot;
+
+    const ggml_type type = tensors[0]->type;
+    if (type != GGML_TYPE_F32) {
+        return false;  // only F32 partials are supported
+    }
+
+    const int64_t ne = ggml_nelements(tensors[0]);
+    if (ne == 0) {
+        return true;
+    }
+
+    const size_t n_backends = comm_ctx->backends.size();
+    if (n_backends != 2) {
+        return false;  // one-shot is implemented for exactly 2 ranks
+    }
+
+    for (size_t i = 0; i < n_backends; ++i) {
+        if (tensors[i] == nullptr || tensors[i]->type != type ||
+            ggml_nelements(tensors[i]) != ne ||
+            !ggml_is_contiguously_allocated(tensors[i]) ||
+            ((uintptr_t) tensors[i]->data & 0xF) != 0) {
+            return false;
+        }
+    }
+
+    const size_t bytes   = (size_t) ne * sizeof(float);
+    const size_t bytes_w = st.wire == GGML_TYPE_F32 ? bytes : (size_t) ne * 2;
+
+    ggml_backend_cuda_context * cuda_ctx[2];
+    int phys[2];
+    for (size_t i = 0; i < n_backends; ++i) {
+        cuda_ctx[i] = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+        phys[i]     = ggml_cuda_get_physical_device(cuda_ctx[i]->device);
+    }
+
+    // tmp buffers: grow-only, one per device
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        if (st.tmp[i] == nullptr || st.tmp_size[i] < bytes) {
+            if (st.tmp[i] != nullptr) {
+                CUDA_CHECK(cudaFree(st.tmp[i]));
+            }
+            CUDA_CHECK(cudaMalloc(&st.tmp[i], bytes));
+            st.tmp_size[i] = bytes;
+        }
+    }
+
+    // Phase 0 (lossy wire): compress the local partial into tmp slot 0
+    if (st.wire != GGML_TYPE_F32) {
+        const to_fp16_cuda_t to_f16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+        const to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+        for (size_t i = 0; i < n_backends; ++i) {
+            ggml_cuda_set_device(cuda_ctx[i]->device);
+            if (st.wire == GGML_TYPE_F16) {
+                to_f16(tensors[i]->data, (half *) st.tmp[i], ne, cuda_ctx[i]->stream());
+            } else {
+                to_bf16(tensors[i]->data, (nv_bfloat16 *) st.tmp[i], ne, cuda_ctx[i]->stream());
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    // Phase A: signal subgraph (+ compress) completion on each stream
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        CUDA_CHECK(cudaEventRecord(st.ev_sub[i], cuda_ctx[i]->stream()));
+    }
+    // Phase B: wait for the peer's subgraph
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), st.ev_sub[1 - i], 0));
+    }
+    // Phase C: peer partial -> local receive slot (peer copy on own stream)
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        void * my_recv  = st.wire == GGML_TYPE_F32 ? st.tmp[i] : (char *) st.tmp[i] + bytes_w;
+        void * peer_src = st.wire == GGML_TYPE_F32 ? tensors[1 - i]->data : st.tmp[1 - i];
+        CUDA_CHECK(cudaMemcpyPeerAsync(my_recv, phys[i], peer_src, phys[1 - i], bytes_w, cuda_ctx[i]->stream()));
+    }
+    // Phase D: signal own copy completion
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        CUDA_CHECK(cudaEventRecord(st.ev_cpy[i], cuda_ctx[i]->stream()));
+    }
+    // Phase E: wait for the peer's copy -- the peer's Phase-C read of our
+    // partial must be done before our Phase-F ADD overwrites it
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_cuda_set_device(cuda_ctx[i]->device);
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), st.ev_cpy[1 - i], 0));
+    }
+    // Phase F: local ADD
+    {
+        const int grid = (int) ((ne / 4 + 255) / 256);
+        for (size_t i = 0; i < n_backends; ++i) {
+            ggml_cuda_set_device(cuda_ctx[i]->device);
+            void * my_recv = st.wire == GGML_TYPE_F32 ? st.tmp[i] : (char *) st.tmp[i] + bytes_w;
+            if (st.wire == GGML_TYPE_F32) {
+                ggml_cuda_ar_oneshot_add_f32_k<<<grid, 256, 0, cuda_ctx[i]->stream()>>>(
+                        (float *) tensors[i]->data, (const float *) my_recv, ne);
+            } else if (st.wire == GGML_TYPE_F16) {
+                ggml_cuda_ar_oneshot_add_f16_k<<<grid, 256, 0, cuda_ctx[i]->stream()>>>(
+                        (float *) tensors[i]->data, (const half *) my_recv, ne);
+            } else {
+                ggml_cuda_ar_oneshot_add_bf16_k<<<grid, 256, 0, cuda_ctx[i]->stream()>>>(
+                        (float *) tensors[i]->data, (const nv_bfloat16 *) my_recv, ne);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    return true;
+}
+
+static bool ggml_backend_cuda_comm_try_allreduce_oneshot(
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    return ggml_backend_cuda_comm_allreduce_oneshot(comm_ctx, tensors);
+}
+
+static void ggml_backend_cuda_comm_init_oneshot(ggml_backend_cuda_comm_context * ret) {
+    auto * st = new ggml_cuda_ar_oneshot_state;
+    // The NCCL path defaults its wire to BF16 (previous behaviour); one-shot
+    // defaults to F32 (lossless) unless GGML_CUDA_AR_COMPRESS says otherwise.
+    st->wire = ggml_cuda_ar_wire_type_from_env(GGML_TYPE_F32);
+
+    // One-shot relies on P2P DMA: make sure peer access is enabled between the
+    // devices of this context (cudaMalloc'd buffers need it explicitly; VMM
+    // allocations are handled in ggml_cuda_init when GGML_CUDA_P2P is set).
+    bool p2p_ok = true;
+    for (size_t i = 0; i < ret->dev_ids.size() && p2p_ok; ++i) {
+        for (size_t j = 0; j < ret->dev_ids.size(); ++j) {
+            if (i == j) {
+                continue;
+            }
+            int can_access_peer = 0;
+            ggml_cuda_set_device(ret->dev_ids[i]);
+            if (cudaDeviceCanAccessPeer(&can_access_peer, ret->dev_ids[i], ret->dev_ids[j]) != cudaSuccess) {
+                p2p_ok = false;
+                break;
+            }
+            if (!can_access_peer) {
+                p2p_ok = false;
+                break;
+            }
+            const cudaError_t rc = cudaDeviceEnablePeerAccess(ret->dev_ids[j], 0);
+            if (rc != cudaSuccess && rc != cudaErrorPeerAccessAlreadyEnabled) {
+                p2p_ok = false;
+                break;
+            }
+        }
+    }
+    if (!p2p_ok) {
+        GGML_LOG_WARN("one-shot AllReduce: peer access unavailable; "
+                      "falling back to meta-backend butterfly\n");
+        ggml_cuda_ar_oneshot_state_free(st);
+        ggml_backend_cuda_comm_init_none(ret);
+        return;
+    }
+
+    // Events must be created on the device whose stream will record them.
+    for (size_t i = 0; i < ret->dev_ids.size(); ++i) {
+        ggml_cuda_set_device(ret->dev_ids[i]);
+        CUDA_CHECK(cudaEventCreateWithFlags(&st->ev_sub[i], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&st->ev_cpy[i], cudaEventDisableTiming));
+    }
+
+    ret->oneshot      = st;
+    ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_oneshot;
+}
 
 // Run the internal AR pipeline.  Returns false on unsupported / failed input
 // -- the caller decides whether to abort (env-forced) or fall back silently.
@@ -1793,6 +2120,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
         std::string env_str(env);
         if (env_str == "nccl") {
             ggml_backend_cuda_comm_init_nccl(ret);
+        } else if (env_str == "oneshot") {
+            ggml_backend_cuda_comm_init_oneshot(ret);
         } else if (env_str == "internal") {
             ggml_backend_cuda_comm_init_internal(ret);
         } else if (env_str == "none") {
