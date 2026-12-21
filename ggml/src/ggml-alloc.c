@@ -48,6 +48,21 @@ bool ggml_op_can_inplace(enum ggml_op op) {
     }
 }
 
+// ops whose result has the shape of src0 and that broadcast their other srcs over it
+static bool ggml_op_broadcasts_srcs(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
 static size_t aligned_offset(const void * buffer, size_t offset, size_t alignment) {
     assert(alignment && !(alignment & (alignment - 1))); // power of 2
     size_t align = (alignment - (((uintptr_t)buffer + offset) % alignment)) % alignment;
@@ -702,6 +717,13 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
             for (int i = 0; i < GGML_MAX_SRC; i++) {
                 struct ggml_tensor * parent = node->src[i];
                 if (parent == NULL) {
+                    continue;
+                }
+
+                // A later graph with the same number of nodes keeps this allocation (see ggml_gallocr_needs_realloc).
+                // There, a src that this op broadcasts may be smaller than the result, and the result would overwrite
+                // it while it is read. Only src0 always has the shape of the result.
+                if (i > 0 && ggml_op_broadcasts_srcs(node->op)) {
                     continue;
                 }
 

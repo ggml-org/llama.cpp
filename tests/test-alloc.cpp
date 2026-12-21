@@ -443,7 +443,7 @@ static void test_view_inplace() {
     x[2] = ggml_permute(ctx, x[1], 1, 0, 2, 3);  // view of x0
     x[3] = ggml_view_1d(ctx, x[2], 2, 4);        // view of x0
     x[4] = make_input_1d(ctx, 2);                // chunk 0, [16, 24)
-    x[5] = ggml_add(ctx, x[3], x[4]);            // reuse (inplace add)
+    x[5] = ggml_add(ctx, x[4], x[3]);            // reuse (inplace add over src0)
     assign_names(ctx);
 
     ggml_gallocr_ptr galloc = allocate_graph(graph, x[5], &backend.buffer_type);
@@ -672,6 +672,32 @@ static void test_reallocation() {
         GGML_ASSERT(result);
         check_all_allocated(graph);
         GGML_ASSERT(backend.context->allocated_total() == 40);
+    }
+}
+
+// The second graph has the same number of nodes and keeps the allocation of the first one, but there src1 of the
+// first ADD is broadcast. If that ADD had reused the memory of src1 in place, it would overwrite src1 while reading it.
+static void test_inplace_broadcast_src() {
+    dummy_backend    backend = dummy_backend_init(64, /*align*/ 4);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    for (int64_t n_src1 : { 4, 1 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[6];
+        x[0] = make_input_1d(ctx, 4);
+        x[1] = make_input_1d(ctx, n_src1);
+        x[2] = ggml_cont(ctx, x[0]);       // read twice, so the first ADD can't reuse it
+        x[3] = ggml_cont(ctx, x[1]);
+        x[4] = ggml_add(ctx, x[2], x[3]);
+        x[5] = ggml_add(ctx, x[4], x[2]);  // can reuse src0
+        assign_names(ctx);
+        ggml_set_output(x[5]);
+        ggml_build_forward_expand(graph, x[5]);
+
+        bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+        GGML_ASSERT(result);
+        check_all_allocated(graph);
+        GGML_ASSERT(!memory_overlap(x[4], x[3]));
+        GGML_ASSERT(x[5]->data == x[4]->data);
     }
 }
 
@@ -1449,6 +1475,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_inplace_broadcast_src", test_inplace_broadcast_src);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
