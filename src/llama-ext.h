@@ -59,6 +59,25 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// LiteTree returns candidate IDs and log probabilities in NextN row 0 and the draft hidden states in subsequent rows.
+// This replaces full logit readback on single-sequence draft blocks. Zero disables the shortlist.
+LLAMA_API bool llama_litetree_set_shortlist(llama_context * draft, int32_t top_k);
+
+// Read the embedded depth-7 / top-20 LiteTree head's F32 calibration tensors.
+// Output lengths: vocabulary size, 42, 7*21*20, 7, 7, 7, 7.
+LLAMA_API bool llama_litetree_get_calibration(const llama_model * model, float * token_bias,
+        float * rank_bias, float * offsets, float * scale, float * outside, float * same, float * alpha);
+
+// The scorer borrows the draft context's backends and must be freed before the context.
+struct llama_litetree_scorer;
+LLAMA_API llama_litetree_scorer * llama_litetree_scorer_init(llama_context * draft);
+LLAMA_API void llama_litetree_scorer_free(llama_litetree_scorer * scorer);
+
+// Row-major inputs: [7, n_embd], [7, 20], [7, 21], [7, 21, 91], [7, 21, 20].
+// result: [7, 21, 42] (pair interactions, candidate logits and two normalization parameters).
+LLAMA_API bool llama_litetree_score(llama_litetree_scorer * scorer, const float * hidden, const llama_token * candidates,
+        const llama_token * parents, const float * features, const float * historical, float * result);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

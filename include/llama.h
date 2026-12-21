@@ -236,6 +236,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_LITETREE = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -805,6 +806,14 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Keep the path ending at leaf (batch row index). pos_next is the position after its last token.
+    // For ordinary linear decoding, pass leaf = -1 to remove the suffix starting at pos_next.
+    LLAMA_API bool llama_memory_seq_commit_path(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos_next,
+                         int32_t   leaf);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -1114,6 +1123,18 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
+
+    // Optional parent links for speculative decoding. Set row 0 to -1 first, then set
+    // each subsequent row to an earlier row. Leave all parents unset for ordinary decoding.
+    // Use a single sequence, one output per token and consecutive positions after the prefix.
+    // Explicit trees must fit in one ubatch and one unsigned int mask (one bit per row, including the root).
+    // Nemotron-H also needs one recurrent snapshot per non-root row. After a successful llama_process() call,
+    // call llama_memory_seq_commit_path() before decoding again, or clear the entire
+    // sequence to discard the round.
+    LLAMA_API bool llama_batch_ext_set_parent(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                               int32_t   parent);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
