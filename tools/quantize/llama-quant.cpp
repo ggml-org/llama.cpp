@@ -346,7 +346,9 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     workers.clear();
 }
 
-// do we allow this tensor to be quantized?
+// checks if we allow this tensor to be quantized (soft check)
+// if quantizing the tensor would raise an exception or trigger an assert, consider adding to
+// llama_model_tensor_is_quantizable() in src/llama-model.cpp instead
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, const quant_model_attributes & attr, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 

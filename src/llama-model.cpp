@@ -3792,6 +3792,9 @@ bool llama_model_is_diffusion(const llama_model * model) {
     return llm_arch_is_diffusion(model->arch);
 }
 
+// checks if a tensor can be quantized without raising an exception or triggering an assert (hard check)
+// if the tensor can be quantized but you're choosing to exclude it, consider adding it to
+// tensor_allows_quantization() in tools/quantize/llama-quant.cpp instead
 bool llama_model_tensor_is_quantizable(const llama_model * model, const char * name) {
     const llm_arch    arch = model->arch;
     const std::string tn   = name;
