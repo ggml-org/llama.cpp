@@ -369,20 +369,18 @@ llama_context::llama_context(
 
     cparams.ssm_replay_window = 0;
     if (params.use_replayssm && hparams.ssm_n_group > 0) {
-        const bool rollback = model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE;
-        const bool mamba2 = rollback || model.arch == LLM_ARCH_MAMBA2 || model.arch == LLM_ARCH_FALCON_H1 ||
-                            model.arch == LLM_ARCH_GRANITE_HYBRID || model.arch == LLM_ARCH_METIS16;
+        const bool mamba2 = llm_arch_uses_mamba2(model.arch);
         if (params.ssm_replay_window > 32) {
             throw std::runtime_error("ssm_replay_window must be between 0 and 32");
         }
-        if (rollback && cparams.n_rs_seq > 0) {
+        if (mamba2 && cparams.n_rs_seq > 0) {
             // split_equal must keep the verification block and its anchor in a single ubatch.
             if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
                 throw std::runtime_error("Mamba-2 replay requires n_ubatch > n_rs_seq + 1");
             }
             cparams.rs_replay = true;
         }
-        if (mamba2 && (!cparams.n_rs_seq || rollback)) {
+        if (mamba2) {
             cparams.ssm_replay_window = params.ssm_replay_window;
         }
     }
@@ -3244,7 +3242,7 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // Three pending tensors per Mamba-2 layer, each with clear, gather and store views.
-    if (cparams.ssm_replay_window || (cparams.rs_replay && (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE))) {
+    if (cparams.ssm_replay_window || (cparams.rs_replay && llm_arch_uses_mamba2(model.arch))) {
         res += 48u*model.hparams.n_layer_all;
     }
 
