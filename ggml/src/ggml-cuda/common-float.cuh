@@ -120,6 +120,7 @@ static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
 #else
      GGML_UNUSED(x);
      NO_DEVICE_CODE; // Used only for NVFP4 Scales for Activations, only for Blackwell
+     return 0;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 

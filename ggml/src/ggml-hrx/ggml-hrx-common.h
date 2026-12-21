@@ -141,6 +141,11 @@ inline bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DI
     return true;
 }
 
+// True if the elements of a row are adjacent. A row with one element has no stride in the launch strides.
+inline bool ggml_hrx_unit_stride0(const ggml_tensor * t, const int64_t s[GGML_MAX_DIMS]) {
+    return t->ne[0] == 1 || s[0] == 1;
+}
+
 // True if a launch of x * y * z workgroups is inside the limits of the device.
 inline bool ggml_hrx_launch_fits(const ggml_hrx_device_context * dev, int64_t x, int64_t y, int64_t z) {
     return x <= dev->arch->max_workgroups_x && y <= dev->arch->max_workgroups_yz && z <= dev->arch->max_workgroups_yz;

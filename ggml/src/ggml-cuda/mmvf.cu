@@ -346,7 +346,7 @@ static __global__ void mul_mat_vec_f(
             const T_y2 * y2 = (const T_y2 *) y;
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                 const float2 tmpx = mmvf_load_fp8x2(x, col2);
-                float2 tmpx_gate = {};
+                [[maybe_unused]] float2 tmpx_gate = {};
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
