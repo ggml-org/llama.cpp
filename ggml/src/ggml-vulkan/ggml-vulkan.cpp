@@ -2386,6 +2386,11 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
         case GGML_TYPE_IQ3_S:   len = mul_mat_vec_moe_iq3_s_f32_len;    data = mul_mat_vec_moe_iq3_s_f32_data;    return true;
         case GGML_TYPE_IQ4_XS:  len = mul_mat_vec_moe_iq4_xs_f32_len;   data = mul_mat_vec_moe_iq4_xs_f32_data;   return true;
         case GGML_TYPE_IQ4_NL:  len = mul_mat_vec_moe_iq4_nl_f32_len;   data = mul_mat_vec_moe_iq4_nl_f32_data;   return true;
+        case GGML_TYPE_JQ2_K:   len = mul_mat_vec_moe_jq2_k_f32_len;    data = mul_mat_vec_moe_jq2_k_f32_data;    return true;
+        case GGML_TYPE_JQ3_K:   len = mul_mat_vec_moe_jq3_k_f32_len;    data = mul_mat_vec_moe_jq3_k_f32_data;    return true;
+        case GGML_TYPE_JQ4_K:   len = mul_mat_vec_moe_jq4_k_f32_len;    data = mul_mat_vec_moe_jq4_k_f32_data;    return true;
+        case GGML_TYPE_JQ5_K:   len = mul_mat_vec_moe_jq5_k_f32_len;    data = mul_mat_vec_moe_jq5_k_f32_data;    return true;
+        case GGML_TYPE_JQ6_K:   len = mul_mat_vec_moe_jq6_k_f32_len;    data = mul_mat_vec_moe_jq6_k_f32_data;    return true;
         case GGML_TYPE_MXFP4:
             if (device->ocp_fp4) {
                 len = mul_mat_vec_moe_mxfp4_f32_ocp_len; data = mul_mat_vec_moe_mxfp4_f32_ocp_data; return true;
