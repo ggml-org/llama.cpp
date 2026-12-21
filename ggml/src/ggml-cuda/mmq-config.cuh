@@ -145,9 +145,11 @@ struct ggml_cuda_mmq_config {
 #undef CASE
 
 static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
+#ifdef GGML_USE_HGGC
     if (GGML_CUDA_CC_IS_HGGC(cc)) {
         return ggml_cuda_mmq_get_config_pascal_older(type, J, fallback);
     }
+#endif // GGML_USE_HGGC
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_GCN(cc)) {
