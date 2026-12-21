@@ -281,6 +281,26 @@ def test_vision_embeddings_oai_content():
     assert data[0]["embedding"] != data[2]["embedding"]
 
 
+@pytest.mark.parametrize("spec_type", ["ngram-mod", "ngram-simple"])
+def test_vision_embeddings_non_causal_spec_no_draft_model(spec_type: str):
+    # non-causal attention puts the image embeddings in the server batch next to the text tokens
+    # speculative decoding without a draft model must not crash on that batch
+    global server
+    server.server_embeddings = True
+    server.pooling = 'mean'
+    server.override_kv = 'gemma3.attention.causal=bool:false'
+    server.spec_type = spec_type
+    server.start()
+    res = server.make_request("POST", "/v1/embeddings", data={
+        "input": {"content": [
+            {"type": "text", "text": "What is this: "},
+            {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0")}},
+        ]},
+    })
+    assert res.status_code == 200, res.body
+    assert len(res.body["data"][0]["embedding"]) > 0
+
+
 @pytest.mark.parametrize("allow_private", [False, True])
 def test_vision_image_url_private_address(allow_private: bool):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
