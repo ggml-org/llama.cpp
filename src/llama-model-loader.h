@@ -132,6 +132,8 @@ struct llama_model_loader {
 
     llama_mmaps mappings;
 
+    std::map<uint32_t, std::unique_ptr<llama_mmap>> q4u_mappings; // for the block checks before init_mappings()
+
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;

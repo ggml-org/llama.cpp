@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "speculative.h"
 
 #include "common.h"
@@ -1692,12 +1693,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    std::vector<common_draft_tree_builder> tree_builders; // one per sequence
+    common_draft_tree_builder::options     tree_opt = common_draft_tree_builder::options::from_env();
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        tree_builders.resize(tree_opt.n_nodes > 0 ? n_seq : 0);
+        GGML_ASSERT(tree_builders.empty() || selector_top_k <= common_draft_tree_builder::K_MAX);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1768,11 +1774,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
+            if (dp.result_tree && (ggml_loopopt() & 64)) {
+                tree_builders[seq_id].set_history(*dp.prompt, dp.id_last); // the drafter is still running
+            }
+
+            ggml_lprof_scope lp_w("dft", "8_wait_lattice");
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            lp_w.end();
+            ggml_lprof_mark();
+            ggml_lprof_scope lp_walk("dft", "9_walk");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
+            const bool sample = (params.probabilistic || dp.result_tree) && dp.result_q;
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -1781,6 +1795,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            if (dp.result_tree) {
+                draft_tree(dp, lattice + (size_t) (beg + 1) * n_embd_dec, n_block_tokens - 1, seq_id);
+                continue;
             }
 
             std::vector<float>   probs;
@@ -1842,6 +1861,41 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
+        }
+    }
+
+    void draft_tree(common_speculative_draft_params & dp, const float * lattice, int32_t n_rows, llama_seq_id seq_id) {
+        auto opt = tree_opt;
+        opt.depth_max = dp.n_max;
+        opt.draw      = dp.result_q != nullptr; // greedy targets are only matched
+        opt.temp      = opt.draw ? dp.temp : 1.0f;
+        opt.entropy   = dp.entropy;
+
+        auto & rng     = dflash2_rng[seq_id];
+        auto & builder = tree_builders[seq_id];
+
+        if (!(ggml_loopopt() & 64)) {
+            builder.set_history(*dp.prompt, dp.id_last);
+        }
+
+        *dp.result_tree = builder.build({ lattice, (size_t) n_embd_dec, n_rows, selector_top_k }, opt,
+            [&](const auto &, int32_t, const llama_token *, const float * q, int32_t n) {
+                double  u   = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                int32_t res = -1;
+                for (int32_t k = 0; k < n; ++k) {
+                    if (q[k] > 0.0f) {
+                        res = k;
+                        u  -= q[k];
+                        if (u < 0.0) {
+                            break;
+                        }
+                    }
+                }
+                return res;
+            });
+
+        for (size_t i = 1; i < dp.result_tree->nodes.size(); ++i) {
+            dp.result->push_back(dp.result_tree->nodes[i].id);
         }
     }
 };
@@ -3364,7 +3418,7 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft) {
-    const int64_t per_seq = 1 + (int64_t) std::max(0, n_draft);
+    const int64_t per_seq = std::max(1 + (int64_t) std::max(0, n_draft), (int64_t) common_draft_tree_n());
     const int64_t total   = (int64_t) n_parallel * per_seq;
 
     return {
@@ -3664,7 +3718,7 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
+                if (dp.n_max > 0 && !(dp.result_tree && !dp.result_tree->empty())) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
                         result.resize(dp.n_max);

@@ -140,6 +140,7 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    bool seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -193,6 +194,9 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+
+    bool    use_tree_mask(const llama_ubatch & ubatch) const;
+    int32_t get_n_swa() const; // 0: no window
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -323,6 +327,9 @@ private:
 
     void init_rotation(const char * name_tag);
 
+    // (batch index, cell) of every entry of the last applied ubatch, see seq_keep_batch() and the tree mask
+    std::vector<std::pair<int32_t, uint32_t>> last_cells;
+
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
@@ -430,6 +437,10 @@ public:
     //
 
     uint32_t get_n_kv() const;
+
+    // the mask of a draft tree can be expanded on the device, see ggml_tree_mask()
+    bool    use_tree_mask(const llama_ubatch & ubatch) const;
+    int32_t get_n_swa() const;
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;
@@ -507,5 +518,6 @@ private:
     int32_t n_kv;
 
     // see llama_kv_cache::get_n_kv_rows
-    uint32_t n_kv_rows = 0;
+    // UINT32_MAX: not computed yet, it walks the cells of the window
+    mutable uint32_t n_kv_rows = 0;
 };

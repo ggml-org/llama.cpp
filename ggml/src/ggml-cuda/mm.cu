@@ -9,6 +9,8 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "dflash2.cuh"
+#include "u4.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -853,6 +855,14 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_bf16_supported(dst)) {
+        ggml_cuda_bf16_mul_mat(ctx, dst);
+        return;
+    }
+    if (dst->src[0]->type == GGML_TYPE_Q4_U) {
+        ggml_cuda_u4_mul_mat(ctx, dst);
+        return;
+    }
     const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ?
         ggml_cuda_mul_mat_id(ctx, dst) : ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {

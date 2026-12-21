@@ -942,6 +942,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
     },
+    [GGML_TYPE_Q4_U] = {
+        .type_name                = "q4_u",
+        .blck_size                = QK_K,
+        .type_size                = 133,
+        .is_quantized             = true,
+    },
     [GGML_TYPE_PTQ1_0] = {
         .type_name                = "ptq1_0",
         .blck_size                = QK_PTQ1_0,
@@ -1109,6 +1115,9 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "DFLASH2_CONV",
+    "DFLASH2_LATTICE",
+    "TREE_MASK",
 
     "UNARY",
 
@@ -1130,7 +1139,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,6 +1235,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "dflash2_conv(x, dyn, base, res)",
+    "dflash2_lattice(logits, gate, prev, next, tokens)",
+    "tree_mask(a)",
 
     "unary(x)",
 
@@ -1247,7 +1259,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6712,6 +6724,113 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_dflash2_conv
+
+struct ggml_tensor * ggml_dflash2_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * dyn,
+        struct ggml_tensor  * base,
+        struct ggml_tensor  * res,
+        int                   block_size,
+        int                   side) {
+    const int64_t kernel   = base->ne[1];
+    const int64_t n_groups = dyn->ne[0]/(2*kernel);
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dyn->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(x) && ggml_is_contiguous(x) && ggml_is_contiguous(dyn) && ggml_is_contiguous(base));
+    GGML_ASSERT(base->ne[0] == x->ne[0] && base->ne[2] == 2 && dyn->ne[0] == 2*kernel*n_groups && x->ne[0] % n_groups == 0);
+    GGML_ASSERT(dyn->ne[1] == x->ne[1] && x->ne[1] % block_size == 0 && (side == 0 || side == 1));
+    GGML_ASSERT(!res || (res->type == GGML_TYPE_F32 && ggml_are_same_shape(x, res) && ggml_is_contiguous(res)));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, block_size);
+    ggml_set_op_params_i32(result, 1, side);
+
+    result->op     = GGML_OP_DFLASH2_CONV;
+    result->src[0] = x;
+    result->src[1] = dyn;
+    result->src[2] = base;
+    result->src[3] = res;
+
+    return result;
+}
+
+// ggml_dflash2_lattice
+
+struct ggml_tensor * ggml_dflash2_lattice(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * prev,
+        struct ggml_tensor  * next,
+        struct ggml_tensor  * tokens,
+        int                   block_size,
+        int                   k,
+        int                   n_out,
+        float                 cap) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && tokens->type == GGML_TYPE_I32);
+    GGML_ASSERT(prev->type == GGML_TYPE_BF16 && next->type == GGML_TYPE_BF16 && ggml_are_same_shape(prev, next));
+    GGML_ASSERT(ggml_is_matrix(logits) && ggml_is_contiguous(logits) && ggml_is_contiguous(gate) && ggml_is_contiguous(tokens));
+    GGML_ASSERT(ggml_is_contiguous(prev) && ggml_is_contiguous(next));
+    GGML_ASSERT(gate->ne[0] == prev->ne[0] && prev->ne[1] >= logits->ne[0] && logits->ne[0] >= k);
+    GGML_ASSERT(gate->ne[1] == logits->ne[1] && tokens->ne[0] == logits->ne[1] && logits->ne[1] % block_size == 0);
+    GGML_ASSERT(n_out >= k*(k + 1));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_out, logits->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, block_size);
+    ggml_set_op_params_i32(result, 1, k);
+    ggml_set_op_params_f32(result, 2, cap);
+
+    result->op     = GGML_OP_DFLASH2_LATTICE;
+    result->src[0] = logits;
+    result->src[1] = gate;
+    result->src[2] = prev;
+    result->src[3] = next;
+    result->src[4] = tokens;
+
+    return result;
+}
+
+void ggml_dflash2_lattice_set_partial(
+        struct ggml_tensor               * a,
+        uint32_t                           units,
+        const struct ggml_dflash2_column * columns) {
+    struct ggml_tensor * logits = a->src[0];
+
+    GGML_ASSERT(a->op == GGML_OP_DFLASH2_LATTICE);
+    GGML_ASSERT(logits->op == GGML_OP_MUL_MAT && logits->src[0]->type == GGML_TYPE_Q4_U);
+
+    ggml_set_op_params_i32(logits, 2, units);
+    ggml_set_op_params_i32(a, 3, units);
+    memcpy(a->op_params + 4, &columns, sizeof(columns));
+
+    a->src[5] = logits->src[0];
+    a->src[6] = logits->src[1];
+}
+
+// ggml_tree_mask
+
+struct ggml_tensor * ggml_tree_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int64_t               n_tokens,
+        int32_t               n_swa) {
+    GGML_ASSERT(a->type == GGML_TYPE_I32 && ggml_is_vector(a) && ggml_is_contiguous(a));
+    GGML_ASSERT(n_tokens > 0 && n_tokens <= 64 && a->ne[0] > 4*n_tokens);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, a->ne[0] - 4*n_tokens, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+
+    result->op     = GGML_OP_TREE_MASK;
+    result->src[0] = a;
 
     return result;
 }

@@ -14,11 +14,14 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "dflash2.cuh"
+#include "smallops.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
+#include "u4.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -166,6 +169,10 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+
+    if (src0->type == GGML_TYPE_Q4_U) { // see ggml_cuda_u4_try_fuse
+        return false;
+    }
 
     // fusion is not universally faster on Pascal
     if (cc < GGML_CUDA_CC_VOLTA) {
@@ -2010,6 +2017,16 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_dflash2_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_u4_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_smallops(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -2322,7 +2339,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * up_bias_tensor   = get_bias_tensor(up_bias_n, up_n, bias_op);
             const ggml_tensor * gate_bias_tensor = get_bias_tensor(gate_bias_n, gate_n, bias_op);
 
-            if (!up_bias_tensor || !gate_bias_tensor) {
+            if (!up_bias_tensor || !gate_bias_tensor || up_n->src[0]->type != gate_n->src[0]->type) {
                 continue;
             }
 
@@ -2375,7 +2392,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
                       (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
 
-            if (!ok) {
+            // the fused kernels read both weights with one type, but only one of them may have been converted to Q4_U
+            if (!ok || up->src[0]->type != gate->src[0]->type) {
                 continue;
             }
 
@@ -2608,6 +2626,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_u4_gather(cgraph);
+    ggml_cuda_dflash2_alloc_deps(cgraph, params);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
@@ -2824,7 +2844,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         const ggml_tensor * src0 = node->src[0];
         const ggml_tensor * src1 = node->src[1];
-        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+        if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_Q4_U || !ggml_is_contiguous(src1)) { // Q4_U has its own activation format
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));

@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "spec-tree.h"
 
 struct common_speculative;
 
@@ -79,6 +80,11 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+    common_draft_tree * result_tree = nullptr;
+    // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+    float entropy = 0.3f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

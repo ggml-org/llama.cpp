@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "llama-sampler.h"
 
 #include "llama-impl.h"
@@ -697,6 +698,7 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
             continue;
         }
 
+        ggml_lprof_scope lp("smpl.chain", llama_sampler_name(smpl.ptr));
         llama_sampler_apply(smpl.ptr, cur_p);
     }
 }

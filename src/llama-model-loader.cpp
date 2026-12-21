@@ -1,5 +1,7 @@
 #include "llama-model-loader.h"
 
+#include "llama-q4u.h"
+
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -1214,6 +1216,12 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it. Off with LLAMA_Q4U=0.
+static bool q4u_enabled() {
+    const char * env = getenv("LLAMA_Q4U");
+    return env == nullptr || atoi(env) != 0;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1448,6 +1456,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             matmul_weight_bufts[tn.str()] = buft;
         }
 
+        // buft can have changed above, and the host buffer type also belongs to the GPU
+        buft_dev = ggml_backend_buft_get_device(buft);
+        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
+                buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) && q4u_enabled()) {
+            ggml_tensor t_q4u = *t_meta;
+            t_q4u.type  = GGML_TYPE_Q4_U;
+            t_q4u.nb[0] = ggml_type_size(GGML_TYPE_Q4_U);
+            t_q4u.nb[1] = ggml_row_size(GGML_TYPE_Q4_U, t_q4u.ne[0]);
+            t_q4u.nb[2] = t_q4u.nb[3] = t_q4u.nb[1]*t_q4u.ne[1];
+            if (weight_buft_supported(hparams, &t_q4u, nullptr, op, buft, buft_dev)) {
+                const auto & w = require_weight(t_meta->name);
+                auto & mapping = q4u_mappings[w.idx];
+                if (!mapping) {
+                    mapping = std::make_unique<llama_mmap>(files[w.idx].get());
+                }
+                if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
+                    *t_meta = t_q4u;
+                }
+            }
+        }
+
         return buft;
     };
 
@@ -1545,6 +1574,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
+        size_data -= ggml_nbytes(cur) - ggml_nbytes(&t_meta); // the type can have changed to Q4_U
         n_created++;
     }
 
@@ -1593,6 +1623,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    q4u_mappings.clear();
+
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1900,9 +1932,28 @@ bool llama_model_loader::load_all_data(
             }
 
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                validation_result.emplace_back(std::async(std::launch::async, [cur, data, file = weight->tensor] {
+                    return std::make_pair(cur, ggml_validate_row_data(file->type, data, ggml_nbytes(file)));
                 }));
+            }
+
+            if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
+                const int64_t nu       = cur->ne[0]/256;
+                const int64_t n_groups = cur->ne[1]/16;
+                const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
+                std::vector<uint8_t> tmp(n_slice*nu*16*133);
+                for (int64_t i = 0; i < n_groups; i += n_slice) {
+                    const int64_t n  = std::min(n_slice, n_groups - i);
+                    const size_t  nb = n*nu*16; // blocks
+                    const size_t  ib = i*nu*16;
+                    const size_t  nt = n_groups*nu*16;
+                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
+                    ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
+                    ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
+                    ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,     nb);
+                }
+                size_done += n_size;
+                continue;
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated

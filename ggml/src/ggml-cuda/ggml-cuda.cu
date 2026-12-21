@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -8,6 +9,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
+#include "ggml-cuda/smallops.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -34,6 +36,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/u4.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -60,6 +63,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/dflash2.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -2301,6 +2305,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SLEEP:
             ggml_cuda_op_sleep(ctx, dst);
             break;
+        case GGML_OP_DFLASH2_CONV:
+            ggml_cuda_op_dflash2_conv(ctx, dst);
+            break;
+        case GGML_OP_DFLASH2_LATTICE:
+            ggml_cuda_op_dflash2_lattice(ctx, dst);
+            break;
+        case GGML_OP_TREE_MASK:
+            ggml_cuda_op_tree_mask(ctx, dst);
+            break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
@@ -2449,12 +2462,53 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+// lab: per-node events
+#include <string>
+#include <unordered_map>
+struct lprof_ev { cudaEvent_t ev; std::string key; std::string phase; };
+static std::vector<cudaEvent_t> lprof_pool;
+static std::vector<lprof_ev>    lprof_pending;
+static void lprof_mark(cudaStream_t stream, const std::string & key) {
+    cudaEvent_t ev;
+    if (lprof_pool.empty()) { CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDefault)); } else { ev = lprof_pool.back(); lprof_pool.pop_back(); }
+    CUDA_CHECK(cudaEventRecord(ev, stream));
+    lprof_pending.push_back({ev, key, ggml_lprof_get_phase()});
+}
+static std::string lprof_key(const ggml_tensor * t, int fused) {
+    std::string n = t->name;
+    size_t p = n.find_last_of('-');
+    if (p != std::string::npos) n = n.substr(0, p);
+    if (n.rfind("node_", 0) == 0) n = "node";
+    std::string k = std::string("op/") + ggml_op_name(t->op);
+    if (t->op == GGML_OP_MUL_MAT) {
+        std::string w = t->src[0]->name; // blk.N.xxx
+        if (w.rfind("blk.", 0) == 0) w = w.substr(w.find('.', 4) + 1);
+        char b[128]; snprintf(b, sizeof(b), "[%s %s %dx%d]", w.c_str(), ggml_type_name(t->src[0]->type), (int) t->src[0]->ne[0], (int) t->src[0]->ne[1]);
+        k += b;
+    } else { k += ":" + n; }
+    if (fused) k += "+f" + std::to_string(fused);
+    return k;
+}
+static void lprof_collect() {
+    std::unordered_map<std::string, std::pair<double,int>> sums;
+    for (size_t i = 1; i < lprof_pending.size(); ++i) {
+        if (lprof_pending[i].key == "begin") continue;
+        float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, lprof_pending[i-1].ev, lprof_pending[i].ev));
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].first += ms*1000.0;
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].second++;
+    }
+    for (auto & [k, v] : sums) { size_t p = k.find('\n'); ggml_lprof_add(k.substr(0, p).c_str(), (k.substr(p+1) + " x" + std::to_string(v.second)).c_str(), v.first); }
+    for (auto & e : lprof_pending) lprof_pool.push_back(e.ev);
+    lprof_pending.clear();
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (!lprof_pending.empty()) lprof_collect();
 
     GGML_UNUSED(backend);
 }
@@ -2659,6 +2713,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    const bool lprof_nodes = !use_cuda_graph && ggml_lprof_mode() == 3 && ggml_lprof_on();
+    if (lprof_nodes) lprof_mark(cuda_ctx->stream(), "begin");
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -2816,6 +2872,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (lprof_nodes && nodes_to_skip) lprof_mark(cuda_ctx->stream(), lprof_key(node, nodes_to_skip));
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -2854,6 +2911,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (lprof_nodes) lprof_mark(cuda_ctx->stream(), lprof_key(node, 0));
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2916,6 +2974,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->top_k_rows.free();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -2934,7 +2993,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            // the small batches of a generation loop come back, so they are captured at once
+            if ((ggml_loopopt() & 32) && ggml_nrows(cgraph->nodes[0]) <= 64) {
+                graph->warmup_complete     = true;
+                use_cuda_graph             = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
@@ -2962,6 +3026,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (ggml_lprof_mode() == 3) { use_cuda_graph = false; cuda_graph_update_required = false; }
+    ggml_lprof_scope lp_cg(ggml_lprof_get_phase(), !use_cuda_graph ? "5c_cuda_direct" : cuda_graph_update_required ? "5b_cuda_capture" : "5a_cuda_launch");
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3620,6 +3686,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                if (a->type == GGML_TYPE_Q4_U) {
+                    return ggml_cuda_u4_supported(op);
+                }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
@@ -4090,6 +4159,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_SOLVE_TRI:
             return true;
+        case GGML_OP_DFLASH2_CONV:
+        case GGML_OP_TREE_MASK:
+            return true;
+        case GGML_OP_DFLASH2_LATTICE:
+            return ggml_cuda_op_dflash2_lattice_supported(op);
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
@@ -4274,6 +4348,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_top_k_async") == 0) {
+        return (void *)ggml_backend_cuda_top_k_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_top_k_get_row") == 0) {
+        return (void *)ggml_backend_cuda_top_k_get_row;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

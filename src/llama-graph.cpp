@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -86,6 +87,10 @@ static bool can_reuse_attn_mask(
         return false;
     }
 
+    if (attn_mask.tree ? !mctx->use_tree_mask(ubatch) : !use_rows && cparams.flash_attn && mctx->use_tree_mask(ubatch)) {
+        return false;
+    }
+
     if (!use_rows) {
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
@@ -115,6 +120,13 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
+        if (cparams.flash_attn && mctx->use_tree_mask(ubatch)) {
+            attn_mask.tree = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, attn_mask.n_kv + 4*ubatch.n_tokens);
+            ggml_set_input(attn_mask.tree);
+            ggml_set_name(attn_mask.tree, "attn_inp_tree_mask");
+            attn_mask.raw = ggml_tree_mask(ctx, attn_mask.tree, ubatch.n_tokens, mctx->get_n_swa());
+            return attn_mask;
+        }
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
@@ -134,6 +146,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    if (tok_rows) {
+        for (int32_t i = 0; i < (int32_t) ubatch->n_tokens; ++i) {
+            ggml_backend_tensor_set(tok_rows, (const char *) tok_embd->data + ubatch->token[i]*tok_embd->nb[1], i*tok_rows->nb[1], tok_rows->nb[1]);
+            ggml_backend_tensor_set(tok_idxs, &i, i*sizeof(i), sizeof(i));
+        }
+        return;
+    }
+
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -198,6 +218,10 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    if (tok_rows) {
+        return params.ubatch.tree_parent && params.ubatch.token && !params.ubatch.is_mixed() && tok_rows->ne[1] == params.ubatch.n_tokens;
+    }
+
     bool res = true;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
@@ -2866,6 +2890,26 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+
+    // the few rows of a draft tree are uploaded as they are stored: no split on the CPU and a small copy
+    if ((ggml_loopopt() & 512) && ubatch.tree_parent && ubatch.token && !ubatch.is_mixed() &&
+            ggml_is_quantized(tok_embd->type) && tok_embd->buffer && ggml_backend_buffer_is_host(tok_embd->buffer) &&
+            n_embd_inp == n_embd && tok_scale == 1.0f && hparams.f_embedding_scale == 0.0f && !hdmd &&
+            std::none_of(loras->begin(), loras->end(), [&](const auto & lora) { return lora.first->get_weight(tok_embd) != nullptr; })) {
+        inp->tok_embd = tok_embd;
+        inp->tok_rows = ggml_new_tensor_2d(ctx0, tok_embd->type, n_embd, ubatch.n_tokens);
+        inp->tok_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        ggml_set_input(inp->tok_rows);
+        ggml_set_input(inp->tok_idxs);
+
+        ggml_tensor * cur = ggml_get_rows(ctx0, inp->tok_rows, inp->tok_idxs);
+        cb(cur, "embd", -1);
+
+        res->t_inp_embd = cur;
+        res->add_input(std::move(inp));
+        ggml_build_forward_expand(gf, cur);
+        return cur;
+    }
 
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it

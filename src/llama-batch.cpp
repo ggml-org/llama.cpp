@@ -290,6 +290,22 @@ bool llama_batch_allocr::init(
             attn_scope.resize(n_tok, 0);
             attn_scope[i] = tok.attn_scope;
         }
+        if (tok.tree_parent >= 0) {
+            tree_parent.resize(n_tok, -1);
+            tree_parent[i] = tok.tree_parent;
+        }
+    }
+
+    // draft trees: the parent comes first, in the same sequence and one position below
+    for (int32_t i = 0; i < (int32_t) tree_parent.size(); ++i) {
+        const int32_t p = tree_parent[i];
+        if (p < 0) {
+            continue;
+        }
+        if (p >= i || pos[p] + 1 != pos[i] || batch_inp.tokens[p].seq_ids != batch_inp.tokens[i].seq_ids) {
+            LLAMA_LOG_ERROR("%s: entry %d has an invalid tree parent %d\n", __func__, i, p);
+            return false;
+        }
     }
 
     // a span is one run of entries in one sequence
@@ -408,6 +424,7 @@ bool llama_batch_allocr::init(
             /*.span         =*/ span.empty() ? nullptr : span.data(),
             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
+            /*.tree_parent  =*/ tree_parent.empty() ? nullptr : tree_parent.data(),
             /*.data         =*/ {},
         };
 
@@ -636,6 +653,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.span         =*/ nullptr,
         /*.span_type    =*/ nullptr,
         /*.attn_scope   =*/ nullptr,
+        /*.tree_parent  =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -955,6 +973,7 @@ void llama_batch_allocr::clear() {
     n_spans = 0;
     span_type   .clear();
     attn_scope  .clear();
+    tree_parent .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -1013,6 +1032,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->span      .resize(span.empty() ? 0 : n_tokens);
     udata->span_type .resize(span.empty() ? 0 : n_tokens);
     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
+    udata->tree_parent.resize(tree_parent.empty() ? 0 : n_tokens, -1);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.reserve(n_tokens);
@@ -1057,6 +1077,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
         if (!attn_scope.empty()) {
             udata->attn_scope[i] = attn_scope[idxs[i]];
+        }
+        if (!tree_parent.empty() && tree_parent[idxs[i]] >= 0) {
+            // batch index -> ubatch index, a tree has to fit in one ubatch
+            const auto it = std::find(idxs.begin(), idxs.begin() + i, tree_parent[idxs[i]]);
+            GGML_ASSERT(it != idxs.begin() + i && "a draft tree cannot be split over several ubatches");
+            udata->tree_parent[i] = (int32_t) (it - idxs.begin());
         }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -1106,6 +1132,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
+        /*.tree_parent  =*/ udata->tree_parent.empty() ? nullptr : udata->tree_parent.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1527,6 +1554,14 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
     return true;
 }
 
+bool llama_batch_ext::set_tree_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || parent >= idx) {
+        return false;
+    }
+    tokens[idx].tree_parent = parent;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1616,6 +1651,10 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
+}
+
+bool llama_batch_ext_set_tree_parent(llama_batch_ext * batch, int32_t idx, int32_t parent) {
+    return batch->set_tree_parent(idx, parent);
 }
 
 // llama_batch_compat

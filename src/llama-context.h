@@ -56,7 +56,7 @@ struct llama_context {
     //   - changing samplers
     //   - changing attention type
     //   - etc.
-    void sched_reserve();
+    void sched_reserve(bool sync = true);
 
     void synchronize();
 
@@ -85,6 +85,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const llama_top_k_row * get_top_k_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -490,6 +491,30 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // the batches of a speculative step alternate between a few shapes (tree sizes, feature injection of a DFlash draft context):
+    // each shape keeps its own scheduler and results, so that none is rebuilt every step. The compute buffers are shared
+    struct sched_slot {
+        uint32_t                            key;
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res;
+        llm_graph_result *                  gf_res_active = nullptr;
+    };
+    std::vector<sched_slot> sched_slots;
+    size_t sched_slot_get(uint32_t key);
+    void   sched_slot_swap(size_t i); // swaps the main scheduler with the one of the slot, the second call restores it
+
+    // top-k of the output rows computed on the device, the whole rows stay there until somebody reads them (SMALLOPS_TOPK=0: off)
+    struct topk_state {
+        static constexpr int64_t max_rows = 32; // larger batches copy the logits as before
+
+        bool                         active = false; // logits.data is only valid for the rows in fetched
+        std::vector<bool>            fetched;
+        ggml_backend_t               backend = nullptr;
+        ggml_backend_buffer_ptr      buf;            // host, llama_top_k_row per row
+    } topk;
+    bool topk_compute(ggml_backend_t backend, const ggml_tensor * t_logits, int64_t n_rows);
+    void topk_fetch(int64_t row);                    // -1: all rows
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

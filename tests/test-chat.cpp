@@ -7910,6 +7910,142 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Muse Spark format tests
+    {
+        auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+
+        const std::string call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        // A plain answer behaves as it does for Muse Glimmer
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        // A commentary message is user facing content, not reasoning
+        tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
+                 "<|start|>assistant to=user<|message|>Done!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?Done!")
+            .run();
+
+        // Commentary announces the work, then the tool call follows in the same generation
+        tst.test(" to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" +
+                 call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
+                                                       "{\"arg1\":1}"))
+            .run();
+
+        // Reasoning still reaches the reasoning channel with commentary in the picture
+        tst.test(" to=self<|message|>Thinking.<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Thinking.")
+            .expect_content("Working on it.Hello!")
+            .run();
+
+        // Structured output, straight to the final answer
+        tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Structured output after a reasoning message: reasoning stays free-form
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
+    // Muse Glimmer 1.5 format tests
+    {
+        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+
+        const std::string call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        const std::string call_markup_with_opt =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function_with_opt\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Commentary announces the work, then the tool call follows in the same generation
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Let me look that up.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .expect_rules({ "tool-0", "tool-calls" })
+            .run();
+
+        // Required tool choice after a reasoning message, with no commentary in between
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // Parallel calls, one message per call, the first name is a prefix of the second
+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
+                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
+            .run();
+
+        // Structured output after a reasoning message
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Olala format tests
     {
         auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
@@ -7963,66 +8099,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .json_schema(invoice_schema)
             .expect_reasoning("I need JSON")
-            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-            .run();
-    }
-
-    // Muse Spark format tests
-    {
-        auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
-
-        const std::string call_markup =
-            "<atem:function_calls>\n"
-            "<atem:invoke name=\"special_function\">\n"
-            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
-            "</atem:invoke>\n"
-            "</atem:function_calls>";
-
-        // A plain answer behaves as it does for Muse Glimmer
-        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect(message_assist)
-            .run();
-
-        // A commentary message is user facing content, not reasoning
-        tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
-                 "<|start|>assistant to=user<|message|>Done!<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect_content("Hello, world!\nWhat's up?Done!")
-            .run();
-
-        // Commentary announces the work, then the tool call follows in the same generation
-        tst.test(" to=commentary<|message|>Let me look that up.<|eom|>"
-                 "<|start|>assistant to=special_function<|message|>" +
-                 call_markup)
-            .tools({ special_function_tool })
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
-                                                       "{\"arg1\":1}"))
-            .run();
-
-        // Reasoning still reaches the reasoning channel with commentary in the picture
-        tst.test(" to=self<|message|>Thinking.<|eom|>"
-                 "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
-                 "<|start|>assistant to=user<|message|>Hello!<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect_reasoning("Thinking.")
-            .expect_content("Working on it.Hello!")
-            .run();
-
-        // Structured output, straight to the final answer
-        tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .json_schema(invoice_schema)
-            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-            .run();
-
-        // Structured output after a reasoning message: reasoning stays free-form
-        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
-                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .json_schema(invoice_schema)
-            .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
     }

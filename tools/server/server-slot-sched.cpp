@@ -1042,6 +1042,37 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // [glimmer-sticky-slots] env-gated (GLIMMER_STICKY_SLOTS=1, default off): when no idle slot
+    // matches the task prefix but a busy slot does, defer the task instead of starting a full
+    // re-prefill on a fresh slot - it queues until that slot frees, then reuses its cached prefix.
+    static const bool sticky_slots =
+        std::getenv("GLIMMER_STICKY_SLOTS") && std::atoi(std::getenv("GLIMMER_STICKY_SLOTS")) != 0;
+    if (ret == nullptr && sticky_slots && prompt_cache != nullptr) {
+        const server_slot_info * busy_best = nullptr;
+        float f_sim_busy_best = 0.0f;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing || slot.prompt == nullptr || slot.prompt->tokens.empty()) {
+                continue;
+            }
+            const size_t lcp_busy = slot.prompt->tokens.get_common_prefix(task.tokens);
+            const float f_sim_busy = float(lcp_busy) / task.tokens.size();
+            if (f_sim_busy > f_sim_busy_best && f_sim_busy > slot_prompt_similarity) {
+                f_sim_busy_best = f_sim_busy;
+                busy_best = &slot;
+            }
+        }
+        if (busy_best != nullptr) {
+            static int64_t t_last_sticky_log = 0; // deferred tasks retry often: log at most once per 5 s
+            const int64_t t_now_us = ggml_time_us();
+            if (t_now_us - t_last_sticky_log > 5 * 1000 * 1000) {
+                t_last_sticky_log = t_now_us;
+                SRV_INF("sticky-slots: deferring task %d - busy slot %d shares %.3f of the prompt, waiting for it\n",
+                        task.id, busy_best->id, f_sim_busy_best);
+            }
+            return {};
+        }
+    }
+
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
         const auto free_slots = get_free_slot_infos(slots, 1, -1);

@@ -129,6 +129,13 @@ void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
     kv_swa ->seq_keep(seq_id);
 }
 
+bool llama_kv_cache_iswa::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    const bool res_base = kv_base->seq_keep_batch(seq_id, idxs, n_idxs);
+    const bool res_swa  = kv_swa ->seq_keep_batch(seq_id, idxs, n_idxs);
+
+    return res_base && res_swa;
+}
+
 void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     kv_base->seq_add(seq_id, p0, p1, shift);
     kv_swa ->seq_add(seq_id, p0, p1, shift);

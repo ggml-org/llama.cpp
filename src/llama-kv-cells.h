@@ -127,6 +127,16 @@ public:
         return pos[i] == -1;
     }
 
+    // the positions of the first n cells, -1 for the cells without the sequence
+    void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n) const {
+        std::copy_n(pos.begin(), n, dst);
+        if (seq_pos[seq_id].size() != used.size()) {
+            for (uint32_t i = 0; i < n; ++i) {
+                dst[i] = pos[i] >= 0 && seq[i].test(seq_id) ? pos[i] : -1;
+            }
+        }
+    }
+
     uint32_t get_used() const {
         return used.size();
     }

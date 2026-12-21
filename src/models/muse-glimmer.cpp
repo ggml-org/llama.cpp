@@ -93,6 +93,18 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // the four projections of attn_inp first, so that backends see them (and what follows) as contiguous groups
+            ggml_tensor * gate = nullptr;
+            if (il != n_layer - 1 || !inp_out_ids) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+            }
+            for (ggml_tensor * t : { Qcur, Kcur, Vcur, gate }) {
+                if (t) {
+                    ggml_build_forward_expand(gf, t);
+                }
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -119,8 +131,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);

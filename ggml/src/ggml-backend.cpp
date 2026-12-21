@@ -8,6 +8,7 @@
 #include <windows.h>
 #endif
 
+#include "ggml-lprof.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
@@ -1277,6 +1278,10 @@ struct ggml_backend_sched {
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
 
+    // end of the async host input copies of the last split, see ggml_backend_sched_compute_splits
+    ggml_backend_event_t host_read_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
+    bool                 host_read_tried [GGML_SCHED_MAX_BACKENDS];
+
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
@@ -2379,6 +2384,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    ggml_backend_event_t host_read_event = NULL;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2396,6 +2403,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        static const char * lp_copy[] = { "5s0_copy", "5s1_copy", "5s2_copy", "5s3_copy" }, * lp_comp[] = { "5s0_compute", "5s1_compute", "5s2_compute", "5s3_compute" };
+        ggml_lprof_scope lp_c(ggml_lprof_get_phase(), lp_copy[std::min(split_id, 3)]);
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2405,7 +2414,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            // no split follows the last one: queue its graph first, and wait only for the copies before returning
+            if (split_id == sched->n_splits - 1 && !sched->callback_eval && (ggml_draftopt() & 16)) {
+                if (!sched->host_read_tried[split_backend_id]) {
+                    sched->host_read_tried[split_backend_id]  = true;
+                    sched->host_read_events[split_backend_id] = ggml_backend_event_new(split_backend->device);
+                }
+                host_read_event = sched->host_read_events[split_backend_id];
+            }
+            if (host_read_event) {
+                ggml_backend_event_record(host_read_event, split_backend);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -2417,6 +2438,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        lp_c.end();
+        if (split_id == sched->n_splits - 1 && ggml_lprof_get_phase()[0] == 't') ggml_lprof_since("7_launch");
+        ggml_lprof_scope lp_g(ggml_lprof_get_phase(), lp_comp[std::min(split_id, 3)]);
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2462,6 +2486,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (host_read_event) {
+        ggml_lprof_scope lp_h(ggml_lprof_get_phase(), "5z_host_read_wait");
+        ggml_backend_event_synchronize(host_read_event);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2603,6 +2632,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->host_read_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);

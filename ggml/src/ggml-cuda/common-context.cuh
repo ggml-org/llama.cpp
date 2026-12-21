@@ -112,8 +112,13 @@ struct ggml_cuda_pool_alloc {
     }
 
     ~ggml_cuda_pool_alloc() {
+        free();
+    }
+
+    void free() {
         if (ptr != nullptr) {
             pool->free(ptr, actual_size);
+            ptr = nullptr;
         }
     }
 
@@ -298,4 +303,10 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // output rows kept for ggml_backend_cuda_top_k_get_row, scratch memory that is free again when the next graph starts
+    ggml_cuda_pool_alloc<float> top_k_rows;
+    int64_t                     top_k_ncols = 0;
+
+    std::shared_ptr<struct dflash2_shortlist> dflash2_rows; // see dflash2.cu
 };

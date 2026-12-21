@@ -7,6 +7,8 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "dflash2.cuh"
+#include "ggml-lprof.h"
 #include "fattn.cuh"
 
 template <int ncols1>
@@ -1219,6 +1221,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if ((ggml_draftopt() & 64) && ggml_cuda_dflash2_attn_supported(dst)) {
+        ggml_cuda_dflash2_attn(ctx, dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cfloat>
 #include <cmath>
 
@@ -12940,6 +12941,114 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
             {
                 GGML_ABORT("fatal error - fwht supports F32 and F16 input");
             }
+    }
+}
+
+// ggml_compute_forward_tree_mask
+
+void ggml_compute_forward_tree_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int64_t   n_kv  = dst->ne[0];
+    const int32_t   n_swa = ggml_get_op_params_i32(dst, 0);
+    const int32_t * pos   = (const int32_t *) dst->src[0]->data;
+    const int32_t * tok   = pos + n_kv;
+
+    const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    for (int64_t i = params->ith; i < dst->ne[1]; i += params->nth) {
+        const int32_t * t     = tok + 4*i;
+        const int32_t   p_min = n_swa > 0 ? std::max(t[0] - n_swa + 1, 0) : 0;
+        ggml_fp16_t   * out   = (ggml_fp16_t *) ((char *) dst->data + i*dst->nb[1]);
+        for (int64_t c = 0; c < n_kv; ++c) {
+            out[c] = pos[c] >= p_min && pos[c] <= t[0] ? keep : drop;
+        }
+        for (int64_t k = 0; k < dst->ne[1]; ++k) {
+            if (!((uint32_t) t[2 + k/32] >> (k % 32) & 1)) {
+                out[tok[4*k + 1]] = drop;
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_dflash2_conv
+
+void ggml_compute_forward_dflash2_conv(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * dyn  = dst->src[1];
+    const ggml_tensor * base = dst->src[2];
+    const ggml_tensor * res  = dst->src[3];
+
+    const int64_t n      = x->ne[0];
+    const int64_t kernel = base->ne[1];
+    const int64_t groups = dyn->ne[0]/(2*kernel);
+    const int64_t block  = ggml_get_op_params_i32(dst, 0);
+    const int64_t side   = ggml_get_op_params_i32(dst, 1);
+
+    for (int64_t t = params->ith; t < x->ne[1]; t += params->nth) {
+        float * out = (float *) dst->data + t*n;
+        ggml_vec_set_f32(n, out, 0.0f);
+        for (int64_t tap = 0; tap < std::min(kernel, t % block + 1); ++tap) {
+            const float * v = (const float *) x->data    + (t - tap)*n;
+            const float * c = (const float *) dyn->data  + t*dyn->ne[0] + (side*kernel + tap)*groups;
+            const float * b = (const float *) base->data + (side*kernel + tap)*n;
+            for (int64_t i = 0; i < n; ++i) {
+                out[i] += v[i]*(c[i*groups/n] + b[i]);
+            }
+        }
+        if (res) {
+            ggml_vec_acc_f32(n, out, (const float *) res->data + t*n);
+        }
+    }
+}
+
+// ggml_compute_forward_dflash2_lattice
+
+void ggml_compute_forward_dflash2_lattice(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * logits = dst->src[0];
+    const ggml_tensor * gate   = dst->src[1];
+    const ggml_tensor * prev   = dst->src[2];
+    const ggml_tensor * next   = dst->src[3];
+
+    const int64_t n_vocab = logits->ne[0];
+    const int64_t rank    = gate->ne[0];
+    const int64_t block   = ggml_get_op_params_i32(dst, 0);
+    const int64_t k       = ggml_get_op_params_i32(dst, 1);
+    const float   cap     = ggml_get_op_params_f32(dst, 2);
+
+    const float * full = nullptr; // logits of the last position passed to top_k
+
+    const auto top_k = [&](int64_t t) {
+        const float * l = full = (const float *) logits->data + t*n_vocab;
+        std::vector<int32_t> ids(n_vocab);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [l](int32_t a, int32_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
+        ids.resize(k);
+        return ids;
+    };
+
+    for (int64_t t = params->ith; t < dst->ne[1]; t += params->nth) {
+        float * row = (float *) dst->data + t*dst->ne[0];
+        ggml_vec_set_f32(dst->ne[0], row, 0.0f);
+        if (t % block == 0) {
+            continue;
+        }
+        const std::vector<int32_t> pred = t % block == 1 ?
+            std::vector<int32_t>(k, ((const int32_t *) dst->src[4]->data)[t - 1]) : top_k(t - 1);
+        const std::vector<int32_t> cand = top_k(t);
+        for (int64_t j = 0; j < k; ++j) {
+            row[j] = (float) cand[j];
+            const ggml_bf16_t * nx = (const ggml_bf16_t *) next->data + cand[j]*rank;
+            for (int64_t i = 0; i < k; ++i) {
+                const ggml_bf16_t * pv = (const ggml_bf16_t *) prev->data + pred[i]*rank;
+                const float       * g  = (const float *) gate->data + t*rank;
+                float s = 0.0f;
+                for (int64_t r = 0; r < rank; ++r) {
+                    s += GGML_BF16_TO_FP32(nx[r])*(GGML_BF16_TO_FP32(pv[r])*g[r]);
+                }
+                s += full[cand[j]];
+                row[k + i*k + j] = cap > 0.0f ? cap*std::tanh(s/cap) : s;
+            }
+        }
     }
 }
 

@@ -511,10 +511,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
     return inp_tokens;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_embd) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
+    ggml_tensor * inpL = inp_embd ? inp_embd : model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
         : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
     if (model.tok_norm && !model.dspark_mask_embd) {
@@ -595,8 +595,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_out_scaled", il);
         }
 
+        // without a post norm the output convolution also adds the residual
+        const bool attn_res = attn_dynamic && !layer.attn_post_norm;
         if (attn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1, attn_res ? inpL : nullptr);
             cb(cur, "attn_conv_out", il);
         }
 
@@ -605,7 +607,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_post_norm", il);
         }
 
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
+        ggml_tensor * ffn_inp = attn_res ? cur : ggml_add(ctx0, cur, inpL);
         cb(ffn_inp, "ffn_inp", il);
 
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
@@ -626,8 +628,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
                 hparams.llm_ffn_op, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
+        const bool ffn_res = ffn_dynamic && !layer.ffn_post_norm;
         if (ffn_dynamic) {
-            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1, ffn_res ? ffn_inp : nullptr);
             cb(cur, "ffn_conv_out", il);
         }
 
@@ -636,7 +639,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "ffn_post_norm", il);
         }
 
-        cur = ggml_add(ctx0, cur, ffn_inp);
+        if (!ffn_res) {
+            cur = ggml_add(ctx0, cur, ffn_inp);
+        }
         if (layer.out_scale) {
             cur = ggml_mul(ctx0, cur, layer.out_scale);
         }

@@ -2140,6 +2140,14 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
     }
 }
 
+void common_memory::seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const {
+    for (auto * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx && !llama_memory_seq_keep_batch(llama_get_memory(ctx), seq_id, idxs.data(), (int32_t) idxs.size())) {
+            GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
+        }
+    }
+}
+
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora) {
     std::vector<llama_adapter_lora *> loras;
     std::vector<float> scales;
@@ -2808,6 +2816,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+        }
+        if (t.tree_parent >= 0 && !(t.tree_parent >= off && llama_batch_ext_set_tree_parent(res, idx, t.tree_parent - off))) {
+            GGML_ABORT("%s: failed to set the tree parent of the entry at index %d\n", __func__, i);
         }
     }
 

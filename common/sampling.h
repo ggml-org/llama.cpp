@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "common.h"
+#include "spec-tree.h"
 
 #include <string>
 #include <vector>
@@ -87,6 +88,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+
+// verifies a draft tree whose node i is at batch index idx0 + i, see common_draft_tree
+//
+// path gets the batch entries to keep, relative to idx0: the root and the accepted nodes, one per returned token
+// entropy (optional) gets the entropy of the target distribution of every returned token
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, int idx0, const common_draft_tree & tree, std::vector<int32_t> & path, std::vector<float> * entropy = nullptr, bool grammar_first = false);
+
+// entropy of the distribution that the last token was sampled from
+float common_sampler_entropy(const struct common_sampler * gsmpl);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
