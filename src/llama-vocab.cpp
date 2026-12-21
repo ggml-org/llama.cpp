@@ -456,8 +456,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 plus(space) + eol(),
                 // [<cjk and other scripts>]+
                 plus(ranges("一-龥ࠀ-一가-퟿")),
-                // \p{N}+
-                num_run,
+                // \p{N}
+                num1,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM:

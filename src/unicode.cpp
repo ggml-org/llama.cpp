@@ -1139,7 +1139,6 @@ std::vector<size_t> unicode_split_digits(const std::vector<uint32_t> & cpts, con
 }
 
 // \p{N}: each digit is its own chunk
-// shared by spark2_5, deepseek-coder, mellum2, viking, chameleon, soprano, youtu, tekken, bailingmoe, ufakzeka, exaone-moe
 std::vector<size_t> unicode_split_digit(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
@@ -1175,7 +1174,6 @@ std::vector<size_t> unicode_split_digit(const std::vector<uint32_t> & cpts, cons
 }
 
 // \p{N}+: whole digit runs
-// shared by deepseek-llm, superbpe, minicpm5 and the default BPE pre-tokenizer
 std::vector<size_t> unicode_split_digit_run(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
