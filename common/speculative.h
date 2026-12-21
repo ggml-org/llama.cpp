@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <random>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -17,6 +19,9 @@ std::vector<enum common_speculative_type> common_speculative_types_from_names(co
 // infer the spec types from the GGUF metadata of a draft model; empty if unknown
 std::vector<enum common_speculative_type> common_speculative_types_from_gguf(const std::string & path);
 
+// Apply draft defaults and resolve the head from the GGUF when its local path is available.
+void common_speculative_resolve_draft(common_params_speculative & params, const std::string & path = {});
+
 // convert string to type
 enum common_speculative_type common_speculative_type_from_name(const std::string & name);
 
@@ -28,6 +33,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
+
+// Whether an active drafter needs the target to sample on the host.
+bool common_speculative_requires_host_sampling(const common_speculative * spec);
 
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
@@ -53,6 +61,38 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// Non-owning view of a proposal. Row 0 is the pending token, tokens[i] is row i + 1.
+// A chain needs no parent table or copies of the drafter's output.
+struct common_draft_tree {
+    const llama_tokens & tokens;
+    const std::vector<std::vector<llama_token_data>> * probs = nullptr;
+    // Explicit trees include a root with parent -1. A missing table means parent(i) = i - 1.
+    const std::vector<int32_t> * parents = nullptr;
+
+    // Bind the proposal to its verifier rows before the target sees the batch.
+    bool prepare_batch(common_batch & batch, const std::vector<int32_t> & rows, int32_t offset) const;
+
+    int32_t find_child(int32_t node, llama_token token) const {
+        if (!parents) {
+            return (size_t) node < tokens.size() && tokens[node] == token ? node + 1 : -1;
+        }
+        for (int32_t i = node + 1; i < (int32_t) parents->size(); ++i) {
+            if ((*parents)[i] == node && tokens[i - 1] == token) {
+                return i;
+            }
+        }
+        return -1;
+    }
+};
+
+// Explicit builders write into the same token buffer as chain drafters.
+struct common_draft_tree_builder {
+    llama_tokens & tokens;
+    std::vector<int32_t> & parents;
+
+    int32_t add(llama_token token, int32_t parent);
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -76,9 +116,20 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
-    // the target's temp and seed, read only when the drafter samples probabilistically
+    // Target sampling parameters used by the drafter.
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+    float    top_p = 1.0f;
+
+    common_sampler * smpl = nullptr;
+    uint64_t sampling_pos = 0; // logical position of the pending token, independent of KV shifts
+
+    std::vector<int32_t> parents = {};
+    bool hedge = false;
+
+    common_draft_tree get_tree() const {
+        return { *result, result_q && !result_q->empty() ? result_q : nullptr, parents.empty() ? nullptr : &parents };
+    }
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -91,6 +142,15 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// Return the accepted draft tokens and one target token. Keep only the corresponding logits rows.
+llama_tokens common_speculative_verify(common_speculative * spec, llama_seq_id seq_id,
+        common_sampler * smpl, llama_context * ctx_tgt, std::vector<int32_t> & rows,
+        bool replay, std::mt19937 & synth_rng);
+
+// Commit after any necessary checkpoint replay. The bonus is pending and has no cache entry yet.
+bool common_speculative_commit(common_speculative * spec, llama_seq_id seq_id, const common_memory & mem,
+        llama_pos pos_next, const std::vector<int32_t> & rows, const llama_tokens & accepted);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
