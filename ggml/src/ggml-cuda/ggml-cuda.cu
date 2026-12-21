@@ -1730,6 +1730,27 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // mantissa bits (10 vs 7), at ~2x the relative error of neither: see
     // GLIMMER-TP2-AR.md for the accuracy discussion.
     const ggml_type wire = ggml_cuda_ar_wire_type_from_env(GGML_TYPE_BF16);
+
+    // [tp2-H2] wire=f32: lossless F32 reduction (no compression), same code path
+    // as the "small" branch above.  Without this, f32 fell into the bf16 else-
+    // branch below and silently kept the BF16 wire (measured: 79 steps, same as bf16).
+    if (wire == GGML_TYPE_F32) {
+        for (size_t i = 0; i < n_backends; ++i) {
+            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+                ggml_cuda_set_device(cuda_ctx->device);
+                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, ggml_nbytes(tensors[i]), cuda_ctx->stream()));
+            }
+        }
+        NCCL_CHECK(ncclGroupStart());
+        for (size_t i = 0; i < n_backends; ++i) {
+            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, ncclFloat, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
+        }
+        NCCL_CHECK(ncclGroupEnd());
+        return true;
+    }
+
     const bool use_f16 = (wire == GGML_TYPE_F16);
     to_fp16_cuda_t to_f16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
     to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
