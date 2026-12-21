@@ -2269,14 +2269,15 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         if (axis != "input-last-dimension") {
             throw std::runtime_error(format("unsupported prism.hadamard.axis: %s", axis.c_str()));
         }
-        if (sign_mode != "identity" && sign_mode != "explicit") {
+        if (sign_mode != "identity" && sign_mode != "explicit" && sign_mode != "explicit-post") {
             throw std::runtime_error(format("unsupported prism.hadamard.sign_mode: %s", sign_mode.c_str()));
         }
         if (weight_names.empty()) {
             throw std::runtime_error("prism.hadamard.weight_names is empty");
         }
 
-        if (sign_mode == "explicit") {
+        hdmd.signs_after = sign_mode == "explicit-post";
+        if (sign_mode == "explicit" || sign_mode == "explicit-post") {
             std::vector<int32_t> sign_widths;
             std::vector<int32_t> sign_values;
             ml.get_arr(LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS, sign_widths);
