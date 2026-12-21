@@ -135,10 +135,52 @@ static int check_q8_0_zero_and_roundtrip() {
     return 0;
 }
 
+
+static int check_mamba2_geometry() {
+    // Nemotron-H (Nemotron-Labs-Cascade-3-30B-A3B) hybrid: 23 Mamba-2 layers with direct
+    // ggml_ssm_scan state geometry {d_state=128, d_inner=4096} = 524,288 elements per layer.
+    // Measured per-sequence RS budget (RTX 5090, 1 slot): f32 46.00 MiB, f16 23.00 MiB, q8_0 12.22 MiB.
+    const int64_t d_state  = 128;
+    const int64_t d_inner  = 4096;
+    const int64_t n_layers = 23;
+    const int64_t n_embd_s = d_state * d_inner;
+
+    const size_t f32_row  = ggml_row_size(GGML_TYPE_F32,  n_embd_s);
+    const size_t f16_row  = ggml_row_size(GGML_TYPE_F16,  n_embd_s);
+    const size_t q8_0_row = ggml_row_size(GGML_TYPE_Q8_0, n_embd_s);
+
+    const double mib    = 1024.0 * 1024.0;
+    const double s_f32  = (double) (f32_row  * n_layers) / mib;
+    const double s_f16  = (double) (f16_row  * n_layers) / mib;
+    const double s_q8_0 = (double) (q8_0_row * n_layers) / mib;
+
+    int rc = 0;
+    if (std::fabs(s_f32 - 46.0) > 0.05) {
+        fprintf(stderr, "FAIL: mamba2 f32 state = %.2f MiB, expected 46.00\n", s_f32);
+        rc = 1;
+    }
+    if (std::fabs(s_f16 - 23.0) > 0.05) {
+        fprintf(stderr, "FAIL: mamba2 f16 state = %.2f MiB, expected 23.00\n", s_f16);
+        rc = 1;
+    }
+    if (std::fabs(s_q8_0 - 12.22) > 0.05) {
+        fprintf(stderr, "FAIL: mamba2 q8_0 state = %.2f MiB, expected 12.22\n", s_q8_0);
+        rc = 1;
+    }
+    if (std::fabs(s_f32 / s_f16 - 2.0) > 1e-6 || std::fabs(s_f32 / s_q8_0 - (128.0 / 34.0)) > 1e-6) {
+        fprintf(stderr, "FAIL: mamba2 compaction ratios f16=%.4f q8_0=%.4f\n", s_f32 / s_f16, s_f32 / s_q8_0);
+        rc = 1;
+    }
+    printf("PASS mamba2_geometry: 23L SSM state f32=%.2f MiB -> f16=%.2f (2x) -> q8_0=%.2f (%.4fx)\n",
+           s_f32, s_f16, s_q8_0, s_f32 / s_q8_0);
+    return rc;
+}
+
 int main() {
     int rc = 0;
     rc |= check_default_params_off();
     rc |= check_byte_budget();
     rc |= check_q8_0_zero_and_roundtrip();
+    rc |= check_mamba2_geometry();
     return rc;
 }

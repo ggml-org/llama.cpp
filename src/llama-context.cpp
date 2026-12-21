@@ -5022,9 +5022,7 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_JAMBA ||
             model->arch == LLM_ARCH_FALCON_H1 ||
             model->arch == LLM_ARCH_GRANITE_HYBRID ||
-            model->arch == LLM_ARCH_NEMOTRON_H ||
-            model->arch == LLM_ARCH_METIS16 ||
-            model->arch == LLM_ARCH_NEMOTRON_H_MOE;
+            model->arch == LLM_ARCH_METIS16;
         if (uses_direct_ssm_scan) {
             LLAMA_LOG_ERROR("%s: compacted recurrent state type %s is not yet supported for direct ggml_ssm_scan architecture '%s'\n",
                 __func__, ggml_type_name(params.type_s), llm_arch_name(model->arch));
