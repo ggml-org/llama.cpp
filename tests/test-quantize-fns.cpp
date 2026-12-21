@@ -347,7 +347,7 @@ static int test_mxfp8_e4m3(bool verbose) {
 
     // Validation must accept valid rows and reject E8M0/E4M3 NaN encodings.
     num_failed += !ggml_validate_row_data(GGML_TYPE_MXFP8_E4M3, raw.data(), raw.size());
-    for (const std::pair<size_t, uint8_t> bad_byte : {
+    for (const std::pair<size_t, uint8_t> & bad_byte : {
         std::pair<size_t, uint8_t>{0, 0xFF},
         std::pair<size_t, uint8_t>{1, 0x7F},
         std::pair<size_t, uint8_t>{33 + 17, 0xFF},
