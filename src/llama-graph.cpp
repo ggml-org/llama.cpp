@@ -3308,7 +3308,16 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
 
     const bool rows_ok = row_k % sizeof(float) == 0 && (size_t) k->nb[2] == row_k &&
                          (v_in_k || (row_v % sizeof(float) == 0 && (size_t) v->nb[2] == row_v));
-    if (!k_in_host || !v_in_host || !rows_ok || kv_rows->ne[0]*kv_rows->ne[1] >= k->ne[2]) {
+    if (!k_in_host || !v_in_host || !rows_ok) {
+        return;
+    }
+
+    // pinned memory: the GPU gathers in place; a file: the CPU gathers, then the rows are copied to the GPU
+    const bool on_cpu = !llama_kv_cache::tensor_in_pinned_file(k);
+
+    if (kv_rows->ne[0]*kv_rows->ne[1] >= k->ne[2]) {
+        // as many rows listed as the window has: flash attention reads the rows in place (pinned memory),
+        // or the scheduler copies the window (file)
         return;
     }
 
@@ -3316,13 +3325,15 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     const int64_t n_slices = kv_rows->ne[1];
     const int64_t n_rows   = n_sel*n_slices;
 
-    // clamp -1 slots to 0 on CPU so store + gather stay in one split
+    // clamp -1 slots to 0, on CPU for a file so store + gather stay in one split
     ggml_tensor * rows_f32 = ggml_cast(ctx0, ggml_reshape_1d(ctx0, kv_rows, n_rows), GGML_TYPE_F32);
     ggml_tensor * rows_clp = ggml_clamp(ctx0, rows_f32, 0.0f, (float) (k->ne[2] - 1));
     ggml_tensor * rows_i32 = ggml_cast(ctx0, rows_clp, GGML_TYPE_I32);
-    ggml_backend_sched_set_tensor_backend(sched, rows_f32, backend_cpu);
-    ggml_backend_sched_set_tensor_backend(sched, rows_clp, backend_cpu);
-    ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
+    if (on_cpu) {
+        ggml_backend_sched_set_tensor_backend(sched, rows_f32, backend_cpu);
+        ggml_backend_sched_set_tensor_backend(sched, rows_clp, backend_cpu);
+        ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
+    }
 
     auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
         ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
@@ -3336,7 +3347,9 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     auto gather = [&](ggml_tensor * t, size_t row) {
         ggml_tensor * t2d = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], row, 0);
         ggml_tensor * g   = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2]), rows_i32);
-        ggml_backend_sched_set_tensor_backend(sched, g, backend_cpu);
+        if (on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, g, backend_cpu);
+        }
         g = view_as(g, t->type, t->ne[0]*t->ne[1], n_rows);
         return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], n_sel, n_slices);
     };
