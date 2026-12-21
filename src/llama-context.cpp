@@ -1810,13 +1810,15 @@ bool llama_context::supports_embd_row() const {
 
     // one of our backends must be able to read the buffer, e.g. not a draft on another GPU than the target output
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
-    for (const auto & backend : backends) {
-        if (ggml_backend_supports_buft(backend.get(), buft)) {
+    // [tp2] 与上游 eb5ae105 对齐：按模型设备列表判定（ctx_other 加入的设备不算），都不支持时回退 CPU 后端，
+    // 避免 draft 把整块 layer_inp_dev 每轮验证都拷一遍（tensor-split target + 单卡 draft 场景）。
+    for (const auto & dev : model.devices) {
+        if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
             return true;
         }
     }
 
-    return false;
+    return backend_cpu && ggml_backend_supports_buft(backend_cpu, buft);
 }
 
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
