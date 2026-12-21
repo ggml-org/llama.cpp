@@ -2420,7 +2420,7 @@ static int test_quantizable(const std::string & arch_filter, const int verbosity
                 if (llama_model_tensor_is_quantizable(hparams_only.get(), name.c_str()) != quantizable ||
                         llama_model_tensor_is_quantizable(vocab_only.get(), name.c_str()) != quantizable) {
                     n_failed++;
-                    LOG_ERR("%s: %s (%s) %s: results differs between load types\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", name.c_str());
+                    LOG_ERR("%s: %s (%s) %s: results differ between load types\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", name.c_str());
                 }
             }
         }

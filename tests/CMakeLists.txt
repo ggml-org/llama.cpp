@@ -282,7 +282,7 @@ llama_test(
     ARGS --quant-arch-names ${PROJECT_SOURCE_DIR}/tools/quantize
 )
 
-# ToDo: remove once src/llama-quantize.cpp is deleted
+# ToDo: remove once src/llama-quant.cpp is deleted
 if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     target_link_libraries(test-llama-archs PRIVATE llama-quantize-impl)
     target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_QUANTIZE_TOOL)
