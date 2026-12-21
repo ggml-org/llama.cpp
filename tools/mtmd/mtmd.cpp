@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -312,6 +313,7 @@ struct mtmd_image_tokens {
     }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
+    std::string cache_id; // disambiguates slices and merged frames for embd_cache
 
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
@@ -344,7 +346,8 @@ struct mtmd_image_tokens {
             image_idx,
             n_temporal_merge,
             batch_f32.clone(),
-            id
+            id,
+            cache_id
         };
     }
 
@@ -620,6 +623,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* embd_cache_size_mib */ 0,
     };
     return params;
 }
@@ -841,6 +845,7 @@ struct mtmd_context {
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     mtmd_output output;
+    mtmd_embd_cache embd_cache; // guarded by compute_mutex
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
@@ -920,6 +925,18 @@ struct mtmd_context {
         text_model      (text_model),
         batch_max_tokens(ctx_params.batch_max_tokens)
     {
+        if (ctx_params.embd_cache_size_mib > 0) {
+            constexpr size_t mib = 1024 * 1024;
+            const size_t max_mib = std::numeric_limits<size_t>::max() / mib;
+            const size_t req_mib = static_cast<size_t>(ctx_params.embd_cache_size_mib);
+            if (req_mib > max_mib) {
+                LOG_WRN("%s: embd_cache_size_mib (%zu) exceeds address space, capping to %zu MiB\n", __func__, req_mib, max_mib);
+                embd_cache.limit = max_mib * mib;
+            } else {
+                embd_cache.limit = req_mib * mib;
+            }
+            LOG_INF("%s: image embedding cache enabled, limit %zu MiB\n", __func__, embd_cache.limit / mib);
+        }
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
         }
@@ -2261,6 +2278,27 @@ struct mtmd_tokenizer {
 
                 image_tokens->batch_f32 = std::move(batch_f32);
                 image_tokens->id = bitmaps[0]->id; // optional
+                if (bitmaps.size() == 1) {
+                    image_tokens->cache_id = bitmaps[0]->id;
+                } else {
+                    bool all_have_id = true;
+                    for (const auto * bmp : bitmaps) {
+                        if (bmp->id.empty()) {
+                            all_have_id = false;
+                            break;
+                        }
+                    }
+                    if (all_have_id) {
+                        std::string cid;
+                        for (size_t i = 0; i < bitmaps.size(); ++i) {
+                            if (i > 0) {
+                                cid += "+";
+                            }
+                            cid += std::to_string(bitmaps[i]->id.size()) + ":" + bitmaps[i]->id;
+                        }
+                        image_tokens->cache_id = std::move(cid);
+                    }
+                }
 
                 LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
                 LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
@@ -2534,6 +2572,7 @@ struct mtmd_tokenizer {
 
         mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
         image_tokens->id = id;
+        image_tokens->cache_id = id;
         mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out), nx, ny);
 
         size_t n_tokens = 0;
@@ -2553,6 +2592,9 @@ struct mtmd_tokenizer {
 
     std::vector<mtmd_input_chunk> split_batch_to_chunk(mtmd_image_preproc_out && preproc_out, const std::string & id) {
         std::vector<mtmd_input_chunk> chunks;
+        const int n_col = preproc_out.grid_x;
+        const int n_row = preproc_out.grid_y;
+        size_t tile_idx = 0;
 
         auto process_chunk = [&](mtmd_image_f32 && img) {
             mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
@@ -2560,6 +2602,10 @@ struct mtmd_tokenizer {
             image_tokens->ny = 1;
             image_tokens->batch_f32.entries.push_back(std::move(img));
             image_tokens->id = id;
+            if (!id.empty()) {
+                image_tokens->cache_id = id + "#tile:" + std::to_string(tile_idx) + ":" + std::to_string(n_col) + "x" + std::to_string(n_row);
+            }
+            tile_idx++;
 
             GGML_ASSERT(image_tokens->nx > 0);
 
@@ -4967,6 +5013,70 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     return 3; // "cannot batch" error code
 }
 
+static std::string mtmd_embd_cache_key(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
+    if (!ctx || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !chunk->tokens_image || chunk->tokens_image->cache_id.empty()) {
+        return "";
+    }
+    const auto & t = *chunk->tokens_image;
+    std::string key = std::to_string(static_cast<int>(ctx->proj_type_v()))
+        + ":" + std::to_string(ctx->n_embd_out())
+        + ":" + std::to_string(t.cache_id.size()) + ":" + t.cache_id
+        + ":" + std::to_string(t.nx) + "x" + std::to_string(t.ny)
+        + ":" + std::to_string(t.n_tokens())
+        + ":" + std::to_string(static_cast<int>(t.pos))
+        + ":" + std::to_string(t.n_temporal_merge)
+        + ":" + (t.batch_f32.is_video ? "1" : "0")
+        + ":" + std::to_string(t.batch_f32.entries.size());
+    for (const auto & e : t.batch_f32.entries) {
+        key += ":" + std::to_string(e.nx()) + "x" + std::to_string(e.ny())
+            + "+" + std::to_string(e.lead_pad)
+            + "," + (e.add_viewsep ? "1" : "0")
+            + "," + (e.add_newline ? "1" : "0")
+            + "," + std::to_string(static_cast<int>(e.suffix_type))
+            + "," + std::to_string(e.anyres.grid_x) + "x" + std::to_string(e.anyres.grid_y)
+            + "," + std::to_string(e.anyres.orig_nx) + "x" + std::to_string(e.anyres.orig_ny);
+    }
+    return key;
+}
+
+static int32_t mtmd_encode_entries(mtmd_context * ctx, const std::vector<const mtmd_input_chunk *> & entries, mtmd_output & output) {
+    if (entries.empty()) {
+        LOG_ERR("%s: entries is empty\n", __func__);
+        return 1;
+    }
+    if (entries.size() == 1) {
+        return mtmd_encode_chunk_impl(ctx, entries.front(), output);
+    }
+    mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(entries[0]));
+    if (batch_chunk->tokens_image) {
+        auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        for (size_t ic = 1; ic < entries.size(); ic++) {
+            auto & chunk = entries[ic];
+            GGML_ASSERT(chunk->tokens_image);
+            auto b1_f32 = chunk->tokens_image->batch_f32.clone();
+            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
+                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+            }
+        }
+    } else if (batch_chunk->tokens_audio) {
+        auto & b0_f32 = batch_chunk->tokens_audio->batch_f32;
+        for (size_t ic = 1; ic < entries.size(); ic++) {
+            auto & chunk = entries[ic];
+            GGML_ASSERT(chunk->tokens_audio);
+            auto b1_f32 = chunk->tokens_audio->batch_f32.clone();
+            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
+                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+            }
+        }
+    } else {
+        LOG_ERR("%s: unsupported chunk type\n", __func__);
+        return 1;
+    }
+    LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
+            __func__, entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    return mtmd_encode_chunk_impl(ctx, batch_chunk.get(), output);
+}
+
 static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     if (batch->entries.empty()) {
         LOG_ERR("%s: batch is empty\n", __func__);
@@ -4978,49 +5088,146 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
             return 1;
         }
     }
-
-    if (batch->entries.size() == 1) {
-        return mtmd_encode_chunk_impl(batch->ctx, batch->entries.front(), batch->output);
+    auto & cache = batch->ctx->embd_cache;
+    if (!cache.enabled() || batch->entries.front()->type != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        return mtmd_encode_entries(batch->ctx, batch->entries, batch->output);
     }
 
-    // represent the whole batch as one single chunk
-    mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
-    if (batch_chunk->tokens_image) {
-        auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
-        // copy all entries from other chunks into the first chunk's batch_f32
-        // note: skip first entry because it's already in batch_chunk
-        for (size_t ic = 1; ic < batch->entries.size(); ic++) {
-            auto & chunk = batch->entries[ic];
-            GGML_ASSERT(chunk->tokens_image);
-            auto b1_f32 = chunk->tokens_image->batch_f32.clone();
-            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
-                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
-            }
+    const size_t n_embd = static_cast<size_t>(batch->ctx->n_embd_out());
+    const size_t max_elems = cache.limit / sizeof(float);
+    std::vector<const std::vector<float> *> hits(batch->entries.size(), nullptr);
+    std::vector<const mtmd_input_chunk *> misses;
+    std::vector<std::string> miss_keys;
+    size_t n_hit = 0;
+    size_t n_miss = 0;
+    bool has_storable_miss = false;
+
+    for (size_t i = 0; i < batch->entries.size(); i++) {
+        std::string key = mtmd_embd_cache_key(batch->ctx, batch->entries[i]);
+        if (key.empty()) {
+            misses.push_back(batch->entries[i]);
+            miss_keys.push_back(std::move(key));
+            n_miss++;
+            continue;
         }
-    } else if (batch_chunk->tokens_audio) {
-        auto & b0_f32 = batch_chunk->tokens_audio->batch_f32;
-        // copy all entries from other chunks into the first chunk's batch_f32
-        // note: skip first entry because it's already in batch_chunk
-        for (size_t ic = 1; ic < batch->entries.size(); ic++) {
-            auto & chunk = batch->entries[ic];
-            GGML_ASSERT(chunk->tokens_audio);
-            auto b1_f32 = chunk->tokens_audio->batch_f32.clone();
-            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
-                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+        const size_t expected = mtmd_input_chunk_get_n_tokens(batch->entries[i]) * n_embd;
+        const std::vector<float> * hit = cache.get(key);
+        if (hit && hit->size() == expected) {
+            hits[i] = hit;
+            n_hit++;
+        } else {
+            if (hit) {
+                cache.erase(key);
             }
+            if (expected > 0 && expected <= max_elems) {
+                has_storable_miss = true;
+            }
+            misses.push_back(batch->entries[i]);
+            miss_keys.push_back(std::move(key));
+            n_miss++;
         }
-    } else {
-        LOG_ERR("%s: unsupported chunk type\n", __func__);
-        return 1;
     }
 
-    LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
-            __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
-    int32_t res = mtmd_encode_chunk_impl(
-        batch->ctx,
-        batch_chunk.get(),
-        batch->output);
-    return res;
+    if (n_hit == 0 && !has_storable_miss) {
+        return mtmd_encode_entries(batch->ctx, batch->entries, batch->output);
+    }
+
+    cache.n_hit += n_hit;
+    cache.n_miss += n_miss;
+
+    if (misses.empty()) {
+        size_t total = 0;
+        for (const auto * hit : hits) {
+            total += hit->size();
+        }
+        batch->output.release_buffer();
+        batch->output.host.clear();
+        batch->output.host.reserve(total);
+        for (const auto * hit : hits) {
+            batch->output.host.insert(batch->output.host.end(), hit->begin(), hit->end());
+        }
+        batch->output.n_elements = batch->output.host.size();
+        LOG_DBG("%s: image embedding cache: %zu hit, %zu miss, %.1f MiB used (total hits %zu, misses %zu)\n",
+                __func__, n_hit, n_miss, cache.size / (1024.0 * 1024.0), cache.n_hit, cache.n_miss);
+        return 0;
+    }
+
+    size_t expected_miss_values = 0;
+    for (const auto * miss : misses) {
+        expected_miss_values += mtmd_input_chunk_get_n_tokens(miss) * n_embd;
+    }
+
+    if (n_hit == 0) {
+        int32_t res = mtmd_encode_entries(batch->ctx, batch->entries, batch->output);
+        if (res != 0) {
+            return res;
+        }
+        float * out_data = batch->output.data();
+        if (!out_data || batch->output.host.size() != expected_miss_values) {
+            LOG_WRN("%s: image embedding cache: unexpected encoder output size (%zu vs %zu), skipping cache store\n",
+                    __func__, batch->output.host.size(), expected_miss_values);
+            return 0;
+        }
+        size_t offset = 0;
+        for (size_t j = 0; j < misses.size(); j++) {
+            const size_t n = mtmd_input_chunk_get_n_tokens(misses[j]) * n_embd;
+            if (!miss_keys[j].empty() && n > 0 && n <= max_elems) {
+                cache.put(miss_keys[j], std::vector<float>(out_data + offset, out_data + offset + n));
+            }
+            offset += n;
+        }
+        LOG_DBG("%s: image embedding cache: %zu hit, %zu miss, %.1f MiB used (total hits %zu, misses %zu)\n",
+                __func__, n_hit, n_miss, cache.size / (1024.0 * 1024.0), cache.n_hit, cache.n_miss);
+        return 0;
+    }
+
+    mtmd_output miss_output;
+    int32_t res = mtmd_encode_entries(batch->ctx, misses, miss_output);
+    if (res != 0) {
+        return res;
+    }
+    float * miss_data = miss_output.data();
+    if (!miss_data || miss_output.host.size() != expected_miss_values) {
+        LOG_WRN("%s: image embedding cache: unexpected encoder output size (%zu vs %zu), encoding uncached\n",
+                __func__, miss_output.host.size(), expected_miss_values);
+        miss_output.release_buffer();
+        return mtmd_encode_entries(batch->ctx, batch->entries, batch->output);
+    }
+
+    size_t total = expected_miss_values;
+    for (const auto * h : hits) {
+        if (h) {
+            total += h->size();
+        }
+    }
+    batch->output.release_buffer();
+    batch->output.host.clear();
+    batch->output.host.reserve(total);
+
+    size_t miss_offset = 0;
+    size_t miss_j = 0;
+    std::vector<std::pair<std::string, std::vector<float>>> to_cache;
+    to_cache.reserve(misses.size());
+    for (size_t i = 0; i < batch->entries.size(); i++) {
+        if (hits[i]) {
+            batch->output.host.insert(batch->output.host.end(), hits[i]->begin(), hits[i]->end());
+        } else {
+            const size_t n = mtmd_input_chunk_get_n_tokens(batch->entries[i]) * n_embd;
+            batch->output.host.insert(batch->output.host.end(), miss_data + miss_offset, miss_data + miss_offset + n);
+            if (!miss_keys[miss_j].empty() && n > 0 && n <= max_elems) {
+                to_cache.emplace_back(std::move(miss_keys[miss_j]), std::vector<float>(miss_data + miss_offset, miss_data + miss_offset + n));
+            }
+            miss_offset += n;
+            miss_j++;
+        }
+    }
+    batch->output.n_elements = batch->output.host.size();
+    for (auto & entry : to_cache) {
+        cache.put(entry.first, std::move(entry.second));
+    }
+    LOG_DBG("%s: image embedding cache: %zu hit, %zu miss, %.1f MiB used (total hits %zu, misses %zu)\n",
+            __func__, n_hit, n_miss, cache.size / (1024.0 * 1024.0), cache.n_hit, cache.n_miss);
+    return 0;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {

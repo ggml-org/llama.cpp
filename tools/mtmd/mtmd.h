@@ -134,6 +134,7 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+    int32_t embd_cache_size_mib; // max RAM in MiB for image embedding cache (default: 0 = disabled)
 };
 
 MTMD_API const char * mtmd_default_marker(void);

@@ -1680,6 +1680,67 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
     }
 }
 
+MAKE_TEST(test_mtmd_embd_cache) {
+    // 1. disabled (limit == 0)
+    mtmd_embd_cache disabled;
+    disabled.limit = 0;
+    t.assert_true("disabled: enabled() is false", !disabled.enabled());
+    disabled.put("A", {1.0f, 2.0f, 3.0f, 4.0f});
+    t.assert_true("disabled: get() returns nullptr", disabled.get("A") == nullptr);
+    t.assert_equal("disabled: size == 0", size_t(0), disabled.size);
+
+    // 2. basic put/get + LRU eviction (limit for 2 entries of 4 floats = 32 bytes)
+    mtmd_embd_cache cache;
+    cache.limit = 32;
+    t.assert_true("enabled: enabled() is true", cache.enabled());
+    cache.put("A", {1.0f, 2.0f, 3.0f, 4.0f});
+    cache.put("B", {5.0f, 6.0f, 7.0f, 8.0f});
+    t.assert_true("get A marks A MRU", cache.get("A") != nullptr && *cache.get("A") == std::vector<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+    cache.put("C", {9.0f, 10.0f, 11.0f, 12.0f});
+    t.assert_true("LRU eviction: B evicted", cache.get("B") == nullptr);
+    t.assert_true("LRU eviction: A remains", cache.get("A") != nullptr);
+    t.assert_true("LRU eviction: C remains", cache.get("C") != nullptr);
+    t.assert_equal("LRU eviction: size == 32", size_t(32), cache.size);
+
+    // 3. oversized entry
+    cache.put("D", std::vector<float>(9, 0.0f));
+    t.assert_true("oversized: get() returns nullptr", cache.get("D") == nullptr);
+    t.assert_true("oversized: A untouched", cache.get("A") != nullptr && *cache.get("A") == std::vector<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+    t.assert_true("oversized: C untouched", cache.get("C") != nullptr && *cache.get("C") == std::vector<float>({9.0f, 10.0f, 11.0f, 12.0f}));
+    t.assert_equal("oversized: size == 32", size_t(32), cache.size);
+
+    // 4. same key, same size update: moves A to MRU without calling get("A") first
+    // at this point C is MRU and A is LRU (from step 3's get("C"))
+    cache.put("A", {100.0f, 101.0f, 102.0f, 103.0f});
+    t.assert_equal("same-size update: size unchanged", size_t(32), cache.size);
+    cache.put("E", {13.0f, 14.0f, 15.0f, 16.0f});
+    t.assert_true("same-size update: C evicted, A remains", cache.get("C") == nullptr && cache.get("A") != nullptr && cache.get("E") != nullptr);
+    t.assert_true("same-size update: value replaced", *cache.get("A") == std::vector<float>({100.0f, 101.0f, 102.0f, 103.0f}));
+    t.assert_equal("same-size update: size == 32 after eviction", size_t(32), cache.size);
+
+    // 5. same key, different size update: erases stale entry first, inserts new size
+    cache.put("A", {1.0f, 2.0f});
+    t.assert_true("different-size update: value replaced", cache.get("A") != nullptr && *cache.get("A") == std::vector<float>({1.0f, 2.0f}));
+    t.assert_equal("different-size update: size == new bytes", size_t(24), cache.size);
+
+    // 6. oversized update on existing key drops the stale entry
+    cache.put("A", std::vector<float>(9, 0.0f));
+    t.assert_true("oversized update: stale A erased", cache.get("A") == nullptr);
+    t.assert_equal("oversized update: size drops by old A", size_t(16), cache.size);
+
+    // 7. empty vector is ignored
+    cache.put("empty", {});
+    t.assert_true("empty vec: not cached", cache.get("empty") == nullptr);
+    t.assert_equal("empty vec: size unchanged", size_t(16), cache.size);
+
+    // 8. erase() on existing and missing key
+    cache.erase("E");
+    t.assert_true("erase existing: get() returns nullptr", cache.get("E") == nullptr);
+    t.assert_equal("erase existing: size exact", size_t(0), cache.size);
+    cache.erase("missing");
+    t.assert_equal("erase missing: size exact", size_t(0), cache.size);
+}
+
 //
 // main
 //
