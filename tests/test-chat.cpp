@@ -10031,6 +10031,8 @@ static void test_reasoning_effort_caps() {
 
     assert_supports_effort("models/templates/deepseek-ai-DeepSeek-V4.jinja", true);
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
+    assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
+    assert_supports_effort("models/templates/muse-spark.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
     assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
@@ -10052,6 +10054,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
+    assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", { "low", "medium", "high" });
     assert_effort_levels("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "low", "medium", "high" });
@@ -10068,6 +10071,8 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/IFM-K2-Horizon.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-spark.jinja", {});
     assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
