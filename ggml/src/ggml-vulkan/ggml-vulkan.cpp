@@ -20180,6 +20180,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
                     return false;
                 }
+                if (ggml_vk_tensor_buffer_offset(device, op->src[0]) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                    return false;
+                }
                 // large k falls back to radix-select
                 const uint32_t min_pipeline =
                     std::max((uint32_t) log2f(float(op->ne[0])) + 1, device->subgroup_size_log2);
