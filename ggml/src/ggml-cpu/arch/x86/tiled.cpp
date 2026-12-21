@@ -1,6 +1,3 @@
-// mulmat microtile kernels, x86 native implementations
-// with no vector ISA this is an empty TU and arch-fallback.h selects the scalar
-// implementations from the top-level tiled.cpp instead
 
 #include "../../tiled/tiled-kernel.h"
 
@@ -484,9 +481,7 @@ template void ggml_tiled_run_microtile<16, false, 4, true>(const tiled_tile_src0
 template void ggml_tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
-
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
-
 
 // VNNI: interleave the natural [row][k] codes in-place into the group-local
 // [kg%16][kg/16][row][4] layout. base points at row 0 (row r at base + r*row_stride);
@@ -634,4 +629,4 @@ void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int B
 
 template void ggml_tiled_repack_src0<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 template void ggml_tiled_repack_src0<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
-#endif // native tiled kernels require a vector ISA
+#endif

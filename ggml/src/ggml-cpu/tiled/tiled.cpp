@@ -15,8 +15,6 @@
 
 #include <mutex>
 
-// on arches without a native kernel set, renames the _generic tokens used by the GENERIC
-// dispatch below to the plain names, so both link
 #include "arch-fallback.h"
 #define UNUSED GGML_UNUSED
 
@@ -594,7 +592,6 @@ static bool ggml_tiled_matmul_forced(void) {
     return forced;
 }
 
-// GGML_CPU_TILED_KERNEL: test/bench knob; "generic" selects the scalar reference kernels
 static bool ggml_tiled_kernel_generic(void) {
     static bool use_generic = false;
     static std::once_flag flag;
@@ -608,8 +605,6 @@ static bool ggml_tiled_kernel_generic(void) {
 // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
 // entries' type switch
 
-// no native tiled kernels unless a vector ISA was compiled in (see arch/x86/tiled.cpp); on
-// other builds the gate declines at compile time and MUL_MAT stays on vec_dot
 #if !(((defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)))
 static bool ggml_tiled_supported(const ggml_tensor * dst) {
     UNUSED(dst);
@@ -659,9 +654,6 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
         // We can handle noncontiguous floats because we're repacking to q8_k anyways
         return false;
     }
-    // the slab loops step in TILED_TILE_K; a row whose length is not a multiple of the block
-    // size holds no data for the tail, so no path can compute it: ggml_compute_forward_mul_mat
-    // rejects such ops loudly instead of falling through to vec_dot (which would drop the tail)
     if (src0->ne[0] % TILED_TILE_K != 0) {
         return false;
     }
@@ -683,7 +675,6 @@ size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
 }
-
 
 // narrow-path K chunk: how many K's worth of weights to read contiguously into long/skinny tiles
 // Assumes 32kb L1 cache budget
@@ -779,7 +770,6 @@ static void tiled_store_window_scatter(const float * buf, int n_src0, int n_src1
     }
 }
 
-
 // one (g, k) macrotile: zero the acc window, sweep K in 256 element slabs, scatter the result rows
 // rows points at this k window's routed src1 rows, row r at its base block
 template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS, bool GENERIC>
@@ -810,8 +800,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
     }
 
     // narrow path (small nrows): we're memory bound in this case so do longer, skinny tiled in order
-    // to have contiguous reads and improve memory bandwidth. The extent must divide ne00, or the
-    // k loop below would never advance; otherwise fall through to the per-slab path
+    // to have contiguous reads and improve memory bandwidth
     const int k_extent = nrows <= TILED_MICRO ? ggml_tiled_narrow_k_extent(nrows, ne00) : 0;
     if (k_extent > 0) {
         const int num_k = k_extent / TILED_TILE_K;
@@ -901,7 +890,6 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    // the gate rejects ragged K; the slab loops below step in TILED_TILE_K
     GGML_ASSERT(ne00 % TILED_TILE_K == 0);
 
     const int ith = params->ith;
@@ -1029,9 +1017,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
             memset(ws->acc, 0, (size_t)TILED_TILE_ROWS * TILED_TILE_ROWS * sizeof(float));
 
             // narrow path: if we have few enough rows, we're memory bound
-            // Do longer, skinner tiles so we have longer contiguous reads and improve bandwidth.
-            // The extent must divide ne00, or the k loop below would never advance; otherwise
-            // fall through to the per-slab path
+            // Do longer, skinner tiles so we have longer contiguous reads and improve bandwidth
             const int k_extent = n_src1 <= TILED_MICRO ? ggml_tiled_narrow_k_extent(n_src1, ne00) : 0;
             if (k_extent > 0) {
                 const int num_k = k_extent / TILED_TILE_K;
@@ -1251,7 +1237,6 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
                                             int64_t cur_a = 0,
                                             int64_t cne1 = 0,
                                             char * scratch = NULL) {
-    // read per op so tests can switch kernel sets between ops in one process
     const bool generic = ggml_tiled_kernel_generic();
     switch (dst->src[0]->type) {
         case GGML_TYPE_Q6_K:

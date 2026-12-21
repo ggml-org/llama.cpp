@@ -1406,9 +1406,6 @@ void ggml_compute_forward_mul_mat(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
-    // src0 rows are stored in whole quantization blocks; a row length that is not a multiple of
-    // the block size holds no data for the tail and no path computes it, so reject loudly rather
-    // than return a partial result. Effective in release builds too.
     if (ne00 % ggml_blck_size(src0->type) != 0) {
         GGML_ABORT("MUL_MAT: src0 row length %lld is not a multiple of the block size of %s\n",
                    (long long) ne00, ggml_type_name(src0->type));
@@ -1772,7 +1769,6 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
-    // same ragged-K rejection as in ggml_compute_forward_mul_mat, effective in release too
     if (ne00 % ggml_blck_size(src0->type) != 0) {
         GGML_ABORT("MUL_MAT_ID: src0 row length %lld is not a multiple of the block size of %s\n",
                    (long long) ne00, ggml_type_name(src0->type));
@@ -3275,7 +3271,6 @@ struct ggml_cplan ggml_graph_plan(
 
     return cplan;
 }
-
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.

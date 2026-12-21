@@ -1,17 +1,9 @@
 #pragma once
 
-// Tiled matmul kernel API: tile structs and kernel declarations
-
-// Native (x86) kernels live in ggml-cpu/arch/x86/tiled.cpp; the scalar reference
-// implementations live in the top-level tiled.cpp, next to repack.cpp. arch-fallback.h
-// selects between them:
-// on an architecture without a native kernel it renames the _generic definitions to the
-// plain names, so callers always use the plain names without any #ifdef
-
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
-#include "ggml-quants.h"  // block_q8_K for the layout static_assert below
-#include "../arch-fallback.h"  // renames the _generic names where no native kernel exists
+#include "ggml-quants.h"
+#include "../arch-fallback.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -58,14 +50,9 @@ static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the w
 static_assert(offsetof(tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
 static_assert(offsetof(tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
 
-// block_q8_K in 4-byte words, for the int32 gather indices
 static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
               "block_q8_K layout changed, fix the src1 repack");
 
-// unpack primitives for reading quants. On native (x86) builds the bodies are inline here so
-// the driver's unpack loop takes no cross-TU call per 16-32 bytes of weights; on the other
-// arches only the declarations remain and arch-fallback.h routes the calls to the _generic
-// twins in the top-level tiled.cpp
 #if defined(__AVX2__)
 #include <immintrin.h>
 
@@ -122,8 +109,6 @@ inline void ggml_tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * d
     _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
 }
 #elif (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX__)
-// native without AVX2 (AVX-only, or VNNI without the AVX2 macro): no vector unpackers,
-// the scalar bodies serve those builds
 inline void ggml_tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
@@ -160,7 +145,6 @@ void ggml_tiled_unpk_2bit(const uint8_t * src, uint8_t * dst);
 template <int S, int D, int M>
 void ggml_tiled_unpk_or(uint8_t * dst, const uint8_t * src);
 
-// LUT value expansion for the LUT-based formats (iq4_xs, iq grids)
 void ggml_tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
 void ggml_tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
                        const uint8_t signs[4], uint8_t * dst32);
@@ -187,8 +171,6 @@ void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bi
 template <int SUBBLK>
 void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
-// Scalar reference implementations; arch-fallback.h renames these to the plain names on
-// architectures without a native kernel (see the top-level tiled.cpp)
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
 void ggml_tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);

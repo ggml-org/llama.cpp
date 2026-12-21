@@ -2,11 +2,8 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
-// selects the tiled kernel set for this host; the parity section is compiled out where no
-// native set exists, as there is nothing to compare against there
 #include "../ggml/src/ggml-cpu/tiled/tiled.h"
 
-// q8_K activations are filled with the ref quantizer directly: ggml_quantize_chunk has no q8_K case
 #include "../ggml/src/ggml-quants.h"
 
 #include <time.h>
@@ -15,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// whether this build has a native tiled kernel set; the test is compiled with the
-// backend's arch flags, so the ISA macros match the library (see arch/x86/tiled.cpp)
 #if (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)
 #define TILED_NATIVE 1
 #else
@@ -77,10 +72,6 @@ static void fill_tensor(struct ggml_tensor * t, const float * src, int64_t rows,
     free(im);
 }
 
-// like fill_tensor, but for a row length (cols) that is not a multiple of the type's block size:
-// a row physically holds only cols/blck whole blocks. Quantize each row separately from a
-// zero-padded scratch (a flat ggml_quantize_chunk over all rows would lose the row alignment
-// after the first ragged row) and write nothing beyond the tensor's byte count
 static void fill_tensor_ragged_k(struct ggml_tensor * t, const float * src, int64_t rows, int64_t cols, ggml_type qtype) {
     GGML_ASSERT(t->ne[0] == cols);
     GGML_ASSERT(rows * cols == ggml_nelements(t));
@@ -98,7 +89,6 @@ static void fill_tensor_ragged_k(struct ggml_tensor * t, const float * src, int6
         float * scratch = (float *) malloc((size_t) nblk * bs * sizeof(float));
         for (int64_t r = 0; r < rows; r++) {
             memset(scratch, 0, (size_t) nblk * bs * sizeof(float));
-            // copy only the whole blocks; the ragged tail holds no data and would overflow scratch
             memcpy(scratch, src + r * cols, (size_t) nblk * bs * sizeof(float));
             ggml_quantize_chunk(qtype, scratch, (char *) q + r * row_bytes, 0, 1, nblk * bs, NULL);
         }
@@ -108,8 +98,6 @@ static void fill_tensor_ragged_k(struct ggml_tensor * t, const float * src, int6
     free(q);
 }
 
-// like fill_tensor, but for q8_K: ggml_quantize_chunk has no q8_K case, so each row is
-// quantized with the ref kernel
 static void fill_tensor_q8_k(struct ggml_tensor * t, const float * src, int64_t rows, int64_t cols) {
     GGML_ASSERT(t->ne[0] == cols);
     GGML_ASSERT(rows * cols == ggml_nelements(t));
@@ -140,8 +128,6 @@ static void cpu_set_use_ref(ggml_backend_t backend, bool use_ref) {
     set_use_ref(backend, use_ref);
 }
 
-// ggml_tiled_wdata_size is resolved through the backend registry for the same reason as
-// cpu_set_use_ref above (not linkable against a runtime-loaded CPU backend)
 static size_t cpu_tiled_wdata_size(ggml_backend_t backend, int n_tasks, struct ggml_tensor * dst) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     size_t (* get_wdata)(int, struct ggml_tensor *) =
@@ -229,8 +215,6 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     free(src1_ref); free(src0_ref); free(dst_out); free(dst_tiled);
 }
 
-// parity of the native kernels against the scalar reference kernels (GGML_CPU_TILED_KERNEL=generic),
-// same quantized inputs and op, only the kernel set differs; compiled out where no native set exists
 #if TILED_NATIVE
 static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
     srand(0xBEEF);
@@ -255,7 +239,6 @@ static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int
     fill_tensor(src1, src1_ref, M, N, GGML_TYPE_F32);
     fill_tensor(src0, src0_ref, K, N, quant_type);
 
-    // the knob is read per op, so it can be switched between these two runs in one process
 #if defined(_WIN32)
     _putenv("GGML_CPU_TILED_KERNEL=");
 #else
@@ -304,7 +287,7 @@ static void test_matmul_parity(ggml_backend_t backend, int64_t M, int64_t N, int
     ggml_free(ctx);
     free(src1_ref); free(src0_ref); free(dst_auto); free(dst_gen);
 }
-#endif // TILED_NATIVE
+#endif
 
 // Higher-dim (ne[2], ne[3] > 1) check, std (ggml_mul_mat) is trusted as the reference
 //
@@ -365,8 +348,6 @@ static void test_matmul_highdim(ggml_backend_t backend, int64_t M, int64_t N, in
     float tol = (quant_type == GGML_TYPE_F32) ? 1e-4f : fmaxf(1e-3f, 1e-3f*scale);
 
     // which path did the tiled op take (mirrors the hard-constraint gate; the
-    // harness runs with force on, so the profitability check is bypassed). On arches without
-    // a native kernel set the gate declines at compile time, so the run is stock
     bool tiled_kernel = TILED_NATIVE && (N % 256 == 0) && (src0_2 > 0) && (src0_3 > 0)
         && (src1_2 % src0_2 == 0) && (src1_3 % src0_3 == 0);
 
@@ -493,9 +474,6 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     free(as_ref); free(b_ref); free(ids); free(dst_ref); free(dst_tiled);
 }
 
-// dense MUL_MAT with a contiguous Q8_K src1 (activations already quantized): the gate takes
-// this branch but no other case in this file covers it. N must be a multiple of the block
-// size, like all other cases here
 static void test_matmul_q8k(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
     srand(0xBEEF);
 
@@ -507,7 +485,6 @@ static void test_matmul_q8k(ggml_backend_t backend, int64_t M, int64_t N, int64_
     struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
     struct ggml_context * ctx = ggml_init(ip);
 
-    // src1 is already quantized; the tiled path reads it directly from src1->data
     struct ggml_tensor * src1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_K, N, M);
     struct ggml_tensor * src0 = ggml_new_tensor_2d(ctx, quant_type,   N, K);
 
@@ -920,8 +897,6 @@ int main(int argc, char ** argv) {
     test_mul_mat_id(backend,  256,  256,   2, 8, 1,  64, GGML_TYPE_Q4_K);  // single block, cne1 = 256
     test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_IQ2_XXS); // iq type, imatrix quant
 
-    // parity: all 13 types, native kernels vs the forced scalar reference kernels; compiles out
-    // on arches without a native set. Two shapes per type: standard per-slab and narrow multi-slab
 #if TILED_NATIVE
     {
         const ggml_type parity_types[] = { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q3_K,
@@ -1024,20 +999,12 @@ int main(int argc, char ** argv) {
         test_mul_mat_id(backend, 1024,  256,   2, 1, 1,  16, GGML_TYPE_Q4_K);  // cne1 = 8
         test_mul_mat_id(backend,  512,  128,   2, 3, 1,   8, GGML_TYPE_Q5_K);  // cne1 = 12
 
-        // contiguous Q8_K src1: the gate accepts it, no other case takes this branch
         test_matmul_q8k(backend, 357, 512, 137, GGML_TYPE_Q4_K);
         test_matmul_q8k(backend, 256, 1024, 256, GGML_TYPE_Q6_K);
 
 #ifdef NDEBUG
-        // ragged K (reduction dim, src0's ne[0]) not a multiple of the block size: the tensor
-        // holds no data for the tail, so no path can compute it. The gate rejects such ops (the
-        // tiled wdata reservation is 0) and ggml_compute_forward_mul_mat aborts loudly at
-        // compute time in all builds. Pre-fix: dense dropped or read past the tail, MUL_MAT_ID
-        // read past the K tail, and the narrow path spun forever (k_extent == 0).
-        // Only run under NDEBUG: creating such quant tensors asserts in ggml_row_size in debug
         {   struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
             struct ggml_context * ctx = ggml_init(ip);
-            // the ragged dimension is the shared leading dim (src0->ne[0] = quantized row length)
             struct ggml_tensor * src1_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 300, 256);
             struct ggml_tensor * src0_r = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 300, 64);
             struct ggml_tensor * dst_r  = ggml_mul_mat(ctx, src0_r, src1_r);
@@ -1067,7 +1034,6 @@ int main(int argc, char ** argv) {
         test_matmul_highdim(backend, 1024, 1024, 1024, 2, 2, 2, 2, GGML_TYPE_Q3_K); // 4D, tiled, q3_K
         test_matmul_highdim(backend, 1024, 1024, 1024, 2, 2, 2, 2, GGML_TYPE_Q2_K); // 4D, tiled, q2_K
     }
-
 
     // benchmark: std (use_ref) vs repack (CPU_REPACK buffer) vs tiled kernel, over all tiled
     // types. std is timed with use_ref=true (bypasses the tiled gate); tiled and repack with

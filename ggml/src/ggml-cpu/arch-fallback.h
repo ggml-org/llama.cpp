@@ -77,7 +77,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -100,7 +99,6 @@
 #define ggml_gemm_iq4_nl_8x8_q8_0_generic ggml_gemm_iq4_nl_8x8_q8_0
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -141,12 +139,8 @@
 #define ggml_gemm_mxfp4_4x4_q8_0_generic ggml_gemm_mxfp4_4x4_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp: the only per-ISA nesting in this file; a vector ISA provides the native
-// kernels, otherwise the scalar implementations are selected like on every other arch
 #if (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)
-// vector ISA: arch/x86/tiled.cpp provides the plain names
 #else
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -210,7 +204,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -273,7 +266,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -328,7 +320,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -393,7 +384,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
@@ -463,7 +453,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
-// tiled.cpp
 #define ggml_tiled_run_microtile_generic ggml_tiled_run_microtile
 #define ggml_tiled_repack_src0_generic ggml_tiled_repack_src0
 #define ggml_tiled_repack_src1_generic ggml_tiled_repack_src1
