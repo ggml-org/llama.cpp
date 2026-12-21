@@ -1,35 +1,10 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cerrno>
 #include <cinttypes>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <exception>
-#include <fstream>
-#include <functional>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <numeric>
-#include <optional>
-#include <queue>
-#include <random>
-#include <regex>
 #include <string>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #include "common.h"
-#include "ggml-cpp.h"
 #include "llama.h"
-#include "log.h"
 
 // result of parsing --tensor-type option
 struct tensor_type_option {
