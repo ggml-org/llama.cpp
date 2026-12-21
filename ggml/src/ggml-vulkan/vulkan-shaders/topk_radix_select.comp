@@ -67,7 +67,7 @@ float gather(uint row, uint i) {
     const uint t = row % p.n_tps;
     const uint s = row / p.n_tps;
     const uint block = uint(cell_blk[s * p.ncols + i]);
-    const float a = data_a[(s * p.n_blocks + block) * p.n_tps + t];
+    const float a = data_a[p.a_offset + (s * p.n_blocks + block) * p.n_tps + t];
     const float m = float(mask[(s * p.n_tps + t) * p.ncols + i]);
     return a + m;
 }
