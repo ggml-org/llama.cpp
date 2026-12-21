@@ -968,6 +968,24 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_mul_mv_id_q4_0_f32_8x_flat;
     cl_kernel kernel_mul_mv_id_q8_0_f32;
     cl_kernel kernel_mul_mv_id_q8_0_f32_flat;
+    // IQ experts, read as AoS blocks (ggml_cl_iq_moe_aos)
+    cl_kernel kernel_mul_mv_id_iq4_xs_f32 = nullptr;
+    // built from the dense mul_mv_<type>_f32 programs (same file, same options)
+    cl_kernel kernel_mul_mv_id_iq2_xxs_f32 = nullptr;
+    cl_kernel kernel_mul_mv_id_iq2_xs_f32  = nullptr;
+    cl_kernel kernel_mul_mv_id_iq2_s_f32   = nullptr;
+    cl_kernel kernel_mul_mv_id_iq1_m_f32   = nullptr;
+    cl_kernel kernel_mul_mv_id_iq3_xxs_f32 = nullptr;
+    cl_kernel kernel_mul_mv_id_iq3_s_f32   = nullptr;
+    // tiled MoE prefill GEMMs over AoS IQ experts (same program as the GEMV of the type)
+    cl_kernel kernel_gemm_moe_iq4_xs_f32_aos  = nullptr;
+    cl_kernel kernel_gemm_moe_iq4_xs_q8_1_dp4a = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_xxs_f32_aos = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_xs_f32_aos  = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_s_f32_aos   = nullptr;
+    cl_kernel kernel_gemm_moe_iq1_m_f32_aos   = nullptr;
+    cl_kernel kernel_gemm_moe_iq3_xxs_f32_aos = nullptr;
+    cl_kernel kernel_gemm_moe_iq3_s_f32_aos   = nullptr;
     cl_kernel kernel_mul_mv_id_f16_f32 = nullptr;
     cl_kernel kernel_mul_mv_id_mxfp4_f32;
     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;

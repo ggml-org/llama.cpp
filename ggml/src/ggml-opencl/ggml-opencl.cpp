@@ -1530,6 +1530,8 @@ static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    // a routing tensor of an earlier graph may share an address with one of this graph
+    backend_ctx->moe_reorder_ids = nullptr;
 
     ggml_cl_pin_self pin;
 
@@ -1951,6 +1953,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
             }
+            // an IQ expert stack stays AoS for MUL_MAT_ID; MUL_MAT runs the dense AoS GEMV on it
+            if (ggml_cl_iq_moe_aos(op->src[0])) {
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[1]);
+            }
             if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, op)) {
                 return true;
             }
@@ -2086,6 +2092,22 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (op->src[1]->type == GGML_TYPE_F32) {
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
+            }
+            // IQ experts: per-slot GEMV (and a tiled prefill GEMM on Adreno) over AoS expert blocks
+            if (op->src[0]->type == GGML_TYPE_IQ4_XS  || op->src[0]->type == GGML_TYPE_IQ2_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ2_XS  || op->src[0]->type == GGML_TYPE_IQ2_S   ||
+                op->src[0]->type == GGML_TYPE_IQ1_M   || op->src[0]->type == GGML_TYPE_IQ3_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ3_S) {
+#ifndef GGML_OPENCL_USE_ADRENO_KERNELS
+                // the 2-3 bit GEMVs read the codebook through the grid images the Adreno IQ
+                // GEMV loaders build
+                if (op->src[0]->type != GGML_TYPE_IQ4_XS && op->src[0]->type != GGML_TYPE_IQ1_M) {
+                    return false;
+                }
+#endif
+                return ggml_cl_iq_moe_aos(op->src[0]) &&
+                       op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
             }
             // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
             // the quantizations here currently do not - they are only supported by Adreno with certain shapes

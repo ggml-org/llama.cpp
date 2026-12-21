@@ -700,6 +700,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffers for MoE router table preprocess
     bool toggle_reorder = false;
+    // the routing table the post-router tables were last built from; cleared per graph
+    const ggml_tensor * moe_reorder_ids = nullptr;
     ggml_cl_buffer prealloc_post_router;
     ggml_cl_buffer prealloc_emap;
     ggml_cl_buffer prealloc_hist;
@@ -2588,6 +2590,7 @@ bool ggml_cl_iq3_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 bool ggml_cl_iq1_m_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq1_s_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq4_xs_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor);
 bool adreno_e17_compiler_quirks(const ggml_backend_opencl_context * backend_ctx);
 bool use_adreno_moe_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool enable_adreno_trans_weight(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);

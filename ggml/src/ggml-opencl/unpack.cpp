@@ -135,7 +135,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    if (tensor->type == GGML_TYPE_IQ3_S && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -195,7 +195,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_XXS) {
+    if (tensor->type == GGML_TYPE_IQ3_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -247,7 +247,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ1_M) {
+    if (tensor->type == GGML_TYPE_IQ1_M && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -345,7 +345,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_S) {
+    if (tensor->type == GGML_TYPE_IQ2_S && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -402,7 +402,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    if (tensor->type == GGML_TYPE_IQ2_XS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -451,7 +451,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -1233,7 +1233,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clReleaseMemObject(data_device));
         return;
     }
-    if (tensor->type == GGML_TYPE_IQ4_XS) {
+    if (tensor->type == GGML_TYPE_IQ4_XS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;

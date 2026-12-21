@@ -3322,6 +3322,23 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         GGML_LOG_CONT(".");
     }
 
+    // gemm_moe_iq4_xs_q8_1_dp4a (dp4a prefill GEMM over AoS iq4_xs experts)
+    if (backend_ctx->has_integer_dot) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_iq4_xs_q8_1_dp4a.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_iq4_xs_q8_1_dp4a.cl");
+#endif
+        cl_program prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
+
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_moe_iq4_xs_q8_1_dp4a", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
 
