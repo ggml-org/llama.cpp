@@ -289,8 +289,14 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     // only for the type and width this was measured with, one block, and if nobody else reads the logits
     const ggml_tensor * w = get_lm_head(*this, model);
+    // M3: the lm_head is shared with the target model; under tensor split it lives in a meta buffer
+    // whose tensor->data is a placeholder, not a real device pointer. The u4 partial kernel would read
+    // that placeholder and crash, so skip the partial path for meta-buffer weights (the full-logits
+    // path is semantically equivalent and was what ran before Q4_U was enabled under TP).
     const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
-        res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
+        res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w &&
+        w->buffer != nullptr &&
+        ggml_backend_dev_type(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer))) != GGML_BACKEND_DEVICE_TYPE_META;
 
     build_dflash2_selector(*this, model, inp_tokens, partial);
 }

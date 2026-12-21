@@ -1219,26 +1219,18 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 // Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it. Off with LLAMA_Q4U=0.
 static bool q4u_enabled() {
     const char * env = getenv("LLAMA_Q4U");
-    static int diag = 0;
-    if (diag < 3) {
-        diag++;
-        LLAMA_LOG_INFO("%s: [tp2-q4u-env] LLAMA_Q4U=%s -> enabled=%d\n", __func__, env ? env : "(null)", (int) (env == nullptr || atoi(env) != 0));
-    }
     return env == nullptr || atoi(env) != 0;
 }
+
+// Q4_U conversion stats, summarized once at the end of load_all_data
+static std::atomic<int64_t> g_q4u_converted_count{0};
+static std::atomic<int64_t> g_q4u_converted_bytes{0};
 
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
-
-    // [tp2] 诊断：create_tensor 入口（fprintf stderr 绕过日志系统）
-    static int diag_entry = 0;
-    if (diag_entry < 30) {
-        diag_entry++;
-        fprintf(stderr, "[tp2-entry] tensor=%s flags=%d\n", tn.str().c_str(), (int) flags);
-    }
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         const ctx_key key { buft, is_lazy };
@@ -1273,12 +1265,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     };
 
     auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
-        // [tp2] 诊断：buft_for_tensor 入口
-        static int diag_buft = 0;
-        if (diag_buft < 30) {
-            diag_buft++;
-            fprintf(stderr, "[tp2-buft] tensor=%s\n", tn.str().c_str());
-        }
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
                 return nullptr;
@@ -1476,27 +1462,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // buft can have changed above, and the host buffer type also belongs to the GPU
         buft_dev = ggml_backend_buft_get_device(buft);
-        // [tp2] 诊断：output.weight 的 type/buft/条件分量（fprintf stderr）
-        if (tn.str().find("output.weight") != std::string::npos) {
-            static int diag_out = 0;
-            if (diag_out < 4) {
-                diag_out++;
-                fprintf(stderr, "[tp2-out] tensor=%s type=%s op=%d mmap=%d no_alloc=%d files_empty=%d scale_meta=%d buft=%s dev_gpu=%d buft_is_dev_default=%d q4u_env=%s\n",
-                        t_meta->name, ggml_type_name(t_meta->type), (int) op, (int) use_mmap, (int) no_alloc, (int) files.empty(), (int) (scale_meta != nullptr),
-                        ggml_backend_buft_name(buft), buft_dev ? (int) (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) : -1,
-                        (int) (buft == (buft_dev ? ggml_backend_dev_buffer_type(buft_dev) : nullptr)),
-                        getenv("LLAMA_Q4U") ? getenv("LLAMA_Q4U") : "(null)");
-            }
-        }
+        // M3: the meta device (tensor-split TP) also supports the Q4_U matmul (its supports_op forwards to the
+        // simple devices), so allow the conversion for META bufts as well; the split-aware set path in load_all_data
+        // handles the Q4_U layout for split tensors.
+        const bool buft_is_dev_default = buft_dev && buft == ggml_backend_dev_buffer_type(buft_dev);
         if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
-                buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) && q4u_enabled()) {
-            // [tp2] 诊断：确认 Q4_U 转换在 tensor/row 分片模式下实际发生
-            static int q4u_diag_count = 0;
-            if (q4u_diag_count < 8) {
-                q4u_diag_count++;
-                LLAMA_LOG_INFO("%s: [tp2-q4u] tensor %s -> Q4_U (buft=%s dev_type=%d)\n",
-                        __func__, t_meta->name, ggml_backend_buft_name(buft), (int) ggml_backend_dev_type(buft_dev));
-            }
+                buft_dev && (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                             ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_META) && buft_is_dev_default && q4u_enabled()) {
             ggml_tensor t_q4u = *t_meta;
             t_q4u.type  = GGML_TYPE_Q4_U;
             t_q4u.nb[0] = ggml_type_size(GGML_TYPE_Q4_U);
@@ -1510,17 +1482,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
                 if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
                     *t_meta = t_q4u;
+                    g_q4u_converted_count++;
+                    g_q4u_converted_bytes += ggml_nelements(t_meta)/256 * Q4K_BLOCK_SIZE;
                 }
-            }
-        } else if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT) {
-            // [tp2] 诊断：条件不满足时打印各分量（前 8 个）
-            static int q4u_diag_miss = 0;
-            if (q4u_diag_miss < 8) {
-                q4u_diag_miss++;
-                LLAMA_LOG_INFO("%s: [tp2-q4u-miss] tensor %s type=%s mmap=%d no_alloc=%d files_empty=%d scale_meta=%d buft_dev=%p dev_gpu=%d buft_is_dev_default=%d q4u=%d\n",
-                        __func__, t_meta->name, ggml_type_name(t_meta->type), (int) use_mmap, (int) no_alloc, (int) files.empty(), (int) (scale_meta != nullptr),
-                        (void *) buft_dev, buft_dev ? (int) (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) : -1,
-                        (int) (buft == (buft_dev ? ggml_backend_dev_buffer_type(buft_dev) : nullptr)), (int) q4u_enabled());
             }
         }
 
@@ -1984,15 +1948,9 @@ bool llama_model_loader::load_all_data(
                 }));
             }
 
-            // [tp2] 诊断：load_all_data 里 output.weight 的类型
-            if (std::string(ggml_get_name(cur)).find("output.weight") != std::string::npos) {
-                static int diag_load = 0;
-                if (diag_load < 4) {
-                    diag_load++;
-                    fprintf(stderr, "[tp2-load] tensor=%s cur_type=%s weight_type=%s\n",
-                            ggml_get_name(cur), ggml_type_name(cur->type), ggml_type_name(weight->tensor->type));
-                }
-            }
+            // M3: Q4_U weights under a meta (tensor-split) buffer keep using this loop: the sets use
+            // whole-stream coordinates and the meta backend translates them to per-rank shard offsets
+            // (see the Q4_U branch of ggml_backend_meta_buffer_set_tensor).
             if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
                 const int64_t nu       = cur->ne[0]/256;
                 const int64_t n_groups = cur->ne[1]/16;
@@ -2162,6 +2120,11 @@ bool llama_model_loader::load_all_data(
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
             }
+        }
+        // M3: single controlled summary of the Q4_U conversions
+        if (g_q4u_converted_count > 0) {
+            LLAMA_LOG_INFO("%s: Q4_U: %lld tensors converted, %.1f MB of Q4_K source data\n", __func__,
+                (long long) g_q4u_converted_count.load(), (double) g_q4u_converted_bytes.load()/(1024.0*1024.0));
         }
         if (progress_callback) {
             // Even though the model is done loading, we still honor

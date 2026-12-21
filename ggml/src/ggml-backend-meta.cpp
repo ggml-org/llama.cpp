@@ -1622,15 +1622,113 @@ static void ggml_backend_meta_buffer_memset_tensor(
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    // [tp2] 诊断：定位断言失败的 tensor（MIRRORED 之外所有轴都打印一次）
-    static int diag_count = 0;
-    if (diag_count < 4 && split_state.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-        diag_count++;
-        GGML_LOG_ERROR("[tp2-set_tensor] tensor=%s axis=%d ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] offset=%zu size=%zu type=%s\n",
-            tensor->name, (int) split_state.axis, (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
-            tensor->nb[0], tensor->nb[1], tensor->nb[2], tensor->nb[3], offset, size, ggml_type_name(tensor->type));
-    }
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+
+    // M3: Q4_U weights under a tensor split. The Q4_U stream layout is xq || xd || xm where every
+    // (row-group ig, column-block u) cell holds 16 rows x 256 columns interleaved for the INT4 tensor
+    // cores (2048B of xq, 64B of xd, 16B of xm per cell). Both split axes cut on cell boundaries
+    // (split points are multiples of 16 rows / 256 columns), but the generic branches below cannot slice
+    // this layout: the whole-tensor branch assumes one contiguous chunk per rank laid out in stream
+    // order, and the AXIS_0 branch cuts at row-byte granularity.
+    //
+    // Loader contract (llama-model-loader.cpp Q4_U branch): it converts group-aligned slices into a
+    // temporary buffer laid out slice-locally as xq || xd || xm, then calls set three times with
+    //   data = tmp + <slice-local segment start>, offset = <global stream coordinate>, size = <segment bytes>.
+    // So here: `data` already points at the slice-local segment start; offset/size are global stream
+    // coordinates. Source indexing must be local to [ig0, ig0 + n_ig) (the slice's groups).
+    if (tensor->type == GGML_TYPE_Q4_U
+            && (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1)
+            && split_state.n_segments == 1 && split_state.nr[0] == 1) {
+        GGML_ASSERT(size > 0);
+        GGML_ASSERT(tensor->ne[0] % 256 == 0 && tensor->ne[1] % 16 == 0);
+
+        const int64_t nu       = tensor->ne[0]/256;   // Q4_K blocks per row
+        const int64_t n_groups = tensor->ne[1]/16;    // row groups (full tensor)
+        const int64_t nt       = n_groups*nu*16;      // Q4_K blocks in the full tensor
+        const size_t  cell[3]  = { 2048, 64, 16 };    // bytes per (ig, u) cell in xq / xd / xm
+
+        // Stream segments of the FULL tensor: xq = nt*128 B, xd = nt*4 B, xm = nt B.
+        const size_t  seg_end[3]  = { (size_t) nt*128, (size_t) nt*132, (size_t) nt*133 };
+        const size_t  seg_base[3] = { 0, (size_t) nt*128, (size_t) nt*132 };
+
+        int seg = -1;
+        if (offset + size <= seg_end[0]) {
+            seg = 0;
+        } else if (offset >= seg_end[0] && offset + size <= seg_end[1]) {
+            seg = 1;
+        } else if (offset >= seg_end[1] && offset + size <= seg_end[2]) {
+            seg = 2;
+        } else {
+            GGML_ABORT("fatal error: Q4_U set spans stream segments");
+        }
+
+        const size_t group_bytes = (size_t) nu*cell[seg];
+        GGML_ASSERT(offset % group_bytes == 0);
+        GGML_ASSERT(size % group_bytes == 0);
+        const int64_t ig0  = (offset - seg_base[seg])/group_bytes; // first group of the set (global)
+        const int64_t n_ig = size/group_bytes;                     // groups covered by the set
+        GGML_ASSERT(ig0 + n_ig <= n_groups);
+
+        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+            // rows (ne[1]) split: rank j owns row groups [ig_lo, ig_hi); the set covers whole row groups.
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                GGML_ASSERT(simple_tensor != nullptr);
+                const int64_t share = split_state.ne[j];
+                if (share == 0) {
+                    continue;
+                }
+                GGML_ASSERT(share % 16 == 0);
+                int64_t ig_lo = 0;
+                for (size_t jj = 0; jj < j; jj++) {
+                    ig_lo += split_state.ne[jj]/16;
+                }
+                const int64_t ig_hi = ig_lo + share/16;
+                const int64_t a = std::max<int64_t>(ig0, ig_lo);
+                const int64_t b = std::min<int64_t>(ig0 + n_ig, ig_hi);
+                if (a >= b) {
+                    continue;
+                }
+                // rank-local stream: xq || xd || xm with the rank's own group count (share/16)
+                const int64_t nt_r   = (share/16)*nu*16;
+                const size_t  base_r = seg == 0 ? 0 : (seg == 1 ? (size_t) nt_r*128 : (size_t) nt_r*132);
+                const size_t  len    = (size_t) (b - a)*nu*cell[seg];
+                // source: `data` points at the slice-local segment start; index by local group
+                const size_t  src_off = (size_t) (a - ig0)*nu*cell[seg];
+                ggml_backend_tensor_set(simple_tensor,
+                    (const char *) data + src_off,
+                    base_r + (size_t) (a - ig_lo)*nu*cell[seg], len);
+            }
+        } else {
+            // columns (ne[0]) split: rank j owns column blocks [u_lo, u_hi) of every row group.
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                GGML_ASSERT(simple_tensor != nullptr);
+                const int64_t share = split_state.ne[j];
+                if (share == 0) {
+                    continue;
+                }
+                GGML_ASSERT(share % 256 == 0);
+                int64_t u_lo = 0;
+                for (size_t jj = 0; jj < j; jj++) {
+                    u_lo += split_state.ne[jj]/256;
+                }
+                const int64_t nu_r  = share/256;
+                // rank-local stream: xq/xd/xm hold the rank's nu_r blocks per group,
+                // with the FULL tensor's group count (column split keeps all rows)
+                const int64_t nt_r   = n_groups*nu_r*16;
+                const size_t  base_r = seg == 0 ? 0 : (seg == 1 ? (size_t) nt_r*128 : (size_t) nt_r*132);
+                const size_t  len    = (size_t) nu_r*cell[seg];
+                for (int64_t ig = ig0; ig < ig0 + n_ig; ig++) {
+                    const size_t src_off = (size_t) ((ig - ig0)*nu + u_lo)*cell[seg];
+                    ggml_backend_tensor_set(simple_tensor,
+                        (const char *) data + src_off,
+                        base_r + (size_t) ig*nu_r*cell[seg], len);
+                }
+            }
+        }
+        return;
+    }
 
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
         GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
@@ -2695,6 +2793,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    // M3: env-gated AR accounting (GGML_TP2_AR_LOG=1), per graph evaluation
+    static const int tp2_ar_log = getenv("GGML_TP2_AR_LOG") ? atoi(getenv("GGML_TP2_AR_LOG")) : 0;
+    size_t ar_calls = 0, ar_bytes = 0;
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
@@ -2705,6 +2807,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+            if (tp2_ar_log) {
+                ggml_cgraph * c0 = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
+                struct ggml_tensor * node0 = c0->nodes[c0->n_nodes - 1];
+                const int64_t ne = ggml_nelements(node0);
+                ar_calls++;
+                ar_bytes += (size_t) ne * ggml_type_size(node0->type);
+                if (ar_calls <= 4) {
+                    fprintf(stderr, "[tp2-ar] uid=%d subgraph=%zu/%zu AR#%zu ne=%lld type=%s bytes=%zu\n",
+                        (int) cgraph->uid, i, backend_ctx->n_subgraphs, ar_calls,
+                        (long long) ne, ggml_type_name(node0->type), (size_t) ne * ggml_type_size(node0->type));
+                }
+            }
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
@@ -2724,6 +2838,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
             }
         }
+    }
+    if (tp2_ar_log && ar_calls > 0) {
+        fprintf(stderr, "[tp2-ar] SUMMARY uid=%d n_subgraphs=%zu ar_calls=%zu ar_bytes_total=%zu avg_bytes=%zu\n",
+            (int) cgraph->uid, backend_ctx->n_subgraphs, ar_calls, ar_bytes, ar_bytes/ar_calls);
     }
     return GGML_STATUS_SUCCESS;
 }
