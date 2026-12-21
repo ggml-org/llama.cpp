@@ -1393,6 +1393,9 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
+    // with K/V in the --kv-offload-dir file, read only the kv_rows rows (see the definition)
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
