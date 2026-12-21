@@ -1978,6 +1978,95 @@ const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaS
     return dst;
 }
 
+// Two Q4_1 mat-vecs with the same single-token activation. Each warp handles one row of both
+// weights and loads the activation q8_1 blocks once, so attention Q and gate share the input load.
+static __global__ void mul_mat_vec_q_q4_1_2out(
+        const void * __restrict__ vx0_ptr, const void * __restrict__ vx1_ptr,
+        const block_q8_1 * __restrict__ vy,
+        void * __restrict__ dst0_ptr, void * __restrict__ dst1_ptr,
+        const uint32_t ncols_x, const int nrows_dst,
+        const uint32_t stride_row_x, const ggml_type type_dst) {
+    constexpr int qk = QK4_1;
+    constexpr int qi = QI4_1;
+    constexpr int vdr = VDR_Q4_1_Q8_1_MMVQ;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (tid % (qi / vdr));
+        const int kbx0 = row0 * stride_row_x + kbx;
+
+        float d0, d1;
+        vec_dot_q4_1_q8_1_2weights(vx0_ptr, vx1_ptr, &vy[kby], kbx0, kqs, d0, d1);
+        sum0 += d0;
+        sum1 += d1;
+    }
+
+    sum0 = warp_reduce_sum<warp_size>(sum0);
+    sum1 = warp_reduce_sum<warp_size>(sum1);
+
+    if (tid == 0 && row0 < nrows_dst) {
+        if (type_dst == GGML_TYPE_F32) {
+            float * dst0 = (float *) dst0_ptr;
+            float * dst1 = (float *) dst1_ptr;
+            dst0[row0] = sum0;
+            dst1[row0] = sum1;
+        } else {
+            nv_bfloat16 * dst0 = (nv_bfloat16 *) dst0_ptr;
+            nv_bfloat16 * dst1 = (nv_bfloat16 *) dst1_ptr;
+            dst0[row0] = ggml_cuda_cast<nv_bfloat16>(sum0);
+            dst1[row0] = ggml_cuda_cast<nv_bfloat16>(sum1);
+        }
+    }
+}
+
+void ggml_cuda_mul_mat_vec_q_2out(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
+        ggml_tensor * dst_a, ggml_tensor * dst_b) {
+    GGML_ASSERT(src0_a->type == GGML_TYPE_Q4_1 && src0_b->type == GGML_TYPE_Q4_1);
+    GGML_ASSERT(src0_a->ne[0] == src0_b->ne[0] && src0_a->ne[1] == src0_b->ne[1]);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(dst_a->type == dst_b->type && (dst_a->type == GGML_TYPE_F32 || dst_a->type == GGML_TYPE_BF16));
+    GGML_ASSERT(ggml_is_contiguous(src0_a) && ggml_is_contiguous(src0_b));
+
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    if (src1_q8_1_d == nullptr) {
+        const size_t ts_src1 = ggml_type_size(src1->type);
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+        src1_q8_1.alloc(ne10_padded * sizeof(block_q8_1) / QK8_1);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
+        src1_q8_1_d = src1_q8_1.get();
+    }
+
+    const int64_t ts_src0 = ggml_type_size(src0_a->type);
+    const int64_t stride_row_x = src0_a->nb[1] / ts_src0;
+    const int nrows = src0_a->ne[1];
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    mul_mat_vec_q_q4_1_2out<<<dim3(nrows), dim3(warp_size), 0, stream>>>(
+        src0_a->data, src0_b->data, (const block_q8_1 *) src1_q8_1_d,
+        dst_a->data, dst_b->data, (uint32_t) src0_a->ne[0], nrows,
+        (uint32_t) stride_row_x, dst_a->type);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {

@@ -155,7 +155,7 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_Q5_1:    return ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>;
         case GGML_TYPE_Q8_0:    return ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback, has_fusion>;
         case GGML_TYPE_TQ1_0:   return ggml_cuda_mmq_load_tiles_tq1_0<type, J, fallback>;
-        case GGML_TYPE_TQ2_0:   return ggml_cuda_mmq_load_tiles_tq2_0<type, J, fallback>;
+        case GGML_TYPE_TQ2_0:   return ggml_cuda_mmq_load_tiles_tq2_0<type, J, fallback, has_fusion>;
         case GGML_TYPE_Q2_K:    return ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>;
         case GGML_TYPE_Q3_K:    return ggml_cuda_mmq_load_tiles_q3_K<type, J, fallback>;
         case GGML_TYPE_Q4_K:    return ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, has_fusion>;
@@ -365,7 +365,7 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
 
-#ifdef TURING_MMA_AVAILABLE
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr bool fusion_available = true;
 #else
     constexpr bool fusion_available = false;

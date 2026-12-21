@@ -20,6 +20,11 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 // whether ggml_cuda_mul_mat_vec_q_group has a kernel for this weight type
 bool ggml_cuda_mul_mat_vec_q_group_supports_type(ggml_type type);
 
+// Two independent Q4_1 mat-vecs over the same single-token activation (e.g. attention Q and gate).
+void ggml_cuda_mul_mat_vec_q_2out(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
+    ggml_tensor * dst_a, ggml_tensor * dst_b);
+
 // Lazily expands TQ1_58 tensors into a device-side TQ2_0 shadow buffer (same trits,
 // 2-bit codes in 66-byte blocks) so the optimized ternary MMVQ/MMQ/convert kernels can be used.
 const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream);

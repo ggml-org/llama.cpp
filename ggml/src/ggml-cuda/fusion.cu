@@ -270,8 +270,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    // The fused write-back relies on the MMA accumulator layout.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return turing_mma_available(cc) || amd_wmma_available(cc);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
@@ -2172,9 +2173,53 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// Two Q4_1 MUL_MATs over the same single-token activation (attention Q and gate).
+static int ggml_cuda_try_fuse_mul_mat_pair(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    ggml_tensor * a = cgraph->nodes[i];
+    ggml_tensor * b = cgraph->nodes[i + 1];
+    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || !a->src[0] || !b->src[0] ||
+        !a->src[1] || a->src[1] != b->src[1]) {
+        return 0;
+    }
+    if (a->src[0]->type != GGML_TYPE_Q4_1 || b->src[0]->type != GGML_TYPE_Q4_1 ||
+        !ggml_are_same_shape(a->src[0], b->src[0]) || !ggml_are_same_shape(a, b) ||
+        a->type != b->type || a->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1 ||
+        !ggml_is_contiguous(a->src[0]) || !ggml_is_contiguous(b->src[0]) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+        a->src[0]->nb[1] != b->src[0]->nb[1] || a->src[0]->nb[2] != b->src[0]->nb[2] || a->src[0]->nb[3] != b->src[0]->nb[3] ||
+        ggml_get_src_scale(a, 0) || ggml_get_src_scale(b, 0)) {
+        return 0;
+    }
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) ||
+        !ggml_cuda_should_use_mmvq(GGML_TYPE_Q4_1, cc, a->ne[1]) ||
+        ggml_cuda_should_use_mmq_few(a->src[0], a->src[1], nullptr, a, cc)) {
+        return 0;
+    }
+
+    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+    const int     outs[] = { i, i + 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, outs, 2) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outs, 2, a->src[1])) {
+        return 0;
+    }
+
+    ggml_cuda_mul_mat_vec_q_2out(*cuda_ctx, a->src[0], b->src[0], a->src[1], a, b);
+    return 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_mul_mat_pair(cuda_ctx, cgraph, i)) {
         return n;
     }
 

@@ -90,6 +90,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
 
+            // Compute the attention gate projection next to Q for all layers except the last
+            // (the last layer slices attn_inp with inp_out_ids before its gate projection).
+            ggml_tensor * gate = nullptr;
+            if (il < n_layer - 1) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+                ggml_build_forward_expand(gf, gate);
+            }
+
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
@@ -119,8 +128,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);
@@ -171,13 +182,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     // lm_head, followed by output multiplier
     cur = build_lora_mm(model.output, cur);
-    cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
 
     // Final logit tanh softcap (from gemma3.cpp).
     if (hparams.f_final_logit_softcapping) {
-        cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+    } else {
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
     }
 
     cb(cur, "result_output", -1);

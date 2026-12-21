@@ -1058,6 +1058,29 @@ static __device__ __forceinline__ void vec_dot_q4_1_q8_1_2rows(
     out1 = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v1, u, bq1->dm, bq8_1->ds);
 }
 
+static __device__ __forceinline__ void vec_dot_q4_1_q8_1_2weights(
+        const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+        float & out0, float & out1) {
+    const block_q4_1 * bq0 = (const block_q4_1 *) vbq0 + kbx;
+    const block_q4_1 * bq1 = (const block_q4_1 *) vbq1 + kbx;
+
+    int v0[VDR_Q4_1_Q8_1_MMVQ];
+    int v1[VDR_Q4_1_Q8_1_MMVQ];
+    int u[2*VDR_Q4_1_Q8_1_MMVQ];
+
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
+        v0[i]    = get_int_b4(bq0->qs, iqs + i);
+        v1[i]    = get_int_b4(bq1->qs, iqs + i);
+        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+    }
+
+    out0 = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v0, u, bq0->dm, bq8_1->ds);
+    out1 = vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v1, u, bq1->dm, bq8_1->ds);
+}
+
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {

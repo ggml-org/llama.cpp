@@ -35,6 +35,17 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   paired dot-product helpers share activation loads across the two rows.
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
+- Attention Q/gate fusion: the Muse Glimmer graph places the gate projection
+  next to Q for all layers except the last, and a dedicated RDNA3.5 MMVQ kernel
+  computes both Q4_1 projections in one launch with one q8_1 activation load.
+  The text outputs match the unfused path. Because Q4_1 is already bandwidth
+  bound, the TG effect is small; the fusion removes one kernel launch and one
+  activation quantization per layer.
+- FFN MMQ fusion: TQ2_0 is enabled in the AMD WMMA MMQ gate/up/GLU fusion path,
+  which avoids two separate FFN gate/up launches and fuses the GLU epilogue.
+- Small-kernel fusion: the final logit scale is folded into the existing
+  SCALE -> TANH -> SCALE softcap fusion. The existing RMS norm/scale/residual,
+  RoPE/cache, and sigmoid/multiply fusions remain active.
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
 
@@ -91,19 +102,21 @@ A separate official-compatible mmproj GGUF also works with the text-only model.
 ## Measured on this machine
 
 AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads, -ngl 99,
-all 53/53 layers on ROCm0 (llama-bench, 3 repetitions):
+all 53/53 layers on ROCm0 (llama-bench; PP/TG 5 repetitions, KV tests 3):
 
-- default F16 KV: pp128 = 339.31 +- 14.38 t/s, tg64 = 21.78 +- 0.10 t/s
-- Q4_0 4-bit KV + FlashAttention: pp128 = 335.98 +- 13.05 t/s, tg64 = 21.12 +- 0.38 t/s
-- short-prompt reference (default KV): pp16 = 181.25 +- 3.04 t/s, pp64 = 276.97 +- 7.57 t/s
+- default F16 KV: pp128 = 352.80 +- 11.09 t/s, tg64 = 21.68 +- 0.33 t/s
+- Q4_0 4-bit KV + FlashAttention: pp128 = 345.29 +- 5.42 t/s, tg64 = 21.53 +- 0.19 t/s
+- short-prompt reference (default KV): pp16 = 180.37 +- 0.69 t/s, pp64 = 297.00 +- 1.42 t/s
 - CPU direct ternary-state LUT (32 threads): about 1.84 s/token (0.54 tok/s)
 - CPU dequantizing path before the LUT change: about 2.0 s/token
 
-The previous commit measured pp128 = 283.12 +- 8.31 t/s and tg64 = 21.15 +- 0.11 t/s.
+The previous commit measured pp128 = 339.31 +- 14.38 t/s and tg64 = 21.78 +- 0.10 t/s.
 The initial TQ1_58 GPU build measured pp128 = 151.39 +- 1.67 t/s and tg64 = 19.86 +- 0.03 t/s.
 The prompt-processing gain comes from keeping the ternary FFN in the MMQ kernel
-and using the faster TQ2_0 shadow layout. The decode gain comes from the paired
-two-row MMVQ dot products and the VDR=4 Q4_1 path.
+using the faster TQ2_0 shadow layout, and enabling the fused TQ2_0 gate/up/GLU
+MMQ path. The decode gain comes from the paired two-row MMVQ dot products and
+the VDR=4 Q4_1 path. The Q/gate and softcap fusions reduce launches but have a
+small effect on decode because Q4_1 weight bandwidth dominates.
 
 Measured device copy bandwidth on this machine is about 209 GB/s total
 (read+write), and a read-only kernel reaches about 239 GB/s, consistent with the

@@ -45,7 +45,7 @@ static constexpr __host__ bool ggml_cuda_mmq_needs_fallback(const int64_t nrows_
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
-        type == GGML_TYPE_NVFP4;
+        type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_TQ1_58 || type == GGML_TYPE_NVFP4;
 }
 
 void ggml_cuda_mul_mat_q(
