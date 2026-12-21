@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "common-float.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
@@ -453,6 +454,33 @@ static __device__ __forceinline__ void dequantize_iq1_m(const void * vx, const i
 }
 
 template<typename dst_t>
+static __device__ __forceinline__ void dequantize_q4_table(const uint8_t * q4, const int8_t * table, const float d, dst_t * y, const float post_scale = 1.0f) {
+#if defined(GGML_USE_HIP)
+    // Packed lookups can increase VGPR pressure in BF16 GET_ROWS on HIP.
+    if constexpr (!std::is_same_v<dst_t, nv_bfloat16>) {
+        // IQ4_NL and MXFP4 blocks do not guarantee 4-byte alignment.
+        int packed;
+        memcpy(&packed, q4, sizeof(packed));
+        const int2 v = get_int_from_table_16(packed, table);
+        const int8x4_t lo = __builtin_bit_cast(int8x4_t, v.x);
+        const int8x4_t hi = __builtin_bit_cast(int8x4_t, v.y);
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            y[j+ 0] = ggml_cuda_cast<dst_t>(d * lo[j] * post_scale);
+            y[j+16] = ggml_cuda_cast<dst_t>(d * hi[j] * post_scale);
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+
+    for (int j = 0; j < 4; ++j) {
+        y[j+ 0] = ggml_cuda_cast<dst_t>(d * table[q4[j] & 0xf] * post_scale);
+        y[j+16] = ggml_cuda_cast<dst_t>(d * table[q4[j] >>  4] * post_scale);
+    }
+}
+
+template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
     const block_iq4_nl * x = (const block_iq4_nl *) vx + ibs*(QK_K/QK4_NL);
@@ -462,10 +490,7 @@ static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const 
     dst_t * y = yy + 32*ib + 4*il;
     const uint8_t  * q4 = x[ib].qs + 4*il;
     const float d = (float)x[ib].d;
-    for (int j = 0; j < 4; ++j) {
-        y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] >>  4]);
-    }
+    dequantize_q4_table(q4, kvalues_iq4nl, d, y);
 }
 
 template<typename dst_t>
@@ -477,10 +502,7 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
     dst_t * y = yy + 32*ib + 4*il;
     const uint8_t  * q4 = x[ibs].qs + 16*ib + 4*il;
     const float d = (float)x[ibs].d * ((((x[ibs].scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((x[ibs].scales_h >> 2*ib) & 3) << 4)) - 32);
-    for (int j = 0; j < 4; ++j) {
-        y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] >>  4]);
-    }
+    dequantize_q4_table(q4, kvalues_iq4nl, d, y);
 }
 
 template<typename dst_t>
@@ -493,8 +515,5 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
     dst_t * y = yy + 32*ib + 4*il;
     const uint8_t  * q4 = x[ib].qs + 4*il;
     const float d = ggml_cuda_e8m0_to_fp32(x[ib].e);
-    for (int j = 0; j < 4; ++j) {
-        y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
-        y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
-    }
+    dequantize_q4_table(q4, kvalues_mxfp4, d, y, 0.5f);
 }
