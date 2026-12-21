@@ -108,6 +108,23 @@ struct ggml_cuda_concurrent_event {
         other.fork_event = nullptr;
     }
 
+    int fusion_end(const ggml_cgraph * graph, int first, int stream_no) const {
+        for (int i = first + 1; i < graph->n_nodes; ++i) {
+            const ggml_tensor * node = graph->nodes[i];
+            if (node == join_node) {
+                return i;
+            }
+            if (ggml_cuda_is_view_or_noop(node)) {
+                continue;
+            }
+            const auto stream = stream_mapping.find(node);
+            if (stream == stream_mapping.end() || stream->second != stream_no) {
+                return i;
+            }
+        }
+        return graph->n_nodes;
+    }
+
     // 1. check if any branches write to overlapping memory ranges (except the join node)
     // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
     // we assume all nodes have the same buffer
