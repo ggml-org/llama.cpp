@@ -98,7 +98,7 @@ static void group_norm_f32(const float* x, float* dst, const int64_t group_size,
     float mean = tmp / count;
     if (block_size > WARP_SIZE) {
         // All subgroups must finish reading the mean before reusing the scratch space for variance.
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
     }
     tmp = 0.0f;
 
