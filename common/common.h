@@ -996,7 +996,8 @@ std::filesystem::path fs_get_legacy_config_directory();
 // what llama writes on its own: $LLAMA_HOME, else ~/.llama (%LOCALAPPDATA%\llama on windows)
 std::filesystem::path fs_get_data_directory();
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
+// owner_only: other users cannot read the file (no effect on windows)
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only = false);
 
 //
 // TTY utils

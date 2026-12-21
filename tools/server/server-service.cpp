@@ -169,7 +169,8 @@ void server_service_lock::write() const {
         {"build", build},
         {"args",  args},
     };
-    fs_write_atomic(server_service_lock_path(), data.dump(2));
+    // the args can hold an API key
+    fs_write_atomic(server_service_lock_path(), data.dump(2), /* owner_only */ true);
 }
 
 void server_service_lock::remove(bool force) {

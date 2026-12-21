@@ -914,7 +914,7 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only) {
     // a random suffix gives every writer its own temporary file, across processes and containers
     std::random_device rd;
     const uint64_t id = ((uint64_t) rd() << 32) | rd();
@@ -928,6 +928,17 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     }
 
     std::ofstream file(path_tmp, std::ios::binary);
+#if !defined(_WIN32)
+    if (owner_only && file.is_open()) {
+        // before the data is written, the rename keeps the permissions
+        std::filesystem::permissions(path_tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+        if (ec) {
+            file.setstate(std::ios::failbit);
+        }
+    }
+#else
+    (void) owner_only;
+#endif
     file << data;
     file.close();
 
