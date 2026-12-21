@@ -539,6 +539,13 @@ public:
         return op->op == GGML_OP_GET_ROWS && tensor == op->src[1] && op->src[0]->op == GGML_OP_NONE;
     }
 
+    // Gemma 4 supplies a single padding ID for the whole image batch (TAG_GEMMA4_IMG_PADDING).
+    // A one-token text batch has the same shape but must still use the normal chunk layout.
+    static bool is_inp_tok_broadcast(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return op && tensor && is_inp_tok(tensor, op) && tensor->type == GGML_TYPE_I32 &&
+               op->ne[1] == 1 && ggml_nelements(tensor) == 1 && std::strcmp(op->name, "inp_per_layer_multimodal") == 0;
+    }
+
     static bool is_inp_pos(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_ROPE && tensor == op->src[1];
     }

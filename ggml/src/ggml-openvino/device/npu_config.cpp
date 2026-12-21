@@ -141,6 +141,12 @@ ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
 
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder) {
     ov::AnyMap prefill_config = base;
+    // Encoders run once as a prefill. Their base has no NPUW keys and they have no attention history.
+    if (decoder.get_model_params().is_cacheless_attn && ggml_openvino_is_npu()) {
+        ggml_openvino_apply_config_overrides(prefill_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"),
+                                             "NPU_ENCODER");
+        return prefill_config;
+    }
     if (ggml_openvino_npu_hfa_prefill_enabled()) {
         prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = decoder.get_hfa_history_input_name();
         prefill_config["NPUW_ONLINE_PIPELINE"] = "REP";

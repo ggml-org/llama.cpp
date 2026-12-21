@@ -278,7 +278,7 @@ Notes:
 - `NPU_COMPILER_TYPE`: models with `GATED_DELTA_NET` layers (Qwen3.5) compile with `PLUGIN` unless the user sets this property.
 - `GGML_OPENVINO_CACHE_DIR` sets only `NPUW_CACHE_DIR` on the NPU, and the backend keeps the default `CACHE_MODE`. With `CACHE_MODE=OPTIMIZE_SIZE`, the NPU plugin compiles the NPUW parts with weights separation, which fails for them.
 - With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`: no `CACHE_DIR` and no `CACHE_MODE`, `ENABLE_WEIGHTLESS=YES` at compilation, and `NPUW_WEIGHTS_BANK` names a bank of the model (`ggml-wl-model-<fingerprint>` or `ggml-wl-shared-<fingerprints>`). This overrides the same properties in `GGML_OPENVINO_NPU_CONFIG`.
-- Graphs without a KV cache compile without NPUW: the backend removes `NPU_USE_NPUW` and the `NPUW_*` keys for them.
+- Graphs without a KV cache, such as the Gemma 4 vision encoder, compile without NPUW by default. After removing `NPU_USE_NPUW` and the `NPUW_*` keys, the backend applies `GGML_OPENVINO_NPU_ENCODER_CONFIG` (`KEY=VALUE,...`) to these graphs only. For example, `GGML_OPENVINO_NPU_ENCODER_CONFIG=NPU_COMPILER_TYPE=PLUGIN` changes the encoder compiler without changing the language model.
 - Compiled model cache on the NPU: see [NPU: gemma-4 E2B example](COOKBOOK.md#npu-gemma-4-e2b-example).
 
 Graphs with a MoE block (softmax router and SwiGLU experts, translated into the batched form that NPUW recognizes) also get the properties below, and `NPUW_UNFOLD_IREQS=NO`. They make NPUW run only the routed experts, with the router on the host (the `HOST_ROUTED` mode of `NPUW_LLM_*_MOE_HINT`). `GGML_OPENVINO_NPU_CONFIG` can change them. The decode graph with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` is an exception: see its note in [Experimental options](#experimental-options).

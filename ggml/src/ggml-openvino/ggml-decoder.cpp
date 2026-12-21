@@ -1863,7 +1863,7 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
 
     if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
         // tokens or positions
-        if (m_is_static && m_model_params.is_cacheless_attn) {
+        if (m_is_static && (m_model_params.is_cacheless_attn || is_inp_tok_broadcast(input, op))) {
             input_shape = ov::PartialShape{get_shape(input)};
         } else {
             int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
@@ -2070,8 +2070,9 @@ void GgmlOvDecoder::add_extra_inputs() {
             if (is_host_gather_rows(info.node)) {
                 const std::string name = std::string(host_rows_prefix) + info.node_name;
                 m_host_gather_rows[name] = info.node;
+                const size_t rows = is_inp_tok_broadcast(info.node->src[1], info.node) ? 1 : get_static_n_tokens();
                 m_model_extra_inputs[name] = {ov::element::f32,
-                                              ov::Shape{1, 1, (size_t) get_static_n_tokens(), (size_t) info.node->ne[0]},
+                                              ov::Shape{1, 1, rows, (size_t) info.node->ne[0]},
                                               0,
                                               true,
                                               {},
@@ -2137,7 +2138,7 @@ void GgmlOvDecoder::add_extra_inputs() {
                             /*force_parameter=*/true);
         }
     }
-    if (m_is_static && m_is_prefill && ggml_openvino_npu_hfa_prefill_enabled()) {
+    if (m_is_static && m_is_prefill && !m_model_params.is_cacheless_attn && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
         }
@@ -3435,7 +3436,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 continue;
             }
             if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_get_rows_input_idx(src, node)) {
-                m_node_dynamic_dims[src] = 0;
+                m_node_dynamic_dims[src] = m_is_static && is_inp_tok_broadcast(src, node) ? -1 : 0;
                 continue;
             }
             if (is_inp_scale_rows(src, node) || is_inp_embd_leaf(src, node)) {

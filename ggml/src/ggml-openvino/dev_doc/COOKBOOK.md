@@ -33,6 +33,7 @@
   - [Qwen MTP on the CPU and the GPU](#qwen-mtp-on-the-cpu-and-the-gpu)
   - [Muse-Glimmer-30B with a DFlash draft on the GPU](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu)
 - [Image input](#image-input)
+    - [Gemma 4 E2B on the NPU](#gemma-4-e2b-on-the-npu)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
   - [Embeddings](#embeddings)
   - [Reranking](#reranking)
@@ -1176,11 +1177,11 @@ export GGML_OPENVINO_ROPE_SINCOS=device_f32     # long prompts
 
 ## Image input
 
-Use when: you send an image or an audio file with the prompt. Image and audio input is experimental. Use the CPU or the GPU; the NPU is a work in progress.
+Use when: you send an image or an audio file with the prompt. Image and audio input are experimental. The CLI examples use the CPU or GPU. For Gemma 4 E2B image input on the NPU, use the [server example](#gemma-4-e2b-on-the-npu).
 
 - Internals: [Multimodal](README.md#multimodal). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - The projector (mmproj) file is in the same Hugging Face repository as the model. See [Models used](#models-used).
-- llama-server with four slots was validated with the unified and the split KV cache.
+- On the CPU and the GPU, llama-server with four slots was validated with the unified and the split KV cache. The NPU example uses one slot.
 
 Gemma 4 E2B image input on the GPU (or the CPU):
 
@@ -1213,6 +1214,44 @@ export GGML_OPENVINO_DEVICE=GPU
 ```
 
 Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK ON MOON". The answer names the headline or the moon landing. `tools/mtmd/test-2.mp3` starts with "The New York Times from July 21st, 1969".
+
+### Gemma 4 E2B on the NPU
+
+Tested on Windows with OpenVINO 2026.5.1 and Intel AI Boost NPU 5010. Put the Unsloth Gemma 4 E2B `Q4_0` model and its matching `mmproj-F16.gguf` in `C:\models\gemma4`. Do not use the identically named Qwen projector.
+
+In a fresh PowerShell session with OpenVINO set up, leave both `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` and `GGML_OPENVINO_CACHE_DIR` unset. Keep projector offload enabled.
+
+```powershell
+$env:GGML_OPENVINO_DEVICE = 'NPU'
+$env:GGML_OPENVINO_PREFILL_CHUNK_SIZE = '512'
+$env:GGML_OPENVINO_NPU_HOST_GATHER = '1'
+$env:GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT = 'q8_0_c'
+$env:GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB = '128'
+$env:GGML_OPENVINO_REDUCE_COMPILE_MEM = '1'
+$env:GGML_OPENVINO_KV_ONLY_PREFILL = '1'
+.\build\ReleaseOV\bin\llama-server.exe -m C:\models\gemma4\gemma-4-E2B-it-Q4_0.gguf `
+    --mmproj C:\models\gemma4\mmproj-F16.gguf -c 4096 -np 1 -b 3072 -ub 1024 -fa 1 `
+    --ctx-checkpoints 0 --cache-ram 0 --reasoning off --port 8080 -lv 4
+```
+
+Check for `OpenVINO: using device NPU` and `mtmd_backends: using OPENVINO backend`. Once the server is listening, send a JPEG from another PowerShell session:
+
+```powershell
+$jpeg = [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\models\dog.jpg'))
+$content = @(
+    @{ type = 'image_url'; image_url = @{ url = "data:image/jpeg;base64,$jpeg" } }
+    @{ type = 'text'; text = 'What is in this picture?' }
+)
+$body = @{
+    messages = @(@{ role = 'user'; content = $content })
+    temperature = 0; max_tokens = 384; cache_prompt = $false
+} | ConvertTo-Json -Depth 8 -Compress
+$reply = Invoke-RestMethod -Uri 'http://localhost:8080/v1/chat/completions' -Method Post `
+    -ContentType 'application/json' -Body $body -TimeoutSec 900
+$reply.choices[0].message.content
+```
+
+The first image compiles the encoder and the image-embedding graphs. The server can reuse the compiled encoder in memory for the same patch grid. A new grid can trigger another compilation, even with the same prompt.
 
 ## Embeddings and perplexity
 

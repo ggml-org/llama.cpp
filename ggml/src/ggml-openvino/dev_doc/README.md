@@ -360,7 +360,8 @@ On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), mod
 Image and audio input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
 
 - Qwen3.5 reuses its vision graph across image resolutions. `GgmlOvDecoder::is_dynamic_vision_graph()` accepts the graph: image patches (`IM2COL`), vision RoPE and attention, with only inputs and weights at the graph boundary.
-- Gemma 4 uses resolution-specific encoder graphs. For such graphs, `graph_key` holds the image input shape.
+- Gemma 4 uses resolution-specific encoder graphs. `graph_key` holds the image input shape. On the static path, `GET_ROWS` can read either full plane of the dense 3-D position table, so X and Y use separate indices without a CPU split.
+- In the Gemma 4 language model, an image batch supplies one padding ID to `inp_per_layer_multimodal`. Keep that ID (or its single host-gathered row) fixed across prefill chunks and broadcast its embedding over the image tokens. Ordinary text IDs still advance with the chunk.
 - The small preprocessing graph has no weights. It takes the naive path, which compiles it on every call (`naive_compute()` in `utils.cpp`).
 - Audio encoders (for example Gemma 4) read overlapping 1D windows. `is_sliding_window_view()` accepts such a view, and `process_view_input_new()` translates it.
 

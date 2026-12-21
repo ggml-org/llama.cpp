@@ -915,6 +915,13 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
 // Rows |first|..|first + count| of a host-gathered table (GGML_OPENVINO_NPU_HOST_GATHER), dequantized from the raw
 // ggml table into a [1, 1, padded, row] f32 tensor. Padded rows repeat the last valid row; their outputs are unused.
 static ov::Tensor make_host_rows_tensor(const ggml_tensor * node, size_t first, size_t count, size_t padded) {
+    // The per-layer Add broadcasts this row. Neither a later chunk nor a KV-only output row advances the ID.
+    if (GgmlOvDecoder::is_inp_tok_broadcast(node->src[1], node)) {
+        first = 0;
+        count = padded = 1;
+    }
+    const size_t n_ids = node->src[1]->ne[0];
+    GGML_ASSERT(count > 0 && first < n_ids && count <= n_ids - first);
     const ggml_tensor * table = node->src[0];
     const auto * ids = static_cast<const int32_t *>(node->src[1]->data);
     const size_t row = table->ne[0];
@@ -943,6 +950,10 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
+
+    if (GgmlOvDecoder::is_inp_tok_broadcast(ggml_tensor, op)) {
+        return get_ov_input_tensor(ggml_decoder, param_name);
+    }
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
@@ -1095,6 +1106,10 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
     const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
+
+    if (GgmlOvDecoder::is_inp_tok_broadcast(ggml_tensor, op)) {
+        return get_ov_input_tensor(ggml_decoder, param_name);
+    }
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {

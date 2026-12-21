@@ -2699,6 +2699,18 @@ static bool is_offset_view_of_plain_leaf(const ggml_tensor * t) {
            strncmp(t->view_src->name, "cache_v_l", 9) != 0;
 }
 
+// Gemma 4 vision gathers X and Y from separate planes of a dense 3-D position table. The static
+// GET_ROWS translator slices the full-rank Constant along one axis in process_view_input_new().
+static bool is_static_weight_plane(const ggml_tensor * view) {
+    const ggml_tensor * weight = view->view_src;
+    return ggml_openvino_is_static() && view->op == GGML_OP_VIEW && weight && view->src[0] == weight &&
+           weight->buffer && weight->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           (weight->type == GGML_TYPE_F32 || weight->type == GGML_TYPE_F16) && ggml_is_contiguous(weight) &&
+           weight->ne[3] == 1 && weight->ne[2] > 1 && ggml_is_matrix(view) && ggml_is_contiguous(view) &&
+           view->ne[0] == weight->ne[0] && view->ne[1] == weight->ne[1] && weight->nb[2] > 0 &&
+           view->view_offs % weight->nb[2] == 0 && view->view_offs / weight->nb[2] < (size_t) weight->ne[2];
+}
+
 static bool cpy_output_view_is_supported(const ggml_tensor * op) {
     if (op->view_src == nullptr) {
         return true;
@@ -2838,7 +2850,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (GgmlOvDecoder::is_conv_state_snapshot_writeback(op) && ggml_openvino_is_static()) {
             return {false, "convolution snapshots require dynamic execution"};
         }
-        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0])) {
+        if (op->op == GGML_OP_GET_ROWS && is_offset_view_of_plain_leaf(op->src[0]) && !is_static_weight_plane(op->src[0])) {
             return {false, "GET_ROWS from a view at an offset into a plain tensor is not supported"};
         }
         static const bool host_get_rows = ggml_openvino_gpu_host_get_rows_enabled();

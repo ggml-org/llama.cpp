@@ -483,6 +483,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, node->name, strlen(node->name));
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
+        // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.
+        if (GgmlOvDecoder::is_inp_tok_broadcast(node->src[1], node) && ggml_openvino_is_static()) {
+            h = fnv1a(h, "broadcast_token", sizeof("broadcast_token"));
+        }
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
         has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
