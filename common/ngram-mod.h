@@ -9,7 +9,7 @@
 // ref: https://github.com/ggml-org/llama.cpp/pull/19164
 //
 
-// basic n-gram hasher
+// fixed-size n-gram table with a 32-bit hash tag per slot (~2^-32 tag collision per occupied slot, full key is not stored)
 struct common_ngram_mod {
     using entry_t = int32_t;
 
@@ -19,7 +19,7 @@ struct common_ngram_mod {
 
     size_t  idx(const entry_t * tokens) const;
     void    add(const entry_t * tokens);
-    entry_t get(const entry_t * tokens) const; // return -1 if not found
+    entry_t get(const entry_t * tokens) const; // return EMPTY if slot is empty or tag does not match
 
     void reset();
 
@@ -31,7 +31,7 @@ struct common_ngram_mod {
 
 private:
     struct slot {
-        uint32_t check; // upper half of the n-gram hash
+        uint32_t check; // upper 32 bits of the mixed 64-bit n-gram hash
         entry_t  token;
     };
 

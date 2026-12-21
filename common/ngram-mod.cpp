@@ -16,8 +16,15 @@ uint64_t common_ngram_mod::hash(const entry_t * tokens) const {
     uint64_t res = 0;
 
     for (size_t i = 0; i < n; ++i) {
-        res = res*6364136223846793005ULL + tokens[i];
+        res = res*6364136223846793005ULL + (uint32_t) tokens[i];
     }
+
+    // mix all tokens (including tokens[n - 1]) into both the slot index and the upper 32-bit check tag
+    res ^= res >> 30;
+    res *= 0xbf58476d1ce4e5b9ULL;
+    res ^= res >> 27;
+    res *= 0x94d049bb133111ebULL;
+    res ^= res >> 31;
 
     return res;
 }
@@ -44,7 +51,7 @@ common_ngram_mod::entry_t common_ngram_mod::get(const entry_t * tokens) const {
 
     const slot & s = entries[h % entries.size()];
 
-    // the slot can hold another n-gram
+    // 32-bit tag check, not full key equality: another n-gram with the same index and tag still matches (~2^-32)
     if (s.check != (uint32_t) (h >> 32)) {
         return EMPTY;
     }
