@@ -1983,6 +1983,14 @@ static void ggml_backend_cuda_comm_init_oneshot(ggml_backend_cuda_comm_context *
                 p2p_ok = false;
                 break;
             }
+            // [GLIMMER-ONESHOT-FIX] NCCL 构建在 VMM 分配路径已隐式启用 peer access，
+            // 此处再启用返回 cudaErrorPeerAccessAlreadyEnabled。该错误会留在 per-thread
+            // 错误状态里，被后续 CUDA_CHECK(cudaGetLastError())（如 oneshot Phase 0 的
+            // 压缩 kernel 后）误捕获为真实失败而 abort。AlreadyEnabled 是良性结果，
+            // 必须立即清除，否则 oneshot 在 NCCL 构建下必崩。
+            if (rc == cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+            }
         }
     }
     if (!p2p_ok) {
