@@ -115,8 +115,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q1_0 * bxi = (const block_q1_0 *) x + kbx0 + i*stride + scale_block;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + ksx + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
 
@@ -192,8 +192,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q2_0 * bxi = (const block_q2_0 *) x + kbx0 + i*stride + scale_block;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + ksx + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
 
@@ -378,8 +378,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q5_0 * bxi = (const block_q5_0 *) x + kbx0 + i*stride + kbxd;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kbxd + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
 
@@ -444,8 +444,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q5_1 * bxi = (const block_q5_1 *) x + kbx0 + i*stride + kbxd;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_dm[i*sram_stride + kbxd + (stagger ? (i/8)%4 : 0)] = bxi->dm;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_dm[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = bxi->dm;
     }
 }
 
@@ -494,8 +494,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const block_q8_0 * bxi = ggml_cuda_mmq_x_row<block_q8_0, has_fusion>(x, x_gate, kbx0, i, stride) + kbxd;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kbxd + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
 
@@ -547,8 +547,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const float    id_256   = amax_b != 0.0f ? __uint_as_float((268u << 23) - exp_bits) : 0.0f;
 
         if ((kqsx & 1) == 0) {
-            constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-            x_df[i*sram_stride + kqsx/2 + (stagger ? (i/8)%4 : 0)] = d_q8;
+            constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+            x_df[i*sram_stride + kqsx/2 + (staggered ? (i/8)%4 : 0)] = d_q8;
         }
 
         // Build a 4-byte LUT [q8(0), q8(1), q8(2), q8(3)] for this sub-block in Q8.8 fixed-point:
@@ -625,8 +625,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             // In Q3_K, w = d * sc * (q_u - 4) with sc in [-32, 31] and q_u in [0, 7].
             // Flipping the sign to w = (-d) * (sc * (4 - q_u)) maps sc * (4 - q_u) into [-128, 124], fitting exactly in int8_t.
             if (kqsx < 8) {
-                constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-                x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = -__half2float(bxi->d);
+                constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+                x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = -__half2float(bxi->d);
             }
 
             const int sc_packed = unpack_scales_q3_K(bxi->scales, kqsx / 4);
@@ -724,8 +724,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int8_t * sc8 = (const int8_t *) &sc;
             const float d = bxi->d;
-            constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-            const int pad_off = stagger ? (i/8)%4 : 0;
+            constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+            const int pad_off = staggered ? (i/8)%4 : 0;
 
 #pragma unroll
             for (int l = 0; l < int(sizeof(int)); ++l) {
@@ -792,8 +792,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             const uint8_t * sc8 = (const uint8_t *) &sc32;
             const uint8_t *  m8 = (const uint8_t *)  &m32;
 
-            constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-            const int pad_off = stagger ? (i/8)%4 : 0;
+            constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+            const int pad_off = staggered ? (i/8)%4 : 0;
 
 #ifdef FAST_FP16_AVAILABLE
             const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
@@ -882,8 +882,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             const uint8_t * sc8 = (const uint8_t *) &sc32;
             const uint8_t *  m8 = (const uint8_t *)  &m32;
 
-            constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-            const int pad_off = stagger ? (i/8)%4 : 0;
+            constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+            const int pad_off = staggered ? (i/8)%4 : 0;
 
 #ifdef FAST_FP16_AVAILABLE
             const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
@@ -944,7 +944,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         x_qs[i*sram_stride + kq1] = __vsub4(ql1 | qh1, 0x20202020);
     }
 
-    constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
+    constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
@@ -956,7 +956,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride);
 
-        x_df[i*sram_stride + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        x_df[i*sram_stride + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 
     constexpr int rows_per_warp = warp_size / 4;
@@ -970,7 +970,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride) + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
 
-        x_sc[i*sram_stride + threadIdx.x%4 + (stagger ? (i/8)%4 : 0)] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+        x_sc[i*sram_stride + threadIdx.x%4 + (staggered ? (i/8)%4 : 0)] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
     }
 }
 
@@ -1021,8 +1021,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const float  d1q   = __half2float(bxi->d) * (((qh >> 11) & 0x0E) + 1);
         const float  delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_ds[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = make_half2(d1q, d1q*delta);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_ds[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = make_half2(d1q, d1q*delta);
     }
 }
 
@@ -1073,8 +1073,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
         const float d = bxi->d;
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = d * ls / 8; // (d * scale + d / 2) / 4
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = d * ls / 8; // (d * scale + d / 2) / 4
     }
 }
 
@@ -1121,8 +1121,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int s_max     = s0_is_max ? s0 : s1;
         const int s_min     = s0_is_max ? s1 : s0;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
 
         const float r = (float) s_min / (float) s_max;
         const int q0  = __float2int_rn(16.0f * r);
@@ -1223,8 +1223,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int s_max      = s0_is_max ? s0 : s1;
         const int s_min      = s0_is_max ? s1 : s0;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
 
         const float r = (float) s_min / (float) s_max;
         const int q0  = __float2int_rn(16.0f * r);
@@ -1337,8 +1337,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const int ls = aux32 >> 28;
         const float d = bxi->d;
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = (ls*d + d/2)/2;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = (ls*d + d/2)/2;
     }
 }
 
@@ -1394,8 +1394,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const int ls = 1 + 2*((bxi->scales[kqsx/2] >> (((2*kqsx) << 1) & 0x04)) & 0x0F);
         const float d = bxi->d;
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kqsx + (stagger ? (i/8)%4 : 0)] = ls*d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = ls*d;
     }
 }
 
@@ -1447,8 +1447,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const int ls = ((bxi->scales_l[(threadIdx.x % 8)/2] >> (4*(threadIdx.x % 2))) & 0x0F)
             | (((bxi->scales_h >> (2*(threadIdx.x % 8))) & 0x03) << 4);
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + threadIdx.x % 8 + (stagger ? (i/8)%4 : 0)] = d * (ls - 32);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + threadIdx.x % 8 + (staggered ? (i/8)%4 : 0)] = d * (ls - 32);
     }
 }
 
@@ -1502,8 +1502,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq4_nl * bxi = (const block_iq4_nl *) x + kbx0 + i*stride + kbxd;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kbxd + (stagger ? (i/8)%4 : 0)] = __half2float(bxi->d);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = __half2float(bxi->d);
     }
 }
 
@@ -1559,8 +1559,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + kbxd + (stagger ? (i/8)%4 : 0)] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
     }
 }
 
@@ -1635,8 +1635,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
         const uint32_t * __restrict__ src_qs = reinterpret_cast<const uint32_t *>(bxi->qs);
         const int kqs = 16 * kbx;
         const int ksc = 4 * kbx;
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        const int pad_off = stagger ? (i/8)%4 : 0;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, prec_src1);
+        const int pad_off = staggered ? (i/8)%4 : 0;
 
 #pragma unroll
         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
@@ -1766,8 +1766,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_tq1_0 * bxi = (const block_tq1_0 *) x + kbx0 + i*stride;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + ksx + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
 
@@ -1828,7 +1828,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_tq2_0 * bxi = (const block_tq2_0 *) x + kbx0 + i*stride;
 
-        constexpr bool stagger = !ggml_cuda_mmq_get_config(type, J, fallback, GGML_PREC_Q8).use_mma() && ggml_cuda_mmq_get_sram_padding() == 4;
-        x_df[i*sram_stride + ksx + (stagger ? (i/8)%4 : 0)] = bxi->d;
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
