@@ -2638,6 +2638,13 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
         }
     }
 
+    if (found) {
+        // newBufferWithBytesNoCopy needs a page-aligned pointer and length
+        const uintptr_t size_page = sysconf(_SC_PAGESIZE);
+        *min_data = *min_data / size_page * size_page;
+        *max_data = (*max_data + size_page - 1) / size_page * size_page;
+    }
+
     return found;
 }
 
@@ -2664,6 +2671,11 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                                                                length:max_data - min_data
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        if (!buf_src) {
+            buf_src = [buf->dev->mtl_device newBufferWithBytes:data_ptr
+                                                        length:max_data - min_data
+                                                       options:MTLResourceStorageModeShared];
+        }
 
         GGML_ASSERT(buf_src);
 
