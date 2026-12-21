@@ -129,13 +129,13 @@
     {%- if thinking -%}
       {{- thinking_start_token -}}
     {%- else -%}
-      {{- thinking_start_token + thinking_end_token -}}
+      {{- thinking_end_token -}}
     {%- endif -%}
   {%- elif state.pending_tool_marker -%}
     {%- if thinking -%}
       {{- '\n\n' + thinking_start_token -}}
     {%- else -%}
-      {{- '\n\n' + thinking_start_token + thinking_end_token -}}
+      {{- '\n\n' + thinking_end_token -}}
     {%- endif -%}
   {%- endif -%}
 {%- endif -%}

@@ -72,9 +72,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     common_chat_params data;
 
     // V4 uses the same DSML markup as V3.2, but names the tool call block "tool_calls"
-    // instead of "function_calls", renders tool results in tool call order and its
-    // non-thinking generation prompt ends with a bare </think> instead of an empty
-    // <think></think> pair.
+    // instead of "function_calls" and renders tool results in tool call order.
     const bool is_v4 = tmpl.source().find("function_calls") == std::string::npos;
     // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>
     const bool is_v41 = is_v4 && tmpl.source().find("｜DSML｜ calls>") != std::string::npos;
@@ -167,7 +165,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
-        if (is_v4 && msg.reasoning_content.empty()) {
+        if ((is_v4 || !inputs.enable_thinking) && msg.reasoning_content.empty()) {
             data.generation_prompt = GEN_PROMPT + THINK_END;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
                 data.generation_prompt += msg.render_content();
@@ -273,11 +271,9 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
             allow_reasoning_with_tc = true;
         } else if (extract_reasoning) {
             // Thinking disabled but reasoning extraction requested: the generation prompt
-            // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
-            // must still be consumed.
-            reasoning = is_v4
-                ? p.optional(p.literal(THINK_END))
-                : p.optional(p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END));
+            // ends with a bare </think> that must still be consumed. Older V3.2 templates have
+            // an empty <think></think> pair.
+            reasoning = p.optional(p.literal(THINK_END) | (p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
         }
 
         if (has_response_format) {
