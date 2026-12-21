@@ -16,6 +16,7 @@
 @import './fonts.css';
 @import './tokens.css';
 @import './surfaces.css';
+@import './code.css';
 
 /* the components' own classes, so Tailwind generates them in the consumer's build */
 @source '../';
