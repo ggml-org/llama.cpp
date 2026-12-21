@@ -2819,6 +2819,32 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
 }
 
 /**
+ * @brief True when dst's storage overlaps the cached input tensor's storage.
+ *
+ * Used to drop W8A8 activation (and similar) caches after an in-graph write
+ * may have changed the bytes those caches were derived from.
+ */
+static bool ggml_cann_overwrites(const ggml_tensor * input, const ggml_tensor * dst) {
+    if (input == nullptr) {
+        return false;
+    }
+    const auto src_data = reinterpret_cast<uintptr_t>(input->data);
+    const auto dst_data = reinterpret_cast<uintptr_t>(dst->data);
+    return dst_data >= src_data ? dst_data - src_data < ggml_nbytes(input) : src_data - dst_data < ggml_nbytes(dst);
+}
+
+static void ggml_cann_invalidate_cached_inputs(ggml_backend_cann_context & ctx, const ggml_tensor * dst) {
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    if (ggml_cann_overwrites(ctx.quant_activation_input, dst)) {
+        ctx.quant_activation_input = nullptr;
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+#endif
+}
+
+/**
  * @brief Evaluate the computation graph and optionally capture or execute it using CANN graph API.
  *
  * If CANN graph execution is enabled and graph capture is required, this function begins
@@ -2849,6 +2875,8 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
+                    ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
+                    ggml_cann_invalidate_cached_inputs(*cann_ctx, cgraph->nodes[i + 1]);
                     ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
                     i++;
                     continue;
@@ -2864,7 +2892,11 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                 continue;
             }
 
+            ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
             bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_ROPE) {
+                ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
+            }
             if (!ok) {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
             }
@@ -2906,6 +2938,11 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
 
     // calculate rope cache for fist layer in current device.
     cann_ctx->rope_cache.cached = false;
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    // Drop W8A8 activation cache across graphs: ggml_tensor* addresses are often
+    // reused after each test/context free, which would otherwise skip re-quantize.
+    cann_ctx->quant_activation_input = nullptr;
+#endif
 
     bool graph_capture_required = false;
 #ifdef USE_ACL_GRAPH

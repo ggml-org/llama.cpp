@@ -67,7 +67,11 @@
 #include <aclnnop/aclnn_permute.h>
 #include <aclnnop/aclnn_pow.h>
 #include <aclnnop/aclnn_pow_tensor_tensor.h>
-#include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#if defined(__has_include)
+#    if __has_include(<aclnnop/aclnn_recurrent_gated_delta_rule.h>)
+#        include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#    endif
+#endif
 #include <aclnnop/aclnn_reduce_sum.h>
 #include <aclnnop/aclnn_reflection_pad1d.h>
 #include <aclnnop/aclnn_repeat.h>
@@ -75,7 +79,11 @@
 #include <aclnnop/aclnn_rms_norm.h>
 #include <aclnnop/aclnn_roll.h>
 #include <aclnnop/aclnn_softmax.h>
-#include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>
+#if defined(__has_include)
+#    if __has_include(<aclnnop/aclnn_softmax_cross_entropy_with_logits.h>)
+#        include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>
+#    endif
+#endif
 #include <aclnnop/aclnn_sub.h>
 #include <aclnnop/aclnn_sum.h>
 #include <aclnnop/aclnn_threshold.h>
@@ -630,6 +638,7 @@ void ggml_cann_l2_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cann_cross_entropy_loss(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+#if defined(__has_include) && __has_include(<aclnnop/aclnn_softmax_cross_entropy_with_logits.h>)
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
@@ -692,6 +701,11 @@ void ggml_cann_cross_entropy_loss(ggml_backend_cann_context & ctx, ggml_tensor *
         ggml_cann_create_tensor(dst->data, ACL_FLOAT, sizeof(float), total_sum_ne, total_sum_nb, 1);
 
     GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_total_sum.get(), scale_factor.get(), acl_dst.get());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("CANN: SoftmaxCrossEntropyWithLogits not available in this CANN version");
+#endif
 }
 
 void ggml_cann_group_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
