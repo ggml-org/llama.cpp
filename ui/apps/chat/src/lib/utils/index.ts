@@ -181,7 +181,6 @@ export { hapticTap } from './haptics';
 export { normalizeFloatingPoint } from './precision';
 
 // Syntax highlighting utilities
-export { loadHighlightTheme } from './highlight-theme';
 export { getLanguageFromFilename } from './syntax-highlight-language';
 
 // Text file utilities

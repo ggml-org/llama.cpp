@@ -23,7 +23,7 @@ uint32_t cats_from_cpt(uint32_t cpt) {
     if (flags.is_punctuation) { res |= CAT_P; }
     if (flags.is_symbol)      { res |= CAT_S; }
     if (flags.is_whitespace)  { res |= CAT_SPACE; }
-    if ('0' <= cpt && cpt <= '9') { res |= CAT_DIGIT; }
+    if (flags.is_decimal)     { res |= CAT_DIGIT; }
     if (flags.is_letter || flags.is_accent_mark || flags.is_number || cpt == '_') { res |= CAT_WORD; }
     if (unicode_cpt_is_han(cpt)) { res |= CAT_HAN; }
     return res;
