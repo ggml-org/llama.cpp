@@ -767,7 +767,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     constexpr int rows_per_warp = warp_size / 2;
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
-#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#if defined(AMD_WMMA_AVAILABLE) || defined(GCN) || defined(CDNA)
         // Need if on AMD instead of % because warp_size == 64
         // This causes double work and throughput loss (MI300X)
         // H100 loses about 100 t/s with 'if' condition over '%'
@@ -776,7 +776,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
         int i = (i0 + threadIdx.y*rows_per_warp + threadIdx.x/2) % I;
         {
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#endif // defined(AMD_WMMA_AVAILABLE) || defined(GCN) || defined(CDNA)
             if (fallback) {
                 i = min(i, i_max);
             }
@@ -857,7 +857,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     constexpr int rows_per_warp = warp_size / 2;
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
-#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#if defined(AMD_WMMA_AVAILABLE) || defined(GCN) || defined(CDNA)
         // Need if on AMD instead of % because warp_size == 64
         // This causes double work and throughput loss (MI300X)
         // H100 loses about 100 t/s with 'if' condition over '%'
@@ -866,7 +866,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #else
         int i = (i0 + threadIdx.y*rows_per_warp + threadIdx.x/2) % I;
         {
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#endif // defined(AMD_WMMA_AVAILABLE) || defined(GCN) || defined(CDNA)
             if (fallback) {
                 i = min(i, i_max);
             }

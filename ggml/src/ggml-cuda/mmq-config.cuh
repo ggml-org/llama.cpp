@@ -151,7 +151,11 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
             return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
         }
         if (GGML_CUDA_CC_IS_CDNA(cc)) {
+#ifdef GGML_HIP_NO_MMQ_MFMA
+            return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
+#else
             return ggml_cuda_mmq_get_config_cdna(type, J, fallback);
+#endif // GGML_HIP_NO_MMQ_MFMA
         }
         if (GGML_CUDA_CC_IS_RDNA4(cc)) {
             return ggml_cuda_mmq_get_config_rdna4(type, J, fallback);
@@ -189,7 +193,7 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
 
 static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_type type, int J, bool fallback, ggml_prec prec_src1) {
 #ifdef GGML_USE_HIP
-#ifdef GCN
+#if defined(GCN) || (defined(CDNA) && defined(GGML_HIP_NO_MMQ_MFMA))
     return ggml_cuda_mmq_get_config_gcn(type, J, fallback);
 #elif defined(CDNA)
     return ggml_cuda_mmq_get_config_cdna(type, J, fallback);
