@@ -116,11 +116,8 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 tool_choice |= open + body;
             });
 
-            // Lenient fallback, tried only after every declared tool failed to match. The model
-            // sometimes calls a tool that was not offered in this request (for example a deferred
-            // tool, or a tool collection name), adds an argument the schema does not declare, or
-            // writes the arguments as a JSON object, optionally prefixing the recipient with
-            // "functions.". Accept those as tool calls instead of failing the whole response.
+            // Fallback if no declared tool matches. Accept any tool name, extra arguments, or a JSON body.
+            // This avoids failing the whole response.
             {
                 auto any_name = p.rule("tool-lenient-name", p.until(message));
 
