@@ -2170,8 +2170,22 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        except ValueError as exc:
+            if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
+                raise
+            tokenizer_config = self.dir_model / "tokenizer_config.json"
+            if not tokenizer_config.is_file() or not (self.dir_model / "tokenizer.json").is_file():
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {self.dir_model}") from exc
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
+            # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2294,6 +2308,9 @@ class TextModel(ModelBase):
         if chkhsh == "6e040dfe72e4b85855588c53acf4909ac4e98e55bc3a33cd7db499180dc42a78":
             # ref: https://huggingface.co/Aleph-Alpha/Kolibri-1
             res = "qwen2"
+        if chkhsh == "dd29ddb08bd5e061e622ac26801218dec521be7d720b7a10fc7abcb2c42a7221":
+            # ref: https://huggingface.co/software-mansion/Reverb-TTS
+            res = "qwen2"
         if chkhsh == "b3d1dd861f1d4c5c0d2569ce36baf3f90fe8a102db3de50dd71ff860d91be3df":
             # ref: https://huggingface.co/aari1995/German_Semantic_V3
             res = "jina-v2-de"
@@ -2302,6 +2319,9 @@ class TextModel(ModelBase):
             res = "gpt-2"
         if chkhsh == "df1bc34a6366466bcb36a9a1b1cc0afdb08cfe21c9250602c930f159085390a9":
             # ref: https://huggingface.co/Lernex/Metis-1.6-Logos
+            res = "gpt-2"
+        if chkhsh == "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6":
+            # ref: https://huggingface.co/empero-ai/Quark-150M-32K-Base
             res = "gpt-2"
         if chkhsh == "9e454714343b69b99b71795c1d27a68c2a1d15dab111f4d353109f966af29da7":
             # ref: https://huggingface.co/LiquidAI/LFM2.5-8B-A1B
@@ -2315,6 +2335,12 @@ class TextModel(ModelBase):
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B
             res = "k2-horizon"
+        if chkhsh == "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41":
+            # ref: https://huggingface.co/jingyaogong/minimind-3
+            res = "gpt-2"
+        if chkhsh == "3cf38efd6f790de87c7d3e13011317a2614120ad3fea535981509eef7e153699":
+            # ref: https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat
+            res = "gpt-2"
         if chkhsh == "0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5":
             # ref: https://huggingface.co/meta-llama/Meta-Llama-3-8B
             res = "llama-bpe"
@@ -2558,6 +2584,9 @@ class TextModel(ModelBase):
         if chkhsh == "ffdae2f611dc6903980be2fbb108467cb97376d7d03cd332bb7e2602f87fa1f1":
             # ref: https://huggingface.co/KRAFTON/Raon-1-mini-preview
             res = "raon"
+        if chkhsh == "01afdd8ef5978ceb978175f65f846c9773537eeb4ae45ab9c5242bd8bf2224a6":
+            # ref: https://huggingface.co/BILGEM-AI/Bilge-9B-base
+            res = "bilge"
 
         if res is None:
             logger.warning("\n")

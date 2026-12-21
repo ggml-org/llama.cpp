@@ -42,6 +42,8 @@ beforeAll(() => {
 });
 
 beforeEach(async () => {
+	// MCP is off by default
+	settingsStore.updateConfig('enableMcp', true);
 	settingsStore.updateConfig('mcpServers', '[]');
 	serverId = mcpStore.addServer({
 		displayName: 'Docs',
@@ -114,13 +116,11 @@ describe('tools panel', () => {
 		vi.spyOn(toolsStore, 'toolGroups', 'get').mockReturnValue([]);
 
 		withPanel((panel) => {
-			expect(panel.noToolsInfoMessage).toBe(
-				`${SERVER_HINT} To see MCP tools, add or enable an MCP server.`
-			);
+			expect(panel.noToolsInfoMessage).toBe(`${SERVER_HINT} To see MCP tools, add an MCP server.`);
 			expect(panel.providerHints).toEqual([
 				{
-					action: 'Your MCP servers are on but have no',
-					sentence: 'To see MCP tools, add or enable an MCP server.',
+					action: 'Your MCP servers have no',
+					sentence: 'To see MCP tools, add an MCP server.',
 					toolsLabel: 'MCP Tools'
 				}
 			]);

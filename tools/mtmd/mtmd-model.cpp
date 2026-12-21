@@ -323,6 +323,7 @@ struct mtmd_model_loader {
                         if (hparams.minicpmv_version == 0) {
                             hparams.minicpmv_version = 2; // default to 2 if not set
                         }
+                        hparams.set_warmup_uhd(hparams.patch_size * std::max(1, hparams.n_merge));
                     } break;
                 case PROJECTOR_TYPE_MINICPMV4_6:
                 case PROJECTOR_TYPE_MINICPMV4_7:
@@ -337,6 +338,9 @@ struct mtmd_model_loader {
                         // no padding: the reference stretches the refined image to the target size
                         hparams.image_pad_ov = PAD_NONE;
                         hparams.image_pad_rf = PAD_NONE;
+
+                        // same align as get_slice_align() of the preprocessor
+                        hparams.set_warmup_uhd(hparams.patch_size * (model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0 ? hparams.n_merge : 4));
 
                         // borrow wa_layer_indexes for vit_merger insertion point
                         std::vector<int> wa_layer_indexes_vec;
@@ -412,6 +416,23 @@ struct mtmd_model_loader {
                         // one full window
                         using nt = mtmd_graph_nemotron_transcribe;
                         hparams.warmup_audio_size = (nt::window_left + nt::window_core + nt::window_right) * hparams.subsampling_factor;
+                    } break;
+                case PROJECTOR_TYPE_COHERE_ASR_V2:
+                    {
+                        get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.subsampling_factor);
+                        get_u32(KEY_A_CONV_KERNEL_SIZE,   hparams.audio_conv_kernel_size);
+                        if (hparams.subsampling_factor != 8) {
+                            throw std::runtime_error(mtmd_format("%s: unsupported subsampling factor %d\n", __func__, hparams.subsampling_factor));
+                        }
+                        if (hparams.audio_conv_kernel_size <= 0 || hparams.audio_conv_kernel_size % 2 == 0) {
+                            throw std::runtime_error(mtmd_format("%s: conv kernel size must be odd, got %d\n", __func__, hparams.audio_conv_kernel_size));
+                        }
+                        hparams.audio_chunk_len   = mtmd_graph_cohere_asr_v2::max_chunk_seconds;
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft       = 512;
+                        hparams.audio_window_len  = 400;
+                        hparams.audio_hop_len     = 160;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_IDEFICS3:
                     {
@@ -491,8 +512,15 @@ struct mtmd_model_loader {
                             if (n_tokens_per_side * patch_size > std::sqrt(std::numeric_limits<int>::max())) {
                                 throw std::runtime_error("Pixtral preprocessing image size is too large");
                             }
-                            hparams.image_resize_pad         = PAD_NONE;
-                            hparams.image_floor_before_align = true;
+                            hparams.image_resize_pad = PAD_NONE;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
                             hparams.set_limit_image_tokens(0, n_tokens_per_side * n_tokens_per_side);
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
@@ -562,13 +590,13 @@ struct mtmd_model_loader {
                         if (min_pixels > 0 && max_pixels > 0) {
                             hparams.image_min_pixels = min_pixels;
                             hparams.image_max_pixels = max_pixels;
-                            hparams.warmup_image_size = static_cast<int>(std::sqrt(max_pixels));
                         } else {
                             hparams.set_limit_image_tokens(2, 4096);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_KIMIK31) {
                             hparams.set_default_max_tokens(46*46);
                         }
+                        hparams.set_warmup_kimik25();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK4V:
                     {
@@ -744,6 +772,7 @@ struct mtmd_model_loader {
                         if (min_pixels <= 0 || max_pixels < min_pixels) {
                             throw std::runtime_error(mtmd_format("%s: invalid image min/max pixels %d/%d\n", __func__, min_pixels, max_pixels));
                         }
+                        get_u32(KEY_IMAGE_INPUT_MAX_PIXELS, hparams.image_input_max_pixels, false);
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         hparams.set_limit_image_tokens(min_pixels / patch_area, std::min(4096, max_pixels / patch_area));
                         hparams.set_default_max_tokens(46*46);
@@ -852,13 +881,18 @@ struct mtmd_model_loader {
                         hparams.set_default_max_tokens(32*32);
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                     {
                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
                         hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
                         hparams.rope_theta = 10000.0f;
                         hparams.muse_glimmer_patch_temporal = 2;
                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
-                        get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        const bool is_1_5 = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+                        hparams.video_pool_factor      = is_1_5 ? 2 : 1;
+                        hparams.video_max_frame_tokens = is_1_5 ? 256 : 144;
+                        hparams.video_max_frames       = is_1_5 ? 600 : 96;
                         hparams.set_limit_image_tokens(1, 4096);
                         hparams.set_default_max_tokens(32*32);
                     } break;
@@ -951,6 +985,7 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_QWEN2A:
                 case PROJECTOR_TYPE_HIGGS_AUDIO:
                 case PROJECTOR_TYPE_QWEN3A:
+                case PROJECTOR_TYPE_FISH_RT_A:
                 case PROJECTOR_TYPE_GLMA:
                 case PROJECTOR_TYPE_VOXTRAL:
                 case PROJECTOR_TYPE_MERALION:
@@ -975,6 +1010,15 @@ struct mtmd_model_loader {
                             // each 4s chunk is encoded on its own
                             hparams.audio_chunk_len   = 4;
                             hparams.warmup_audio_size = 400;
+                        }
+                        if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                            get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
+                            if (hparams.attn_window_size <= 0) {
+                                throw std::runtime_error(mtmd_format("%s: fish_rt_a: invalid attention window size %d\n", __func__, hparams.attn_window_size));
+                            }
+                            hparams.rope_theta = 10000.0f;
+                            // one frame short, so that the warmup graph has the padding of the last conv chunk
+                            hparams.warmup_audio_size = mtmd_graph_fish_rt_a::max_frames - 1;
                         }
                     } break;
                 case PROJECTOR_TYPE_VOXTRAL_RT:
@@ -1127,6 +1171,10 @@ struct mtmd_model_loader {
                     {
                         hparams.audio_sample_rate = 48000;
                     } break;
+                case PROJECTOR_TYPE_REVERB_GEN:
+                    {
+                        hparams.audio_sample_rate = 24000;
+                    } break;
                 case PROJECTOR_TYPE_VOXCPM2_GEN:
                     {
                         hparams.audio_sample_rate = 48000;
@@ -1181,6 +1229,9 @@ struct mtmd_model_loader {
                         // flow_lm defaults, see pocket_tts/default_parameters.py
                         hparams.flow_n_step       = 1;
                         hparams.gen_eos_threshold = -4.0f;
+                        // derived models (phonon) set these
+                        get_f32(KEY_GEN_AUDIO_EOS_THRESHOLD,       hparams.gen_eos_threshold,  false);
+                        get_bool(KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM, hparams.flow_time_rms_norm, false);
                     } break;
                 case PROJECTOR_TYPE_MOSHI:
                 case PROJECTOR_TYPE_MOSHI_GEN:
@@ -1204,6 +1255,14 @@ struct mtmd_model_loader {
                         // whole patches of the longest reference
                         const int32_t fold = hparams.audio_samples_per_token();
                         hparams.warmup_audio_size = (mtmd_hparams::voxcpm2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
+                    } break;
+                case PROJECTOR_TYPE_REVERB_SPKENC:
+                    {
+                        // one backbone row per codec frame
+                        using g = mtmd_graph_reverb_gen;
+                        hparams.audio_sample_rate = 24000;
+                        hparams.audio_patch_sizes = { g::hop };
+                        hparams.warmup_audio_size = mtmd_graph_reverb_spkenc::max_spk_seconds * hparams.audio_sample_rate / g::hop * g::hop;
                     } break;
                 case PROJECTOR_TYPE_FISH_S2_SPKENC:
                     {
@@ -1280,9 +1339,13 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
-                        GGML_ASSERT(hparams.preproc_min_tiles >= 0
-                                    && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
-                                    && hparams.preproc_max_tiles <= 256);
+                        if (hparams.preproc_min_tiles < 0
+                                || hparams.preproc_min_tiles > hparams.preproc_max_tiles
+                                || hparams.preproc_max_tiles > 256) {
+                            throw std::runtime_error(mtmd_format(
+                                "%s: invalid preproc tiles (min=%d max=%d), expected 0 <= min <= max <= 256\n",
+                                __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles));
+                        }
                      } break;
                 case PROJECTOR_TYPE_HUNYUANVL:
                     {
@@ -1503,7 +1566,8 @@ struct mtmd_model_loader {
                                        model.proj_type != PROJECTOR_TYPE_POCKETTTS_SPKENC &&
                                        model.proj_type != PROJECTOR_TYPE_MOSHI &&
                                        model.proj_type != PROJECTOR_TYPE_FISH_S2_SPKENC &&
-                                       model.proj_type != PROJECTOR_TYPE_VOXCPM2_SPKENC;
+                                       model.proj_type != PROJECTOR_TYPE_VOXCPM2_SPKENC &&
+                                       model.proj_type != PROJECTOR_TYPE_REVERB_SPKENC;
 
                 // Validate audio hparams loaded from GGUF metadata
                 if (hparams.n_mel_bins <= 0 || (fft_based && hparams.n_mel_bins > 256)) {
@@ -2245,6 +2309,7 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -2633,6 +2698,7 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_QWEN3A:
+            case PROJECTOR_TYPE_FISH_RT_A:
                 {
                     model.conv2d_1_w = get_tensor(mtmd_format(TN_CONV2D, 1, "weight"));
                     model.conv2d_1_b = get_tensor(mtmd_format(TN_CONV2D, 1, "bias"));
@@ -2645,6 +2711,21 @@ struct mtmd_model_loader {
                     model.mm_1_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "bias"));
                     model.mm_2_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "weight"));
                     model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
+                    if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                        // the streaming graph builds its own layers, see mtmd_graph_fish_rt_a
+                        const int d_head    = hparams.n_embd_head > 0 ? hparams.n_embd_head : (hparams.n_head > 0 ? hparams.n_embd / hparams.n_head : 0);
+                        const int n_embd_kv = d_head * hparams.n_head_kv;
+                        bool ok = n_embd_kv > 0 && !model.layers.empty() && model.post_ln_w && model.post_ln_b;
+                        for (const auto & layer : model.layers) {
+                            ok = ok && layer.q_w && layer.q_b && layer.k_w && layer.k_b && layer.v_w && layer.v_b && layer.o_w && layer.o_b &&
+                                 layer.ln_1_w && layer.ln_1_b && layer.ln_2_w && layer.ln_2_b &&
+                                 layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b &&
+                                 layer.k_w->ne[1] == n_embd_kv && layer.v_w->ne[1] == n_embd_kv;
+                        }
+                        if (!ok) {
+                            throw std::runtime_error(mtmd_format("%s: fish_rt_a: missing or invalid encoder tensors\n", __func__));
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_MIMO_AUDIO:
                 {
@@ -2850,6 +2931,7 @@ struct mtmd_model_loader {
                     model.gen_out_eos_w   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "weight"));
                     model.gen_out_eos_b   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "bias"));
                     model.gen_input_lin_w = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "weight"));
+                    model.gen_input_lin_b = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "bias"), false);
                     model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
                     model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
 
@@ -3293,6 +3375,136 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: voxcpm2: unexpected AudioVAE encoder layout\n", __func__));
                     }
                 } break;
+            case PROJECTOR_TYPE_REVERB_GEN:
+                {
+                    using g = mtmd_graph_reverb_gen;
+                    auto & r = model.reverb;
+                    r.code_embd = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD, "weight"));
+                    r.code_head = get_tensor(mtmd_format(TN_A_GEN_CODE_HEAD, "weight"));
+                    r.rvq_w     = get_tensor("a.gen.rvq.weight");
+                    r.rvq_b     = get_tensor("a.gen.rvq.bias");
+                    load_snake_vae();
+                    model.snake_vae.out_pad = true;
+                    if (r.code_embd->ne[1] != g::n_codes || r.code_embd->ne[2] != g::n_codebooks || !ggml_are_same_shape(r.code_embd, r.code_head) ||
+                            r.rvq_w->ne[1] != (int64_t) g::n_codebooks * g::mask_code || r.rvq_w->ne[0] != model.snake_vae.n_latent() ||
+                            model.snake_vae.ratio() != g::hop || model.snake_vae.out_w->ne[2] != 1) {
+                        throw std::runtime_error(mtmd_format("%s: reverb: unexpected tensor shapes\n", __func__));
+                    }
+
+                    // preset voices: rows, transcript ids and speaking time, the helper reads the last two
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
+                        const std::string name = t->name;
+                        if (name.rfind("voice.", 0) != 0) {
+                            continue;
+                        }
+                        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) > 2) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        const size_t dot = name.find('.', 6);
+                        if (dot != std::string::npos) {
+                            model.cbx_tensors[name] = get_tensor(name);
+                            continue;
+                        }
+                        if (t->ne[0] != r.code_embd->ne[0]) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        auto & rows = model.gen_voices[name.substr(6)].rows;
+                        rows.resize(ggml_nelements(t));
+                        fin.seekg(tensor_offset.at(name), std::ios::beg);
+                        if (!fin.read(reinterpret_cast<char *>(rows.data()), ggml_nbytes(t))) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
+                        }
+                    }
+                    for (const auto & [voice, v] : model.gen_voices) {
+                        if (!model.cbx_tensors.count("voice." + voice + ".text") || !model.cbx_tensors.count("voice." + voice + ".speech")) {
+                            throw std::runtime_error(mtmd_format("%s: incomplete voice %s\n", __func__, voice.c_str()));
+                        }
+                    }
+                    LOG_INF("%s: %zu predefined voices\n", __func__, model.gen_voices.size());
+                } break;
+            case PROJECTOR_TYPE_REVERB_SPKENC:
+                {
+                    auto & r = model.reverb;
+                    r.code_embd = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD, "weight"));
+                    auto snake = [&](const std::string & q, ggml_tensor *& alpha, ggml_tensor *& beta) {
+                        alpha = get_tensor(q + ".alpha");
+                        beta  = get_tensor(q + ".beta");
+                    };
+
+                    std::string p = "a.vae.enc";
+                    r.enc_in_w = get_tensor(p + ".conv_in.weight");
+                    r.enc_in_b = get_tensor(p + ".conv_in.bias");
+                    int64_t hop = 1;
+                    for (int b = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("%s.blk.%d.down.weight", p.c_str(), b).c_str()) >= 0; b++) {
+                        const std::string q = p + ".blk." + std::to_string(b);
+                        mtmd_reverb::enc_block blk;
+                        for (int ir = 0; ir < 3; ir++) {
+                            const std::string rq = q + ".res." + std::to_string(ir);
+                            mtmd_reverb::res_unit ru;
+                            snake(rq + ".snake1", ru.snake1_alpha, ru.snake1_beta);
+                            ru.conv1_w = get_tensor(rq + ".conv1.weight");
+                            ru.conv1_b = get_tensor(rq + ".conv1.bias");
+                            snake(rq + ".snake2", ru.snake2_alpha, ru.snake2_beta);
+                            ru.conv2_w = get_tensor(rq + ".conv2.weight");
+                            ru.conv2_b = get_tensor(rq + ".conv2.bias");
+                            blk.res.push_back(ru);
+                        }
+                        snake(q + ".snake", blk.snake_alpha, blk.snake_beta);
+                        blk.down_w = get_tensor(q + ".down.weight");
+                        blk.down_b = get_tensor(q + ".down.bias");
+                        hop *= blk.down_w->ne[2] / 2;
+                        r.enc.push_back(std::move(blk));
+                    }
+                    snake(p + ".post_snake", r.enc_post_alpha, r.enc_post_beta);
+                    r.enc_out_w = get_tensor(p + ".conv_out.weight");
+                    r.enc_out_b = get_tensor(p + ".conv_out.bias");
+
+                    // the HuBERT layers are the generic a.blk.*
+                    r.resample_w = get_tensor("a.hub.resample.weight");
+                    for (int i = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.hub.fe.%d.weight", i).c_str()) >= 0; i++) {
+                        r.fe_w.push_back(get_tensor(mtmd_format("a.hub.fe.%d.weight", i)));
+                    }
+                    r.fe_norm_w  = get_tensor("a.hub.fe.0.norm.weight");
+                    r.fe_norm_b  = get_tensor("a.hub.fe.0.norm.bias");
+                    r.fp_norm_w  = get_tensor("a.hub.fp.norm.weight");
+                    r.fp_norm_b  = get_tensor("a.hub.fp.norm.bias");
+                    r.fp_w       = get_tensor("a.hub.fp.proj.weight");
+                    r.fp_b       = get_tensor("a.hub.fp.proj.bias");
+                    r.pos_conv_w = get_tensor("a.hub.pos_conv.weight");
+                    r.pos_conv_b = get_tensor("a.hub.pos_conv.bias");
+                    r.norm_w     = get_tensor("a.hub.norm.weight");
+                    r.norm_b     = get_tensor("a.hub.norm.bias");
+
+                    r.sem_in_w = get_tensor("a.sem.conv_in.weight");
+                    for (int b = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.sem.blk.%d.conv.weight", b).c_str()) >= 0; b++) {
+                        mtmd_reverb::sem_block blk;
+                        for (int ir = 0; gguf_find_tensor(ctx_gguf.get(), mtmd_format("a.sem.blk.%d.res.%d.conv1.weight", b, ir).c_str()) >= 0; ir++) {
+                            blk.res.emplace_back(get_tensor(mtmd_format("a.sem.blk.%d.res.%d.conv1.weight", b, ir)),
+                                                 get_tensor(mtmd_format("a.sem.blk.%d.res.%d.conv2.weight", b, ir)));
+                        }
+                        blk.conv_w = get_tensor(mtmd_format("a.sem.blk.%d.conv.weight", b));
+                        blk.conv_b = get_tensor(mtmd_format("a.sem.blk.%d.conv.bias", b));
+                        r.sem.push_back(std::move(blk));
+                    }
+
+                    r.fc_w = get_tensor("a.fc.weight");
+                    r.fc_b = get_tensor("a.fc.bias");
+                    r.rvq.resize(mtmd_graph_reverb_gen::n_codebooks);
+                    for (size_t c = 0; c < r.rvq.size(); c++) {
+                        auto & vq = r.rvq[c];
+                        vq.in_w     = get_tensor(mtmd_format("a.rvq.%zu.in.weight", c));
+                        vq.in_b     = get_tensor(mtmd_format("a.rvq.%zu.in.bias", c));
+                        vq.codebook = get_tensor(mtmd_format("a.rvq.%zu.codebook", c));
+                        vq.out      = get_tensor(mtmd_format("a.rvq.%zu.out", c));
+                    }
+
+                    // the graph hard-codes the HuBERT strides and the frame rate
+                    if (hop != mtmd_graph_reverb_gen::hop || r.fe_w.size() != 7 || r.resample_w->ne[0] != 1 || r.resample_w->ne[1] != 2 ||
+                            model.layers.size() != (size_t) hparams.n_layer || r.pos_conv_w->ne[2] * r.pos_conv_w->ne[0] != hparams.n_embd ||
+                            r.fc_w->ne[0] != r.enc_out_w->ne[1] + hparams.n_embd) {
+                        throw std::runtime_error(mtmd_format("%s: reverb: unexpected codec encoder layout\n", __func__));
+                    }
+                } break;
             case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
                 {
                     // generic a.gen.code.* tensors (depth decoder layers, position_embd, post_ln) are loaded above
@@ -3553,6 +3765,9 @@ struct mtmd_model_loader {
                     }
                     c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
                     c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
+                    if (!ggml_is_vector(c.f0_classifier_w) || !ggml_is_scalar(c.f0_classifier_b)) {
+                        throw std::runtime_error("Chatterbox pitch projection must have one output channel");
+                    }
 
                     // s3 tokenizer
                     c.s3tok_conv1_w = get_tensor("a.s3tok.encoder.conv1.weight");
@@ -3582,6 +3797,10 @@ struct mtmd_model_loader {
                     }
                     c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
                     c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
+                    if (c.s3tok_down_w->ne[1] != 8 || !ggml_is_matrix(c.s3tok_down_w) ||
+                        c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
+                        throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
+                    }
 
                     // read on the host: embedding tables, source module
                     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
@@ -4240,6 +4459,44 @@ struct mtmd_model_loader {
                     model.mm_model_mlp_2_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 1, "weight"));
                     model.mm_model_mlp_3_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 3, "weight"));
                 } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    hparams.mel_filters = get_vector(TN_MEL_FILTERS);
+                    hparams.window      = get_vector(TN_WINDOW);
+
+                    for (int i : {0, 2, 3, 5, 6}) {
+                        model.pre_encode_conv_X_w[i] = get_tensor(mtmd_format(TN_CONV1D, i, "weight"));
+                        model.pre_encode_conv_X_b[i] = get_tensor(mtmd_format(TN_CONV1D, i, "bias"));
+                    }
+                    model.pre_encode_out_w = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "weight"));
+                    model.pre_encode_out_b = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "bias"));
+
+                    // attn, ffn1 and the final norm (post_ln) come from the generic loader
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+
+                        layer.conv_pw1_w  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "weight"));
+                        layer.conv_pw1_b  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "bias"));
+                        layer.conv_dw_w   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "weight"));
+                        layer.conv_dw_b   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "bias"));
+                        layer.conv_norm_w = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "weight"));
+                        layer.conv_norm_b = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "bias"));
+                        layer.conv_pw2_w  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "weight"));
+                        layer.conv_pw2_b  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "bias"));
+                        layer.norm_conv_w = get_tensor(mtmd_format(TN_NORM_CONV, prefix, il, "weight"));
+
+                        layer.ff_norm_w   = get_tensor(mtmd_format(TN_FFN_NORM,   prefix, il, "weight"));
+                        layer.ff_norm_1_w = get_tensor(mtmd_format(TN_FFN_NORM_1, prefix, il, "weight"));
+                        layer.ff_up_1_w   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "weight"));
+                        layer.ff_up_1_b   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "bias"));
+                        layer.ff_gate_1_w = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "weight"));
+                        layer.ff_gate_1_b = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "bias"));
+                        layer.ff_down_1_w = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "weight"));
+                        layer.ff_down_1_b = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "bias"));
+                    }
+
+                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
+                } break;
             case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                 {
                     hparams.mel_filters = get_vector(TN_MEL_FILTERS);
@@ -4740,9 +4997,9 @@ int mtmd_model::image_max_tokens() const {
     return hparams.image_max_pixels / patch_area;
 }
 
-int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
-    const int n_total = n_output_tokens(img);
+    const int n_total = n_output_tokens(img, is_video);
     const auto & proj = proj_type;
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
@@ -4759,6 +5016,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->nx() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -4778,7 +5040,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
     return n_total;
 }
 
-int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
     const auto & proj = proj_type;
     switch (proj) {
@@ -4796,6 +5058,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->ny() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -4822,7 +5089,12 @@ int64_t mtmd_graph_qwen3a::qwen3a_tokens_for_frames(int64_t n_frames) {
     return n_full * tokens_per_chunk + n_tail_tokens;
 }
 
-int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+int64_t mtmd_graph_fish_rt_a::n_tokens(int64_t n_rows) {
+    const int64_t n_blocks = (n_rows + block_rows - 1) / block_rows;
+    return n_rows + 2 * std::max<int64_t>(0, n_blocks - 1);
+}
+
+int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
 
     // for models with fixed size image, the input image is already pre-processed and resized to square
@@ -4898,6 +5170,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                const int x_patch = img->nx() / (params.patch_size * eff_ds);
+                const int y_patch = img->ny() / (params.patch_size * eff_ds);
+                n_patches = x_patch * y_patch;
+            } break;
         case PROJECTOR_TYPE_LFM3VL:
             {
                 // dynamic size (2 conv, so double patch size)
@@ -5028,6 +5307,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 n_patches = (n_patches + 1) / 2;
             } break;
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
             {
                 n_patches = (int) mtmd_graph_qwen3a::qwen3a_tokens_for_frames(img->nx());
             } break;
@@ -5105,6 +5385,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
         case PROJECTOR_TYPE_PARAKEET:
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
             {
                 n_patches = (img->nx() + (params.subsampling_factor - 1)) / params.subsampling_factor;
             } break;
@@ -5146,12 +5427,14 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
         case PROJECTOR_TYPE_FISH_S2_GEN:
         case PROJECTOR_TYPE_VOXCPM2_GEN:
+        case PROJECTOR_TYPE_REVERB_GEN:
             {
                 // one hidden-state vector fed back to the talker per call
                 n_patches = 1;
             } break;
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // one backbone row per codec frame, the preprocessor pads to whole frames
                 n_patches = (int) (img->nx() / hparams.audio_samples_per_token());
@@ -5258,6 +5541,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_MINIMAX_M3:
             return mm_merger_fc2_b->ne[0];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_INKLING2V:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
@@ -5307,8 +5591,10 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_QWEN2A:
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
             return mm_fc_w->ne[1];
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FISH_RT_A:
         case PROJECTOR_TYPE_HIGGS_AUDIO:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_GLMA:
@@ -5364,6 +5650,9 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             // the rows come from LocEnc of the gen model, see voxcpm2_ref_encode()
             return hparams.projection_dim;
+        case PROJECTOR_TYPE_REVERB_GEN:
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            return reverb.code_embd->ne[0];
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             return gen_code_out_embd_w->ne[0];
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
@@ -5400,6 +5689,8 @@ int mtmd_model::n_temporal_merge() const {
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LFM3VL:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_LING3VL:
             return 2;

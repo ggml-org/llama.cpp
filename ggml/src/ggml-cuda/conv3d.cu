@@ -1,6 +1,10 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "conv3d.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+
+#include <algorithm>
 
 struct conv3d_params {
     int64_t IW, IH, ID;

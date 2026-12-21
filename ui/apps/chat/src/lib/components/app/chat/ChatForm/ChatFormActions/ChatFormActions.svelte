@@ -5,6 +5,7 @@
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
+		ChatFormActionVoiceMenu,
 		ChatFormContextGauge,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
@@ -27,6 +28,7 @@
 		toolsStore
 	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
+	import type { Snippet } from 'svelte';
 	import { cubicInOut } from 'svelte/easing';
 	import { fade, slide } from 'svelte/transition';
 
@@ -44,11 +46,15 @@
 		isVoiceRefining?: boolean;
 		/** Why the microphone can't record, shown on its button. */
 		micWarning?: string | null;
+		/** While a recording runs: its waveform, in the room left of the actions. */
+		recording?: Snippet;
 		/** Voice input: whether the microphone shows, what it does, and why it can't. */
 		voice?: {
 			action: string;
 			hint: string | null;
 			show: boolean;
+			/** A recording runs: the microphone shows it, and a press stops it. */
+			recording?: boolean;
 			unavailableReason: string | null;
 			/** The pointer or the focus came to the microphone button, a press may follow */
 			prepare?: () => void;
@@ -95,6 +101,7 @@
 		onToolsClick,
 		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
+		recording,
 		showAddButton = true,
 		showModelControls = true,
 		showModelSelector = true,
@@ -124,6 +131,8 @@
 	let showStop = $derived(isLoading && !canSend);
 	let showRecord = $derived.by(() => {
 		if (!voice?.show) return false;
+
+		if (voice.recording) return true;
 
 		return showStop || canSend ? !voice.unavailableReason : true;
 	});
@@ -223,9 +232,15 @@
 		</div>
 	{/if}
 
+	{#if recording}
+		<div class="min-w-0 flex-1">
+			{@render recording()}
+		</div>
+	{/if}
+
 	<!-- the model and its gauge leave the form before the room under it opens for them, and come
-	     back once that room has closed. They stand a little apart from the keys, and from each
-	     other, as what the message goes to rather than what sends it -->
+	     back once that room has closed. The gauge, the model and the voice chevron stand the same
+	     distance apart, as their visible edges show it -->
 	{#if showModelControls}
 		<div
 			in:fade={{
@@ -234,8 +249,13 @@
 				easing: cubicInOut
 			}}
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
-			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
+			class="flex items-center gap-0.5 md:gap-1.5"
 		>
+			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
+			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
+				<ChatFormContextGauge />
+			{/if}
+
 			{#if showModelSelector}
 				<!-- the reasoning effort sits in the model picker, under the models -->
 				<ModelsSelector
@@ -245,11 +265,6 @@
 					showReasoning
 					useGlobalSelection
 				/>
-			{/if}
-
-			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
-				<ChatFormContextGauge />
 			{/if}
 		</div>
 	{/if}
@@ -283,12 +298,12 @@
 		</Button>
 	{/if}
 
-	{#snippet record(filled: boolean)}
+	{#snippet record()}
 		<ChatFormActionRecord
 			action={voice?.action}
 			{disabled}
-			{filled}
 			hint={voice?.hint}
+			isRecording={voice?.recording}
 			{micWarning}
 			{onMicClick}
 			onPrepare={voice?.prepare}
@@ -298,8 +313,12 @@
 		/>
 	{/snippet}
 
-	{#if showRecord && !showStop}
-		{@render record(false)}
+	{#if showRecord}
+		<div class="flex items-center gap-0.5">
+			<ChatFormActionVoiceMenu {disabled} />
+
+			{@render record()}
+		</div>
 	{/if}
 
 	{#if showStop}
@@ -323,10 +342,5 @@
 			showErrorState={showModelSelector && hasModelSelected && !isSelectedModelInCache}
 			tooltipLabel={submitTooltip}
 		/>
-	{/if}
-
-	<!-- while a reply streams, the microphone is the last button, filled like stop -->
-	{#if showRecord && showStop}
-		{@render record(true)}
 	{/if}
 </div>

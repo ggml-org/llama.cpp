@@ -72,7 +72,12 @@ export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './
 export { buildProxiedUrl } from './cors-proxy';
 
 // URL utilities
-export { extractRootDomain, sanitizeExternalUrl, canonicalizeServerUrl } from './url';
+export {
+	extractRootDomain,
+	sanitizeExternalUrl,
+	canonicalizeServerUrl,
+	urlWithoutScheme
+} from '#lib/utils/url.ts';
 
 // Model list helpers
 export {
@@ -120,6 +125,7 @@ export {
 	getFileTypeCategory,
 	getFileTypeCategoryByExtension,
 	getFileTypeByExtension,
+	getAttachableMimeTypeByExtension,
 	isFileTypeSupported
 } from './file-type';
 
@@ -147,7 +153,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export { filterFilesByModalities } from './modality-file-validation';
+export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -253,6 +259,7 @@ export { runFolderSearch, runGlobSearch, runGlobSearchWithChildren } from './glo
 // Mention-token detection (for the `@`-triggered file/folder mention picker)
 export {
 	findMentionToken,
+	isMentionDismissed,
 	takeMentionDismissSnapshot,
 	type MentionDismissSnapshot
 } from './mention-token';
@@ -260,6 +267,7 @@ export {
 // Slash-command token detection (for the `/`-triggered command picker)
 export {
 	type CommandToken,
+	cwdArgumentAtCaret,
 	findCommandToken,
 	insertCwdCommand,
 	isCommandDismissed,
@@ -283,7 +291,7 @@ export {
 	MENTION_BADGE_FILE_ICON_PATHS,
 	MENTION_BADGE_FOLDER_ICON_PATHS,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	splitMentionSegments,
 	stripMentionLinks,
 	buildMentionInsertion
@@ -397,7 +405,7 @@ export { type GgufMetadata, type GgufValue, readGgufMetadata } from './gguf-meta
 export { uuid } from './uuid';
 
 // CSS utilities
-export { remToPx } from './css';
+export { remToPx, removeThemeColor, syncThemeColor } from './css';
 
 // Menus opened from the chat form, or from the row under it
 export {

@@ -5,7 +5,11 @@
 import '../../src/app.css';
 import { activateMcp } from '../helpers/mcp';
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
-import { SETTINGS_KEYS, SIDEBAR_ACTIONS_ITEMS } from '#lib/constants/index.ts';
+import {
+	MODELS_MANAGER_ENABLED,
+	SETTINGS_KEYS,
+	SIDEBAR_ACTIONS_ITEMS
+} from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
@@ -36,7 +40,9 @@ async function renderActions() {
 	const screen = render(SidebarNavigationActions, { class: 'px-2' });
 	const rows = () => [...screen.container.querySelectorAll<HTMLElement>('[data-slot="button"]')];
 
-	await vi.waitFor(() => expect(rows()).toHaveLength(SIDEBAR_ACTIONS_ITEMS.length));
+	await vi.waitFor(() =>
+		expect(rows()).toHaveLength(SIDEBAR_ACTIONS_ITEMS.length - (MODELS_MANAGER_ENABLED ? 0 : 1))
+	);
 
 	return { rows: rows(), strip: screen.container.firstElementChild as HTMLElement };
 }
@@ -50,6 +56,8 @@ describe('nested surfaces', () => {
 
 		// Models wait behind their setting: show them, so every action row is measured
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
+		// MCP is off by default: turn it on, so its row is measured too
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	it('round the action rows from the sidebar radius their tokens state', async () => {

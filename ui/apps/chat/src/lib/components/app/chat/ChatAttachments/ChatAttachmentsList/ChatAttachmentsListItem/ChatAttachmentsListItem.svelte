@@ -34,7 +34,6 @@
 		readonly = false
 	}: Props = $props();
 
-	const scrollClasses = $derived(limitToSingleRow ? 'first:ml-4 last:mr-4' : '');
 	// Carousel items must keep their width; wrapped attachments (message bubbles)
 	// shrink so wide images fit the bubble instead of overflowing it
 	const layoutClasses = $derived(limitToSingleRow ? 'flex-shrink-0' : 'min-w-0');
@@ -47,7 +46,7 @@
 
 {#if renderer}
 	<renderer.component
-		class="{className} {scrollClasses}"
+		class={className}
 		{item}
 		onRemove={onFileRemove ? () => onFileRemove(item.id) : undefined}
 		{readonly}
@@ -55,7 +54,7 @@
 {:else if isAudioFile(item.attachment, item.uploadedFile)}
 	<!-- a clip plays where it is: the waveform takes the presses a chip would -->
 	<ChatAttachmentsListItemVoice
-		class="{layoutClasses} {className} {scrollClasses}"
+		class="{layoutClasses} {className}"
 		{item}
 		onRemove={onFileRemove}
 		{readonly}
@@ -63,7 +62,7 @@
 	/>
 {:else if item.isImage && item.preview}
 	<ChatAttachmentsListItemThumbnailImage
-		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
+		class="{layoutClasses} cursor-pointer {className}"
 		height={imageHeight}
 		id={item.id}
 		{imageClass}
@@ -76,14 +75,24 @@
 	/>
 {:else if isPdfFile(item.attachment, item.uploadedFile) && item.preview}
 	{@const pageCount =
-		item.attachment?.type === AttachmentType.PDF ? (item.attachment.images?.length ?? 0) : 0}
+		// a sent PDF counts the pages the model got; one being written counts its own
+		item.attachment?.type === AttachmentType.PDF
+			? (item.attachment.images?.length ?? 0)
+			: (item.uploadedFile?.pdfPageCount ?? 0)}
+
+	{@const label =
+		// the form's row is thumb-sized and its mention already names the file, so the tag there
+		// says only PDF; a message's larger thumbnail has the room for the page count as well
+		limitToSingleRow || pageCount === 0
+			? 'PDF'
+			: `PDF, ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}`}
 
 	<ChatAttachmentsListItemThumbnailImage
-		class="{layoutClasses} cursor-pointer {className} {scrollClasses}"
+		class="{layoutClasses} cursor-pointer {className}"
 		height={imageHeight}
 		id={item.id}
 		{imageClass}
-		label={pageCount > 0 ? `PDF, ${pageCount} ${pageCount === 1 ? 'page' : 'pages'}` : 'PDF'}
+		{label}
 		name={item.name}
 		onRemove={onFileRemove}
 		onclick={() => onPreview?.(item)}
@@ -94,7 +103,7 @@
 {:else}
 	<ChatAttachmentsListItemThumbnailFile
 		attachment={item.attachment}
-		class="flex-shrink-0 cursor-pointer {className} {scrollClasses}"
+		class="flex-shrink-0 cursor-pointer {className}"
 		id={item.id}
 		name={item.name}
 		onRemove={onFileRemove}

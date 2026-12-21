@@ -161,7 +161,7 @@ describe('Hub calls', () => {
 			'/preupload/main': () => json({ error: 'Forbidden' }, 403)
 		});
 
-		await expect(uploadTrace(TOKEN, upload)).rejects.toThrow('datasets it created');
+		await expect(uploadTrace(TOKEN, upload)).rejects.toThrow('datasets this app created');
 		await expect(uploadTrace(TOKEN, upload)).rejects.toMatchObject({
 			name: 'HfNotWritableError',
 			repoId: 'me/llama-chat-traces'
@@ -176,7 +176,7 @@ describe('Hub calls', () => {
 		});
 
 		await expect(uploadTrace(TOKEN, upload)).rejects.toThrow(
-			'You cannot add traces to me/llama-chat-traces.'
+			'This sign-in cannot add traces to me/llama-chat-traces:'
 		);
 	});
 

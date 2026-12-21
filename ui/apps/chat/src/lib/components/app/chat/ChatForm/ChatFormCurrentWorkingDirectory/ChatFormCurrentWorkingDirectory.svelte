@@ -47,7 +47,7 @@
 		inline?: boolean;
 		/** Two-way bound query, kept in sync with the text after `/cwd `. */
 		query: string;
-		/** The chat form's card: the panel opens under it, as wide as it is. */
+		/** The chat form's card: the panel opens over it, as wide as it is. */
 		anchor?: HTMLElement | null;
 		onChange?: (directory: string | null) => void;
 		/** Lets the host refocus the chat input after the popover closes. */
@@ -172,16 +172,26 @@
 				return;
 			}
 
-			// Every round of results starts with its first folder highlighted. A stale
-			// search must not touch the list: the next one is already running.
+			let hasShown = false;
+
+			// A search starts with its first folder highlighted, and keeps the highlighted one
+			// when its deeper results arrive. A stale search must not touch the list: the next
+			// one is already running.
 			const show = (res: GlobSearchChildResult) => {
 				if (!isCurrent()) return;
 
+				const highlighted = hasShown ? queryResults[nav.hoveredIndex] : undefined;
+
+				hasShown = true;
 				searchScope = res.exactDir ?? res.args.path;
 				queryResults = res.entries.map((e) => e.path).slice(0, SEARCH.MAX_RESULTS_SHOWN);
 				searchError = res.error ?? null;
 
-				if (queryResults.length > 0) {
+				const kept = highlighted === undefined ? -1 : queryResults.indexOf(highlighted);
+
+				if (kept > 0) {
+					nav.reset(kept);
+				} else if (queryResults.length > 0) {
 					nav.reset(0);
 					nav.bumpScroll(); // scroll the list back to the top (first item is hovered)
 				} else {
@@ -490,7 +500,7 @@
 			{#if hasRowsAbove}
 				<div
 					aria-hidden="true"
-					class={['my-1 h-px', inDrawer ? 'bg-border/60' : '-mx-2 bg-border/20']}
+					class={['my-1 h-px', inDrawer ? 'bg-divider' : '-mx-2 bg-divider']}
 				></div>
 			{/if}
 
@@ -511,7 +521,7 @@
 {/snippet}
 
 <!-- a phone picks in a drawer from the screen's bottom, or on a page of the sheet that asked;
-     elsewhere a panel under the chat form and as wide as it, above it where there is no room -->
+     elsewhere a panel over the chat form and as wide as it, like the other pickers of the form -->
 {#if embedded}
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div onkeydown={handlePickerKeydown}>
@@ -555,7 +565,7 @@
 			onOpenAutoFocus={(event) => event.preventDefault()}
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
-			side="bottom"
+			side="top"
 			sideOffset={CHAT_FORM_PANEL_GAP_PX}
 			trapFocus={!inline}
 		>
