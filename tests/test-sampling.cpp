@@ -75,6 +75,20 @@ static llama_token sample_dist(llama_sampler * sampler, const std::vector<float>
     return cur_p.data[cur_p.selected].id;
 }
 
+static void test_softmax_long_tail() {
+    // one big logit and a long tail of tiny ones: each tail term is below half an ulp of the running sum
+    const size_t n_vocab = 150000;
+    const float tail = 5e-8f;
+    std::vector<float> probs(n_vocab, tail);
+    probs[0] = 1.0f;
+
+    const double sum = 1.0 + (double) (n_vocab - 1) * tail;
+    sampler_tester tester(probs, { (float) (1.0 / sum) });
+
+    tester.apply(llama_sampler_init_top_p(0.5f, 0));
+    tester.check();
+}
+
 static void test_dist_singleton_rng() {
     llama_sampler * singleton = llama_sampler_init_dist(4242);
     llama_sampler * control   = llama_sampler_init_dist(4242);
@@ -339,6 +353,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_softmax_long_tail();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

@@ -306,16 +306,16 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
         }
     }
 
-    float cum_sum = 0.0f;
+    double cum_sum = 0.0;
 
     for (size_t i = 0; i < cur_p->size; ++i) {
         float p = expf(cur_p->data[i].logit - max_l);
         cur_p->data[i].p = p;
-        cum_sum += p;
+        cum_sum += (double) p;
     }
 
     for (size_t i = 0; i < cur_p->size; ++i) {
-        cur_p->data[i].p /= cum_sum;
+        cur_p->data[i].p = (float) ((double) cur_p->data[i].p / cum_sum);
     }
 }
 

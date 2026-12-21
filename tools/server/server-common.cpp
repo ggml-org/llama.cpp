@@ -1920,14 +1920,14 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
             max_l = std::max(max_l, t.logit);
         }
     }
-    float cum_sum = 0.0f;
+    double cum_sum = 0.0;
     for (auto & t : cur) {
         float p = expf(t.logit - max_l);
         t.p = p;
-        cum_sum += p;
+        cum_sum += (double) p;
     }
     for (auto & t : cur) {
-        t.p /= cum_sum;
+        t.p = (float) ((double) t.p / cum_sum);
     }
 
     return cur;
