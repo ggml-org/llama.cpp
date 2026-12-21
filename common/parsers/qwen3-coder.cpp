@@ -1,7 +1,18 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
-                                                              const autoparser::generation_params & inputs) {
+namespace {
+
+struct qwen3_coder_dialect final : common_chat_dialect {
+    const char * name() const override { return "Qwen3-Coder"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params qwen3_coder_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
@@ -209,4 +220,19 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_qwen3_coder(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
+    if (src.find("<tool_call>") != std::string::npos &&
+        src.find("<function=") != std::string::npos &&
+        src.find("<parameter=") != std::string::npos &&
+        // Exclude models that don't use \n between tags
+        src.find("'<tool_call><function=' ~ tool_call.name ~ '>'") == std::string::npos) {
+        return std::make_unique<qwen3_coder_dialect>();
+    }
+    return nullptr;
 }
