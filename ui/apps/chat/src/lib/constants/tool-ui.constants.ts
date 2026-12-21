@@ -7,6 +7,7 @@
 // (see ChatMessageToolCallBlockGetDatetime and
 // ChatMessageToolCallBlockSearchResults for prior art).
 
+import Bot from '@lucide/svelte/icons/bot';
 import Braces from '@lucide/svelte/icons/braces';
 import CircleDashed from '@lucide/svelte/icons/circle-dashed';
 import Clock from '@lucide/svelte/icons/clock';
@@ -66,5 +67,6 @@ export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
 		icon: FilePlus,
 		label: 'Write file',
 		source: ToolSource.SERVER
-	}
+	},
+	[BuiltInTool.SUBAGENT]: { icon: Bot, label: 'Subagent', source: ToolSource.BROWSER }
 } as const;

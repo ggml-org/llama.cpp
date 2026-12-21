@@ -14,6 +14,7 @@ export interface McpServerOverride {
 }
 
 export interface DatabaseConversation {
+	autoCompact?: boolean;
 	currNode: string | null;
 	id: string;
 	lastModified: number;

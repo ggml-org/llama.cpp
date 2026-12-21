@@ -25,7 +25,7 @@ function isBoundary(message: DatabaseMessage): boolean {
  * results that follow it, so a cut never separates a tool call from its
  * result. The prefix and the compaction nodes are no steps.
  */
-function stepStarts(messages: DatabaseMessage[]): number[] {
+export function stepStarts(messages: DatabaseMessage[]): number[] {
 	const starts: number[] = [];
 
 	messages.forEach((m, i) => {

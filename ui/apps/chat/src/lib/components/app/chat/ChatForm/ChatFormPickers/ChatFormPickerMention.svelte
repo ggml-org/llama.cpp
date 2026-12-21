@@ -161,12 +161,6 @@
 	const showTooltip = $derived(!deviceStore.isMobile);
 
 	$effect(() => {
-		if (typeof window === 'undefined') return;
-
-		void toolsStore.resolveServerHome();
-	});
-
-	$effect(() => {
 		if (isOpen) {
 			nav.reset(0);
 		}

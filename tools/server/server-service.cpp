@@ -245,6 +245,7 @@ bool server_service::init(const common_params & params,
 
     params_service = params;
     params_service.hostnames = { sock };
+    params_service.api_prefix.clear();
     params_service.api_keys.clear();
     params_service.ssl_file_key.clear();
     params_service.ssl_file_cert.clear();
@@ -272,6 +273,7 @@ bool server_service::init(const common_params & params,
             {"sock",    models_routes.params.service_sock},
             {"build",   std::string(llama_build_info())},
             {"running", running},
+            {"agent_enabled", models_routes.params.server_agent},
             {"check_router_options", true},
             {"check_api_key_env", true},
         });
@@ -377,7 +379,7 @@ bool server_service::init(const common_params & params,
 }
 
 bool server_service::start() {
-    if (!ctx->start()) {
+    if (!ctx->start(true)) {
         SRV_ERR("%s", "failed to start the service socket\n");
         return false;
     }
@@ -402,6 +404,13 @@ void server_service::write_lock(const server_http_context & ctx_http, int argc, 
     lock.sock  = sock;
     lock.build = llama_build_info();
     for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--agent-key") {
+            ++i;
+            continue;
+        }
+        if (std::string(argv[i]).compare(0, 12, "--agent-key=") == 0) {
+            continue;
+        }
         lock.args.push_back(argv[i]);
     }
     lock.write();

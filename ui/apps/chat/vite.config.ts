@@ -169,12 +169,12 @@ export default defineConfig(({ mode }) => {
 				'Cross-Origin-Opener-Policy': 'same-origin'
 			},
 			proxy: {
+				'/agent/': toServer(true),
 				'/cors-proxy': toServer(),
 				'/models': toServer(),
 				'/props': toServer(),
 				'/slots': toServer(),
 				'/tokenize': toServer(),
-				'/tools': toServer(),
 				// ws: realtime transcription (/v1/realtime) is a WebSocket
 				'/v1': toServer(true)
 			}
@@ -196,6 +196,7 @@ export default defineConfig(({ mode }) => {
 					extends: './vite.config.ts',
 					test: {
 						environment: 'node',
+						execArgv: 'Suspending' in WebAssembly ? [] : ['--experimental-wasm-exnref'],
 						include: ['tests/unit/**/*.{test,spec}.{js,ts}'],
 						name: 'unit'
 					}

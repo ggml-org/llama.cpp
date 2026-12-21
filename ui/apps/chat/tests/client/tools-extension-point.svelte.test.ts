@@ -19,8 +19,6 @@ import { render } from 'vitest-browser-svelte';
 
 const BUILT_IN_TOOLS_ID = 'built-in-tools';
 const MCP_ID = 'mcp';
-const SERVER_HINT =
-	'To enable Server Tools you need to run llama-server with --tools all or --tools <name> flag.';
 // the favicon fallback resolves to the root domain of the server url
 const FAVICON = 'https://example.com/favicon.ico';
 
@@ -105,7 +103,6 @@ describe('tools panel', () => {
 	it('checks the MCP servers again when it opens', () => {
 		const run = vi.spyOn(mcpStore, 'runHealthChecksForServers').mockResolvedValue();
 
-		vi.spyOn(toolsStore, 'fetchServerTools').mockResolvedValue();
 		withPanel((panel) => panel.handleOpen());
 
 		expect(run).toHaveBeenCalledOnce();
@@ -116,7 +113,7 @@ describe('tools panel', () => {
 		vi.spyOn(toolsStore, 'toolGroups', 'get').mockReturnValue([]);
 
 		withPanel((panel) => {
-			expect(panel.noToolsInfoMessage).toBe(`${SERVER_HINT} To see MCP tools, add an MCP server.`);
+			expect(panel.noToolsInfoMessage).toBe('To see MCP tools, add an MCP server.');
 			expect(panel.providerHints).toEqual([
 				{
 					action: 'Your MCP servers have no',
@@ -129,7 +126,6 @@ describe('tools panel', () => {
 
 	it('works without the MCP extension', async () => {
 		extensions.deactivate(MCP_ID);
-		vi.spyOn(toolsStore, 'fetchServerTools').mockResolvedValue();
 
 		withPanel((panel) => {
 			expect(panel.providerGroups).toEqual([]);
@@ -140,6 +136,6 @@ describe('tools panel', () => {
 
 		vi.spyOn(toolsStore, 'toolGroups', 'get').mockReturnValue([]);
 
-		withPanel((panel) => expect(panel.noToolsInfoMessage).toBe(SERVER_HINT));
+		withPanel((panel) => expect(panel.noToolsInfoMessage).toBe('No browser tools available.'));
 	});
 });

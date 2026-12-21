@@ -290,6 +290,8 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_SSL_KEY_FILE",
     "LLAMA_ARG_SSL_CERT_FILE",
     "LLAMA_API_KEY",
+    "LLAMA_ARG_AGENT",
+    "LLAMA_ARG_AGENT_KEY",
     "LLAMA_ARG_API_KEY_FILE",
     "LLAMA_ARG_MODELS_DIR",
     "LLAMA_ARG_MODELS_MAX",
@@ -344,7 +346,8 @@ static const std::map<std::string, router_option> ROUTER_OPTIONS = {
     {"LLAMA_ARG_API_PREFIX",                      same_option<&common_params::api_prefix>},
     {"LLAMA_ARG_THREADS_HTTP",                    same_option<&common_params::n_threads_http>},
     {"LLAMA_ARG_TIMEOUT",                         same_option<&common_params::timeout_read>},
-    {"LLAMA_ARG_AGENT",                           same_option<&common_params::server_tools, &common_params::ui_mcp_proxy>},
+    {"LLAMA_ARG_AGENT",                           same_option<&common_params::server_agent>},
+    {"LLAMA_ARG_AGENT_KEY",                       same_option<&common_params::agent_key>},
     {"LLAMA_ARG_TOOLS",                           same_option<&common_params::server_tools>},
     {"LLAMA_ARG_TOOLS_RUNTIME",                   same_option<&common_params::server_tools_runtime>},
     {"LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",     same_option<&common_params::server_tools_allow_unauth>},
@@ -446,6 +449,9 @@ static std::vector<std::string> get_environment() {
     }
 #endif
 
+    env.erase(std::remove_if(env.begin(), env.end(), [](const std::string & entry) {
+        return string_starts_with(entry, "LLAMA_ARG_AGENT=") || string_starts_with(entry, "LLAMA_ARG_AGENT_KEY=");
+    }), env.end());
     return env;
 }
 
@@ -2582,6 +2588,7 @@ void server_models_routes::init_routes() {
                 {"ui_settings",          ui_settings},
                 {"build_info",           std::string(llama_build_info())},
                 {"cors_proxy_enabled",   params.ui_mcp_proxy},
+                {"agent_enabled",        params.server_agent},
             };
             if (!params.server_connect_code.empty()) {
                 props["connect_code"] = params.server_connect_code;

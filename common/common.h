@@ -706,7 +706,7 @@ struct common_params {
     std::string cors_methods = "GET, POST, DELETE, OPTIONS";
     std::string cors_headers = "*";
     bool cors_credentials = true;
-    bool cors_origins_explicit = false; // for --agent option
+    bool cors_origins_explicit = false;
 
     bool enable_chat_template = true;
     bool force_pure_content_parser = false;
@@ -729,6 +729,10 @@ struct common_params {
 
     // UI configs
     bool ui = true;
+    bool server_agent = true;
+    bool server_agent_explicit = false;
+    std::string agent_key;
+    std::string agent_resume;
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;

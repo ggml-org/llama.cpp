@@ -53,6 +53,8 @@ function(mime_from_ext name out_var)
         set(m "text/css")
     elseif(ext_str STREQUAL "js" OR ext_str STREQUAL "mjs")
         set(m "application/javascript")
+    elseif(ext_str STREQUAL "wasm")
+        set(m "application/wasm")
     elseif(ext_str STREQUAL "json")
         set(m "application/json")
     elseif(ext_str STREQUAL "webmanifest")
@@ -485,7 +487,7 @@ function(npm_build out_var)
     message(STATUS "UI: running npm run build (${options}), output -> ${DIST_DIR}")
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env "LLAMA_UI_OUT_DIR=${DIST_DIR}" "LLAMA_UI_VERSION=${HF_VERSION}" "LLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}" "${options}"
-                ${NPM_EXECUTABLE} run build
+                "LLAMA_UI_SOURCE_ROOT=${UI_SOURCE_DIR}/../../.." ${NPM_EXECUTABLE} run build
         WORKING_DIRECTORY "${WORK_DIR}"
         RESULT_VARIABLE rc
         ERROR_VARIABLE  err

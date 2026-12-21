@@ -1,28 +1,36 @@
-#include "server-tools.h"
-#include "server-stream.h"
+#include "agent-native.h"
 
+#include "agent-native-mcp.h"
+#include "common.h"
+#include "log.h"
 #include "subproc.h"
-#include "base64.hpp"
 
-#include <filesystem>
-#include <fstream>
-#include <regex>
-#include <thread>
-#include <chrono>
+#include <cpp-httplib/httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <cctype>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
-#include <algorithm>
-#include <iterator>
-#include <unordered_set>
-#include <tuple>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
-#include <climits>
+#include <regex>
+#include <stdexcept>
+#include <thread>
+#include <tuple>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #   ifndef NOMINMAX
@@ -39,7 +47,50 @@
 #   include <spawn.h>
 #   include <sys/wait.h>
 #   include <unistd.h>
+extern char ** environ;
 #endif
+
+using json = common_json;
+
+namespace {
+
+template <typename T>
+static T json_value(const json & body, const std::string & key, const T & default_value) {
+    // Fallback null to default value
+    if (body.contains(key) && !body.at(key).is_null()) {
+        try {
+            return body.at(key).get<T>();
+        } catch (const common_json_error & err) {
+            LOG_WRN("Wrong type supplied for parameter '%s', using default value: %s\n", key.c_str(), err.what());
+            return default_value;
+        }
+    } else {
+        return default_value;
+    }
+}
+
+struct tools_task;
+
+struct native_tool {
+    std::string name;
+    std::string display_name;
+    bool permission_write = false;
+    bool uses_cwd = false;       // if true, the tool resolves paths and runs against the working directory
+
+    virtual ~native_tool() = default;
+    virtual json get_definition() const = 0;
+    virtual std::string type() const { return "server"; }
+
+    struct stream {
+        std::function<void(const std::string &)> push;
+        std::function<bool()> alive;
+        std::atomic<bool> & detach;
+        std::shared_ptr<struct tools_task> task;
+    };
+    virtual json invoke(json params, stream * st = nullptr, const std::function<bool()> & should_stop = nullptr) const = 0;
+
+    virtual json to_json() const;
+};
 
 namespace fs = std::filesystem;
 
@@ -96,7 +147,7 @@ static std::string console_output_to_utf8(const std::string & text) {
 #endif
 }
 
-json server_tool::to_json() const {
+json native_tool::to_json() const {
     return {
         {"display_name", display_name},
         {"tool", name},
@@ -109,9 +160,9 @@ json server_tool::to_json() const {
     };
 }
 
-static constexpr size_t SERVER_TOOL_GIT_LS_FILES_MAX_OUTPUT = 8 * 1024 * 1024; // 8 MB
+static constexpr size_t NATIVE_TOOL_GIT_LS_FILES_MAX_OUTPUT = 8 * 1024 * 1024; // 8 MB
 // budget for one listing call, shared by the git and walker paths
-static constexpr int SERVER_TOOL_LIST_ENTRIES_TIMEOUT = 15; // seconds
+static constexpr int NATIVE_TOOL_LIST_ENTRIES_TIMEOUT = 15; // seconds
 
 // entry kinds a directory listing may return
 enum class list_kind {
@@ -148,7 +199,7 @@ static int entry_depth(const std::string & rel) {
 
 // directories that a listing reports but never descends into: they can be enormous
 // lowercase only, the local walker case-folds a name before the lookup
-static const char * const SERVER_TOOL_JUNK_DIR_NAMES[] = {
+static const char * const NATIVE_TOOL_JUNK_DIR_NAMES[] = {
     ".git", ".svn", ".hg", "node_modules", "__pycache__",
     ".venv", "venv", "dist", "build", "target", ".cache", ".idea", ".vscode",
 };
@@ -162,6 +213,9 @@ public:
     };
 
     virtual ~tools_io() = default;
+    virtual std::vector<std::string> command(const std::vector<std::string> & args) const {
+        return args;
+    }
 
     virtual bool is_directory(const std::string & path) const = 0;
     virtual bool is_regular_file(const std::string & path) const = 0;
@@ -195,8 +249,8 @@ public:
 
 #if defined(LLAMA_SUBPROCESS)
 // time the output gets to close once the job is killed, and between two checks of exit, deadline and stop
-static constexpr int SERVER_TOOL_SUBPROCESS_DRAIN_MS = 2000;
-static constexpr int SERVER_TOOL_SUBPROCESS_POLL_MS  = 100;
+static constexpr int NATIVE_TOOL_SUBPROCESS_DRAIN_MS = 2000;
+static constexpr int NATIVE_TOOL_SUBPROCESS_POLL_MS  = 100;
 #endif
 
 // output of a job, capped at max_output, handed to on_chunk as it arrives until on_chunk returns false
@@ -453,7 +507,7 @@ static subprocess_job_result run_job(
     res.spawned = true;
     bool stopped = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
-    while (WaitForSingleObject(process.h, SERVER_TOOL_SUBPROCESS_POLL_MS) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(process.h, NATIVE_TOOL_SUBPROCESS_POLL_MS) == WAIT_TIMEOUT) {
         const std::string chunk = reader.take();
         if (!chunk.empty() && !sink(chunk.data(), chunk.size())) {
             stopped = true;
@@ -469,7 +523,7 @@ static subprocess_job_result run_job(
 
     TerminateJobObject(job.h, 1);
     WaitForSingleObject(process.h, INFINITE);
-    if (WaitForSingleObject(reading.h, SERVER_TOOL_SUBPROCESS_DRAIN_MS) == WAIT_TIMEOUT) {
+    if (WaitForSingleObject(reading.h, NATIVE_TOOL_SUBPROCESS_DRAIN_MS) == WAIT_TIMEOUT) {
         CancelSynchronousIo(reading.h);
         WaitForSingleObject(reading.h, INFINITE);
     }
@@ -489,8 +543,6 @@ static subprocess_job_result run_job(
 }
 
 #else
-
-extern char ** environ;
 
 // a pipe no concurrent spawn inherits
 static bool subprocess_pipe(int fd[2]) {
@@ -613,7 +665,7 @@ static subprocess_job_result run_job(
             { out_fd, POLLIN,  0 },
             { in_fd,  POLLOUT, 0 },
         };
-        if (poll(fds, 2, SERVER_TOOL_SUBPROCESS_POLL_MS) < 0 && errno != EINTR) {
+        if (poll(fds, 2, NATIVE_TOOL_SUBPROCESS_POLL_MS) < 0 && errno != EINTR) {
             break;
         }
         if (out_fd >= 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -649,7 +701,7 @@ static subprocess_job_result run_job(
         if (!killed && (exited || res.timed_out || stopped || (should_stop && should_stop()))) {
             killed = true;
             kill(-pid, SIGKILL);
-            drain_end = now + std::chrono::milliseconds(SERVER_TOOL_SUBPROCESS_DRAIN_MS);
+            drain_end = now + std::chrono::milliseconds(NATIVE_TOOL_SUBPROCESS_DRAIN_MS);
         }
         if ((exited && out_fd < 0) || now >= drain_end) {
             break;
@@ -782,13 +834,13 @@ public:
             return out;
         }
 
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(SERVER_TOOL_LIST_ENTRIES_TIMEOUT);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(NATIVE_TOOL_LIST_ENTRIES_TIMEOUT);
 
         // git ls-files cannot list directories; use the walker when they are requested
         if (kind == list_kind::files) {
             auto res = run(
                 {"git", "-C", base, "ls-files", "--cached", "--others", "--exclude-standard"},
-                SERVER_TOOL_GIT_LS_FILES_MAX_OUTPUT, SERVER_TOOL_LIST_ENTRIES_TIMEOUT);
+                NATIVE_TOOL_GIT_LS_FILES_MAX_OUTPUT, NATIVE_TOOL_LIST_ENTRIES_TIMEOUT);
 
             if (res.exit_code == 0 && !res.timed_out) {
                 std::istringstream iss(res.output);
@@ -860,7 +912,7 @@ private:
 
     static const std::unordered_set<std::string> & junk_dir_names() {
         static const std::unordered_set<std::string> names(
-            std::begin(SERVER_TOOL_JUNK_DIR_NAMES), std::end(SERVER_TOOL_JUNK_DIR_NAMES));
+            std::begin(NATIVE_TOOL_JUNK_DIR_NAMES), std::end(NATIVE_TOOL_JUNK_DIR_NAMES));
         return names;
     }
 
@@ -925,8 +977,8 @@ private:
 
 // timeout for auxiliary isolate calls (stat/mkdir/ls helpers); exec_shell_command uses its own
 // caller-controlled timeout instead, enforced separately in run()
-static constexpr int SERVER_TOOL_ISOLATE_EXEC_TIMEOUT = 15; // seconds
-static constexpr size_t SERVER_TOOL_ISOLATE_READ_FILE_MAX_SIZE = 64 * 1024 * 1024; // 64 MB
+static constexpr int NATIVE_TOOL_ISOLATE_EXEC_TIMEOUT = 15; // seconds
+static constexpr size_t NATIVE_TOOL_ISOLATE_READ_FILE_MAX_SIZE = 64 * 1024 * 1024; // 64 MB
 
 // runs every tools_io operation as a command inside an isolate: a container, a remote host, ...
 // the isolate is created, mounted, and torn down externally by the caller
@@ -967,7 +1019,7 @@ public:
 
     bool read_file(const std::string & path, std::string & out) const override {
         // combine_stderr=false: stderr must not be spliced into raw file bytes
-        auto res = exec({"cat", "--", resolve(path)}, SERVER_TOOL_ISOLATE_READ_FILE_MAX_SIZE, false);
+        auto res = exec({"cat", "--", resolve(path)}, NATIVE_TOOL_ISOLATE_READ_FILE_MAX_SIZE, false);
         if (res.exit_code != 0 || res.timed_out) return false;
         out = res.output;
         return true;
@@ -978,7 +1030,7 @@ public:
         auto res = run_subprocess(
             build_argv({"sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"", "_", resolve(path)},
                        /*needs_stdin=*/true),
-            4096, SERVER_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, true, "", &content);
+            4096, NATIVE_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, true, "", &content);
         return res.exit_code == 0 && !res.timed_out;
     }
 
@@ -995,7 +1047,7 @@ public:
         if (kind == list_kind::files) {
             auto res = exec(
                 {"sh", "-c", "cd \"$1\" && git ls-files --cached --others --exclude-standard", "_", abs_base},
-                SERVER_TOOL_GIT_LS_FILES_MAX_OUTPUT, true);
+                NATIVE_TOOL_GIT_LS_FILES_MAX_OUTPUT, true);
 
             if (res.exit_code == 0 && !res.timed_out) {
                 for (const auto & rel : split_lines(res.output, /*strip_dot_slash=*/false)) {
@@ -1018,6 +1070,10 @@ public:
         }
 
         return out;
+    }
+
+    std::vector<std::string> command(const std::vector<std::string> & args) const override {
+        return build_argv(with_cwd(args), true);
     }
 
     // wraps the command with an in-isolate `timeout`, since killing the host-side client
@@ -1076,7 +1132,7 @@ private:
     exec_result exec(const std::vector<std::string> & inner, size_t max_output, bool combine_stderr) const {
         return run_subprocess(
             build_argv(inner, /*needs_stdin=*/false),
-            max_output, SERVER_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, combine_stderr);
+            max_output, NATIVE_TOOL_ISOLATE_EXEC_TIMEOUT, nullptr, combine_stderr);
     }
 
     bool shell_run(const std::vector<std::string> & inner) const {
@@ -1106,7 +1162,7 @@ private:
     // and -mindepth/-maxdepth keep a busybox image working as well as a GNU one
     std::vector<std::string> find_entries(const std::string & abs_base, int max_depth, bool dirs, bool & truncated) const {
         std::string prune_expr;
-        for (const char * n : SERVER_TOOL_JUNK_DIR_NAMES) {
+        for (const char * n : NATIVE_TOOL_JUNK_DIR_NAMES) {
             if (!prune_expr.empty()) prune_expr += " -o ";
             prune_expr += std::string("-name ") + n;
         }
@@ -1118,7 +1174,7 @@ private:
         cmd += " \\( " + prune_expr + " \\) -prune";
         cmd += dirs ? " -print -o -type d -print" : " -o -type f -print";
 
-        auto res = exec({"sh", "-c", cmd, "_", abs_base}, SERVER_TOOL_GIT_LS_FILES_MAX_OUTPUT, true);
+        auto res = exec({"sh", "-c", cmd, "_", abs_base}, NATIVE_TOOL_GIT_LS_FILES_MAX_OUTPUT, true);
         truncated = truncated || res.timed_out;
         return split_lines(res.output, /*strip_dot_slash=*/true);
     }
@@ -1154,7 +1210,6 @@ public:
     tools_io_ssh(std::string target, std::string cwd = "")
         : tools_io_isolate(std::move(cwd)), target(std::move(target)) {}
 
-    // the target can come from a client header, and ssh reads options from its argv
     // a target starting with '-' would become one, e.g. -oProxyCommand=<anything> runs on the host
     static bool is_valid_target(const std::string & target) {
         if (target.empty() || target[0] == '-') {
@@ -1274,11 +1329,10 @@ static bool path_glob_match(const std::string & pattern, const std::string & rel
 // read_file: read a file with optional line range and line-number prefix
 //
 
-static constexpr size_t SERVER_TOOL_READ_FILE_MAX_SIZE = 16 * 1024; // 16 KB
-static constexpr size_t SERVER_TOOL_READ_FILE_MAX_SIZE_BASE64 = 32 * 1024 * 1024; // 32 MB
+static constexpr size_t NATIVE_TOOL_READ_FILE_MAX_SIZE = 16 * 1024; // 16 KB
 
-struct server_tool_read_file : server_tool {
-    server_tool_read_file() {
+struct native_tool_read_file : native_tool {
+    native_tool_read_file() {
         name = "read_file";
         display_name = "Read file";
         uses_cwd = true;
@@ -1306,14 +1360,11 @@ struct server_tool_read_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         std::string path  = params.at("path").get<std::string>();
         int  start_line   = json_value(params, "start_line", 1);
         int  end_line     = json_value(params, "end_line",  -1); // -1 = no limit
         bool append_loc   = json_value(params, "append_loc", false);
-        // comes from the x-resp-type header, the model cannot ask for it
-        bool as_base64    = json_value(params, "resp_type", std::string()) == "base64";
-
         auto io = make_tools_io(params);
 
         uintmax_t file_size = 0;
@@ -1321,26 +1372,10 @@ struct server_tool_read_file : server_tool {
             return {{"error", "cannot stat file: " + path}};
         }
 
-        if (as_base64) {
-            if (file_size > SERVER_TOOL_READ_FILE_MAX_SIZE_BASE64) {
-                return {{"error", string_format(
-                    "file too large (%zu bytes, max %zu)",
-                    (size_t)file_size, SERVER_TOOL_READ_FILE_MAX_SIZE_BASE64)}};
-            }
-            std::string content;
-            if (!io->read_file(path, content)) {
-                return {{"error", "failed to open file: " + path}};
-            }
-            return {
-                {"base64",     base64::encode(content.data(), content.size())},
-                {"size_bytes", (size_t) content.size()},
-            };
-        }
-
-        if (file_size > SERVER_TOOL_READ_FILE_MAX_SIZE && end_line == -1) {
+        if (file_size > NATIVE_TOOL_READ_FILE_MAX_SIZE && end_line == -1) {
             return {{"error", string_format(
                 "file too large (%zu bytes, max %zu). Use start_line/end_line to read a portion.",
-                (size_t)file_size, SERVER_TOOL_READ_FILE_MAX_SIZE)}};
+                (size_t)file_size, NATIVE_TOOL_READ_FILE_MAX_SIZE)}};
         }
 
         std::string content;
@@ -1365,7 +1400,7 @@ struct server_tool_read_file : server_tool {
                 out_line = line + "\n";
             }
 
-            if (result.size() + out_line.size() > SERVER_TOOL_READ_FILE_MAX_SIZE) {
+            if (result.size() + out_line.size() > NATIVE_TOOL_READ_FILE_MAX_SIZE) {
                 result += "[output truncated]";
                 break;
             }
@@ -1380,13 +1415,13 @@ struct server_tool_read_file : server_tool {
 // file_glob_search: find files matching a glob pattern under a base directory
 //
 
-static constexpr int SERVER_TOOL_FILE_SEARCH_MAX_RESULTS = 100;
-static constexpr const char * SERVER_TOOL_FILE_SEARCH_TYPE_FILE = "file";
-static constexpr const char * SERVER_TOOL_FILE_SEARCH_TYPE_DIR  = "dir";
-static constexpr const char * SERVER_TOOL_FILE_SEARCH_TYPE_ALL  = "all";
+static constexpr int NATIVE_TOOL_FILE_SEARCH_MAX_RESULTS = 100;
+static constexpr const char * NATIVE_TOOL_FILE_SEARCH_TYPE_FILE = "file";
+static constexpr const char * NATIVE_TOOL_FILE_SEARCH_TYPE_DIR  = "dir";
+static constexpr const char * NATIVE_TOOL_FILE_SEARCH_TYPE_ALL  = "all";
 
-struct server_tool_file_glob_search : server_tool {
-    server_tool_file_glob_search() {
+struct native_tool_file_glob_search : native_tool {
+    native_tool_file_glob_search() {
         name = "file_glob_search";
         display_name = "File search";
         uses_cwd = true;
@@ -1415,7 +1450,7 @@ struct server_tool_file_glob_search : server_tool {
                         {"exclude",   {{"type", "string"},  {"description", "Glob pattern for files to exclude"}}},
                         {"type",      {{"type", "string"},  {"description", "Entry type to return: \"file\" (default), \"dir\" or \"all\""}}},
                         {"max_depth", {{"type", "integer"}, {"description", "Maximum depth to descend into subdirectories (default: 0 = unlimited; 1 = direct children only)"}}},
-                        {"limit",     {{"type", "integer"}, {"description", string_format("Maximum number of results to return, capped at %d (default %d)", SERVER_TOOL_FILE_SEARCH_MAX_RESULTS, SERVER_TOOL_FILE_SEARCH_MAX_RESULTS)}}},
+                        {"limit",     {{"type", "integer"}, {"description", string_format("Maximum number of results to return, capped at %d (default %d)", NATIVE_TOOL_FILE_SEARCH_MAX_RESULTS, NATIVE_TOOL_FILE_SEARCH_MAX_RESULTS)}}},
                     }},
                     {"required", json::array({"path"})},
                 }},
@@ -1423,7 +1458,7 @@ struct server_tool_file_glob_search : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         auto io = make_tools_io(params);
 
         const std::string path = params.at("path").get<std::string>();
@@ -1433,18 +1468,18 @@ struct server_tool_file_glob_search : server_tool {
         std::string exclude   = json_value(params, "exclude", std::string(""));
         std::string type      = json_value(params, "type",    std::string("file"));
         int         max_depth = std::max(0, json_value(params, "max_depth", 0));
-        const int   limit_req = json_value(params, "limit", SERVER_TOOL_FILE_SEARCH_MAX_RESULTS);
+        const int   limit_req = json_value(params, "limit", NATIVE_TOOL_FILE_SEARCH_MAX_RESULTS);
         if (limit_req < 1) {
             return {{"error", "invalid limit: " + std::to_string(limit_req) + " (expected 1 or more)"}};
         }
-        const int   limit     = std::min(limit_req, SERVER_TOOL_FILE_SEARCH_MAX_RESULTS);
+        const int   limit     = std::min(limit_req, NATIVE_TOOL_FILE_SEARCH_MAX_RESULTS);
 
         list_kind kind;
-        if (type == SERVER_TOOL_FILE_SEARCH_TYPE_FILE) {
+        if (type == NATIVE_TOOL_FILE_SEARCH_TYPE_FILE) {
             kind = list_kind::files;
-        } else if (type == SERVER_TOOL_FILE_SEARCH_TYPE_DIR) {
+        } else if (type == NATIVE_TOOL_FILE_SEARCH_TYPE_DIR) {
             kind = list_kind::dirs;
-        } else if (type == SERVER_TOOL_FILE_SEARCH_TYPE_ALL) {
+        } else if (type == NATIVE_TOOL_FILE_SEARCH_TYPE_ALL) {
             kind = list_kind::all;
         } else {
             return {{"error", "invalid type: " + type + " (expected \"file\", \"dir\" or \"all\")"}};
@@ -1498,10 +1533,10 @@ struct server_tool_file_glob_search : server_tool {
 // grep_search: search for a regex pattern in files
 //
 
-static constexpr size_t SERVER_TOOL_GREP_SEARCH_MAX_RESULTS = 100;
+static constexpr size_t NATIVE_TOOL_GREP_SEARCH_MAX_RESULTS = 100;
 
-struct server_tool_grep_search : server_tool {
-    server_tool_grep_search() {
+struct native_tool_grep_search : native_tool {
+    native_tool_grep_search() {
         name = "grep_search";
         display_name = "Grep search";
         uses_cwd = true;
@@ -1539,7 +1574,7 @@ struct server_tool_grep_search : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         std::string path        = params.at("path").get<std::string>();
         std::string pat_str     = params.at("pattern").get<std::string>();
         std::string include     = json_value(params, "include", std::string("**"));
@@ -1624,7 +1659,7 @@ struct server_tool_grep_search : server_tool {
                     skipped++;
                     continue;
                 }
-                if (total >= SERVER_TOOL_GREP_SEARCH_MAX_RESULTS) {
+                if (total >= NATIVE_TOOL_GREP_SEARCH_MAX_RESULTS) {
                     has_more = true;
                     break;
                 }
@@ -1659,19 +1694,117 @@ struct server_tool_grep_search : server_tool {
     }
 };
 
+// resolves --tools-runtime into the isolate that every tool call runs through
+// spec() returns the runtime string make_tools_io() takes, and runs once per tool call
+struct native_tools_runtime {
+    virtual ~native_tools_runtime() = default;
+    virtual std::string spec() = 0;
+};
+
+// a target that already exists and needs no lifecycle
+// the spec is validated once at startup, then passed straight through
+struct native_tools_static_runtime : native_tools_runtime {
+    explicit native_tools_static_runtime(std::string spec) : runtime_spec(std::move(spec)) {}
+    std::string spec() override { return runtime_spec; }
+
+private:
+    std::string runtime_spec;
+};
+
+// owns the container the tools run in, as set by --tools-runtime "<engine>:<image>"
+struct native_tools_container_runtime : native_tools_runtime {
+    native_tools_container_runtime(const native_tools_container_runtime &) = delete;
+
+    explicit native_tools_container_runtime(const std::string & spec) {
+        container_runtime_spec parsed;
+        if (!container_runtime_spec::parse(spec, parsed)) {
+            throw std::runtime_error("unknown --tools-runtime option: " + spec);
+        }
+
+        bin   = parsed.bin;
+        image = parsed.arg;
+        if (image.empty() || image.front() == '-') {
+            throw std::runtime_error("--tools-runtime " + bin + ":<image> requires an image name");
+        }
+        spawn();
+    }
+
+    ~native_tools_container_runtime() override {
+        // closing stdin signals the container's shell (its pid 1) to exit; --rm then removes it
+        proc.close_stdin();
+        proc.join();
+    }
+
+    // respawns a container that died on its own, so the returned spec always names a running one
+    std::string spec() override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!proc.alive()) {
+            LOG_WRN("%s tools runtime container \"%s\" died, respawning\n", bin.c_str(), container_id.c_str());
+            spawn();
+        }
+        return bin + "-container:" + container_id;
+    }
+
+private:
+    std::string bin;
+    std::string image;
+    std::string container_id;
+    common_subproc proc; // `<engine> run` client that keeps the container alive
+    std::mutex mutex;
+
+    void spawn() {
+        // create() writes over the handle it is given, so the previous one is released first
+        proc.join();
+
+        std::error_code ec;
+        fs::path cidfile = fs::temp_directory_path(ec) / string_format(
+            "llama-tools-runtime-cid-%zu.tmp", (size_t) std::random_device{}());
+
+        std::vector<std::string> args = {bin, "run", "--rm", "-i", "--cidfile", cidfile.generic_string(), "--entrypoint", "sh", image};
+        int options = subprocess_option_no_window
+                    | subprocess_option_inherit_environment
+                    | subprocess_option_search_user_path;
+        if (!proc.create(args, options)) {
+            throw std::runtime_error("failed to spawn " + bin + " container for tools runtime (image: " + image + ")");
+        }
+
+        std::string cid;
+        for (int i = 0; i < 100 && cid.empty() && proc.alive(); i++) {
+            std::ifstream f(cidfile);
+            if (f) std::getline(f, cid);
+            if (cid.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        fs::remove(cidfile, ec);
+        if (!container_runtime_spec::is_valid_id(cid)) {
+            proc.terminate();
+            throw std::runtime_error("failed to start " + bin + " container (image: " + image + ")");
+        }
+        container_id = cid;
+    }
+};
+
+// the "<engine>:<image>" form owns a container lifecycle
+// anything else names an existing target, so only its spec is validated here at startup
+static std::unique_ptr<native_tools_runtime> make_tools_runtime(const std::string & spec) {
+    container_runtime_spec parsed;
+    if (container_runtime_spec::parse(spec, parsed) && !parsed.attach) {
+        return std::make_unique<native_tools_container_runtime>(spec);
+    }
+    make_tools_io({{"runtime", spec}}); // nothing to own, just reject a bad spec now
+    return std::make_unique<native_tools_static_runtime>(spec);
+}
+
 //
 // tasks: every exec_shell_command runs as a task, attached to the call that waits for it
 // a detached task outlives its call, owned by a conversation: started with background = true, it moves there after background_after_seconds,
 // or a client moves it there while it runs; a detached task has no timeout
-// everything still running is stopped when the server exits
 //
 
-static constexpr size_t SERVER_TOOL_TASK_OUTPUT_MAX_BYTES = 256 * 1024;
-static constexpr size_t SERVER_TOOL_TASK_READ_MAX_BYTES   = 16 * 1024;  // tail a read gives the model
-static constexpr size_t SERVER_TOOL_TASKS_MAX_PER_CONV    = 8;          // detached tasks running in one conversation
-static constexpr size_t SERVER_TOOL_TASKS_MAX             = 32;         // detached tasks kept, running and finished
-static constexpr int    SERVER_TOOL_TASK_OUTPUT_EVENT_MS  = 500;        // at most one output event per task in this time
-static constexpr int    SERVER_TOOL_TASK_BACKGROUND_AFTER = 1;          // seconds a background command runs attached by default, so early errors show
+static constexpr size_t NATIVE_TOOL_TASK_OUTPUT_MAX_BYTES = 256 * 1024;
+static constexpr size_t NATIVE_TOOL_TASK_READ_MAX_BYTES   = 16 * 1024;  // tail a read gives the model
+static constexpr size_t NATIVE_TOOL_TASKS_MAX_PER_CONV    = 8;          // detached tasks running in one conversation
+static constexpr size_t NATIVE_TOOL_TASKS_MAX             = 32;         // detached tasks kept, running and finished
+static constexpr int    NATIVE_TOOL_TASK_BACKGROUND_AFTER = 1;          // seconds a background command runs attached by default, so early errors show
 
 enum tools_task_status {
     TOOLS_TASK_STATUS_RUNNING,
@@ -1692,6 +1825,41 @@ static int64_t tools_task_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+
+struct task_output {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string data;
+    size_t dropped = 0;
+    bool done = false;
+
+    void append(const char * buf, size_t len) {
+        std::lock_guard<std::mutex> lock(mutex);
+        data.append(buf, len);
+        if (data.size() > NATIVE_TOOL_TASK_OUTPUT_MAX_BYTES) {
+            size_t excess = data.size() - NATIVE_TOOL_TASK_OUTPUT_MAX_BYTES;
+            data.erase(0, excess);
+            dropped += excess;
+        }
+        changed.notify_all();
+    }
+
+    void finalize() {
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+        changed.notify_all();
+    }
+
+    size_t total_size() const {
+        return dropped + data.size();
+    }
+
+    void wait(size_t offset) {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return done || total_size() > offset; });
+    }
+};
+
 struct tools_task {
     int         id = 0;
     std::string conv_id; // empty when the client sent none: the task can not be detached
@@ -1700,9 +1868,8 @@ struct tools_task {
     std::string cwd;
     std::string notify;
     int64_t     started_at        = 0; // unix seconds
-    bool        detach_at_deadline = false; // a background command: its deadline moves it to the background instead of killing it
 
-    stream_session       output{"", SERVER_TOOL_TASK_OUTPUT_MAX_BYTES};
+    mutable task_output output;
     std::atomic<bool>    stop{false};
     std::atomic<int64_t> deadline_ms{0}; // steady clock, 0 for none
     std::atomic<bool>    attached{true}; // written under tools_tasks::mutex, read without it
@@ -1716,6 +1883,7 @@ struct tools_task {
     size_t            model_offset = 0; // output the model has already read
 
     json to_json() const {
+        std::lock_guard<std::mutex> lock(output.mutex);
         json j = {
             {"id",          id},
             {"conv_id",     conv_id},
@@ -1748,16 +1916,14 @@ struct tools_task_read {
 
 static tools_task_read tools_task_read_output(const tools_task & task, size_t offset, size_t max_bytes) {
     tools_task_read r;
-    if (task.output.read_available(offset, r.text) == stream_read_status::OFFSET_LOST) {
-        r.skipped = task.output.dropped_prefix() - offset;
-        offset    = task.output.dropped_prefix();
-        task.output.read_available(offset, r.text);
+    std::lock_guard<std::mutex> lock(task.output.mutex);
+    r.next = task.output.total_size();
+    size_t start = std::max(offset, task.output.dropped);
+    if (r.next > max_bytes) {
+        start = std::max(start, r.next - max_bytes);
     }
-    r.next = offset + r.text.size();
-    if (r.text.size() > max_bytes) {
-        r.skipped += r.text.size() - max_bytes;
-        r.text.erase(0, r.text.size() - max_bytes);
-    }
+    r.skipped = start - offset;
+    r.text = task.output.data.substr(start - task.output.dropped);
     return r;
 }
 
@@ -1780,10 +1946,7 @@ struct tools_tasks {
         }
     }
 
-    // starts args as a task attached to the calling exec
-    // a command is killed after deadline_secs (0 for none), a background command moves to the background after deadline_secs instead
-    // throws when a background command does not fit the limits
-    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params, bool background, int deadline_secs) {
+    tools_task_ptr start(const std::vector<std::string> & args, const std::string & conv_id, const json & params, int deadline_secs) {
         auto task = std::make_shared<tools_task>();
         task->conv_id           = conv_id;
         task->command           = json_value(params, "command",     std::string());
@@ -1792,18 +1955,12 @@ struct tools_tasks {
         task->notify            = json_value(params, "notify",      std::string("exit"));
         task->started_at        = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        task->detach_at_deadline = background;
-        if (background || deadline_secs > 0) {
-            task->deadline_ms = tools_task_now_ms() + (int64_t) deadline_secs * 1000;
-        }
+        task->deadline_ms = tools_task_now_ms() + (int64_t) deadline_secs * 1000;
 
         tools_task_ptr evicted;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (background) {
-                // fail now rather than when it moves to the background
-                evicted = make_room(conv_id);
-            }
+            evicted = make_room(conv_id);
             task->id = new_id();
             tasks.push_back(task);
         }
@@ -1829,7 +1986,7 @@ struct tools_tasks {
                 return true;
             }
             if (task.conv_id.empty()) {
-                reason = "a background task belongs to a conversation: the client must send the X-Conversation-Id header";
+                reason = "missing session id";
                 return false;
             }
             if (task.status != TOOLS_TASK_STATUS_RUNNING) {
@@ -1848,15 +2005,13 @@ struct tools_tasks {
         if (evicted) {
             join(*evicted);
         }
-        notify_event("task_started", task);
         return true;
     }
 
-    // a task of the conversation, attached ones only when asked for, to detach them
-    tools_task_ptr get(int id, const std::string & conv_id, bool include_attached = false) {
+    tools_task_ptr get(int id, const std::string & conv_id) {
         std::lock_guard<std::mutex> lock(mutex);
         for (const auto & t : tasks) {
-            if (t->id == id && t->conv_id == conv_id && (include_attached || !t->attached)) {
+            if (t->id == id && t->conv_id == conv_id && !t->attached) {
                 return t;
             }
         }
@@ -1891,7 +2046,7 @@ struct tools_tasks {
             std::lock_guard<std::mutex> lock(mutex);
             from = task.model_offset;
         }
-        tools_task_read r = tools_task_read_output(task, from, SERVER_TOOL_TASK_READ_MAX_BYTES);
+        tools_task_read r = tools_task_read_output(task, from, NATIVE_TOOL_TASK_READ_MAX_BYTES);
         std::lock_guard<std::mutex> lock(mutex);
         task.model_offset = r.next;
         return r;
@@ -1918,11 +2073,6 @@ struct tools_tasks {
         }
         join(task);
     }
-
-    // SSE events of the detached tasks, see setup_tasks_routes
-    server_response events;
-    std::atomic<int> next_client_id{0};
-
 private:
     std::mutex mutex;
     std::vector<tools_task_ptr> tasks;
@@ -1959,63 +2109,34 @@ private:
                 running_in_conv++;
             }
         }
-        if (running_in_conv >= SERVER_TOOL_TASKS_MAX_PER_CONV) {
-            throw std::runtime_error(string_format("this conversation already runs %zu background tasks, stop one first", SERVER_TOOL_TASKS_MAX_PER_CONV));
+        if (running_in_conv >= NATIVE_TOOL_TASKS_MAX_PER_CONV) {
+            throw std::runtime_error(string_format("this conversation already runs %zu background tasks, stop one first", NATIVE_TOOL_TASKS_MAX_PER_CONV));
         }
-        if (detached < SERVER_TOOL_TASKS_MAX) {
+        if (detached < NATIVE_TOOL_TASKS_MAX) {
             return nullptr;
         }
         auto it = std::find_if(tasks.begin(), tasks.end(), [](const tools_task_ptr & t) {
             return !t->attached && t->status != TOOLS_TASK_STATUS_RUNNING;
         });
         if (it == tasks.end()) {
-            throw std::runtime_error(string_format("the server already runs %zu background tasks", SERVER_TOOL_TASKS_MAX));
+            throw std::runtime_error(string_format("the server already runs %zu background tasks", NATIVE_TOOL_TASKS_MAX));
         }
         tools_task_ptr evicted = *it;
         tasks.erase(it);
         return evicted;
     }
 
-    void notify_event(const std::string & event, const tools_task & task, json data = json::object()) {
-        auto result = std::make_unique<server_task_result_router>();
-        data["event"]   = event;
-        data["conv_id"] = task.conv_id;
-        if (event == "task_output") {
-            data["id"] = task.id;
-        } else {
-            data["task"] = to_json(task);
-        }
-        result->data = std::move(data);
-        events.broadcast(std::move(result));
-    }
-
     void run_task(const tools_task_ptr & task_ptr, const std::vector<std::string> & args) {
         tools_task & task = *task_ptr;
-        using clock = std::chrono::steady_clock;
-        auto last_event = clock::time_point();
-        bool dirty = false;
-        // one output event per detached task at most every SERVER_TOOL_TASK_OUTPUT_EVENT_MS, the reader fetches the rest by offset
-        auto flush = [&](bool force) {
-            const auto now = clock::now();
-            if (dirty && (force || now - last_event >= std::chrono::milliseconds(SERVER_TOOL_TASK_OUTPUT_EVENT_MS)) && !is_attached(task)) {
-                dirty = false;
-                last_event = now;
-                notify_event("task_output", task, {{"offset", task.output.total_size()}});
-            }
-        };
-
         const subprocess_job_result job = run_job(args, true, task.cwd, nullptr, 0,
             [&](const char * buf, size_t len) {
                 task.output.append(buf, len);
-                dirty = true;
-                flush(false);
                 return true;
             }, [&]() {
-                flush(false);
                 const int64_t deadline = task.deadline_ms.load();
                 if (deadline > 0 && tools_task_now_ms() >= deadline) {
                     std::string reason;
-                    if (!task.detach_at_deadline || !detach(task, reason)) {
+                    if (!detach(task, reason)) {
                         std::lock_guard<std::mutex> lock(mutex);
                         task.timed_out = true;
                         return true;
@@ -2026,27 +2147,15 @@ private:
         if (!job.spawned) {
             const std::string msg = "failed to spawn process";
             task.output.append(msg.data(), msg.size());
-            dirty = true;
         }
-        flush(true);
-        bool attached;
         {
             std::lock_guard<std::mutex> lock(mutex);
             task.status    = task.timed_out || !task.stop ? TOOLS_TASK_STATUS_EXITED : TOOLS_TASK_STATUS_STOPPED;
             task.exit_code = job.exit_code;
-            attached       = task.attached;
         }
         task.output.finalize();
-        if (!attached) {
-            notify_event("task_exited", task);
-        }
     }
 };
-
-// a conversation keeps its tasks when the user switches model: "<conv>::<model>" is keyed on <conv>
-static std::string tools_task_conv_id(const std::string & conv_id) {
-    return conv_id.substr(0, conv_id.find("::"));
-}
 
 // the text a model reads for a task: its new output, then its state
 static std::string tools_task_report(const tools_task_read & r, const json & task) {
@@ -2072,18 +2181,17 @@ static std::string tools_task_report(const tools_task_read & r, const json & tas
 // exec_shell_command: run an arbitrary shell command
 //
 
-static constexpr size_t SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE = 16 * 1024; // 16 KB
-static constexpr int    SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT     = 60;        // seconds
+static constexpr size_t NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE = 16 * 1024; // 16 KB
+static constexpr int    NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT     = 60;        // seconds
 
-struct server_tool_exec_shell_command : server_tool {
+struct native_tool_exec_shell_command : native_tool {
     tools_tasks * tasks;
 
-    explicit server_tool_exec_shell_command(tools_tasks * tasks) : tasks(tasks) {
+    explicit native_tool_exec_shell_command(tools_tasks * tasks) : tasks(tasks) {
         name = "exec_shell_command";
         display_name = "Execute shell command";
         uses_cwd = true;
         permission_write = true;
-        support_stream = true;
     }
 
     json get_definition() const override {
@@ -2098,11 +2206,11 @@ struct server_tool_exec_shell_command : server_tool {
                         // first, so a client can show it while the command still streams; the tool ignores it
                         {"description",     {{"type", "string"},  {"description", "Short plain-language description of what this command does, starting with a verb, e.g. 'List files in the project root'. 3 to 10 words. Shown to the user."}}},
                         {"command",         {{"type", "string"},  {"description", "Shell command to execute"}}},
-                        {"timeout",         {{"type", "integer"}, {"description", string_format("Timeout in seconds (default 10, max %d), none for a background command", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
-                        {"max_output_size", {{"type", "integer"}, {"description", string_format("Maximum output size in bytes (default %zu)", SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE)}}},
+                        {"timeout",         {{"type", "integer"}, {"description", "Seconds to wait before moving a foreground command to the background (default 10, max 60)."}}},
+                        {"max_output_size", {{"type", "integer"}, {"description", string_format("Maximum output size in bytes (default %zu)", NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE)}}},
                         {"background",      {{"type", "boolean"}, {"description", "Run the command as a background task (default false), for long-running commands such as dev servers, watchers, builds or downloads. It has no timeout: if it still runs after background_after_seconds, the call returns with a task id and the first output; read the new output and stop the task with background_task. Do not add `&` or `nohup` yourself."}}},
                         {"notify",          {{"type", "string"},  {"enum", json::array({"exit", "progress", "none"})}, {"description", "For a background task: when you want to get an update without asking, on exit (default), on new output too, or never"}}},
-                        {"background_after_seconds", {{"type", "integer"}, {"description", string_format("For a background command: seconds to wait for its output before the call returns (default %d, max %d)", SERVER_TOOL_TASK_BACKGROUND_AFTER, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
+                        {"background_after_seconds", {{"type", "integer"}, {"description", string_format("For a background command: seconds to wait for its output before the call returns (default %d, max %d)", NATIVE_TOOL_TASK_BACKGROUND_AFTER, NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT)}}},
                     }},
                     {"required", json::array({"description", "command"})},
                 }},
@@ -2110,13 +2218,13 @@ struct server_tool_exec_shell_command : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream * st, const std::function<bool()> & should_stop) const override {
+    json invoke(json params, native_tool::stream * st, const std::function<bool()> & should_stop) const override {
         std::string command   = params.at("command").get<std::string>();
         int    timeout        = json_value(params, "timeout",         10);
-        size_t max_output     = (size_t) json_value(params, "max_output_size", (int) SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
+        size_t max_output     = (size_t) json_value(params, "max_output_size", (int) NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
 
-        timeout    = std::min(timeout,    SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT);
-        max_output = std::min(max_output, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
+        timeout    = std::clamp(timeout, 1, NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT);
+        max_output = std::min(max_output, NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_OUTPUT_SIZE);
 
         // an isolate is always POSIX regardless of host OS, so it always gets `sh -c`
         // cmd gets the command as written: /d skips AutoRun, /s removes only the outer quotes
@@ -2131,66 +2239,25 @@ struct server_tool_exec_shell_command : server_tool {
         const std::string conv_id    = json_value(params, "conversation_id", std::string());
         const bool        background = json_value(params, "background", false);
 
-        // a tools runtime runs the command in an isolate, where a task can not follow it
-        if (!json_value(params, "runtime", std::string()).empty()) {
-            if (background) {
-                return {{"error", "background tasks do not run in a tools runtime yet"}};
-            }
-            return run_in_runtime(args, params, max_output, timeout, st, should_stop);
+        if (!params.value("runtime", "").empty()) {
+            args = make_tools_io(params)->command(args);
+            params["cwd"] = "";
         }
-        if (background && conv_id.empty()) {
-            return {{"error", "a background task belongs to a conversation: the client must send the X-Conversation-Id header"}};
-        }
-
         tools_task_ptr task;
         try {
-            // a background command has no timeout, its deadline only moves it to the background
-            const int after = std::clamp(json_value(params, "background_after_seconds", SERVER_TOOL_TASK_BACKGROUND_AFTER), 0, SERVER_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT);
-            task = tasks->start(args, conv_id, params, background, background ? after : timeout);
+            const int after = background ? json_value(params, "background_after_seconds", NATIVE_TOOL_TASK_BACKGROUND_AFTER) : timeout;
+            task = tasks->start(args, conv_id, params, std::clamp(after, 0, NATIVE_TOOL_EXEC_SHELL_COMMAND_MAX_TIMEOUT));
         } catch (const std::exception & e) {
             return {{"error", e.what()}};
         }
         if (st) {
-            st->push_data({{"exec_id", task->id}});
+            st->task = task;
         }
         return wait_attached(*task, max_output, st, should_stop);
     }
 
-    json run_in_runtime(const std::vector<std::string> & args, const json & params, size_t max_output, int timeout,
-                        server_tool::stream * st, const std::function<bool()> & should_stop) const {
-        auto io = make_tools_io(params);
-
-        if (st) {
-            auto res = io->run(args, max_output, timeout, [st](const std::string & chunk) {
-                st->push(chunk);
-                return !st->alive || st->alive();
-            }, [st]() {
-                return st->alive && !st->alive();
-            });
-            if (st->alive && !st->alive()) {
-                return json();
-            }
-            std::string tail = string_format("\n[exit code: %d]", res.exit_code);
-            if (res.timed_out) {
-                tail += " [exit due to timed out]";
-            }
-            st->push(tail);
-            return json();
-        }
-
-        auto res = io->run(args, max_output, timeout, nullptr, should_stop);
-
-        std::string text_output = res.output;
-        text_output += string_format("\n[exit code: %d]", res.exit_code);
-        if (res.timed_out) {
-            text_output += " [exit due to timed out]";
-        }
-
-        return {{"plain_text_response", text_output}};
-    }
-
     // waits for the command of an attached task, streaming its output, until it ends, the client leaves, or it is moved to the background
-    json wait_attached(tools_task & task, size_t max_output, server_tool::stream * st, const std::function<bool()> & should_stop) const {
+    json wait_attached(tools_task & task, size_t max_output, native_tool::stream * st, const std::function<bool()> & should_stop) const {
         auto client_gone = [&]() {
             return st ? (st->alive && !st->alive()) : (should_stop && should_stop());
         };
@@ -2203,13 +2270,22 @@ struct server_tool_exec_shell_command : server_tool {
         }
         subprocess_output out(max_output, on_chunk);
         size_t consumed = 0;
-        task.output.read_from(0, [&](const char * buf, size_t len) {
-            out.add(buf, len);
-            consumed += len;
-            return true;
-        }, [&]() {
-            return !tasks->is_attached(task) || client_gone();
-        });
+        while (!client_gone() && tasks->is_attached(task)) {
+            if (st && st->detach.exchange(false)) {
+                std::string reason;
+                if (tasks->detach(task, reason)) {
+                    break;
+                }
+            }
+            task.output.wait(consumed);
+            auto chunk = tools_task_read_output(task, consumed, NATIVE_TOOL_TASK_OUTPUT_MAX_BYTES);
+            out.add(chunk.text.data(), chunk.text.size());
+            consumed = chunk.next;
+            std::lock_guard<std::mutex> lock(task.output.mutex);
+            if (task.output.done && task.output.total_size() == consumed) {
+                break;
+            }
+        }
 
         std::string text = console_output_to_utf8(out.text);
         if (out.truncated) {
@@ -2224,13 +2300,9 @@ struct server_tool_exec_shell_command : server_tool {
             }
             return {{"plain_text_response", text + tail}, {"task_id", task.id}};
         }
-        if (!task.output.is_done()) {
-            // the client left: a background command still moves to the background, any other is stopped
-            std::string reason;
-            if (!task.detach_at_deadline || !tasks->detach(task, reason)) {
-                tasks->stop(task);
-                tasks->remove(task);
-            }
+        if (client_gone()) {
+            tasks->stop(task);
+            tasks->remove(task);
             return json();
         }
 
@@ -2252,10 +2324,10 @@ struct server_tool_exec_shell_command : server_tool {
 // background_task: list, read and stop the background tasks of the conversation
 //
 
-struct server_tool_background_task : server_tool {
+struct native_tool_background_task : native_tool {
     tools_tasks * tasks;
 
-    explicit server_tool_background_task(tools_tasks * tasks) : tasks(tasks) {
+    explicit native_tool_background_task(tools_tasks * tasks) : tasks(tasks) {
         name = "background_task";
         display_name = "Background task";
     }
@@ -2278,10 +2350,10 @@ struct server_tool_background_task : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         const std::string conv_id = json_value(params, "conversation_id", std::string());
         if (conv_id.empty()) {
-            return {{"error", "background tasks belong to a conversation: the client must send the X-Conversation-Id header"}};
+            return {{"error", "missing session id"}};
         }
         const std::string action = params.at("action").get<std::string>();
 
@@ -2314,8 +2386,8 @@ struct server_tool_background_task : server_tool {
 // write_file: create or overwrite a file
 //
 
-struct server_tool_write_file : server_tool {
-    server_tool_write_file() {
+struct native_tool_write_file : native_tool {
+    native_tool_write_file() {
         name = "write_file";
         display_name = "Write file";
         uses_cwd = true;
@@ -2340,7 +2412,7 @@ struct server_tool_write_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         std::string path    = params.at("path").get<std::string>();
         std::string content = params.at("content").get<std::string>();
 
@@ -2357,8 +2429,8 @@ struct server_tool_write_file : server_tool {
 // edit_file: exact text replacement, one or more edits per call
 //
 
-struct server_tool_edit_file : server_tool {
-    server_tool_edit_file() {
+struct native_tool_edit_file : native_tool {
+    native_tool_edit_file() {
         name = "edit_file";
         display_name = "Edit file";
         uses_cwd = true;
@@ -2397,7 +2469,7 @@ struct server_tool_edit_file : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         std::string path = params.at("path").get<std::string>();
         const json & edits_json = params.at("edits");
 
@@ -2688,11 +2760,69 @@ private:
 // get_info: returns runtime info (OS name/version and cwd)
 //
 
-static constexpr size_t SERVER_TOOL_GET_INFO_MAX_OUTPUT = 4096;
-static constexpr int    SERVER_TOOL_GET_INFO_TIMEOUT    = 5; // seconds
+static constexpr size_t NATIVE_TOOL_GET_INFO_MAX_OUTPUT = 4096;
+static constexpr int    NATIVE_TOOL_GET_INFO_TIMEOUT    = 5; // seconds
 
-struct server_tool_get_info : server_tool {
-    server_tool_get_info() {
+struct native_tool_get_datetime : native_tool {
+    native_tool_get_datetime() {
+        name = "get_datetime";
+        display_name = "Get Date and Time";
+    }
+
+    json get_definition() const override {
+        return {{"type", "function"}, {"function", {
+            {"name", name},
+            {"description", "Get the current date and time in UTC."},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}},
+        }}};
+    }
+
+    json invoke(json, stream *, const std::function<bool()> &) const override {
+        const auto now = std::time(nullptr);
+        std::tm utc = {};
+#ifdef _WIN32
+        const bool ok = gmtime_s(&utc, &now) == 0;
+#else
+        const bool ok = gmtime_r(&now, &utc) != nullptr;
+#endif
+        char result[32];
+        if (!ok || !std::strftime(result, sizeof(result), "%Y-%m-%dT%H:%M:%SZ", &utc)) {
+            return {{"error", "cannot read current time"}};
+        }
+        return {{"result", result}, {"timezone", "UTC"}};
+    }
+};
+
+struct native_tool_search_chat : native_tool {
+    decltype(agent_native_params::search_chat) search;
+
+    explicit native_tool_search_chat(const agent_native_params & params) : search(params.search_chat) {
+        name = "search_chat";
+        display_name = "Search Chats";
+    }
+
+    json get_definition() const override {
+        return {{"type", "function"}, {"function", {
+            {"name", name},
+            {"description", "Search other saved chats on this server. Return the 10 most recent matching chats with excerpts from the visible branch."},
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {{"query", {{"type", "string"}, {"description", "Text to find in titles or messages. Omit to list recent chats."}}}}},
+            }},
+        }}};
+    }
+
+    json invoke(json args, stream *, const std::function<bool()> & stop) const override {
+        auto query = args.contains("query") ? args.at("query").get<std::string>() : std::string();
+        if (query.size() > 256) {
+            return {{"error", "query exceeds 256 bytes"}};
+        }
+        return {{"plain_text_response", search(query, stop)}};
+    }
+};
+
+struct native_tool_get_info : native_tool {
+    native_tool_get_info() {
         name = "get_info";
         display_name = "Get Runtime Info";
         uses_cwd = true;
@@ -2713,7 +2843,7 @@ struct server_tool_get_info : server_tool {
         };
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> &) const override {
+    json invoke(json params, native_tool::stream *, const std::function<bool()> &) const override {
         auto io = make_tools_io(params);
 
         // inside an isolate, we always use the linux command
@@ -2725,7 +2855,7 @@ struct server_tool_get_info : server_tool {
         std::vector<std::string> args = {"uname", "-a"};
 #endif
 
-        auto res = io->run(args, SERVER_TOOL_GET_INFO_MAX_OUTPUT, SERVER_TOOL_GET_INFO_TIMEOUT);
+        auto res = io->run(args, NATIVE_TOOL_GET_INFO_MAX_OUTPUT, NATIVE_TOOL_GET_INFO_TIMEOUT);
         // "ver" prints a blank line before the version, so the output is stripped on both ends;
         // a failed spawn or a timeout leaves a diagnostic in res.output, which is not an OS name
         std::string os_info = res.exit_code == 0 && !res.timed_out ? string_strip(res.output) : "unknown";
@@ -2736,7 +2866,7 @@ struct server_tool_get_info : server_tool {
                 std::error_code ec;
                 cwd = fs::current_path(ec).generic_string();
             } else {
-                auto pwd = io->run({"pwd"}, SERVER_TOOL_GET_INFO_MAX_OUTPUT, SERVER_TOOL_GET_INFO_TIMEOUT);
+                auto pwd = io->run({"pwd"}, NATIVE_TOOL_GET_INFO_MAX_OUTPUT, NATIVE_TOOL_GET_INFO_TIMEOUT);
                 cwd = pwd.exit_code == 0 && !pwd.timed_out ? string_strip(pwd.output) : "unknown";
             }
         }
@@ -2748,596 +2878,691 @@ struct server_tool_get_info : server_tool {
     }
 };
 
-struct server_tool_stream_result : server_task_result {
-    std::string chunk;
-    json data; // fields sent beside the chunk, e.g. the exec_id of a command
-    bool done = false;
-    std::string error_msg;
-
-    json to_json() override {
-        if (!done) {
-            json result = {{"chunk", chunk}};
-            if (data.is_object()) {
-                for (const auto & item : data.items()) {
-                    result[item.key()] = item.value();
-                }
-            }
-            return result;
-        } else {
-            json result = {{"done", true}};
-            if (!error_msg.empty()) {
-                result["error"] = error_msg;
-            }
-            return result;
-        }
-    }
-};
-
-void server_tool::stream::push(const std::string & chunk) {
-    if (chunk.empty()) return;
-    auto r = std::make_unique<server_tool_stream_result>();
-    r->id    = id;
-    r->chunk = chunk;
-    qr.send(std::move(r));
-}
-
-void server_tool::stream::push_data(const json & data) {
-    auto r = std::make_unique<server_tool_stream_result>();
-    r->id   = id;
-    r->data = data;
-    qr.send(std::move(r));
-}
-
-struct server_tools_res : server_http_res {
-    std::thread worker;
-    server_response * qr = nullptr; // set only for streaming responses
-    int id = -1;
-
-    ~server_tools_res() override {
-        if (worker.joinable()) {
-            worker.join();
-        }
-        if (qr) {
-            qr->remove_waiting_task_id(id);
-        }
-    }
-};
-
+// agent_mcp_tool: exposes one tool from a running MCP server as a native_tool.
 //
-// server_mcp_tool: exposes one tool from a running MCP server as a server_tool.
-//
-struct server_mcp_tool : server_tool {
-    std::string server_name;
-    std::string tool_name;
-    server_mcp_tool_def def;
-    server_mcp & mcp_mgr;
+struct agent_mcp_tool : native_tool {
+    agent_mcp_tool_def def;
+    agent_mcp & mcp_mgr;
 
-    server_mcp_tool(server_mcp_tool_def d, server_mcp & mgr)
-        : server_name(d.server_name)
-        , tool_name(d.name)
-        , def(std::move(d))
+    agent_mcp_tool(agent_mcp_tool_def d, agent_mcp & mgr)
+        : def(std::move(d))
         , mcp_mgr(mgr)
     {
-        name = server_name + "_" + tool_name;
+        name = def.full_name();
         display_name = name;
-        permission_write = false;
-        support_stream = false;
+        permission_write = true;
     }
 
     std::string type() const override { return "mcp"; }
 
     // names the server, so a client can group its tools without splitting <server>_<tool>
     json to_json() const override {
-        json res = server_tool::to_json();
-        res["mcp_server"] = server_name;
+        json res = native_tool::to_json();
+        res["mcp_server"] = def.server_name;
         return res;
     }
 
     json get_definition() const override {
-        json schema = def.input_schema;
-        if (schema.is_null() || !schema.is_object()) {
-            schema = json::object();
-        }
-        return {
-            {"type", "function"},
-            {"function", {
-                {"name", name},
-                {"description", def.description},
-                {"parameters", schema},
-            }},
-        };
+        return def.definition();
     }
 
-    json invoke(json params, server_tool::stream *, const std::function<bool()> & should_stop) const override {
-        return mcp_mgr.call_tool(server_name, tool_name, params, should_stop);
+    json invoke(json params, native_tool::stream *, const std::function<bool()> & should_stop) const override {
+        return mcp_mgr.call_tool(def.server_name, def.name, params, should_stop);
     }
 };
 
-// resolves --tools-runtime into the isolate that every tool call runs through
-// spec() returns the runtime string make_tools_io() takes, and runs once per tool call
-struct server_tools_runtime {
-    virtual ~server_tools_runtime() = default;
-    virtual std::string spec() = 0;
-};
-
-// a target that already exists and needs no lifecycle
-// the spec is validated once at startup, then passed straight through
-struct server_tools_static_runtime : server_tools_runtime {
-    explicit server_tools_static_runtime(std::string spec) : runtime_spec(std::move(spec)) {}
-    std::string spec() override { return runtime_spec; }
-
-private:
-    std::string runtime_spec;
-};
-
-// owns the container the tools run in, as set by --tools-runtime "<engine>:<image>"
-// it is spawned here and stopped when the server exits
-struct server_tools_container_runtime : server_tools_runtime {
-    server_tools_container_runtime(const server_tools_container_runtime &) = delete;
-
-    explicit server_tools_container_runtime(const std::string & spec) {
-        container_runtime_spec parsed;
-        if (!container_runtime_spec::parse(spec, parsed)) {
-            throw std::runtime_error("unknown --tools-runtime option: " + spec);
-        }
-
-        bin   = parsed.bin;
-        image = parsed.arg;
-        if (image.empty()) {
-            throw std::runtime_error("--tools-runtime " + bin + ":<image> requires an image name");
-        }
-        spawn();
-    }
-
-    ~server_tools_container_runtime() override {
-        // closing stdin signals the container's shell (its pid 1) to exit; --rm then removes it
-        proc.close_stdin();
-        proc.join();
-    }
-
-    // respawns a container that died on its own, so the returned spec always names a running one
-    std::string spec() override {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!proc.alive()) {
-            SRV_WRN("%s tools runtime container \"%s\" died, respawning\n", bin.c_str(), container_id.c_str());
-            spawn();
-        }
-        return bin + "-container:" + container_id;
-    }
-
-private:
-    std::string bin;
-    std::string image;
-    std::string container_id;
-    common_subproc proc; // `<engine> run` client that keeps the container alive
-    std::mutex mutex;
-
-    // spawns "<engine> run --rm -i <image> sh" and keeps its stdin open; the shell blocks reading stdin,
-    // so the container stays alive until we close it (see destructor) or it is killed from the outside
-    void spawn() {
-        // create() writes over the handle it is given, so the previous one is released first
-        proc.join();
-
-        std::error_code ec;
-        fs::path cidfile = fs::temp_directory_path(ec) / string_format(
-            "llama-tools-runtime-cid-%zu.tmp", std::hash<std::thread::id>{}(std::this_thread::get_id()));
-        fs::remove(cidfile, ec);
-
-        std::vector<std::string> args = {bin, "run", "--rm", "-i", "--cidfile", cidfile.generic_string(), image, "sh"};
-        int options = subprocess_option_no_window
-                    | subprocess_option_inherit_environment
-                    | subprocess_option_search_user_path;
-        if (!proc.create(args, options)) {
-            throw std::runtime_error("failed to spawn " + bin + " container for tools runtime (image: " + image + ")");
-        }
-
-        std::string cid;
-        for (int i = 0; i < 100 && cid.empty(); i++) {
-            std::ifstream f(cidfile);
-            if (f) std::getline(f, cid);
-            if (cid.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-        fs::remove(cidfile, ec);
-        if (cid.empty()) {
-            proc.terminate();
-            throw std::runtime_error("timed out waiting for " + bin + " container to start (image: " + image + ")");
-        }
-        container_id = cid;
-    }
-};
-
-static server_tool & find_tool(std::vector<std::unique_ptr<server_tool>> & tools, const std::string & name, bool require_stream) {
-    for (auto & t : tools) {
-        if (t->name == name) {
-            if (require_stream && !t->support_stream) {
-                throw std::invalid_argument(string_format("tool \"%s\" does not support stream = true", name.c_str()));
-            }
-            return *t;
-        }
-    }
-    throw std::invalid_argument(string_format("unknown tool \"%s\"", name.c_str()));
-}
-
-//
-// public API
-//
-
-static std::vector<std::unique_ptr<server_tool>> build_tools(tools_tasks * tasks) {
-    // IMPORTANT: for contributors, please keep this array of tools as minimal as possible
-    //            we only accept minimal i/o and shell command tools here
-    //            for example, do not add: web search, get date time, etc.
-    //            high-level functionality should be added either via MCP or Llama Chat
-    std::vector<std::unique_ptr<server_tool>> tools;
-    tools.push_back(std::make_unique<server_tool_read_file>());
-    tools.push_back(std::make_unique<server_tool_file_glob_search>());
-    tools.push_back(std::make_unique<server_tool_grep_search>());
-    tools.push_back(std::make_unique<server_tool_exec_shell_command>(tasks));
-    tools.push_back(std::make_unique<server_tool_background_task>(tasks));
-    tools.push_back(std::make_unique<server_tool_write_file>());
-    tools.push_back(std::make_unique<server_tool_edit_file>());
-    tools.push_back(std::make_unique<server_tool_get_info>());
+static std::vector<std::unique_ptr<native_tool>> build_tools(tools_tasks * tasks) {
+    std::vector<std::unique_ptr<native_tool>> tools;
+    tools.push_back(std::make_unique<native_tool_read_file>());
+    tools.push_back(std::make_unique<native_tool_file_glob_search>());
+    tools.push_back(std::make_unique<native_tool_grep_search>());
+    tools.push_back(std::make_unique<native_tool_exec_shell_command>(tasks));
+    tools.push_back(std::make_unique<native_tool_background_task>(tasks));
+    tools.push_back(std::make_unique<native_tool_write_file>());
+    tools.push_back(std::make_unique<native_tool_edit_file>());
+    tools.push_back(std::make_unique<native_tool_get_info>());
     return tools;
 }
 
-static std::string str_to_lower(const std::string & value) {
-    std::string lowered(value.size(), '\0');
-    std::transform(value.begin(), value.end(), lowered.begin(), [](unsigned char c) { return std::tolower(c); });
-    return lowered;
-}
+struct tool_environment {
+    std::string cwd;
+    std::unique_ptr<native_tools_runtime> runtime;
+    agent_mcp mcp;
+    tools_tasks jobs;
+    bool subagent = false;
+    std::vector<std::unique_ptr<native_tool>> tools;
 
-static std::string get_header(const std::map<std::string, std::string> & headers, const std::string & key, std::string default_value = "") {
-    const auto lowered_key = str_to_lower(key);
-    for (const auto & h : headers) {
-        if (str_to_lower(h.first) == lowered_key) {
-            return h.second;
+    json definitions() const {
+        json list = json::array();
+        for (const auto & t : tools) {
+            list.push_back(t->to_json());
         }
-    }
-    return default_value;
-}
-
-server_tools::server_tools() = default;
-server_tools::~server_tools() = default;
-
-// the "<engine>:<image>" form owns a container lifecycle
-// anything else names an existing target, so only its spec is validated here at startup
-static std::unique_ptr<server_tools_runtime> make_tools_runtime(const std::string & spec) {
-    container_runtime_spec parsed;
-    if (container_runtime_spec::parse(spec, parsed) && !parsed.attach) {
-        return std::make_unique<server_tools_container_runtime>(spec);
-    }
-    make_tools_io({{"runtime", spec}}); // nothing to own, just reject a bad spec now
-    return std::make_unique<server_tools_static_runtime>(spec);
-}
-
-void server_tools::setup(const std::vector<std::string> & enabled_tools,
-                         server_mcp & mcp_mgr,
-                         const std::string & tools_runtime) {
-    if (!tools_runtime.empty()) {
-        runtime = make_tools_runtime(tools_runtime);
+        if (subagent) {
+            json properties = {
+                {"description", {{"type", "string"}, {"description", "Short task title"}}},
+                {"prompt", {{"type", "string"}, {"description", "Self-contained task and relevant context"}}},
+                {"type", {{"type", "string"}, {"enum", json::array({"explore", "general"})}}},
+            };
+            json fn = {
+                {"name", "subagent"},
+                {"description", "Delegate a task with fresh history and wait for its answer. Use explore for read-only work or general for other tasks."},
+                {"parameters", {{"type", "object"}, {"properties", properties}, {"required", json::array({"prompt", "type"})}}},
+            };
+            list.push_back({{"tool", "subagent"}, {"display_name", "Subagent"}, {"type", "server"},
+                            {"permissions", {{"write", false}}}, {"uses_cwd", false},
+                            {"definition", {{"type", "function"}, {"function", fn}}}});
+        }
+        return list;
     }
 
-    if (!enabled_tools.empty()) {
-        if (!common_subproc::is_supported()) {
-            throw std::runtime_error("subprocess is not enabled on this build");
+    tool_environment(const agent_native_params & params, const std::string & spec, const std::string & cwd) : cwd(cwd) {
+        if (!spec.empty()) {
+            runtime = make_tools_runtime(spec);
         }
-
-        std::unordered_set<std::string> enabled_set(enabled_tools.begin(), enabled_tools.end());
-        tasks = std::make_unique<tools_tasks>();
-        auto all_tools = build_tools(tasks.get());
-
-        // collect all known tool names for validation
-        std::vector<std::string> known_names;
-        known_names.reserve(all_tools.size());
-        for (const auto & t : all_tools) {
-            known_names.push_back(t->name);
-        }
-
-        // validate that every requested tool is known
-        for (const auto & name : enabled_tools) {
-            if (name == "all") continue;
-            if (std::find(known_names.begin(), known_names.end(), name) == known_names.end()) {
-                throw std::runtime_error(string_format(
-                    "unknown tool \"%s\". available tools: %s",
-                    name.c_str(),
-                    string_join(known_names, ", ").c_str()));
+        mcp.start(params, [this](agent_mcp_server_config & config) {
+            if (config.cwd.empty()) {
+                config.cwd = this->cwd;
             }
-        }
-
-        tools.clear();
-        for (auto & t : all_tools) {
-            if (enabled_set.count(t->name) > 0 || enabled_set.count("all") > 0) {
-                tools.push_back(std::move(t));
+            if (!runtime) {
+                return;
             }
-        }
+            if (!config.env.empty()) {
+                throw std::invalid_argument("configure MCP environment variables inside the runtime");
+            }
+            auto io = make_tools_io({{"runtime", runtime->spec()}, {"cwd", config.cwd}});
+            config.args.insert(config.args.begin(), config.command);
+            auto argv = io->command(config.args);
+            config.command = argv.front();
+            config.args.assign(argv.begin() + 1, argv.end());
+            config.cwd.clear();
+        });
+        setup(params, mcp);
     }
 
-    // append MCP tools, skipping any that collide with a server tool or another MCP tool of the same "<server>_<tool>" name
-    if (!mcp_mgr.empty()) {
-        std::unordered_set<std::string> seen_names;
-        for (auto & t : tools) {
-            seen_names.insert(t->name);
-        }
-        size_t n_added = 0;
-        for (const auto & def : mcp_mgr.list_tools()) {
-            std::string mcp_name = def.server_name + "_" + def.name;
-            if (seen_names.count(mcp_name)) {
-                SRV_WRN("MCP tool \"%s\" from server \"%s\" collides with an existing tool, skipping\n",
-                    mcp_name.c_str(), def.server_name.c_str());
-                continue;
+    void setup(const agent_native_params & params, agent_mcp & mcp_mgr) {
+        const auto & enabled_tools = params.tools;
+        if (!enabled_tools.empty()) {
+            std::unordered_set<std::string> enabled_set(enabled_tools.begin(), enabled_tools.end());
+            std::vector<std::unique_ptr<native_tool>> all_tools;
+            if (common_subproc::is_supported()) {
+                all_tools = build_tools(&jobs);
             }
-            seen_names.insert(mcp_name);
-            tools.push_back(std::make_unique<server_mcp_tool>(def, mcp_mgr));
-            n_added++;
-        }
-        if (n_added > 0) {
-            SRV_INF("Added %zu MCP tools\n", n_added);
-        }
-    }
-
-    handle_get = [this](const server_http_req &) -> server_http_res_ptr {
-        auto res = std::make_unique<server_http_res>();
-        try {
-            json result = json::array();
-            for (const auto & t : tools) {
-                result.push_back(t->to_json());
-            }
-            res->data = safe_json_to_str(result);
-        } catch (const std::exception & e) {
-            SRV_ERR("got exception: %s\n", e.what());
-            res->status = 500;
-            res->data   = safe_json_to_str(format_error_response(e.what(), ERROR_TYPE_SERVER));
-        }
-        return res;
-    };
-
-    handle_post = [this](const server_http_req & req) -> server_http_res_ptr {
-        auto res = std::make_unique<server_tools_res>();
-        try {
-            json body = json::parse(req.body);
-            std::string tool_name = body.at("tool").get<std::string>();
-            json params = body.value("params", json::object());
-            bool stream = body.value("stream", false);
-
-            // accept x-tool-cwd header to override of the process
-            if (params.contains("cwd")) {
-                params.erase("cwd");
-            }
-            auto cwd = get_header(req.headers, "x-tool-cwd");
-            if (!cwd.empty()) {
-                params["cwd"] = cwd;
+            all_tools.push_back(std::make_unique<native_tool_get_datetime>());
+            if (params.search_chat) {
+                all_tools.push_back(std::make_unique<native_tool_search_chat>(params));
             }
 
-            // accept x-tool-runtime header to route tool I/O through an isolate, e.g. "docker-container:<id>";
-            // --tools-runtime wins: it is the sandbox, the client must not move tools out of it
-            if (params.contains("runtime")) {
-                params.erase("runtime");
+            // collect all known tool names for validation
+            subagent = enabled_set.count("all") || enabled_set.count("subagent");
+            std::vector<std::string> known_names = {"subagent"};
+            known_names.reserve(all_tools.size() + 1);
+            for (const auto & t : all_tools) {
+                known_names.push_back(t->name);
             }
-            auto runtime_header = get_header(req.headers, "x-tool-runtime");
-            if (runtime) {
-                if (!runtime_header.empty()) {
-                    res->status = 403;
-                    res->data   = safe_json_to_str(format_error_response("x-tool-runtime is not allowed when --tools-runtime is set", ERROR_TYPE_PERMISSION));
-                    return res;
+
+            // validate that every requested tool is known
+            for (const auto & name : enabled_tools) {
+                if (name == "all") continue;
+                if (std::find(known_names.begin(), known_names.end(), name) == known_names.end()) {
+                    throw std::runtime_error(string_format(
+                        "unknown tool \"%s\". available tools: %s",
+                        name.c_str(),
+                        string_join(known_names, ", ").c_str()));
                 }
-                params["runtime"] = runtime->spec();
-            } else if (!runtime_header.empty()) {
-                params["runtime"] = runtime_header;
             }
 
-            // the conversation background tasks belong to, set by the client, never by the model
-            params.erase("conversation_id");
-            const std::string conv_id = server_stream_conv_id_from_headers(req.headers);
-            if (!conv_id.empty()) {
-                params["conversation_id"] = tools_task_conv_id(conv_id);
+            for (auto & t : all_tools) {
+                if (enabled_set.count(t->name) > 0 || enabled_set.count("all") > 0) {
+                    tools.push_back(std::move(t));
+                }
             }
-
-            // x-resp-type header is only used by read_file for now
-            if (params.contains("resp_type")) {
-                params.erase("resp_type");
-            }
-            auto resp_type = get_header(req.headers, "x-resp-type");
-            if (!resp_type.empty()) {
-                params["resp_type"] = resp_type;
-            }
-
-            server_tool & tool = find_tool(tools, tool_name, stream);
-
-            if (stream) {
-                int id = res_id.fetch_add(1);
-                queue_res.add_waiting_task_id(id);
-                res->qr = &queue_res;
-                res->id = id;
-
-                res->worker = std::thread([this, id, &req, &tool, params]() mutable {
-                    server_tool::stream st{queue_res, id, [&req]() {
-                        return !req.should_stop();
-                    }};
-
-                    auto done = std::make_unique<server_tool_stream_result>();
-                    try {
-                        tool.invoke(params, &st, req.should_stop);
-                    } catch (const std::exception & e) {
-                        done->error_msg = e.what();
-                    } catch (...) {
-                        done->error_msg = "An unknown error occurred";
-                    }
-                    done->id    = st.id;
-                    done->done  = true;
-                    st.qr.send(std::move(done));
-                });
-
-                res->content_type = "text/event-stream";
-                res->status = 200;
-                res->next   = [this, id](std::string & output) -> bool {
-                    auto result = queue_res.recv(id);
-                    auto * r = dynamic_cast<server_tool_stream_result *>(result.get());
-                    GGML_ASSERT(r != nullptr);
-                    output = "data: " + safe_json_to_str(r->to_json()) + "\n\n";
-                    if (r->done) {
-                        queue_res.remove_waiting_task_id(id);
-                        return false;
-                    }
-                    return true;
-                };
-            } else {
-                json result = tool.invoke(params, nullptr, req.should_stop);
-                res->status = 200;
-                res->data   = safe_json_to_str(result);
-            }
-        } catch (const common_json_error & e) {
-            res->status = 400;
-            res->data   = safe_json_to_str(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
-        } catch (const std::invalid_argument & e) {
-            res->status = 404;
-            res->data   = safe_json_to_str(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
-        } catch (const std::exception & e) {
-            SRV_ERR("got exception: %s\n", e.what());
-            res->status = 500;
-            res->data   = safe_json_to_str(format_error_response(e.what(), ERROR_TYPE_SERVER));
         }
-        return res;
-    };
 
-    setup_tasks_routes();
-}
-
-static constexpr int SERVER_TOOL_TASKS_EVENTS_KEEPALIVE_SECS = 15;
-
-// one SSE client of the task events, waiting on its own id
-struct tools_tasks_client {
-    server_response & events;
-    const int id;
-
-    tools_tasks_client(server_response & events, int id) : events(events), id(id) {
-        events.add_waiting_task_id(id);
-    }
-    ~tools_tasks_client() {
-        events.remove_waiting_task_id(id);
+        // append MCP tools, skipping any that collide with a server tool or another MCP tool of the same "<server>_<tool>" name
+        if (!mcp_mgr.empty()) {
+            std::unordered_set<std::string> seen_names;
+            for (auto & t : tools) {
+                seen_names.insert(t->name);
+            }
+            size_t n_added = 0;
+            for (const auto & def : mcp_mgr.list_tools()) {
+                std::string mcp_name = def.full_name();
+                if (seen_names.count(mcp_name)) {
+                    LOG_WRN("MCP tool \"%s\" from server \"%s\" collides with an existing tool, skipping\n",
+                        mcp_name.c_str(), def.server_name.c_str());
+                    continue;
+                }
+                seen_names.insert(mcp_name);
+                tools.push_back(std::make_unique<agent_mcp_tool>(def, mcp_mgr));
+                n_added++;
+            }
+            if (n_added > 0) {
+                LOG_INF("Added %zu MCP tools\n", n_added);
+            }
+        }
     }
 };
 
-void server_tools::setup_tasks_routes() {
-    auto res_error = [](int status, const std::string & msg) {
-        auto res = std::make_unique<server_http_res>();
-        res->status = status;
-        res->data   = safe_json_to_str(format_error_response(msg, status == 404 ? ERROR_TYPE_NOT_FOUND : ERROR_TYPE_INVALID_REQUEST));
-        return res;
-    };
-    // the task a request names, only within the conversation it names too
-    auto find_task = [this](const server_http_req & req) -> tools_task_ptr {
-        if (!tasks) {
-            return nullptr;
-        }
-        int id = 0;
-        try {
-            id = std::stoi(req.get_param("id"));
-        } catch (...) {
-            return nullptr;
-        }
-        return tasks->get(id, tools_task_conv_id(req.get_param("conv_id")));
-    };
+}
 
-    // GET /tools/tasks/events?conv_ids=a,b: a snapshot of the tasks of these conversations, then their events
-    // the server only answers for the conversations it is asked about, it never lists the others
-    handle_tasks_events = [this, res_error](const server_http_req & req) -> server_http_res_ptr {
-        std::unordered_set<std::string> conv_ids;
-        for (const auto & id : string_split<std::string>(req.get_param("conv_ids"), ',')) {
-            if (!id.empty()) {
-                conv_ids.insert(tools_task_conv_id(id));
+struct agent_native::impl {
+    agent_ctx *         ctx;
+    agent_native_params params;
+    std::shared_ptr<tool_environment> defaults;
+    std::map<int, std::shared_ptr<tool_environment>> environments;
+
+    std::shared_ptr<tool_environment> environment(int sess) {
+        auto it = environments.find(sess);
+        if (it != environments.end()) {
+            return it->second;
+        }
+        if (!defaults) {
+            defaults = std::make_shared<tool_environment>(params, params.runtime, params.cwd);
+        }
+        return defaults;
+    }
+
+    using history = std::vector<std::shared_ptr<const std::string>>;
+    struct context {
+        history messages;
+        std::string request;
+        std::vector<size_t> starts;
+        size_t prefix = 0;
+        size_t measured = 0;
+        bool pending_user = false;
+
+        void add(const std::string & role, std::string text) {
+            pending_user = role == "user";
+            if (role == "system") {
+                ++prefix;
+            } else if (role != "tool") {
+                starts.push_back(messages.size());
+            }
+            messages.push_back(std::make_shared<const std::string>(std::move(text)));
+            if (role == "assistant") {
+                measured = messages.size();
             }
         }
-        if (!tasks || conv_ids.empty()) {
-            return res_error(400, "conv_ids is required");
-        }
-        auto client = std::make_shared<tools_tasks_client>(tasks->events, tasks->next_client_id.fetch_add(1));
-        std::string snapshot = "data: " + safe_json_to_str({{"event", "snapshot"}, {"tasks", tasks->list(conv_ids)}}) + "\n\n";
 
-        auto res = std::make_unique<server_http_res>();
-        res->status       = 200;
-        res->content_type = "text/event-stream";
-        res->next = [client, conv_ids, snapshot = std::move(snapshot), &req](std::string & output) mutable -> bool {
-            if (!snapshot.empty()) {
-                output = std::move(snapshot);
-                snapshot.clear();
-                return true;
+        size_t cut(size_t kept) const {
+            return kept ? starts.at(starts.size() - kept) : messages.size();
+        }
+
+        json stats() const {
+            std::vector<int64_t> steps;
+            int64_t used = 0, extra = 0;
+            for (size_t i = 0; i < messages.size(); ++i) {
+                if (steps.size() < starts.size() && starts[steps.size()] == i) {
+                    steps.push_back(0);
+                }
+                auto tokens = (messages[i]->size() + 3) / 4;
+                used += tokens;
+                if (i >= measured) {
+                    extra += tokens;
+                }
+                if (!steps.empty()) {
+                    steps.back() += tokens;
+                }
             }
-            for (int idle = 0; ; idle++) {
-                server_task_result_ptr result = client->events.recv_with_timeout({client->id}, 1);
-                if (req.should_stop()) {
+            return {{"steps", steps}, {"used", used}, {"extra", extra}, {"pending_user", pending_user}};
+        }
+
+        void compact(size_t kept, const std::string & summary) {
+            auto end = cut(kept);
+            messages.erase(messages.begin() + prefix, messages.begin() + end);
+            auto framed = "This conversation was compacted. Summary of the earlier exchange:\n\n" + summary;
+            messages.insert(messages.begin() + prefix, std::make_shared<const std::string>(json{{"role", "user"}, {"content", framed}}.dump_safe()));
+            starts.erase(starts.begin(), starts.end() - kept);
+            for (auto & index : starts) {
+                index = index - end + prefix + 1;
+            }
+            measured = 0;
+        }
+    };
+    std::map<int, context> histories;
+
+    void append(const agent_ev_out & out) {
+        const auto ev = json::parse(out.json);
+        json message;
+        if (out.type == AGENT_EV_OUT_TYPE_INBOX_DELIVERED) {
+            message = ev.at("message");
+        } else if (out.type == AGENT_EV_OUT_TYPE_TOOL_RESULT) {
+            message = {
+                {"role", "tool"},
+                {"tool_call_id", ev.at("tool_call").at("id")},
+                {"content", ev.at("result").at("content")},
+            };
+        } else {
+            message = {{"role", "assistant"}, {"content", ev.at("content")}};
+            if (ev.contains("reasoning")) {
+                message["reasoning_content"] = ev.at("reasoning");
+            }
+            if (ev.contains("tool_calls")) {
+                message["tool_calls"] = ev.at("tool_calls");
+            }
+        }
+        histories[out.sess].add(message.at("role").get<std::string>(), message.dump_safe());
+    }
+
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    wake    = false;
+    int                     running = 0;
+
+    struct shell_job {
+        int sess;
+        std::atomic<bool> detach{false};
+        explicit shell_job(int sess) : sess(sess) {}
+    };
+
+    struct worker {
+        int                                id;
+        std::thread                        t;
+        std::shared_ptr<std::atomic<bool>> stop;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::shared_ptr<shell_job>         shell;
+    };
+    std::vector<worker> workers;
+
+    int32_t push(const agent_ev_inp & inp, const std::atomic<bool> * stop = nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (stop && *stop) {
+            return -1;
+        }
+        if (inp.type == AGENT_EV_INP_TYPE_SESS_FREE || inp.type == AGENT_EV_INP_TYPE_SESS_CANCEL) {
+            for (auto & w : workers) {
+                if (w.shell && w.shell->sess == inp.sess) {
+                    *w.stop = true;
+                }
+            }
+        }
+        int32_t r = agent_push(ctx, &inp);
+        wake = true;
+        cv.notify_all();
+        return r;
+    }
+
+    void push_answer(agent_ev_inp_type type, int re, const json * body, const std::string * raw = nullptr) {
+        std::string js = body ? body->dump_safe() : "";
+        agent_ev_inp inp{};
+        inp.type = type;
+        inp.re   = re;
+        inp.json = body ? js.c_str() : nullptr;
+        if (raw) {
+            inp.raw   = raw->data();
+            inp.n_raw = raw->size();
+        }
+        push(inp);
+    }
+
+    void start(int id, std::function<void(const std::atomic<bool> &)> fn, std::shared_ptr<shell_job> shell = nullptr) {
+        auto stop = std::make_shared<std::atomic<bool>>(false);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::lock_guard<std::mutex> lock(mu);
+        std::thread t([this, fn = std::move(fn), stop, done]() {
+            fn(*stop);
+            std::lock_guard<std::mutex> lock(mu);
+            running--;
+            wake = true;
+            *done = true;
+            cv.notify_all();
+        });
+        workers.push_back({id, std::move(t), stop, done, std::move(shell)});
+        running++;
+    }
+
+    void reap() {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto it = workers.begin(); it != workers.end();) {
+            if (*it->done) {
+                it->t.join();
+                it = workers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void inference(int id, std::string body, const history & messages, const std::atomic<bool> & stop) {
+        // base_url = scheme://host[:port][/prefix]
+        std::string base   = params.base_url;
+        size_t      scheme = base.find("://");
+        size_t      slash  = base.find('/', scheme == std::string::npos ? 0 : scheme + 3);
+        std::string prefix = slash == std::string::npos ? "" : base.substr(slash);
+        while (!prefix.empty() && prefix.back() == '/') {
+            prefix.pop_back();
+        }
+        httplib::Client cli(params.inference_socket.empty() ? base.substr(0, slash) : params.inference_socket);
+        if (!params.inference_socket.empty()) {
+            cli.set_address_family(AF_UNIX);
+        }
+        cli.set_read_timeout(600);
+
+        httplib::Request req;
+        req.method = "POST";
+        req.path   = prefix + "/v1/chat/completions";
+        body.pop_back();
+        body += ",\"messages\":[";
+        req.content_length_ = body.size() + 2;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            req.content_length_ += messages[i]->size() + (i > 0);
+        }
+        req.content_provider_ = [&](size_t offset, size_t, httplib::DataSink & sink) {
+            if (offset != 0 || stop || !sink.write(body.data(), body.size())) {
+                return false;
+            }
+            for (size_t i = 0; i < messages.size(); ++i) {
+                if (i && !sink.write(",", 1)) {
                     return false;
                 }
-                if (!result) {
-                    if (idle >= SERVER_TOOL_TASKS_EVENTS_KEEPALIVE_SECS) {
-                        output = ": keepalive\n\n";
-                        return true;
+                const auto & msg = *messages[i];
+                for (size_t pos = 0; pos < msg.size();) {
+                    size_t n = std::min<size_t>(msg.size() - pos, 64 * 1024);
+                    if (stop || !sink.write(msg.data() + pos, n)) {
+                        return false;
                     }
-                    continue;
-                }
-                json data = result->to_json();
-                if (conv_ids.count(json_value(data, "conv_id", std::string()))) {
-                    output = "data: " + safe_json_to_str(data) + "\n\n";
-                    return true;
+                    pos += n;
                 }
             }
+            return sink.write("]}", 2);
         };
-        return res;
-    };
-
-    // GET /tools/tasks/output?conv_id=c&id=n&from=offset: the output of a task since an offset
-    handle_tasks_output = [this, res_error, find_task](const server_http_req & req) -> server_http_res_ptr {
-        tools_task_ptr task = find_task(req);
-        if (!task) {
-            return res_error(404, "no such background task in this conversation");
+        req.set_header("Content-Type", "application/json");
+        if (!params.api_key.empty()) {
+            req.set_header("Authorization", "Bearer " + params.api_key);
         }
-        size_t from = 0;
+
+        int         status = 0;
+        std::string err_body;
+        std::string buf;
+        req.response_handler = [&](const httplib::Response & res) {
+            status = res.status;
+            return true;
+        };
+        req.content_receiver = [&](const char * data, size_t len, size_t, size_t) {
+            if (status != 200) {
+                err_body.append(data, len);
+                return !stop;
+            }
+            buf.append(data, len);
+            size_t pos;
+            while ((pos = buf.find('\n')) != std::string::npos) {
+                std::string line = buf.substr(0, pos);
+                buf.erase(0, pos + 1);
+                if (line.rfind("data:", 0) != 0) {
+                    continue;
+                }
+                std::string payload = line.substr(5);
+                payload.erase(0, payload.find_first_not_of(' '));
+                json chunk = json::parse_no_throw(payload);
+                if (!chunk.is_discarded()) {
+                    push_answer(AGENT_EV_INP_TYPE_INF_CHUNK, id, &chunk);
+                }
+            }
+            return !stop;
+        };
+
+        auto res = cli.send(req);
+        if (stop) {
+            return; // the core closed the request, it waits for no answer
+        }
+        if (!res) {
+            json err = {{"message", "request failed: " + httplib::to_string(res.error())}};
+            push_answer(AGENT_EV_INP_TYPE_INF_END, id, &err);
+        } else if (status != 200) {
+            json body_json = json::parse_no_throw(err_body);
+            json err = body_json.is_object() && body_json.contains("error") ? body_json["error"]
+                                                                            : json{{"message", "HTTP " + std::to_string(status) + ": " + err_body}};
+            push_answer(AGENT_EV_INP_TYPE_INF_END, id, &err);
+        } else {
+            push_answer(AGENT_EV_INP_TYPE_INF_END, id, nullptr);
+        }
+    }
+
+    void run_tool(int id, int sess, tool_environment & env, const native_tool & tool, json args,
+                  const std::atomic<bool> & stop, shell_job * shell) {
+        json result;
+        tools_task_ptr task;
+        auto cancelled = [&]() { return stop.load(); };
         try {
-            from = std::stoull(req.get_param("from", "0"));
-        } catch (...) {
-            return res_error(400, "from must be an offset");
+            if (tool.type() != "mcp") {
+                args["runtime"] = env.runtime ? env.runtime->spec() : "";
+                args["cwd"] = env.cwd;
+                args["conversation_id"] = std::to_string(sess);
+            }
+            if (shell) {
+                native_tool::stream stream{
+                    [&](const std::string & chunk) {
+                        if (!stop && !chunk.empty()) {
+                            push_answer(AGENT_EV_INP_TYPE_TOOL_CHUNK, id, nullptr, &chunk);
+                        }
+                    },
+                    [&]() { return !stop; }, shell->detach, nullptr,
+                };
+                result = tool.invoke(std::move(args), &stream, cancelled);
+                task = stream.task;
+            } else {
+                result = tool.invoke(std::move(args), nullptr, cancelled);
+            }
+        } catch (const std::exception & e) {
+            result = {{"error", e.what()}};
         }
-        const tools_task_read r = tools_task_read_output(*task, from, SERVER_TOOL_TASK_OUTPUT_MAX_BYTES);
-        json data = tasks->to_json(*task);
-        data["output"]  = console_output_to_utf8(r.text);
-        data["next"]    = r.next;
-        data["skipped"] = r.skipped;
-        auto res = std::make_unique<server_http_res>();
-        res->data = safe_json_to_str(data);
-        return res;
-    };
+        if (stop) {
+            if (task) {
+                env.jobs.stop(*task);
+            }
+            return;
+        }
+        if (result.is_null()) {
+            push_answer(AGENT_EV_INP_TYPE_TOOL_END, id, nullptr);
+            if (!task || task->attached) {
+                return;
+            }
+            {
+                std::unique_lock<std::mutex> lock(task->output.mutex);
+                while (!stop && !task->output.done) {
+                    task->output.changed.wait_for(lock, std::chrono::milliseconds(100));
+                }
+            }
+            if (stop) {
+                env.jobs.stop(*task);
+                return;
+            }
+            if (task->notify == "none" || task->status == TOOLS_TASK_STATUS_STOPPED) {
+                return;
+            }
+            auto tail = tools_task_read_output(*task, 0, NATIVE_TOOL_TASK_READ_MAX_BYTES);
+            std::string output = (tail.skipped ? "[output truncated]\n" : "") + tail.text;
+            std::string text = "<background-result kind=\"shell\" id=\"" + std::to_string(task->id) +
+                               "\" exit_code=\"" + std::to_string(task->exit_code) + "\">\n" +
+                               output + "\n</background-result>";
+            json body = {{"synthetic", true}, {"message", {{"role", "user"}, {"content", text}}}};
+            auto js = body.dump_safe();
+            push({AGENT_EV_INP_TYPE_INBOX_ADD, sess, 0, js.c_str(), nullptr, 0}, &stop);
+            return;
+        }
+        const bool error = result.contains("error");
+        std::string text = error ? "Error: " + result.at("error").get<std::string>()
+                         : result.contains("plain_text_response") ? result.at("plain_text_response").get<std::string>()
+                         : result.dump_safe();
+        json meta = {{"is_error", error}};
+        push_answer(AGENT_EV_INP_TYPE_TOOL_END, id, &meta, &text);
+    }
+};
 
-    // POST /tools/tasks {"conv_id": c, "from_exec_id": n}: move a running command to the background, its call returns at once
-    handle_tasks_create = [this, res_error](const server_http_req & req) -> server_http_res_ptr {
-        std::string conv_id;
-        int exec_id = 0;
-        try {
-            const json body = json::parse(req.body);
-            conv_id = tools_task_conv_id(body.at("conv_id").get<std::string>());
-            exec_id = body.at("from_exec_id").get<int>();
-        } catch (...) {
-            return res_error(400, "expected a JSON body with conv_id and from_exec_id");
-        }
-        tools_task_ptr task = tasks ? tasks->get(exec_id, conv_id, true) : nullptr;
-        if (!task) {
-            return res_error(404, "no such command in this conversation");
-        }
-        std::string reason;
-        if (!tasks->detach(*task, reason)) {
-            return res_error(400, reason);
-        }
-        auto res = std::make_unique<server_http_res>();
-        res->data = safe_json_to_str(tasks->to_json(*task));
-        return res;
-    };
+agent_native::agent_native(agent_ctx * ctx, agent_native_params params) : p(new impl()) {
+    p->ctx    = ctx;
+    p->params = std::move(params);
+}
 
-    // DELETE /tools/tasks?conv_id=c&id=n: stop a task, with everything it started
-    handle_tasks_stop = [this, res_error, find_task](const server_http_req & req) -> server_http_res_ptr {
-        tools_task_ptr task = find_task(req);
-        if (!task) {
-            return res_error(404, "no such background task in this conversation");
+agent_native::~agent_native() {
+    for (auto & w : p->workers) {
+        *w.stop = true;
+    }
+    for (auto & w : p->workers) {
+        w.t.join();
+    }
+}
+
+int32_t agent_native::new_session(const std::string & config, const std::string & runtime, const std::string & cwd) {
+    auto cfg = json::parse(config);
+    auto env = std::make_shared<tool_environment>(p->params, runtime, cwd);
+    cfg["tools"] = env->definitions();
+    auto body = json{{"config", cfg}}.dump();
+    int32_t sess = push({AGENT_EV_INP_TYPE_SESS_NEW, 0, 0, body.c_str(), nullptr, 0});
+    if (sess > 0) {
+        p->environments.emplace(sess, std::move(env));
+    }
+    return sess;
+}
+
+std::string agent_native::tools_json() const {
+    return p->environment(0)->definitions().dump();
+}
+
+void agent_native::set_history(int32_t sess, std::string messages) {
+    auto items = nlohmann::json::parse(messages);
+    if (!items.is_array()) {
+        throw std::invalid_argument("expected a JSON array of messages");
+    }
+    p->histories[sess] = {};
+    for (const auto & message : items) {
+        restore_message(sess, message);
+    }
+}
+
+void agent_native::restore_message(int32_t sess, const nlohmann::json & message) {
+    auto & history = p->histories[sess];
+    if (message.contains("compaction_kept")) {
+        history.compact(message.at("compaction_kept"), message.at("content"));
+    } else {
+        history.add(message.at("role"), message.dump());
+    }
+}
+
+const std::string & agent_native::last_message(int32_t sess) const {
+    const auto & messages = p->histories.at(sess).messages;
+    return *messages.at(messages.size() - 1);
+}
+
+const std::string & agent_native::last_request(int32_t sess) const {
+    return p->histories.at(sess).request;
+}
+
+void agent_native::copy_system(int32_t from, int32_t to) {
+    const auto & src = p->histories.at(from);
+    auto & dst = p->histories[to];
+    dst.prefix = src.prefix;
+    dst.messages.assign(src.messages.begin(), src.messages.begin() + src.prefix);
+}
+
+int32_t agent_native::push(const agent_ev_inp & inp) {
+    return p->push(inp);
+}
+
+void agent_native::run(const std::function<void(const agent_ev_out &)> & on_output) {
+    while (true) {
+        p->reap();
+        while (const agent_ev_out * o = agent_tick(p->ctx)) {
+            switch (o->type) {
+                case AGENT_EV_OUT_TYPE_CONTEXT_REQ: {
+                    auto stats = p->histories[o->sess].stats();
+                    p->push_answer(AGENT_EV_INP_TYPE_CONTEXT, o->id, &stats);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_COMPACTED: {
+                    auto result = json::parse(o->json);
+                    p->histories[o->sess].compact(result.at("kept").get<size_t>(), result.at("content").get<std::string>());
+                    on_output(*o);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_COMPACT_REQ:
+                case AGENT_EV_OUT_TYPE_INF_REQ: {
+                    auto & history = p->histories[o->sess];
+                    auto messages = history.messages;
+                    auto body = std::string(o->json);
+                    if (o->type == AGENT_EV_OUT_TYPE_COMPACT_REQ) {
+                        auto plan = json::parse(body);
+                        messages.resize(history.cut(plan.at("kept").get<size_t>()));
+                        json instruction = {{"role", "user"}, {"content", plan.at("prompt")}};
+                        messages.push_back(std::make_shared<const std::string>(instruction.dump_safe()));
+                        body = json{{"model", plan.at("model")}, {"stream", true}}.dump_safe();
+                    } else {
+                        history.request = body;
+                    }
+                    p->start(o->id, [this, id = o->id, body = std::move(body), messages = std::move(messages)](const std::atomic<bool> & stop) mutable {
+                        p->inference(id, std::move(body), messages, stop);
+                    });
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_INBOX_DELIVERED:
+                case AGENT_EV_OUT_TYPE_MESSAGE:
+                case AGENT_EV_OUT_TYPE_TOOL_RESULT:
+                    p->append(*o);
+                    on_output(*o);
+                    break;
+                case AGENT_EV_OUT_TYPE_SESS_FREED:
+                    p->histories.erase(o->sess);
+                    p->environments.erase(o->sess);
+                    on_output(*o);
+                    break;
+                case AGENT_EV_OUT_TYPE_TOOL_REQ: {
+                    json req = json::parse(o->json);
+                    auto name = req.at("name").get<std::string>();
+                    auto env = p->environment(o->sess);
+                    const native_tool * tool = nullptr;
+                    for (const auto & t : env->tools) {
+                        if (t->name == name) {
+                            tool = t.get();
+                            break;
+                        }
+                    }
+                    if (!tool) {
+                        on_output(*o);
+                        break;
+                    }
+                    auto shell = name == "exec_shell_command" ? std::make_shared<impl::shell_job>(o->sess) : nullptr;
+                    p->start(o->id, [this, id = o->id, sess = o->sess, env, tool, shell, args = req.at("args")](const std::atomic<bool> & stop) {
+                        p->run_tool(id, sess, *env, *tool, args, stop, shell.get());
+                    }, shell);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_INBOX_ADDED:
+                case AGENT_EV_OUT_TYPE_INBOX_UPDATED: {
+                    auto item = json::parse(o->json);
+                    if (item.at("delivery") == "steer" && !item.at("synthetic").get<bool>()) {
+                        for (auto & w : p->workers) {
+                            if (w.shell && w.shell->sess == o->sess) {
+                                w.shell->detach = true;
+                            }
+                        }
+                    }
+                    on_output(*o);
+                    break;
+                }
+                case AGENT_EV_OUT_TYPE_CLOSE: {
+                    bool handled = false;
+                    for (auto & w : p->workers) {
+                        if (w.id == o->id) {
+                            *w.stop = true;
+                            handled = true;
+                            break;
+                        }
+                    }
+                    if (!handled) {
+                        on_output(*o);
+                    }
+                    break;
+                }
+                default:
+                    on_output(*o);
+                    break;
+            }
         }
-        tasks->stop(*task);
-        auto res = std::make_unique<server_http_res>();
-        res->data = safe_json_to_str(tasks->to_json(*task));
-        return res;
-    };
+        std::unique_lock<std::mutex> lock(p->mu);
+        if (!p->wake && p->running == 0) {
+            return;
+        }
+        p->cv.wait(lock, [this] { return p->wake; });
+        p->wake = false;
+    }
 }

@@ -13,6 +13,7 @@ extern const char * LICENSES[];
 
 // visible
 int llama_serve(int argc, char ** argv);
+int llama_agent(int argc, char ** argv);
 int llama_cli(int argc, char ** argv);
 
 // hidden
@@ -72,6 +73,7 @@ struct command {
 
 static const command cmds[] = {
     {"serve",         "HTTP API server",                                    {"server"},   false,         llama_serve        },
+    {"agent",         "Pair a browser with the background agent",           {},           false,         llama_agent        },
     {"cli",           "Command-line interactive interface",                 {"client"},   false,         llama_cli          },
     {"update",        "Update llama to the latest release",                 {},           UPDATE_HIDDEN, llama_update       },
     {"download",      "Download a model",                                   {"get"},      false,         llama_download     },

@@ -112,13 +112,6 @@
 
 	let homeBase = $derived(toolsStore.serverHome);
 
-	// Resolve home eagerly so the chip can abbreviate before the picker opens.
-	$effect(() => {
-		if (typeof window === 'undefined') return;
-
-		void toolsStore.resolveServerHome();
-	});
-
 	// HTML `autofocus` is unreliable on dynamically shown elements.
 	$effect(() => {
 		if (!isOpen || inline) return;
@@ -334,9 +327,7 @@
 	}
 
 	function handleOpenChange(open: boolean) {
-		if (open) {
-			void toolsStore.resolveServerHome();
-		} else {
+		if (!open) {
 			search.cancel();
 			// bits-ui-initiated close (Escape on the content, outside-click) -
 			// the only path that bypasses closePicker().

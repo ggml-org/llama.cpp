@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 from utils import ServerPreset
 
 
@@ -45,6 +46,50 @@ def router(monkeypatch):
                         time.sleep(0.1)
 
 
+def test_llama_agent(router):
+    def agent(*args):
+        return subprocess.run([LLAMA, "agent", *args], check=True, capture_output=True, text=True, timeout=45).stdout
+
+    def pair():
+        link = agent().strip().splitlines()[-1]
+        url, token = link.split("#agent-pair=")
+        assert url.endswith(f":{router.server_port}/agent")
+        return url, token
+
+    agent("--help")
+    assert _service("status", check=False).returncode == 1
+    url, token = pair()
+    before = _service("status").stdout.splitlines()[0]
+    browser = requests.Session()
+    assert requests.post(router.make_url("/service/agent"), timeout=5).status_code == 404
+    assert requests.delete(router.make_url("/service/agent"), timeout=5).status_code == 404
+    assert browser.post(url + "/auth", data=token, timeout=5).ok
+    assert requests.post(url + "/auth", data=token, timeout=5).status_code == 401
+    assert browser.get(url + "/status", timeout=5).json()["authenticated"]
+    _, pending = pair()
+    agent("--reset")
+    assert not browser.get(url + "/status", timeout=5).json()["authenticated"]
+    assert requests.post(url + "/auth", data=pending, timeout=5).status_code == 401
+    _, fresh = pair()
+    assert browser.post(url + "/auth", data=fresh, timeout=5).ok
+    assert _service("status").stdout.splitlines()[0] == before
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "llama.cpp"
+    if os.name != "nt":
+        assert (config / "service.sock").stat().st_mode & 0o777 == 0o600
+    log = (config / "service.log").read_text(errors="replace")
+    assert all(code not in log for code in (token, pending, fresh))
+    assert "#agent-pair=" not in log
+
+
+def test_llama_agent_disabled(router):
+    _service("start", "--no-agent")
+    before = _service("status").stdout.splitlines()[0]
+    result = subprocess.run([LLAMA, "agent"], capture_output=True, text=True, timeout=45)
+    assert result.returncode == 1
+    assert "agent unavailable" in result.stderr
+    assert _service("status").stdout.splitlines()[0] == before
+
+
 def test_llama_serve_through_service(router, tmp_path):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     log = tmp_path / "serve.log"
@@ -62,6 +107,8 @@ def test_llama_serve_through_service(router, tmp_path):
                 assert proc.poll() is None and time.monotonic() < deadline, out
                 time.sleep(0.2)
             assert "loading model" in out and "is ready on" in out
+            assert "to pair a browser with the agent, run 'llama agent'" in out
+            assert "#agent-pair=" not in out
             status = _service("status").stdout
             assert MODEL in status
             if service is None:
