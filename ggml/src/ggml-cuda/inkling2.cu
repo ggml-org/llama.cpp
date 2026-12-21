@@ -397,7 +397,6 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t Q = query->ne[1];
 
     GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
-    // F32 stack and result, or a BF16 stack with a BF16 or an F32 result
     GGML_ASSERT((stack->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) ||
                 (stack->type == GGML_TYPE_BF16 && (dst->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_F32)));
     GGML_ASSERT(cur->type == stack->type && query->type == GGML_TYPE_F32);
@@ -812,7 +811,6 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     const int64_t B  = stack->ne[1];
     const int64_t Q  = query->ne[1];
 
-    // the stack, cur and their concat F32 or BF16, the scores F32, the result F32, or BF16 with a BF16 stack
     const ggml_type t_in = stack->type;
     if ((t_in != GGML_TYPE_F32 && t_in != GGML_TYPE_BF16) || cur->type != t_in || cc->type != t_in || ct->type != t_in) {
         return 0;
@@ -822,6 +820,7 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
             return 0;
         }
     }
+    // there is no kernel for an F32 stack with a BF16 result
     if (mm2->type != GGML_TYPE_F32 && !(mm2->type == GGML_TYPE_BF16 && t_in == GGML_TYPE_BF16)) {
         return 0;
     }
