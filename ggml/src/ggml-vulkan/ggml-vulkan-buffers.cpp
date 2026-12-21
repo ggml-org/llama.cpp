@@ -917,8 +917,39 @@ void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region
     }
 }
 
+static bool ggml_vk_buffer_write_n_use_pinned_copy(const vk_buffer_region * regions, size_t n) {
+    if (n == 0) {
+        return false;
+    }
+
+    const vk_buffer & dst = regions[0].buf;
+    if (!(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+        return false;
+    }
+
+    size_t size = 0;
+    for (size_t i = 0; i < n; i++) {
+        const vk_buffer_region & r = regions[i];
+        if (r.size == 0) {
+            continue;
+        }
+        vk_buffer pinned;
+        size_t pinned_offset;
+        ggml_vk_host_get(dst->device, r.host, pinned, pinned_offset);
+        if (pinned == nullptr) {
+            return false;
+        }
+
+        size += r.size;
+    }
+
+    static constexpr size_t max_cpu_copy_size = 128 * 1024;
+    return size > max_cpu_copy_size;
+}
+
 void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_n(" << n << ")");
+    const bool use_pinned_copy = ggml_vk_buffer_write_n_use_pinned_copy(regions, n);
     std::vector<vk_buffer_region> pending;
 
     for (size_t i = 0; i < n; i++) {
@@ -926,7 +957,7 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
         if (r.size == 0) {
             continue;
         }
-        if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
+        if (!use_pinned_copy && (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
             memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
             continue;
@@ -941,7 +972,7 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
 
     vk_device device = pending[0].buf->device;
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
-    const size_t staging_size = ggml_vk_staging_size_n(device, pending);
+    const size_t staging_size = use_pinned_copy ? 0 : ggml_vk_staging_size_n(device, pending);
     if (staging_size > 0) {
         ggml_vk_ensure_sync_staging_buffer(device, staging_size);
     }
@@ -949,7 +980,7 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
     for (size_t i = 0; i < pending.size();) {
         vk_context subctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
         size_t staging_offset = 0;
-        const size_t recorded = ggml_vk_buffer_write_n_async(subctx, pending.data() + i, pending.size() - i, &device->sync_staging, &staging_offset);
+        const size_t recorded = ggml_vk_buffer_write_n_async(subctx, pending.data() + i, pending.size() - i, use_pinned_copy ? nullptr : &device->sync_staging, &staging_offset);
         GGML_ASSERT(recorded > 0);
         ggml_vk_submit_sync(device, subctx);
         i += recorded;
