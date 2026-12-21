@@ -1783,6 +1783,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         hparams.n_embd_head_v_full = hparams.n_embd / hparams.n_head();
         ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full, false);
 
+        ml.require_nonzero(LLM_KV_ATTENTION_KEY_LENGTH,   hparams.n_embd_head_k_full);
+        ml.require_nonzero(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full);
+
         // sanity check for n_rot (optional)
         hparams.n_rot_full = hparams.n_embd_head_k_full;
 

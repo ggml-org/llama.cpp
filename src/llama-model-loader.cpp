@@ -931,6 +931,12 @@ llama_model_loader::llama_model_loader(
     this->load_mtp = load_mtp;
 }
 
+void llama_model_loader::require_nonzero(enum llm_kv kid, uint32_t value) const {
+    if (value == 0) {
+        throw std::runtime_error(format("%s must be greater than zero", llm_kv(kid).c_str()));
+    }
+}
+
 std::string llama_model_loader::get_arch_name() const {
     return arch_name;
 }
@@ -1478,7 +1484,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.type = type;
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
-            GGML_ASSERT(t_meta.ne[dim] >= 1);
+            if (t_meta.ne[dim] < 1) {
+                throw std::runtime_error(format("%s: invalid size %" PRId64 " in dimension %zu", tn.str().c_str(), t_meta.ne[dim], dim));
+            }
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(type);
             } else if (dim == 1) {
