@@ -104,6 +104,20 @@ describe('expandTemplate', () => {
 		expect(result).toBe('');
 	});
 
+	it('keeps each query parameter paired with its own variable when an earlier one is missing', () => {
+		expect(expandTemplate('http://example.com{?q,sort}', { sort: 'descending' })).toBe(
+			'http://example.com?sort=descending'
+		);
+		expect(expandTemplate('http://example.com{?a,b,c}', { a: '1', c: '3' })).toBe(
+			'http://example.com?a=1&c=3'
+		);
+	});
+
+	it('keeps each path parameter paired with its own variable when an earlier one is missing', () => {
+		expect(expandTemplate('http://example.com{;a,b}', { b: '2' })).toBe('http://example.com;b=2');
+		expect(expandTemplate('http://example.com{&a,b}', { b: '2' })).toBe('http://example.com&b=2');
+	});
+
 	it('expands fragment', () => {
 		const result = expandTemplate('http://example.com/page{#section}', {
 			section: 'intro'
