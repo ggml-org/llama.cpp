@@ -2282,6 +2282,14 @@ static void * ggml_cann_host_malloc(size_t size) {
                       aclGetRecentErrMsg());
         return nullptr;
     }
+    // ggml_backend_cpu_buffer_from_ptr requires TENSOR_ALIGNMENT; some CANN
+    // runtimes return host pointers that are not sufficiently aligned.
+    if (hostPtr != nullptr && (reinterpret_cast<uintptr_t>(hostPtr) % TENSOR_ALIGNMENT) != 0) {
+        GGML_LOG_WARN("%s: pinned host ptr %p not %d-byte aligned; falling back to pageable CPU buffer\n", __func__,
+                      hostPtr, (int) TENSOR_ALIGNMENT);
+        ACL_CHECK(aclrtFreeHost(hostPtr));
+        return nullptr;
+    }
     return hostPtr;
 }
 
