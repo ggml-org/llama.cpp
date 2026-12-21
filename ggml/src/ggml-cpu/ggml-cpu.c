@@ -1218,6 +1218,37 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+#if defined(__k1om__)
+// KNC vH (on by default, GGML_PHI_VH=0 turns it off): Q5_K weights are repacked in place on their first multiplication (ggml_knc_repack_q5_K_vh
+// in arch/knc/quants.c) and from then on only read by the vH kernels. The data pointers of the repacked tensors
+// are kept in a small open-addressing table: written by thread 0 only, after the barrier of the op that
+// repacked the tensor, and read by all threads before the barrier of a later op.
+#define KNC_VH_TAB 2048
+static const void * knc_vh_tab[KNC_VH_TAB];
+static __thread int knc_vh_cur = 0;   // the src0 of the current MUL_MAT is repacked (or is being repacked)
+static int knc_vh_on(void) {
+    static int on = -1;
+    if (on < 0) { const char * e = getenv("GGML_PHI_VH"); on = e ? atoi(e) != 0 : 1; }
+    return on;
+}
+static int knc_vh_has(const void * p) {
+    size_t i = ((uintptr_t) p >> 6) % KNC_VH_TAB;
+    for (int k = 0; k < KNC_VH_TAB; k++, i = (i + 1) % KNC_VH_TAB) {
+        if (knc_vh_tab[i] == p)    return 1;
+        if (knc_vh_tab[i] == NULL) return 0;
+    }
+    return 0;
+}
+static void knc_vh_add(const void * p) {
+    size_t i = ((uintptr_t) p >> 6) % KNC_VH_TAB;
+    for (int k = 0; k < KNC_VH_TAB; k++, i = (i + 1) % KNC_VH_TAB) {
+        if (knc_vh_tab[i] == p)    return;
+        if (knc_vh_tab[i] == NULL) { knc_vh_tab[i] = p; return; }
+    }
+    GGML_ABORT("KNC vH: the table of repacked tensors is full");
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1286,6 +1317,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         void ggml_vec_dot_q5_K_q8_K_2x8a(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
         void ggml_knc_pack_q8_K_qs_8(const void * vy, size_t by, int nb, void * yq);
         void ggml_vec_dot_q5_K_q8_K_2x8a_rows(int n, int np, float * GGML_RESTRICT s, size_t bs, size_t sp, const void * GGML_RESTRICT vx, size_t bx, size_t bxp, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
+        void ggml_vec_dot_q5_K_q8_K_2x8a_rows_vh(int n, int np, float * GGML_RESTRICT s, size_t bs, size_t sp, const void * GGML_RESTRICT vx, size_t bx, size_t bxp, const void * GGML_RESTRICT vy, size_t by, const void * GGML_RESTRICT yq);
         // KNC (GGML_PHI_ROWS=0 turns it off): the 8 column tiles with the blocks outer (2x8a_rows)
         static int phi_rows = -1;
         if (phi_rows < 0) { const char * e = getenv("GGML_PHI_ROWS"); phi_rows = e ? atoi(e) != 0 : 1; }
@@ -1302,14 +1334,37 @@ static void ggml_compute_forward_mul_mat_one_chunk(
             }
         }
         const bool use_yq = knc_yq != NULL && knc_yq_size >= yq_need;
+        // KNC vH: repacked weights only have the 8 column kernel (2x8a_rows_vh). Fewer than 8 columns left are
+        // copied to a per-thread buffer and padded with copies of the last one; their results are not stored.
+        static __thread char * knc_ypad      = NULL;   // per thread, grown when needed, never freed
+        static __thread size_t knc_ypad_size = 0;
+        if (knc_vh_cur) {
+            if (8*row_size > knc_ypad_size) {
+                void * p = NULL;
+                if (posix_memalign(&p, 64, 8*row_size) == 0) {
+                    free(knc_ypad);
+                    knc_ypad      = (char *) p;
+                    knc_ypad_size = 8*row_size;
+                }
+            }
+            if (!use_yq || knc_ypad == NULL || knc_ypad_size < 8*row_size) {
+                GGML_ABORT("KNC vH: no memory for the column buffers");
+            }
+        }
         float tmp4[16*8];   // column c of the pair i at tmp4[16*c + 2*i + r], as ggml_deinterleave_f32 reads it
         const int64_t dcol = nb1/nb0;
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
             const int64_t ir1_e = MIN(iir1 + blck_1, ir1_end);
             for (int64_t ir1 = iir1; ir1 < ir1_e; ) {
-                const int64_t ncol     = (ir1 + 8 <= ir1_e && use_yq) ? 8 : (ir1 + 4 <= ir1_e) ? 4 : 2;
+                const int64_t ncol     = knc_vh_cur ? MIN(8, ir1_e - ir1) : (ir1 + 8 <= ir1_e && use_yq) ? 8 : (ir1 + 4 <= ir1_e) ? 4 : 2;
                 const char *  src1_col = (const char *) wdata + ir1*row_size;
-                if (ncol == 8) {
+                if (knc_vh_cur && ncol < 8) {
+                    for (int64_t c = 0; c < 8; ++c) {
+                        memcpy(knc_ypad + c*row_size, src1_col + MIN(c, ncol - 1)*row_size, row_size);
+                    }
+                    src1_col = knc_ypad;
+                }
+                if (ncol == 8 || knc_vh_cur) {
                     ggml_knc_pack_q8_K_qs_8(src1_col, row_size, nbk, knc_yq);
                 } else if (ncol == 4 && use_yq) {
                     ggml_knc_pack_q8_K_qs_4(src1_col, row_size, nbk, knc_yq);
@@ -1317,7 +1372,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
                     const int64_t n    = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
                     float *       dst0 = (float *) ((char *) dst->data + ir1*nb1) + iir0;
-                    if (ncol == 8 && phi_rows) {
+                    if (knc_vh_cur) {
+                        ggml_vec_dot_q5_K_q8_K_2x8a_rows_vh(ne00, (int) n, tmp4, 16, 2, (const char *) src0->data + iir0*nb01,
+                                                            nb01*nr0_split, nb01, src1_col, row_size, knc_yq);
+                    } else if (ncol == 8 && phi_rows) {
                         ggml_vec_dot_q5_K_q8_K_2x8a_rows(ne00, (int) n, tmp4, 16, 2, (const char *) src0->data + iir0*nb01,
                                                          nb01*nr0_split, nb01, src1_col, row_size, knc_yq);
                     } else
@@ -1351,7 +1409,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     if (type == GGML_TYPE_Q5_K && num_rows_per_vec_dot == 1 && ne12 == 1 && ne13 == 1 &&
         src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
         void ggml_vec_dot_q5_K_q8_K_1b(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT yq);
+        void ggml_vec_dot_q5_K_q8_K_1b_vh(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT yq);
         void ggml_knc_pack_q8_K_qs_1(const void * vy, int nb, void * yq);
+        void (* const knc_1b)(int, float * GGML_RESTRICT, const void * GGML_RESTRICT, const void * GGML_RESTRICT, const void * GGML_RESTRICT) =
+            knc_vh_cur ? ggml_vec_dot_q5_K_q8_K_1b_vh : ggml_vec_dot_q5_K_q8_K_1b;
         static __thread uint8_t * knc_yq1      = NULL;   // per thread, grown when needed, never freed
         static __thread size_t    knc_yq1_size = 0;
         const int    nbk     = (int) (ne00 / ggml_blck_size(vec_dot_type));
@@ -1401,11 +1462,14 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 }
                 ggml_knc_pack_q8_K_qs_1(src1_col, nbk, knc_yq1);
                 for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
-                    ggml_vec_dot_q5_K_q8_K_1b(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
+                    knc_1b(ne00, &dst_col[ir0], (const char *) src0->data + ir0*nb01, src1_col, knc_yq1);
                 }
             }
             return;
         }
+    }
+    if (knc_vh_cur) {
+        GGML_ABORT("KNC vH: a repacked Q5_K weight reached a path without a vH kernel");
     }
 #endif
 
@@ -1702,6 +1766,26 @@ UseGgmlGemm1:;
     #endif
     }
 
+#if defined(__k1om__)
+    // KNC vH: a Q5_K weight is repacked on its first multiplication, every thread its share of the rows. The barrier
+    // below waits for all of them; thread 0 records the tensor after it. token_embd stays, GET_ROWS reads it.
+    int knc_vh_new = 0;
+    knc_vh_cur = 0;
+    if (src0->type == GGML_TYPE_Q5_K && knc_vh_on() && !params->use_ref && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+        dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && strcmp(src0->name, "token_embd.weight") != 0) {
+        knc_vh_cur = 1;
+        if (!knc_vh_has(src0->data)) {
+            void ggml_knc_repack_q5_K_vh(void * vx, int64_t nb);
+            const int64_t r0 = ith*ne01/nth;
+            const int64_t r1 = (ith + 1)*ne01/nth;
+            knc_vh_new = 1;
+            if (r1 > r0) {
+                ggml_knc_repack_q5_K_vh((char *) src0->data + r0*nb01, (r1 - r0)*(ne00/ggml_blck_size(src0->type)));
+            }
+        }
+    }
+#endif
+
     if (ith == 0) {
         // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
         atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
@@ -1712,6 +1796,9 @@ UseGgmlGemm1:;
 #endif
     ggml_barrier(params->threadpool);
 #if defined(__k1om__)
+    if (knc_vh_new && ith == 0) {
+        knc_vh_add(src0->data);
+    }
     if (phi1_t0) {
         phi_mm1_us[phi1_w][0] += phi1_t1 - phi1_t0;
         phi_mm1_us[phi1_w][1] += ggml_time_us() - phi1_t1;

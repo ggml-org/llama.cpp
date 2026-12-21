@@ -1585,6 +1585,230 @@ void ggml_vec_dot_q5_K_q8_K_1b(int n, float * restrict s, const void * restrict 
   *s = sumf;
 }
 
+// vH: Q5_K blocks repacked in place for the KNC kernels (GGML_PHI_VH=0 turns it off), in the same 176 bytes. The header
+// (d, dmin, scales: bytes 0-15) stays; qh and qs become, with group g = values 16g..16g+15 and lane l = value 16g+l:
+//   bytes  16- 79: 16 x uint32, lane l: groups 0-5 (5 bits each) at bits 2,7,...,27; bits 0,1: the 5th bit of groups 12,13
+//   bytes  80-143: 16 x uint32, lane l: groups 6-11 likewise;                        bits 0,1: the 5th bit of groups 14,15
+//   bytes 144-175: 16 x uint16, lane l: the low 4 bits of groups 12-15 at bits 0,4,8,12
+// So 12 of the 16 groups are one shift and one mask (or only one of them), without a qh test.
+void ggml_knc_repack_q5_K_vh(void * vx, int64_t nb);
+void ggml_knc_repack_q5_K_vh(void * vx, int64_t nb)
+{
+  _Static_assert(sizeof(block_q5_K) == 176, "the vH layout is for 176 byte Q5_K blocks");
+  uint8_t * out = (uint8_t *) vx;
+  for (int64_t b = 0; b < nb; b++, out += 176) {
+    uint8_t in[176], q[256];
+    memcpy(in, out, 176);
+    const uint8_t * qh = in + 16, * qs = in + 48;
+    for (int i = 0; i < 256; i++) {
+      const int j = i / 32, w = i % 32;
+      q[i] = ((qs[32*(j/2) + w] >> (4*(j%2))) & 15) | (((qh[w] >> j) & 1) << 4);
+    }
+    for (int l = 0; l < 16; l++) {
+      uint32_t a = 0, c = 0; uint16_t d = 0;
+      for (int k = 0; k < 6; k++) { a |= (uint32_t) q[16*k + l] << (2 + 5*k); c |= (uint32_t) q[16*(6+k) + l] << (2 + 5*k); }
+      a |= (uint32_t) ((q[16*12 + l] >> 4) | ((q[16*13 + l] >> 4) << 1));
+      c |= (uint32_t) ((q[16*14 + l] >> 4) | ((q[16*15 + l] >> 4) << 1));
+      for (int k = 0; k < 4; k++) d |= (uint16_t) ((q[16*(12+k) + l] & 15) << (4*k));
+      memcpy(out + 16 + 4*l, &a, 4); memcpy(out + 80 + 4*l, &c, 4); memcpy(out + 144 + 2*l, &d, 2);
+    }
+  }
+}
+
+// One row of vH (repacked Q5_K) times one column of Q8_K, as GGML_Q5K_Q8K_ROW_1B_U: the same arithmetic in the
+// same order, so bit-identical to it on the same weights; only the unpacking of the 5 bit values differs.
+// 13% fewer instructions per block, 6% fewer cycles in qhbench4 (vH).
+void GGML_Q5K_Q8K_ROW_1B_VH (const block_q5_K * x, const block_q8_K * y, const uint8_t * yq, int nb, float32x16_t * res);
+__attribute__((noinline))
+void GGML_Q5K_Q8K_ROW_1B_VH (const block_q5_K * x, const block_q8_K * y, const uint8_t * yq, int nb, float32x16_t * res)
+{
+  static const uint8_t lowmask = 0x0F;
+  static const uint8_t bit5 = 0x10;
+  static const uint8_t m = 1;
+  static const uint8_t mask6 = 0x3F;
+  static const uint8_t m5 = 0x1F;
+  static const uint8_t bits[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+  static const int32_t idxA[16] __attribute__((aligned(64))) = { 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7,  8, 9, 10, 11 };
+  static const int32_t idxB[16] __attribute__((aligned(64))) = { 0, 0, 0, 0,  0, 1, 2, 3,    0, 0, 0, 0,  4, 5, 6, 7 };
+  if (nb <= 0) return;
+  __asm__ __volatile__ (
+			"vmovaps\t(%[RES]),\t%%zmm31\n\t"                                       // the running float sum of the row
+			"lea\t64(%[RES]),\t%%r12\n\t"                                           // r12: scratch for the unpacked scales and mins of the current block
+			"mov\t%[X],\t%%r13\n\t"                                                 // r13: x, block by block
+			"mov\t%[Y],\t%%r15\n\t"                                                 // r15: y, block by block (d and bsums)
+			"mov\t%[YQ],\t%%r11\n\t"                                                // r11: the aligned copy of y->qs; 64 bytes per pass, so 256 per block
+			"mov\t%[NB],\t%%r14d\n\t"                                               // r14: blocks left
+			"vpbroadcastd\t%[M5]%{uint8%},\t%%zmm0\n\t"                             // the 5 bit mask
+			"vpbroadcastd\t%[BIT5]%{uint8%},\t%%zmm1\n\t"                           // the 5th bit
+			"vmovdqa32\t%[IDXA],\t%%zmm13\n\t"                                      // scale unpack: where the low bits of each output byte come from
+			"vmovdqa32\t%[IDXB],\t%%zmm14\n\t"                                      // and where its top two bits come from
+			"vpbroadcastd\t%[MASK]%{uint8%},\t%%zmm15\n\t"                          // 0x0F
+			"vpbroadcastd\t%[MASK6]%{uint8%},\t%%zmm16\n\t"                         // 0x3F
+			"mov\t$0xF000,\t%%ecx\n\t"                                              // lanes 12-15: mins 4-7
+			"kmov\t%%ecx,\t%%k3\n\t"
+			"mov\t$0xF0F0,\t%%ecx\n\t"                                              // lanes 4-7 and 12-15: built from two parts
+			"kmov\t%%ecx,\t%%k4\n\t"
+			"mov\t$0x5555,\t%%ecx\n\t"                                              // the even lanes, for the mins
+			"kmov\t%%ecx,\t%%k5\n\t"
+			"vpbroadcastd\t0(%[BITS])%{uint8%},\t%%zmm17\n\t"
+			"vpbroadcastd\t1(%[BITS])%{uint8%},\t%%zmm18\n\t"
+			"vpbroadcastd\t2(%[BITS])%{uint8%},\t%%zmm19\n\t"
+			"vpbroadcastd\t3(%[BITS])%{uint8%},\t%%zmm20\n\t"
+			"vpbroadcastd\t4(%[BITS])%{uint8%},\t%%zmm21\n\t"
+			"vpbroadcastd\t5(%[BITS])%{uint8%},\t%%zmm22\n\t"
+			"vpbroadcastd\t6(%[BITS])%{uint8%},\t%%zmm23\n\t"
+			"vpbroadcastd\t7(%[BITS])%{uint8%},\t%%zmm24\n\t"
+			"2:\n\t"                                                              // one block
+			"vprefetch0\t" Q5K_PF2_L1 "(%%r13)\n\t"
+			"vprefetch0\t" Q5K_PF2_L1 "+64(%%r13)\n\t"
+			"vprefetch0\t" Q5K_PF2_L1 "+128(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+64(%%r13)\n\t"
+			"vprefetch1\t" Q5K_PF1_L2 "+128(%%r13)\n\t"
+			"vloadunpackld\t4(%%r13)%{uint8%},\t%%zmm8\n\t"                         // x->scales, one byte per lane
+			"vloadunpackhd\t68(%%r13)%{uint8%},\t%%zmm8\n\t"
+			"vpermd\t%%zmm8,\t%%zmm13,\t%%zmm9\n\t"
+			"vpermd\t%%zmm8,\t%%zmm14,\t%%zmm10\n\t"
+			"vpsrld\t$4,\t%%zmm9,\t%%zmm9%{%%k3%}\n\t"
+			"vpsrld\t$6,\t%%zmm10,\t%%zmm10\n\t"
+			"vpslld\t$4,\t%%zmm10,\t%%zmm10\n\t"
+			"vpandd\t%%zmm16,\t%%zmm9,\t%%zmm11\n\t"
+			"vpandd\t%%zmm15,\t%%zmm9,\t%%zmm11%{%%k4%}\n\t"
+			"vpord\t%%zmm10,\t%%zmm11,\t%%zmm11%{%%k4%}\n\t"
+			"vmovdqa32\t%%zmm11%{uint8%},\t(%%r12)\n\t"                           // scales in bytes 0-7, mins in 8-15: as GGML_PHI_Q5K_SCALES
+			"mov\t%%r12,\t%%r9\n\t"                                                 // r9: the scales
+			"vloadunpackld\t16(%%r13),\t%%zmm2\n\t"
+			"vloadunpackhd\t80(%%r13),\t%%zmm2\n\t"
+			"vloadunpackld\t80(%%r13),\t%%zmm3\n\t"
+			"vloadunpackhd\t144(%%r13),\t%%zmm3\n\t"
+			"vloadunpackld\t144(%%r13)%{uint16%},\t%%zmm4\n\t"
+			"vloadunpackhd\t208(%%r13)%{uint16%},\t%%zmm4\n\t"
+			"vpxord\t%%zmm7,\t%%zmm7,\t%%zmm7\n\t"
+			"vpsrld\t$2,\t%%zmm2,\t%%zmm8\n\t"
+			"vpandd\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$7,\t%%zmm2,\t%%zmm9\n\t"
+			"vpandd\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$12,\t%%zmm2,\t%%zmm10\n\t"
+			"vpandd\t%%zmm0,\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$17,\t%%zmm2,\t%%zmm11\n\t"
+			"vpandd\t%%zmm0,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t0(%%r11)%{sint8%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpmadd231d\t16(%%r11)%{sint8%},\t%%zmm9,\t%%zmm8\n\t"
+			"vpmulld\t32(%%r11)%{sint8%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpmadd231d\t48(%%r11)%{sint8%},\t%%zmm11,\t%%zmm10\n\t"
+			"vpbroadcastd\t0(%%r9)%{uint8%},\t%%zmm5\n\t"
+			"vpbroadcastd\t1(%%r9)%{uint8%},\t%%zmm6\n\t"
+			"vpmadd231d\t%%zmm8,\t%%zmm5,\t%%zmm7\n\t"
+			"vpmadd231d\t%%zmm10,\t%%zmm6,\t%%zmm7\n\t"
+			"vpsrld\t$22,\t%%zmm2,\t%%zmm8\n\t"
+			"vpandd\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$27,\t%%zmm2,\t%%zmm9\n\t"
+			"vpsrld\t$2,\t%%zmm3,\t%%zmm10\n\t"
+			"vpandd\t%%zmm0,\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$7,\t%%zmm3,\t%%zmm11\n\t"
+			"vpandd\t%%zmm0,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t64(%%r11)%{sint8%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpmadd231d\t80(%%r11)%{sint8%},\t%%zmm9,\t%%zmm8\n\t"
+			"vpmulld\t96(%%r11)%{sint8%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpmadd231d\t112(%%r11)%{sint8%},\t%%zmm11,\t%%zmm10\n\t"
+			"vpbroadcastd\t2(%%r9)%{uint8%},\t%%zmm5\n\t"
+			"vpbroadcastd\t3(%%r9)%{uint8%},\t%%zmm6\n\t"
+			"vpmadd231d\t%%zmm8,\t%%zmm5,\t%%zmm7\n\t"
+			"vpmadd231d\t%%zmm10,\t%%zmm6,\t%%zmm7\n\t"
+			"vpsrld\t$12,\t%%zmm3,\t%%zmm8\n\t"
+			"vpandd\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$17,\t%%zmm3,\t%%zmm9\n\t"
+			"vpandd\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$22,\t%%zmm3,\t%%zmm10\n\t"
+			"vpandd\t%%zmm0,\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$27,\t%%zmm3,\t%%zmm11\n\t"
+			"vpmulld\t128(%%r11)%{sint8%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpmadd231d\t144(%%r11)%{sint8%},\t%%zmm9,\t%%zmm8\n\t"
+			"vpmulld\t160(%%r11)%{sint8%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpmadd231d\t176(%%r11)%{sint8%},\t%%zmm11,\t%%zmm10\n\t"
+			"vpbroadcastd\t4(%%r9)%{uint8%},\t%%zmm5\n\t"
+			"vpbroadcastd\t5(%%r9)%{uint8%},\t%%zmm6\n\t"
+			"vpmadd231d\t%%zmm8,\t%%zmm5,\t%%zmm7\n\t"
+			"vpmadd231d\t%%zmm10,\t%%zmm6,\t%%zmm7\n\t"
+			"vptestmd\t%%zmm2,\t%%zmm17,\t%%k1\n\t"
+			"vptestmd\t%%zmm2,\t%%zmm18,\t%%k2\n\t"
+			"vpandd\t%%zmm15,\t%%zmm4,\t%%zmm8\n\t"
+			"vpsrld\t$4,\t%%zmm4,\t%%zmm9\n\t"
+			"vpandd\t%%zmm15,\t%%zmm9,\t%%zmm9\n\t"
+			"vpord\t%%zmm1,\t%%zmm8,\t%%zmm8%{%%k1%}\n\t"
+			"vpord\t%%zmm1,\t%%zmm9,\t%%zmm9%{%%k2%}\n\t"
+			"vptestmd\t%%zmm3,\t%%zmm17,\t%%k1\n\t"
+			"vptestmd\t%%zmm3,\t%%zmm18,\t%%k2\n\t"
+			"vpsrld\t$8,\t%%zmm4,\t%%zmm10\n\t"
+			"vpandd\t%%zmm15,\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$12,\t%%zmm4,\t%%zmm11\n\t"
+			"vpord\t%%zmm1,\t%%zmm10,\t%%zmm10%{%%k1%}\n\t"
+			"vpord\t%%zmm1,\t%%zmm11,\t%%zmm11%{%%k2%}\n\t"
+			"vpmulld\t192(%%r11)%{sint8%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpmadd231d\t208(%%r11)%{sint8%},\t%%zmm9,\t%%zmm8\n\t"
+			"vpmulld\t224(%%r11)%{sint8%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpmadd231d\t240(%%r11)%{sint8%},\t%%zmm11,\t%%zmm10\n\t"
+			"vpbroadcastd\t6(%%r9)%{uint8%},\t%%zmm5\n\t"
+			"vpbroadcastd\t7(%%r9)%{uint8%},\t%%zmm6\n\t"
+			"vpmadd231d\t%%zmm8,\t%%zmm5,\t%%zmm7\n\t"
+			"vpmadd231d\t%%zmm10,\t%%zmm6,\t%%zmm7\n\t"
+			"vbroadcastss\t(%%r15),\t%%zmm3\n\t"                                    // y->d
+			"vbroadcastss\t(%%r13)%{float16%},\t%%zmm4\n\t"                         // x->d
+			"vmulps\t%%zmm3,\t%%zmm4,\t%%zmm5\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm7,\t%%zmm9\n\t"
+			"vfmadd231ps\t%%zmm5,\t%%zmm9,\t%%zmm31\n\t"
+			"vbroadcastss\t2(%%r13)%{float16%},\t%%zmm4\n\t"                        // x->dmin
+			"vmulps\t%%zmm3,\t%%zmm4,\t%%zmm5\n\t"
+			"vloadunpackld\t260(%%r15)%{sint16%},\t%%zmm10\n\t"                     // y->bsums, 16 x int16 as int32
+			"vloadunpackhd\t324(%%r15)%{sint16%},\t%%zmm10\n\t"
+			"vpaddd\t%%zmm10%{cdab%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpxord\t%%zmm11,\t%%zmm11,\t%%zmm11\n\t"
+			"vloadunpackld\t8(%%r12)%{uint8%},\t%%zmm11%{%%k5%}\n\t"                // mins[k] in lane 2k
+			"vloadunpackhd\t72(%%r12)%{uint8%},\t%%zmm11%{%%k5%}\n\t"
+			"vpmulld\t%%zmm11,\t%%zmm10,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm5,\t%%zmm12,\t%%zmm31\n\t"
+			"add\t$256,\t%%r11\n\t"
+			"add\t$176,\t%%r13\n\t"                                                 // next block
+			"add\t$292,\t%%r15\n\t"
+			"dec\t%%r14d\n\t"
+			"jnz\t2b\n\t"
+			"vmovaps\t%%zmm31,\t(%[RES])\n\t"
+			:
+			: [X]     "m" (x),
+			  [Y]     "m" (y),
+			  [YQ]    "m" (yq),
+			  [NB]    "m" (nb),
+			  [RES]   "r" (res),
+			  [MASK]  "m" (lowmask),
+			  [BIT5]  "m" (bit5),
+			  [M]     "m" (m),
+			  [MASK6] "m" (mask6),
+			  [IDXA]  "m" (idxA),
+			  [IDXB]  "m" (idxB),
+			  [BITS]  "r" (bits),
+			  [M5]    "m" (m5)
+			: "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12",
+			  "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm31",
+			  "k1", "k2", "k3", "k4", "k5", "cc", "eax", "ecx", "edx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory");
+}
+
+void ggml_vec_dot_q5_K_q8_K_1b_vh(int n, float * restrict s, const void * restrict vx, const void * restrict vy, const void * restrict yq);
+void ggml_vec_dot_q5_K_q8_K_1b_vh(int n, float * restrict s, const void * restrict vx, const void * restrict vy, const void * restrict yq)
+{
+  struct {
+    float32x16_t sum;
+    uint8_t      scratch[128];
+  } acc __attribute__((aligned(64)));
+
+  GGML_F32x16_VEC_ZERO(&acc.sum);
+  GGML_Q5K_Q8K_ROW_1B_VH((const block_q5_K *) vx, (const block_q8_K *) vy, (const uint8_t *) yq, n / QK_K, &acc.sum);
+
+  float sumf = 0;
+  for (int l = 0; l < GGML_F32_EPR; ++l) sumf += ((float *) &acc.sum)[l];
+  *s = sumf;
+}
+
 // F16 times F32 for the attention (K times q, V times the softmax rows): 8 rows of x (bx bytes apart,
 // 32 byte aligned, n a multiple of 32) times 2 columns of y (or 1, for generation): s_c[r] = x_r . y_c.
 // Each 16 values of a column are loaded once for all 8 rows, and the multiply-adds read the rows straight
@@ -3786,6 +4010,731 @@ void ggml_vec_dot_q5_K_q8_K_2x8a_rows(int n, int np, float * restrict s, size_t 
         const block_q5_K * x0 = (const block_q5_K *) xp + i;
         const block_q5_K * x1 = (const block_q5_K *) (xp + bx) + i;
         GGML_Q5K_Q8K_BLOCK_FMA_2x8A_U(x0, x1, y0, by, yqi, acc[p].sums);
+      }
+    }
+    for (int p = 0; p < pn; ++p) {
+      for (int c = 0; c < 8; ++c) {
+        for (int r = 0; r < 2; ++r) {
+          float sum = 0.0f;
+          for (int l = 0; l < GGML_F32_EPR; ++l) sum += ((float *) &acc[p].sums[2*c + r])[l];
+          s[(size_t) (p0 + p) * sp + c*bs + r] = sum;
+        }
+      }
+    }
+  }
+}
+
+// The 2x8a block kernel (unrolled) for vH weights (ggml_knc_repack_q5_K_vh): the same arithmetic in the same
+// order as GGML_Q5K_Q8K_BLOCK_FMA_2x8A_U, so bit-identical to it on the same weights; only the unpacking of the
+// 5 bit values differs. The words A and B of both rows stay in zmm4-7 for all 4 passes, where qh was.
+void GGML_Q5K_Q8K_BLOCK_FMA_2x8A_VH (const block_q5_K * x0, const block_q5_K * x1, const block_q8_K * y0, size_t by, const uint8_t * yq, float32x16_t * res);
+__attribute__((noinline))
+void GGML_Q5K_Q8K_BLOCK_FMA_2x8A_VH (const block_q5_K * x0, const block_q5_K * x1, const block_q8_K * y0, size_t by, const uint8_t * yq, float32x16_t * res)
+{
+  static const uint8_t mask4 = 0x0F;
+  static const uint8_t mask6 = 0x3F;
+  static const int32_t low32  = 0x0F;
+  static const int32_t bit532 = 0x10;
+  static const int32_t m532   = 0x1F;
+  static const int32_t bits[8] __attribute__((aligned(64))) = { 1, 2, 4, 8, 16, 32, 64, 128 };
+  static const int32_t idxA[16] __attribute__((aligned(64))) = { 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7,  8, 9, 10, 11 };
+  static const int32_t idxB[16] __attribute__((aligned(64))) = { 0, 0, 0, 0,  0, 1, 2, 3,    0, 0, 0, 0,  4, 5, 6, 7 };
+
+  __asm__ __volatile__ (
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "(%[X0])\n\t"
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "+64(%[X0])\n\t"
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "+128(%[X0])\n\t"
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "(%[X1])\n\t"
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "+64(%[X1])\n\t"
+			"vprefetch0\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L1) "+128(%[X1])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "(%[X0])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "+64(%[X0])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "+128(%[X0])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "(%[X1])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "+64(%[X1])\n\t"
+			"vprefetch1\t" GGML_PHI_Q5K_STR(GGML_PHI_Q5K_PF_L2) "+128(%[X1])\n\t"
+			"mov\t%[YQ],\t%%r10\n\t"                                            // r10: the 8 bit values of y0-y7, packed and aligned
+			"lea\t1024(%[RES]),\t%%r12\n\t"                                     // r12: the unpacked scales and mins (scratch after res[15])
+			"lea\t%[BITS],\t%%r13\n\t"                                          // r13: the qh bit of this half pass
+			"vloadunpackld\t4(%[X0])%{uint8%},\t%%zmm0\n\t"                     // x0->scales, one byte per lane
+			"vloadunpackhd\t68(%[X0])%{uint8%},\t%%zmm0\n\t"
+			"vloadunpackld\t4(%[X1])%{uint8%},\t%%zmm1\n\t"                     // x1->scales
+			"vloadunpackhd\t68(%[X1])%{uint8%},\t%%zmm1\n\t"
+			"vmovdqa32\t%[IDXA],\t%%zmm2\n\t"                                   // where the low bits of each output byte come from
+			"vmovdqa32\t%[IDXB],\t%%zmm3\n\t"                                   // and where its top two bits come from
+			"vpermd\t%%zmm0,\t%%zmm2,\t%%zmm8\n\t"
+			"vpermd\t%%zmm0,\t%%zmm3,\t%%zmm9\n\t"
+			"vpermd\t%%zmm1,\t%%zmm2,\t%%zmm10\n\t"
+			"vpermd\t%%zmm1,\t%%zmm3,\t%%zmm11\n\t"
+			"mov\t$0xF000,\t%%ecx\n\t"                                          // lanes 12-15: mins 4-7
+			"kmov\t%%ecx,\t%%k3\n\t"
+			"mov\t$0xF0F0,\t%%ecx\n\t"                                          // lanes 4-7 and 12-15: built from two parts
+			"kmov\t%%ecx,\t%%k4\n\t"
+			"vpbroadcastd\t%[MASK]%{uint8%},\t%%zmm12\n\t"                      // 0x0F
+			"vpbroadcastd\t%[MASK6]%{uint8%},\t%%zmm13\n\t"                     // 0x3F
+			"vpsrld\t$4,\t%%zmm8,\t%%zmm8%{%%k3%}\n\t"
+			"vpsrld\t$4,\t%%zmm10,\t%%zmm10%{%%k3%}\n\t"
+			"vpsrld\t$6,\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$6,\t%%zmm11,\t%%zmm11\n\t"
+			"vpslld\t$4,\t%%zmm9,\t%%zmm9\n\t"
+			"vpslld\t$4,\t%%zmm11,\t%%zmm11\n\t"
+			"vpandd\t%%zmm13,\t%%zmm8,\t%%zmm14\n\t"
+			"vpandd\t%%zmm13,\t%%zmm10,\t%%zmm15\n\t"
+			"vpandd\t%%zmm12,\t%%zmm8,\t%%zmm14%{%%k4%}\n\t"
+			"vpandd\t%%zmm12,\t%%zmm10,\t%%zmm15%{%%k4%}\n\t"
+			"vpord\t%%zmm9,\t%%zmm14,\t%%zmm14%{%%k4%}\n\t"
+			"vpord\t%%zmm11,\t%%zmm15,\t%%zmm15%{%%k4%}\n\t"
+			"vmovdqa32\t%%zmm14%{uint8%},\t(%%r12)\n\t"                         // x0: scales in bytes 0-7, mins in 8-15
+			"vmovdqa32\t%%zmm15%{uint8%},\t16(%%r12)\n\t"                       // x1: the same
+			"vpxord\t%%zmm16,\t%%zmm16,\t%%zmm16\n\t"                              // the 16 sums: x0.y_c in zmm16+c, x1.y_c in zmm24+c
+			"vpxord\t%%zmm17,\t%%zmm17,\t%%zmm17\n\t"
+			"vpxord\t%%zmm18,\t%%zmm18,\t%%zmm18\n\t"
+			"vpxord\t%%zmm19,\t%%zmm19,\t%%zmm19\n\t"
+			"vpxord\t%%zmm20,\t%%zmm20,\t%%zmm20\n\t"
+			"vpxord\t%%zmm21,\t%%zmm21,\t%%zmm21\n\t"
+			"vpxord\t%%zmm22,\t%%zmm22,\t%%zmm22\n\t"
+			"vpxord\t%%zmm23,\t%%zmm23,\t%%zmm23\n\t"
+			"vpxord\t%%zmm24,\t%%zmm24,\t%%zmm24\n\t"
+			"vpxord\t%%zmm25,\t%%zmm25,\t%%zmm25\n\t"
+			"vpxord\t%%zmm26,\t%%zmm26,\t%%zmm26\n\t"
+			"vpxord\t%%zmm27,\t%%zmm27,\t%%zmm27\n\t"
+			"vpxord\t%%zmm28,\t%%zmm28,\t%%zmm28\n\t"
+			"vpxord\t%%zmm29,\t%%zmm29,\t%%zmm29\n\t"
+			"vpxord\t%%zmm30,\t%%zmm30,\t%%zmm30\n\t"
+			"vpxord\t%%zmm31,\t%%zmm31,\t%%zmm31\n\t"
+			"vloadunpackld\t16(%[X0]),\t%%zmm4\n\t"                               // vH word A of x0: groups 0-5; bits 0-1: the 5th bits of groups 12, 13
+			"vloadunpackhd\t80(%[X0]),\t%%zmm4\n\t"
+			"vloadunpackld\t16(%[X1]),\t%%zmm5\n\t"                               // and of x1
+			"vloadunpackhd\t80(%[X1]),\t%%zmm5\n\t"
+			"vpsrld\t$2,\t%%zmm4,\t%%zmm8\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$7,\t%%zmm4,\t%%zmm9\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$12,\t%%zmm4,\t%%zmm10\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$17,\t%%zmm4,\t%%zmm11\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm11,\t%%zmm11\n\t"
+			"vpsrld\t$2,\t%%zmm5,\t%%zmm12\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm12,\t%%zmm12\n\t"
+			"vpsrld\t$7,\t%%zmm5,\t%%zmm13\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm13,\t%%zmm13\n\t"
+			"vpsrld\t$12,\t%%zmm5,\t%%zmm14\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm14,\t%%zmm14\n\t"
+			"vpsrld\t$17,\t%%zmm5,\t%%zmm15\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpbroadcastd\t0(%%r12)%{uint8%},\t%%zmm0\n\t"                       // x0: scale of values 0-31
+			"vpbroadcastd\t1(%%r12)%{uint8%},\t%%zmm1\n\t"                      // x0: scale of values 32-63
+			"vpbroadcastd\t16(%%r12)%{uint8%},\t%%zmm2\n\t"                     // x1: the same
+			"vpbroadcastd\t17(%%r12)%{uint8%},\t%%zmm3\n\t"
+			"vpmulld\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"                             // scale once, for all eight columns
+			"vpmulld\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm10,\t%%zmm10\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm12,\t%%zmm12\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm13,\t%%zmm13\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm14,\t%%zmm14\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm15,\t%%zmm15\n\t"
+			"vpmadd231d\t0(%%r10)%{sint8%},\t%%zmm8,\t%%zmm16\n\t"              // 64 multiply-adds, y straight from the packed copy: column c at c*256 + k*16
+			"vpmadd231d\t0(%%r10)%{sint8%},\t%%zmm12,\t%%zmm24\n\t"
+			"vpmadd231d\t256(%%r10)%{sint8%},\t%%zmm8,\t%%zmm17\n\t"
+			"vpmadd231d\t256(%%r10)%{sint8%},\t%%zmm12,\t%%zmm25\n\t"
+			"vpmadd231d\t512(%%r10)%{sint8%},\t%%zmm8,\t%%zmm18\n\t"
+			"vpmadd231d\t512(%%r10)%{sint8%},\t%%zmm12,\t%%zmm26\n\t"
+			"vpmadd231d\t768(%%r10)%{sint8%},\t%%zmm8,\t%%zmm19\n\t"
+			"vpmadd231d\t768(%%r10)%{sint8%},\t%%zmm12,\t%%zmm27\n\t"
+			"vpmadd231d\t1024(%%r10)%{sint8%},\t%%zmm8,\t%%zmm20\n\t"
+			"vpmadd231d\t1024(%%r10)%{sint8%},\t%%zmm12,\t%%zmm28\n\t"
+			"vpmadd231d\t1280(%%r10)%{sint8%},\t%%zmm8,\t%%zmm21\n\t"
+			"vpmadd231d\t1280(%%r10)%{sint8%},\t%%zmm12,\t%%zmm29\n\t"
+			"vpmadd231d\t1536(%%r10)%{sint8%},\t%%zmm8,\t%%zmm22\n\t"
+			"vpmadd231d\t1536(%%r10)%{sint8%},\t%%zmm12,\t%%zmm30\n\t"
+			"vpmadd231d\t1792(%%r10)%{sint8%},\t%%zmm8,\t%%zmm23\n\t"
+			"vpmadd231d\t1792(%%r10)%{sint8%},\t%%zmm12,\t%%zmm31\n\t"
+			"vpmadd231d\t16(%%r10)%{sint8%},\t%%zmm9,\t%%zmm16\n\t"
+			"vpmadd231d\t16(%%r10)%{sint8%},\t%%zmm13,\t%%zmm24\n\t"
+			"vpmadd231d\t272(%%r10)%{sint8%},\t%%zmm9,\t%%zmm17\n\t"
+			"vpmadd231d\t272(%%r10)%{sint8%},\t%%zmm13,\t%%zmm25\n\t"
+			"vpmadd231d\t528(%%r10)%{sint8%},\t%%zmm9,\t%%zmm18\n\t"
+			"vpmadd231d\t528(%%r10)%{sint8%},\t%%zmm13,\t%%zmm26\n\t"
+			"vpmadd231d\t784(%%r10)%{sint8%},\t%%zmm9,\t%%zmm19\n\t"
+			"vpmadd231d\t784(%%r10)%{sint8%},\t%%zmm13,\t%%zmm27\n\t"
+			"vpmadd231d\t1040(%%r10)%{sint8%},\t%%zmm9,\t%%zmm20\n\t"
+			"vpmadd231d\t1040(%%r10)%{sint8%},\t%%zmm13,\t%%zmm28\n\t"
+			"vpmadd231d\t1296(%%r10)%{sint8%},\t%%zmm9,\t%%zmm21\n\t"
+			"vpmadd231d\t1296(%%r10)%{sint8%},\t%%zmm13,\t%%zmm29\n\t"
+			"vpmadd231d\t1552(%%r10)%{sint8%},\t%%zmm9,\t%%zmm22\n\t"
+			"vpmadd231d\t1552(%%r10)%{sint8%},\t%%zmm13,\t%%zmm30\n\t"
+			"vpmadd231d\t1808(%%r10)%{sint8%},\t%%zmm9,\t%%zmm23\n\t"
+			"vpmadd231d\t1808(%%r10)%{sint8%},\t%%zmm13,\t%%zmm31\n\t"
+			"vpmadd231d\t32(%%r10)%{sint8%},\t%%zmm10,\t%%zmm16\n\t"
+			"vpmadd231d\t32(%%r10)%{sint8%},\t%%zmm14,\t%%zmm24\n\t"
+			"vpmadd231d\t288(%%r10)%{sint8%},\t%%zmm10,\t%%zmm17\n\t"
+			"vpmadd231d\t288(%%r10)%{sint8%},\t%%zmm14,\t%%zmm25\n\t"
+			"vpmadd231d\t544(%%r10)%{sint8%},\t%%zmm10,\t%%zmm18\n\t"
+			"vpmadd231d\t544(%%r10)%{sint8%},\t%%zmm14,\t%%zmm26\n\t"
+			"vpmadd231d\t800(%%r10)%{sint8%},\t%%zmm10,\t%%zmm19\n\t"
+			"vpmadd231d\t800(%%r10)%{sint8%},\t%%zmm14,\t%%zmm27\n\t"
+			"vpmadd231d\t1056(%%r10)%{sint8%},\t%%zmm10,\t%%zmm20\n\t"
+			"vpmadd231d\t1056(%%r10)%{sint8%},\t%%zmm14,\t%%zmm28\n\t"
+			"vpmadd231d\t1312(%%r10)%{sint8%},\t%%zmm10,\t%%zmm21\n\t"
+			"vpmadd231d\t1312(%%r10)%{sint8%},\t%%zmm14,\t%%zmm29\n\t"
+			"vpmadd231d\t1568(%%r10)%{sint8%},\t%%zmm10,\t%%zmm22\n\t"
+			"vpmadd231d\t1568(%%r10)%{sint8%},\t%%zmm14,\t%%zmm30\n\t"
+			"vpmadd231d\t1824(%%r10)%{sint8%},\t%%zmm10,\t%%zmm23\n\t"
+			"vpmadd231d\t1824(%%r10)%{sint8%},\t%%zmm14,\t%%zmm31\n\t"
+			"vpmadd231d\t48(%%r10)%{sint8%},\t%%zmm11,\t%%zmm16\n\t"
+			"vpmadd231d\t48(%%r10)%{sint8%},\t%%zmm15,\t%%zmm24\n\t"
+			"vpmadd231d\t304(%%r10)%{sint8%},\t%%zmm11,\t%%zmm17\n\t"
+			"vpmadd231d\t304(%%r10)%{sint8%},\t%%zmm15,\t%%zmm25\n\t"
+			"vpmadd231d\t560(%%r10)%{sint8%},\t%%zmm11,\t%%zmm18\n\t"
+			"vpmadd231d\t560(%%r10)%{sint8%},\t%%zmm15,\t%%zmm26\n\t"
+			"vpmadd231d\t816(%%r10)%{sint8%},\t%%zmm11,\t%%zmm19\n\t"
+			"vpmadd231d\t816(%%r10)%{sint8%},\t%%zmm15,\t%%zmm27\n\t"
+			"vpmadd231d\t1072(%%r10)%{sint8%},\t%%zmm11,\t%%zmm20\n\t"
+			"vpmadd231d\t1072(%%r10)%{sint8%},\t%%zmm15,\t%%zmm28\n\t"
+			"vpmadd231d\t1328(%%r10)%{sint8%},\t%%zmm11,\t%%zmm21\n\t"
+			"vpmadd231d\t1328(%%r10)%{sint8%},\t%%zmm15,\t%%zmm29\n\t"
+			"vpmadd231d\t1584(%%r10)%{sint8%},\t%%zmm11,\t%%zmm22\n\t"
+			"vpmadd231d\t1584(%%r10)%{sint8%},\t%%zmm15,\t%%zmm30\n\t"
+			"vpmadd231d\t1840(%%r10)%{sint8%},\t%%zmm11,\t%%zmm23\n\t"
+			"vpmadd231d\t1840(%%r10)%{sint8%},\t%%zmm15,\t%%zmm31\n\t"
+			"vloadunpackld\t80(%[X0]),\t%%zmm6\n\t"                               // vH word B of x0: groups 6-11; bits 0-1: the 5th bits of groups 14, 15
+			"vloadunpackhd\t144(%[X0]),\t%%zmm6\n\t"
+			"vloadunpackld\t80(%[X1]),\t%%zmm7\n\t"                               // and of x1
+			"vloadunpackhd\t144(%[X1]),\t%%zmm7\n\t"
+			"vpsrld\t$22,\t%%zmm4,\t%%zmm8\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$27,\t%%zmm4,\t%%zmm9\n\t"
+			"vpsrld\t$2,\t%%zmm6,\t%%zmm10\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$7,\t%%zmm6,\t%%zmm11\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm11,\t%%zmm11\n\t"
+			"vpsrld\t$22,\t%%zmm5,\t%%zmm12\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm12,\t%%zmm12\n\t"
+			"vpsrld\t$27,\t%%zmm5,\t%%zmm13\n\t"
+			"vpsrld\t$2,\t%%zmm7,\t%%zmm14\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm14,\t%%zmm14\n\t"
+			"vpsrld\t$7,\t%%zmm7,\t%%zmm15\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpbroadcastd\t2(%%r12)%{uint8%},\t%%zmm0\n\t"                       // x0: scale of values 0-31
+			"vpbroadcastd\t3(%%r12)%{uint8%},\t%%zmm1\n\t"                      // x0: scale of values 32-63
+			"vpbroadcastd\t18(%%r12)%{uint8%},\t%%zmm2\n\t"                     // x1: the same
+			"vpbroadcastd\t19(%%r12)%{uint8%},\t%%zmm3\n\t"
+			"vpmulld\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"                             // scale once, for all eight columns
+			"vpmulld\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm10,\t%%zmm10\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm12,\t%%zmm12\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm13,\t%%zmm13\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm14,\t%%zmm14\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm15,\t%%zmm15\n\t"
+			"vpmadd231d\t64(%%r10)%{sint8%},\t%%zmm8,\t%%zmm16\n\t"              // 64 multiply-adds, y straight from the packed copy: column c at c*256 + k*16
+			"vpmadd231d\t64(%%r10)%{sint8%},\t%%zmm12,\t%%zmm24\n\t"
+			"vpmadd231d\t320(%%r10)%{sint8%},\t%%zmm8,\t%%zmm17\n\t"
+			"vpmadd231d\t320(%%r10)%{sint8%},\t%%zmm12,\t%%zmm25\n\t"
+			"vpmadd231d\t576(%%r10)%{sint8%},\t%%zmm8,\t%%zmm18\n\t"
+			"vpmadd231d\t576(%%r10)%{sint8%},\t%%zmm12,\t%%zmm26\n\t"
+			"vpmadd231d\t832(%%r10)%{sint8%},\t%%zmm8,\t%%zmm19\n\t"
+			"vpmadd231d\t832(%%r10)%{sint8%},\t%%zmm12,\t%%zmm27\n\t"
+			"vpmadd231d\t1088(%%r10)%{sint8%},\t%%zmm8,\t%%zmm20\n\t"
+			"vpmadd231d\t1088(%%r10)%{sint8%},\t%%zmm12,\t%%zmm28\n\t"
+			"vpmadd231d\t1344(%%r10)%{sint8%},\t%%zmm8,\t%%zmm21\n\t"
+			"vpmadd231d\t1344(%%r10)%{sint8%},\t%%zmm12,\t%%zmm29\n\t"
+			"vpmadd231d\t1600(%%r10)%{sint8%},\t%%zmm8,\t%%zmm22\n\t"
+			"vpmadd231d\t1600(%%r10)%{sint8%},\t%%zmm12,\t%%zmm30\n\t"
+			"vpmadd231d\t1856(%%r10)%{sint8%},\t%%zmm8,\t%%zmm23\n\t"
+			"vpmadd231d\t1856(%%r10)%{sint8%},\t%%zmm12,\t%%zmm31\n\t"
+			"vpmadd231d\t80(%%r10)%{sint8%},\t%%zmm9,\t%%zmm16\n\t"
+			"vpmadd231d\t80(%%r10)%{sint8%},\t%%zmm13,\t%%zmm24\n\t"
+			"vpmadd231d\t336(%%r10)%{sint8%},\t%%zmm9,\t%%zmm17\n\t"
+			"vpmadd231d\t336(%%r10)%{sint8%},\t%%zmm13,\t%%zmm25\n\t"
+			"vpmadd231d\t592(%%r10)%{sint8%},\t%%zmm9,\t%%zmm18\n\t"
+			"vpmadd231d\t592(%%r10)%{sint8%},\t%%zmm13,\t%%zmm26\n\t"
+			"vpmadd231d\t848(%%r10)%{sint8%},\t%%zmm9,\t%%zmm19\n\t"
+			"vpmadd231d\t848(%%r10)%{sint8%},\t%%zmm13,\t%%zmm27\n\t"
+			"vpmadd231d\t1104(%%r10)%{sint8%},\t%%zmm9,\t%%zmm20\n\t"
+			"vpmadd231d\t1104(%%r10)%{sint8%},\t%%zmm13,\t%%zmm28\n\t"
+			"vpmadd231d\t1360(%%r10)%{sint8%},\t%%zmm9,\t%%zmm21\n\t"
+			"vpmadd231d\t1360(%%r10)%{sint8%},\t%%zmm13,\t%%zmm29\n\t"
+			"vpmadd231d\t1616(%%r10)%{sint8%},\t%%zmm9,\t%%zmm22\n\t"
+			"vpmadd231d\t1616(%%r10)%{sint8%},\t%%zmm13,\t%%zmm30\n\t"
+			"vpmadd231d\t1872(%%r10)%{sint8%},\t%%zmm9,\t%%zmm23\n\t"
+			"vpmadd231d\t1872(%%r10)%{sint8%},\t%%zmm13,\t%%zmm31\n\t"
+			"vpmadd231d\t96(%%r10)%{sint8%},\t%%zmm10,\t%%zmm16\n\t"
+			"vpmadd231d\t96(%%r10)%{sint8%},\t%%zmm14,\t%%zmm24\n\t"
+			"vpmadd231d\t352(%%r10)%{sint8%},\t%%zmm10,\t%%zmm17\n\t"
+			"vpmadd231d\t352(%%r10)%{sint8%},\t%%zmm14,\t%%zmm25\n\t"
+			"vpmadd231d\t608(%%r10)%{sint8%},\t%%zmm10,\t%%zmm18\n\t"
+			"vpmadd231d\t608(%%r10)%{sint8%},\t%%zmm14,\t%%zmm26\n\t"
+			"vpmadd231d\t864(%%r10)%{sint8%},\t%%zmm10,\t%%zmm19\n\t"
+			"vpmadd231d\t864(%%r10)%{sint8%},\t%%zmm14,\t%%zmm27\n\t"
+			"vpmadd231d\t1120(%%r10)%{sint8%},\t%%zmm10,\t%%zmm20\n\t"
+			"vpmadd231d\t1120(%%r10)%{sint8%},\t%%zmm14,\t%%zmm28\n\t"
+			"vpmadd231d\t1376(%%r10)%{sint8%},\t%%zmm10,\t%%zmm21\n\t"
+			"vpmadd231d\t1376(%%r10)%{sint8%},\t%%zmm14,\t%%zmm29\n\t"
+			"vpmadd231d\t1632(%%r10)%{sint8%},\t%%zmm10,\t%%zmm22\n\t"
+			"vpmadd231d\t1632(%%r10)%{sint8%},\t%%zmm14,\t%%zmm30\n\t"
+			"vpmadd231d\t1888(%%r10)%{sint8%},\t%%zmm10,\t%%zmm23\n\t"
+			"vpmadd231d\t1888(%%r10)%{sint8%},\t%%zmm14,\t%%zmm31\n\t"
+			"vpmadd231d\t112(%%r10)%{sint8%},\t%%zmm11,\t%%zmm16\n\t"
+			"vpmadd231d\t112(%%r10)%{sint8%},\t%%zmm15,\t%%zmm24\n\t"
+			"vpmadd231d\t368(%%r10)%{sint8%},\t%%zmm11,\t%%zmm17\n\t"
+			"vpmadd231d\t368(%%r10)%{sint8%},\t%%zmm15,\t%%zmm25\n\t"
+			"vpmadd231d\t624(%%r10)%{sint8%},\t%%zmm11,\t%%zmm18\n\t"
+			"vpmadd231d\t624(%%r10)%{sint8%},\t%%zmm15,\t%%zmm26\n\t"
+			"vpmadd231d\t880(%%r10)%{sint8%},\t%%zmm11,\t%%zmm19\n\t"
+			"vpmadd231d\t880(%%r10)%{sint8%},\t%%zmm15,\t%%zmm27\n\t"
+			"vpmadd231d\t1136(%%r10)%{sint8%},\t%%zmm11,\t%%zmm20\n\t"
+			"vpmadd231d\t1136(%%r10)%{sint8%},\t%%zmm15,\t%%zmm28\n\t"
+			"vpmadd231d\t1392(%%r10)%{sint8%},\t%%zmm11,\t%%zmm21\n\t"
+			"vpmadd231d\t1392(%%r10)%{sint8%},\t%%zmm15,\t%%zmm29\n\t"
+			"vpmadd231d\t1648(%%r10)%{sint8%},\t%%zmm11,\t%%zmm22\n\t"
+			"vpmadd231d\t1648(%%r10)%{sint8%},\t%%zmm15,\t%%zmm30\n\t"
+			"vpmadd231d\t1904(%%r10)%{sint8%},\t%%zmm11,\t%%zmm23\n\t"
+			"vpmadd231d\t1904(%%r10)%{sint8%},\t%%zmm15,\t%%zmm31\n\t"
+			"vpsrld\t$12,\t%%zmm6,\t%%zmm8\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm8,\t%%zmm8\n\t"
+			"vpsrld\t$17,\t%%zmm6,\t%%zmm9\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$22,\t%%zmm6,\t%%zmm10\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$27,\t%%zmm6,\t%%zmm11\n\t"
+			"vpsrld\t$12,\t%%zmm7,\t%%zmm12\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm12,\t%%zmm12\n\t"
+			"vpsrld\t$17,\t%%zmm7,\t%%zmm13\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm13,\t%%zmm13\n\t"
+			"vpsrld\t$22,\t%%zmm7,\t%%zmm14\n\t"
+			"vpandd\t%[M5]%{1to16%},\t%%zmm14,\t%%zmm14\n\t"
+			"vpsrld\t$27,\t%%zmm7,\t%%zmm15\n\t"
+			"vpbroadcastd\t4(%%r12)%{uint8%},\t%%zmm0\n\t"                       // x0: scale of values 0-31
+			"vpbroadcastd\t5(%%r12)%{uint8%},\t%%zmm1\n\t"                      // x0: scale of values 32-63
+			"vpbroadcastd\t20(%%r12)%{uint8%},\t%%zmm2\n\t"                     // x1: the same
+			"vpbroadcastd\t21(%%r12)%{uint8%},\t%%zmm3\n\t"
+			"vpmulld\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"                             // scale once, for all eight columns
+			"vpmulld\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm10,\t%%zmm10\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm12,\t%%zmm12\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm13,\t%%zmm13\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm14,\t%%zmm14\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm15,\t%%zmm15\n\t"
+			"vpmadd231d\t128(%%r10)%{sint8%},\t%%zmm8,\t%%zmm16\n\t"              // 64 multiply-adds, y straight from the packed copy: column c at c*256 + k*16
+			"vpmadd231d\t128(%%r10)%{sint8%},\t%%zmm12,\t%%zmm24\n\t"
+			"vpmadd231d\t384(%%r10)%{sint8%},\t%%zmm8,\t%%zmm17\n\t"
+			"vpmadd231d\t384(%%r10)%{sint8%},\t%%zmm12,\t%%zmm25\n\t"
+			"vpmadd231d\t640(%%r10)%{sint8%},\t%%zmm8,\t%%zmm18\n\t"
+			"vpmadd231d\t640(%%r10)%{sint8%},\t%%zmm12,\t%%zmm26\n\t"
+			"vpmadd231d\t896(%%r10)%{sint8%},\t%%zmm8,\t%%zmm19\n\t"
+			"vpmadd231d\t896(%%r10)%{sint8%},\t%%zmm12,\t%%zmm27\n\t"
+			"vpmadd231d\t1152(%%r10)%{sint8%},\t%%zmm8,\t%%zmm20\n\t"
+			"vpmadd231d\t1152(%%r10)%{sint8%},\t%%zmm12,\t%%zmm28\n\t"
+			"vpmadd231d\t1408(%%r10)%{sint8%},\t%%zmm8,\t%%zmm21\n\t"
+			"vpmadd231d\t1408(%%r10)%{sint8%},\t%%zmm12,\t%%zmm29\n\t"
+			"vpmadd231d\t1664(%%r10)%{sint8%},\t%%zmm8,\t%%zmm22\n\t"
+			"vpmadd231d\t1664(%%r10)%{sint8%},\t%%zmm12,\t%%zmm30\n\t"
+			"vpmadd231d\t1920(%%r10)%{sint8%},\t%%zmm8,\t%%zmm23\n\t"
+			"vpmadd231d\t1920(%%r10)%{sint8%},\t%%zmm12,\t%%zmm31\n\t"
+			"vpmadd231d\t144(%%r10)%{sint8%},\t%%zmm9,\t%%zmm16\n\t"
+			"vpmadd231d\t144(%%r10)%{sint8%},\t%%zmm13,\t%%zmm24\n\t"
+			"vpmadd231d\t400(%%r10)%{sint8%},\t%%zmm9,\t%%zmm17\n\t"
+			"vpmadd231d\t400(%%r10)%{sint8%},\t%%zmm13,\t%%zmm25\n\t"
+			"vpmadd231d\t656(%%r10)%{sint8%},\t%%zmm9,\t%%zmm18\n\t"
+			"vpmadd231d\t656(%%r10)%{sint8%},\t%%zmm13,\t%%zmm26\n\t"
+			"vpmadd231d\t912(%%r10)%{sint8%},\t%%zmm9,\t%%zmm19\n\t"
+			"vpmadd231d\t912(%%r10)%{sint8%},\t%%zmm13,\t%%zmm27\n\t"
+			"vpmadd231d\t1168(%%r10)%{sint8%},\t%%zmm9,\t%%zmm20\n\t"
+			"vpmadd231d\t1168(%%r10)%{sint8%},\t%%zmm13,\t%%zmm28\n\t"
+			"vpmadd231d\t1424(%%r10)%{sint8%},\t%%zmm9,\t%%zmm21\n\t"
+			"vpmadd231d\t1424(%%r10)%{sint8%},\t%%zmm13,\t%%zmm29\n\t"
+			"vpmadd231d\t1680(%%r10)%{sint8%},\t%%zmm9,\t%%zmm22\n\t"
+			"vpmadd231d\t1680(%%r10)%{sint8%},\t%%zmm13,\t%%zmm30\n\t"
+			"vpmadd231d\t1936(%%r10)%{sint8%},\t%%zmm9,\t%%zmm23\n\t"
+			"vpmadd231d\t1936(%%r10)%{sint8%},\t%%zmm13,\t%%zmm31\n\t"
+			"vpmadd231d\t160(%%r10)%{sint8%},\t%%zmm10,\t%%zmm16\n\t"
+			"vpmadd231d\t160(%%r10)%{sint8%},\t%%zmm14,\t%%zmm24\n\t"
+			"vpmadd231d\t416(%%r10)%{sint8%},\t%%zmm10,\t%%zmm17\n\t"
+			"vpmadd231d\t416(%%r10)%{sint8%},\t%%zmm14,\t%%zmm25\n\t"
+			"vpmadd231d\t672(%%r10)%{sint8%},\t%%zmm10,\t%%zmm18\n\t"
+			"vpmadd231d\t672(%%r10)%{sint8%},\t%%zmm14,\t%%zmm26\n\t"
+			"vpmadd231d\t928(%%r10)%{sint8%},\t%%zmm10,\t%%zmm19\n\t"
+			"vpmadd231d\t928(%%r10)%{sint8%},\t%%zmm14,\t%%zmm27\n\t"
+			"vpmadd231d\t1184(%%r10)%{sint8%},\t%%zmm10,\t%%zmm20\n\t"
+			"vpmadd231d\t1184(%%r10)%{sint8%},\t%%zmm14,\t%%zmm28\n\t"
+			"vpmadd231d\t1440(%%r10)%{sint8%},\t%%zmm10,\t%%zmm21\n\t"
+			"vpmadd231d\t1440(%%r10)%{sint8%},\t%%zmm14,\t%%zmm29\n\t"
+			"vpmadd231d\t1696(%%r10)%{sint8%},\t%%zmm10,\t%%zmm22\n\t"
+			"vpmadd231d\t1696(%%r10)%{sint8%},\t%%zmm14,\t%%zmm30\n\t"
+			"vpmadd231d\t1952(%%r10)%{sint8%},\t%%zmm10,\t%%zmm23\n\t"
+			"vpmadd231d\t1952(%%r10)%{sint8%},\t%%zmm14,\t%%zmm31\n\t"
+			"vpmadd231d\t176(%%r10)%{sint8%},\t%%zmm11,\t%%zmm16\n\t"
+			"vpmadd231d\t176(%%r10)%{sint8%},\t%%zmm15,\t%%zmm24\n\t"
+			"vpmadd231d\t432(%%r10)%{sint8%},\t%%zmm11,\t%%zmm17\n\t"
+			"vpmadd231d\t432(%%r10)%{sint8%},\t%%zmm15,\t%%zmm25\n\t"
+			"vpmadd231d\t688(%%r10)%{sint8%},\t%%zmm11,\t%%zmm18\n\t"
+			"vpmadd231d\t688(%%r10)%{sint8%},\t%%zmm15,\t%%zmm26\n\t"
+			"vpmadd231d\t944(%%r10)%{sint8%},\t%%zmm11,\t%%zmm19\n\t"
+			"vpmadd231d\t944(%%r10)%{sint8%},\t%%zmm15,\t%%zmm27\n\t"
+			"vpmadd231d\t1200(%%r10)%{sint8%},\t%%zmm11,\t%%zmm20\n\t"
+			"vpmadd231d\t1200(%%r10)%{sint8%},\t%%zmm15,\t%%zmm28\n\t"
+			"vpmadd231d\t1456(%%r10)%{sint8%},\t%%zmm11,\t%%zmm21\n\t"
+			"vpmadd231d\t1456(%%r10)%{sint8%},\t%%zmm15,\t%%zmm29\n\t"
+			"vpmadd231d\t1712(%%r10)%{sint8%},\t%%zmm11,\t%%zmm22\n\t"
+			"vpmadd231d\t1712(%%r10)%{sint8%},\t%%zmm15,\t%%zmm30\n\t"
+			"vpmadd231d\t1968(%%r10)%{sint8%},\t%%zmm11,\t%%zmm23\n\t"
+			"vpmadd231d\t1968(%%r10)%{sint8%},\t%%zmm15,\t%%zmm31\n\t"
+			"vloadunpackld\t144(%[X0])%{uint16%},\t%%zmm0\n\t"                    // vH word C of x0: the low 4 bits of groups 12-15
+			"vloadunpackhd\t208(%[X0])%{uint16%},\t%%zmm0\n\t"
+			"vloadunpackld\t144(%[X1])%{uint16%},\t%%zmm1\n\t"                    // and of x1
+			"vloadunpackhd\t208(%[X1])%{uint16%},\t%%zmm1\n\t"
+			"vptestmd\t0(%%r13)%{1to16%},\t%%zmm4,\t%%k1\n\t"                     // the 5th bits: groups 12, 13 from A, 14, 15 from B
+			"vptestmd\t4(%%r13)%{1to16%},\t%%zmm4,\t%%k2\n\t"
+			"vptestmd\t0(%%r13)%{1to16%},\t%%zmm6,\t%%k3\n\t"
+			"vptestmd\t4(%%r13)%{1to16%},\t%%zmm6,\t%%k4\n\t"
+			"vptestmd\t0(%%r13)%{1to16%},\t%%zmm5,\t%%k5\n\t"
+			"vptestmd\t4(%%r13)%{1to16%},\t%%zmm5,\t%%k6\n\t"
+			"vptestmd\t0(%%r13)%{1to16%},\t%%zmm7,\t%%k7\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm0,\t%%zmm8\n\t"
+			"vpsrld\t$4,\t%%zmm0,\t%%zmm9\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm9,\t%%zmm9\n\t"
+			"vpsrld\t$8,\t%%zmm0,\t%%zmm10\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm10,\t%%zmm10\n\t"
+			"vpsrld\t$12,\t%%zmm0,\t%%zmm11\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm1,\t%%zmm12\n\t"
+			"vpsrld\t$4,\t%%zmm1,\t%%zmm13\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm13,\t%%zmm13\n\t"
+			"vpsrld\t$8,\t%%zmm1,\t%%zmm14\n\t"
+			"vpandd\t%[LOW]%{1to16%},\t%%zmm14,\t%%zmm14\n\t"
+			"vpsrld\t$12,\t%%zmm1,\t%%zmm15\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm8,\t%%zmm8%{%%k1%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm9,\t%%zmm9%{%%k2%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm10,\t%%zmm10%{%%k3%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm11,\t%%zmm11%{%%k4%}\n\t"
+			"vptestmd\t4(%%r13)%{1to16%},\t%%zmm7,\t%%k1\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm12,\t%%zmm12%{%%k5%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm13,\t%%zmm13%{%%k6%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm14,\t%%zmm14%{%%k7%}\n\t"
+			"vpord\t%[BIT5]%{1to16%},\t%%zmm15,\t%%zmm15%{%%k1%}\n\t"
+			"vpbroadcastd\t6(%%r12)%{uint8%},\t%%zmm0\n\t"                       // x0: scale of values 0-31
+			"vpbroadcastd\t7(%%r12)%{uint8%},\t%%zmm1\n\t"                      // x0: scale of values 32-63
+			"vpbroadcastd\t22(%%r12)%{uint8%},\t%%zmm2\n\t"                     // x1: the same
+			"vpbroadcastd\t23(%%r12)%{uint8%},\t%%zmm3\n\t"
+			"vpmulld\t%%zmm0,\t%%zmm8,\t%%zmm8\n\t"                             // scale once, for all eight columns
+			"vpmulld\t%%zmm0,\t%%zmm9,\t%%zmm9\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm10,\t%%zmm10\n\t"
+			"vpmulld\t%%zmm1,\t%%zmm11,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm12,\t%%zmm12\n\t"
+			"vpmulld\t%%zmm2,\t%%zmm13,\t%%zmm13\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm14,\t%%zmm14\n\t"
+			"vpmulld\t%%zmm3,\t%%zmm15,\t%%zmm15\n\t"
+			"vpmadd231d\t192(%%r10)%{sint8%},\t%%zmm8,\t%%zmm16\n\t"              // 64 multiply-adds, y straight from the packed copy: column c at c*256 + k*16
+			"vpmadd231d\t192(%%r10)%{sint8%},\t%%zmm12,\t%%zmm24\n\t"
+			"vpmadd231d\t448(%%r10)%{sint8%},\t%%zmm8,\t%%zmm17\n\t"
+			"vpmadd231d\t448(%%r10)%{sint8%},\t%%zmm12,\t%%zmm25\n\t"
+			"vpmadd231d\t704(%%r10)%{sint8%},\t%%zmm8,\t%%zmm18\n\t"
+			"vpmadd231d\t704(%%r10)%{sint8%},\t%%zmm12,\t%%zmm26\n\t"
+			"vpmadd231d\t960(%%r10)%{sint8%},\t%%zmm8,\t%%zmm19\n\t"
+			"vpmadd231d\t960(%%r10)%{sint8%},\t%%zmm12,\t%%zmm27\n\t"
+			"vpmadd231d\t1216(%%r10)%{sint8%},\t%%zmm8,\t%%zmm20\n\t"
+			"vpmadd231d\t1216(%%r10)%{sint8%},\t%%zmm12,\t%%zmm28\n\t"
+			"vpmadd231d\t1472(%%r10)%{sint8%},\t%%zmm8,\t%%zmm21\n\t"
+			"vpmadd231d\t1472(%%r10)%{sint8%},\t%%zmm12,\t%%zmm29\n\t"
+			"vpmadd231d\t1728(%%r10)%{sint8%},\t%%zmm8,\t%%zmm22\n\t"
+			"vpmadd231d\t1728(%%r10)%{sint8%},\t%%zmm12,\t%%zmm30\n\t"
+			"vpmadd231d\t1984(%%r10)%{sint8%},\t%%zmm8,\t%%zmm23\n\t"
+			"vpmadd231d\t1984(%%r10)%{sint8%},\t%%zmm12,\t%%zmm31\n\t"
+			"vpmadd231d\t208(%%r10)%{sint8%},\t%%zmm9,\t%%zmm16\n\t"
+			"vpmadd231d\t208(%%r10)%{sint8%},\t%%zmm13,\t%%zmm24\n\t"
+			"vpmadd231d\t464(%%r10)%{sint8%},\t%%zmm9,\t%%zmm17\n\t"
+			"vpmadd231d\t464(%%r10)%{sint8%},\t%%zmm13,\t%%zmm25\n\t"
+			"vpmadd231d\t720(%%r10)%{sint8%},\t%%zmm9,\t%%zmm18\n\t"
+			"vpmadd231d\t720(%%r10)%{sint8%},\t%%zmm13,\t%%zmm26\n\t"
+			"vpmadd231d\t976(%%r10)%{sint8%},\t%%zmm9,\t%%zmm19\n\t"
+			"vpmadd231d\t976(%%r10)%{sint8%},\t%%zmm13,\t%%zmm27\n\t"
+			"vpmadd231d\t1232(%%r10)%{sint8%},\t%%zmm9,\t%%zmm20\n\t"
+			"vpmadd231d\t1232(%%r10)%{sint8%},\t%%zmm13,\t%%zmm28\n\t"
+			"vpmadd231d\t1488(%%r10)%{sint8%},\t%%zmm9,\t%%zmm21\n\t"
+			"vpmadd231d\t1488(%%r10)%{sint8%},\t%%zmm13,\t%%zmm29\n\t"
+			"vpmadd231d\t1744(%%r10)%{sint8%},\t%%zmm9,\t%%zmm22\n\t"
+			"vpmadd231d\t1744(%%r10)%{sint8%},\t%%zmm13,\t%%zmm30\n\t"
+			"vpmadd231d\t2000(%%r10)%{sint8%},\t%%zmm9,\t%%zmm23\n\t"
+			"vpmadd231d\t2000(%%r10)%{sint8%},\t%%zmm13,\t%%zmm31\n\t"
+			"vpmadd231d\t224(%%r10)%{sint8%},\t%%zmm10,\t%%zmm16\n\t"
+			"vpmadd231d\t224(%%r10)%{sint8%},\t%%zmm14,\t%%zmm24\n\t"
+			"vpmadd231d\t480(%%r10)%{sint8%},\t%%zmm10,\t%%zmm17\n\t"
+			"vpmadd231d\t480(%%r10)%{sint8%},\t%%zmm14,\t%%zmm25\n\t"
+			"vpmadd231d\t736(%%r10)%{sint8%},\t%%zmm10,\t%%zmm18\n\t"
+			"vpmadd231d\t736(%%r10)%{sint8%},\t%%zmm14,\t%%zmm26\n\t"
+			"vpmadd231d\t992(%%r10)%{sint8%},\t%%zmm10,\t%%zmm19\n\t"
+			"vpmadd231d\t992(%%r10)%{sint8%},\t%%zmm14,\t%%zmm27\n\t"
+			"vpmadd231d\t1248(%%r10)%{sint8%},\t%%zmm10,\t%%zmm20\n\t"
+			"vpmadd231d\t1248(%%r10)%{sint8%},\t%%zmm14,\t%%zmm28\n\t"
+			"vpmadd231d\t1504(%%r10)%{sint8%},\t%%zmm10,\t%%zmm21\n\t"
+			"vpmadd231d\t1504(%%r10)%{sint8%},\t%%zmm14,\t%%zmm29\n\t"
+			"vpmadd231d\t1760(%%r10)%{sint8%},\t%%zmm10,\t%%zmm22\n\t"
+			"vpmadd231d\t1760(%%r10)%{sint8%},\t%%zmm14,\t%%zmm30\n\t"
+			"vpmadd231d\t2016(%%r10)%{sint8%},\t%%zmm10,\t%%zmm23\n\t"
+			"vpmadd231d\t2016(%%r10)%{sint8%},\t%%zmm14,\t%%zmm31\n\t"
+			"vpmadd231d\t240(%%r10)%{sint8%},\t%%zmm11,\t%%zmm16\n\t"
+			"vpmadd231d\t240(%%r10)%{sint8%},\t%%zmm15,\t%%zmm24\n\t"
+			"vpmadd231d\t496(%%r10)%{sint8%},\t%%zmm11,\t%%zmm17\n\t"
+			"vpmadd231d\t496(%%r10)%{sint8%},\t%%zmm15,\t%%zmm25\n\t"
+			"vpmadd231d\t752(%%r10)%{sint8%},\t%%zmm11,\t%%zmm18\n\t"
+			"vpmadd231d\t752(%%r10)%{sint8%},\t%%zmm15,\t%%zmm26\n\t"
+			"vpmadd231d\t1008(%%r10)%{sint8%},\t%%zmm11,\t%%zmm19\n\t"
+			"vpmadd231d\t1008(%%r10)%{sint8%},\t%%zmm15,\t%%zmm27\n\t"
+			"vpmadd231d\t1264(%%r10)%{sint8%},\t%%zmm11,\t%%zmm20\n\t"
+			"vpmadd231d\t1264(%%r10)%{sint8%},\t%%zmm15,\t%%zmm28\n\t"
+			"vpmadd231d\t1520(%%r10)%{sint8%},\t%%zmm11,\t%%zmm21\n\t"
+			"vpmadd231d\t1520(%%r10)%{sint8%},\t%%zmm15,\t%%zmm29\n\t"
+			"vpmadd231d\t1776(%%r10)%{sint8%},\t%%zmm11,\t%%zmm22\n\t"
+			"vpmadd231d\t1776(%%r10)%{sint8%},\t%%zmm15,\t%%zmm30\n\t"
+			"vpmadd231d\t2032(%%r10)%{sint8%},\t%%zmm11,\t%%zmm23\n\t"
+			"vpmadd231d\t2032(%%r10)%{sint8%},\t%%zmm15,\t%%zmm31\n\t"
+			"lea\t1024(%[RES]),\t%%r12\n\t"                                     // back to the scratch: the mins are at 8(r12) and 24(r12)
+			"vbroadcastss\t(%[X0])%{float16%},\t%%zmm4\n\t"                     // x0->d
+			"vbroadcastss\t(%[X1])%{float16%},\t%%zmm5\n\t"                     // x1->d
+			"vbroadcastss\t2(%[X0])%{float16%},\t%%zmm6\n\t"                    // x0->dmin
+			"vbroadcastss\t2(%[X1])%{float16%},\t%%zmm7\n\t"                    // x1->dmin
+			"mov\t$0x5555,\t%%ecx\n\t"                                          // the even lanes
+			"kmov\t%%ecx,\t%%k1\n\t"
+			"vpxord\t%%zmm8,\t%%zmm8,\t%%zmm8\n\t"                              // the odd lanes stay 0
+			"vpxord\t%%zmm9,\t%%zmm9,\t%%zmm9\n\t"
+			"vloadunpackld\t8(%%r12)%{uint8%},\t%%zmm8%{%%k1%}\n\t"             // x0: mins[k] in lane 2k
+			"vloadunpackhd\t72(%%r12)%{uint8%},\t%%zmm8%{%%k1%}\n\t"
+			"vloadunpackld\t24(%%r12)%{uint8%},\t%%zmm9%{%%k1%}\n\t"            // x1: the same
+			"vloadunpackhd\t88(%%r12)%{uint8%},\t%%zmm9%{%%k1%}\n\t"
+			"mov\t%[Y0],\t%%r11\n\t"                                            // r11: y_c, for its d (0) and bsums (260)
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 0: res[0] (x0.y0) and res[1] (x1.y0)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"                              // x0->d * y->d
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"                              // x0->dmin * y->d
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm16,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm24,\t%%zmm12\n\t"
+			"vmovaps\t0(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t64(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"                 // y->bsums, 16 x int16 as int32
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"                   // lane 2k: bsums[2k] + bsums[2k+1]
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"                      // res -= dmin * y->d * that
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t0(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t64(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 1: res[2] (x0.y1) and res[3] (x1.y1)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm17,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm25,\t%%zmm12\n\t"
+			"vmovaps\t128(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t192(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t128(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t192(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 2: res[4] (x0.y2) and res[5] (x1.y2)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm18,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm26,\t%%zmm12\n\t"
+			"vmovaps\t256(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t320(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t256(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t320(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 3: res[6] (x0.y3) and res[7] (x1.y3)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm19,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm27,\t%%zmm12\n\t"
+			"vmovaps\t384(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t448(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t384(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t448(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 4: res[8] (x0.y4) and res[9] (x1.y4)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm20,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm28,\t%%zmm12\n\t"
+			"vmovaps\t512(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t576(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t512(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t576(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 5: res[10] (x0.y5) and res[11] (x1.y5)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm21,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm29,\t%%zmm12\n\t"
+			"vmovaps\t640(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t704(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t640(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t704(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 6: res[12] (x0.y6) and res[13] (x1.y6)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm22,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm30,\t%%zmm12\n\t"
+			"vmovaps\t768(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t832(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t768(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t832(%[RES])\n\t"
+			"add\t%[BY],\t%%r11\n\t"
+			"vbroadcastss\t(%%r11),\t%%zmm0\n\t"                                // column 7: res[14] (x0.y7) and res[15] (x1.y7)
+			"vmulps\t%%zmm0,\t%%zmm4,\t%%zmm1\n\t"
+			"vmulps\t%%zmm0,\t%%zmm5,\t%%zmm2\n\t"
+			"vmulps\t%%zmm0,\t%%zmm6,\t%%zmm3\n\t"
+			"vmulps\t%%zmm0,\t%%zmm7,\t%%zmm10\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm23,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm31,\t%%zmm12\n\t"
+			"vmovaps\t896(%[RES]),\t%%zmm13\n\t"
+			"vmovaps\t960(%[RES]),\t%%zmm14\n\t"
+			"vfmadd231ps\t%%zmm1,\t%%zmm11,\t%%zmm13\n\t"
+			"vfmadd231ps\t%%zmm2,\t%%zmm12,\t%%zmm14\n\t"
+			"vloadunpackld\t260(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vloadunpackhd\t324(%%r11)%{sint16%},\t%%zmm15\n\t"
+			"vpaddd\t%%zmm15%{cdab%},\t%%zmm15,\t%%zmm15\n\t"
+			"vpmulld\t%%zmm8,\t%%zmm15,\t%%zmm11\n\t"
+			"vpmulld\t%%zmm9,\t%%zmm15,\t%%zmm12\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm11,\t%%zmm11\n\t"
+			"vcvtfxpntdq2ps\t$0,%%zmm12,\t%%zmm12\n\t"
+			"vfnmadd231ps\t%%zmm3,\t%%zmm11,\t%%zmm13\n\t"
+			"vfnmadd231ps\t%%zmm10,\t%%zmm12,\t%%zmm14\n\t"
+			"vmovaps\t%%zmm13,\t896(%[RES])\n\t"
+			"vmovaps\t%%zmm14,\t960(%[RES])\n\t"
+			:
+			: [X0]    "r" (x0),
+			  [X1]    "r" (x1),
+			  [Y0]    "r" (y0),
+			  [BY]    "r" (by),
+			  [YQ]    "r" (yq),
+			  [RES]   "r" (res),
+			  [MASK]  "m" (mask4),
+			  [MASK6] "m" (mask6),
+			  [LOW]   "m" (low32),
+			  [BIT5]  "m" (bit532),
+			  [M5]    "m" (m532),
+			  [BITS]  "m" (bits),
+			  [IDXA]  "m" (idxA),
+			  [IDXB]  "m" (idxB)
+			: "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+			  "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15",
+			  "zmm16", "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23",
+			  "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31",
+			  "k1", "k2", "k3", "k4", "k5", "k6", "k7", "cc", "ecx", "r10", "r11", "r12", "r13", "memory");
+}
+
+
+// 2x8a_rows for vH weights: the same, with GGML_Q5K_Q8K_BLOCK_FMA_2x8A_VH.
+void ggml_vec_dot_q5_K_q8_K_2x8a_rows_vh(int n, int np, float * restrict s, size_t bs, size_t sp, const void * restrict vx, size_t bx, size_t bxp, const void * restrict vy, size_t by, const void * restrict yq);
+void ggml_vec_dot_q5_K_q8_K_2x8a_rows_vh(int n, int np, float * restrict s, size_t bs, size_t sp, const void * restrict vx, size_t bx, size_t bxp, const void * restrict vy, size_t by, const void * restrict yq)
+{
+  const int nb = n / QK_K;
+
+  struct knc_acc8 {
+    float32x16_t sums[16];
+    int32_t      scratch[32];   // the block kernel uses the 128 bytes after sums[15]
+  };
+  struct knc_acc8 acc[4] __attribute__((aligned(64)));
+
+  for (int p0 = 0; p0 < np; p0 += 4) {
+    const int pn = np - p0 < 4 ? np - p0 : 4;
+    for (int p = 0; p < pn; ++p) {
+      for (int k = 0; k < 16; ++k) GGML_F32x16_VEC_ZERO(&acc[p].sums[k]);
+    }
+    for (int i = 0; i < nb; ++i) {
+      const block_q8_K * y0  = (const block_q8_K *) vy + i;
+      const uint8_t *    yqi = (const uint8_t *) yq + (size_t) i * 2048;
+      for (int p = 0; p < pn; ++p) {
+        const uint8_t *    xp = (const uint8_t *) vx + (size_t) (p0 + p) * bxp;
+        const block_q5_K * x0 = (const block_q5_K *) xp + i;
+        const block_q5_K * x1 = (const block_q5_K *) (xp + bx) + i;
+        GGML_Q5K_Q8K_BLOCK_FMA_2x8A_VH(x0, x1, y0, by, yqi, acc[p].sums);
       }
     }
     for (int p = 0; p < pn; ++p) {
