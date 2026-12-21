@@ -36,7 +36,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
-    if (this->rs_replay && (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE)) {
+    if (this->rs_replay && llm_arch_uses_mamba2(model.arch)) {
         mamba_capacity = n_rs_seq + 1;
     }
     rs_idx.assign(n_seq_max, 0);

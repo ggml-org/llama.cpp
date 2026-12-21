@@ -197,7 +197,7 @@ struct case_mamba_replay : ctx_test {
         char arch_name[64] = {};
         llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
         const llm_arch arch = llama_arch_from_string(arch_name);
-        if (arch != LLM_ARCH_NEMOTRON_H && arch != LLM_ARCH_NEMOTRON_H_MOE) {
+        if (!llm_arch_uses_mamba2(arch)) {
             return case_result::skip("Mamba-2 rollback is unavailable");
         }
 
@@ -219,6 +219,9 @@ struct case_mamba_replay : ctx_test {
         params.use_replayssm = false;
         auto dense = make_ctx(mr.model, params, opts);
         CTX_REQUIRE(replay && dense, "could not create the verification contexts");
+        if (llama_n_rs_seq(dense.get()) == 0) {
+            return case_result::skip("recurrent rollback is unavailable");
+        }
 
         for (auto * ctx : { replay.get(), dense.get() }) {
             for (llama_seq_id s = 0; s < 2; ++s) {
