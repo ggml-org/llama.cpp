@@ -15074,9 +15074,6 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    const uint32_t a_offset = get_misalign_bytes(ctx, src0) / sizeof(float);
-    const uint32_t d_offset = get_misalign_bytes(ctx, dst) / sizeof(int32_t);
-
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
@@ -15087,7 +15084,8 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
             ggml_vk_sync_buffers(ctx, subctx);
         }
 
-        vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0, a_offset, d_offset };
+        vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0, 0, 0 };
+        init_pushconst_tensor_offsets(ctx, pc, src0, nullptr, nullptr, nullptr, dst);
         std::array<uint32_t, 3> elements {
             pipeline->wg_denoms[0],
             std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
@@ -15102,7 +15100,8 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         return;
     }
 
-    vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0, a_offset, d_offset };
+    vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0, 0, 0 };
+    init_pushconst_tensor_offsets(ctx, pc, src0, nullptr, nullptr, nullptr, dst);
 
     if (ctx->prealloc_x_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
