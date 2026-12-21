@@ -3254,6 +3254,17 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+// the gather reads the rows in list order, which is the order of the attention sums: list the cells picked by an
+// indexer in cell order, as ggml_top_k returns them in no particular order
+static ggml_tensor * build_rows_in_cell_order(ggml_context * ctx, ggml_tensor * top_k, int64_t n_tokens) {
+    const int64_t n_top = top_k->ne[0];
+
+    ggml_tensor * rows  = ggml_reshape_2d(ctx, top_k, n_top, n_tokens);
+    ggml_tensor * order = ggml_argsort(ctx, ggml_cast(ctx, rows, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+
+    return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, rows, 1, n_top, n_tokens), order), n_top, n_tokens);
+}
+
 // K/V in the --kv-offload-dir file with row lists: gather only the listed rows on the CPU as raw bytes, so regular
 // flash attention runs on the device over them. k, v and kv_rows are replaced, and kv_rows is cleared, when the
 // gathered rows are fewer than the window; else they are left as they are and the scheduler copies the window
@@ -3705,7 +3716,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
 
             if (gather_host_kv) {
-                kv_rows = ggml_reshape_2d(ctx0, top_k, n_top, n_tokens);
+                kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
                 ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
                 mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
 
@@ -3920,7 +3931,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * kq_mask_top_k = nullptr;
     if (gather_host_kv) {
         const int64_t n_tokens = q_cur->ne[2];
-        kv_rows = ggml_reshape_2d(ctx0, top_k, top_k->ne[0], n_tokens);
+        kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
         ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, kq_mask, 1, kq_mask->ne[0], n_tokens), kv_rows);
         kq_mask_top_k = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, top_k->ne[0], 1, 1, n_tokens), GGML_TYPE_F16);
 

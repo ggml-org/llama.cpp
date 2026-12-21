@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#ifndef _WIN32
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -311,8 +311,8 @@ llama_kv_cache::llama_kv_cache(
         }
         ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
     } else if (ctx_file) {
-#ifdef _WIN32
-        throw std::runtime_error("kv_offload_dir is not supported on Windows");
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
 #else
         const size_t page = 4096;
 
@@ -525,10 +525,11 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
             if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
-                // drop the pages, do not write zeros to the whole file
-                fallocate(kv_file->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kv_file->size);
+                // drop the pages: the file reads as zeros again and stays sparse, the mapping stays valid
+                const bool ok = ftruncate(kv_file->fd, 0) == 0 && ftruncate(kv_file->fd, kv_file->size) == 0;
+                GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed");
                 continue;
             }
 #endif
@@ -558,7 +559,7 @@ bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
 }
 
 llama_kv_cache::kv_file_map::~kv_file_map() {
-#ifndef _WIN32
+#if defined(__linux__) || defined(__APPLE__)
     if (addr) {
         munmap(addr, size);
     }
