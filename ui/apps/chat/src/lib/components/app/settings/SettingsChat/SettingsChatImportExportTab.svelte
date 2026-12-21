@@ -247,75 +247,73 @@
 		{/if}
 	</div>
 {:else}
-	<div in:fade={{ duration: FADE_MS }} class="space-y-5">
+	<div in:fade={{ duration: FADE_MS }} class="space-y-6">
 		{#if parts.includes('import')}
-			<div class="grid gap-2">
-				<h4 class="text-label">{TEXT.IMPORT}</h4>
-
+			<SettingsGroup title={TEXT.IMPORT}>
 				<SettingsChatImportDropZone />
-			</div>
+			</SettingsGroup>
 		{/if}
 
 		{#if parts.includes('export')}
-			<div class="grid gap-3">
-				<h4 class="text-label">{TEXT.EXPORT}</h4>
-
-				<!-- three tiles in a row, a radio group under the hood: the radios are there for the
+			<SettingsGroup title={TEXT.EXPORT}>
+				<div class="grid gap-3">
+					<!-- three tiles in a row, a radio group under the hood: the radios are there for the
 				     keyboard and screen readers, the outline shows which tile is selected -->
-				<RadioGroup.Root
-					class="grid grid-cols-1 gap-3 sm:grid-cols-3"
-					onValueChange={(value) => (exportScope = value as DataExportScope)}
-					value={exportScope}
-				>
-					{#each EXPORT_OPTIONS as option (option.value)}
-						{@const id = `export-${option.value}`}
+					<RadioGroup.Root
+						class="grid grid-cols-1 gap-3 sm:grid-cols-3"
+						onValueChange={(value) => (exportScope = value as DataExportScope)}
+						value={exportScope}
+					>
+						{#each EXPORT_OPTIONS as option (option.value)}
+							{@const id = `export-${option.value}`}
 
-						<Label
-							class={[
-								'relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors has-focus-visible:ring-3 has-focus-visible:ring-ring/50',
-								exportScope === option.value
-									? 'border-(--action-primary) bg-accent'
-									: 'border-border hover:bg-muted/50'
-							]}
-							for={id}
-						>
-							<RadioGroup.Item class="absolute opacity-0" {id} value={option.value} />
-
-							<span class="text-label">{option.label}</span>
-
-							<span class="text-caption font-normal text-muted-foreground"
-								>{option.description}</span
+							<Label
+								class={[
+									'relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors has-focus-visible:ring-3 has-focus-visible:ring-ring/50',
+									exportScope === option.value
+										? 'border-(--action-primary) bg-accent'
+										: 'border-border hover:bg-muted/50'
+								]}
+								for={id}
 							>
-						</Label>
-					{/each}
-				</RadioGroup.Root>
+								<RadioGroup.Item class="absolute opacity-0" {id} value={option.value} />
 
-				{#if exportsSettings}
-					<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
-						<div class="flex items-center justify-between gap-12">
-							<Label class="text-body-sm font-normal" for="export-sensitive">
-								{TEXT.INCLUDE_SENSITIVE}
+								<span class="text-label">{option.label}</span>
+
+								<span class="text-caption font-normal text-muted-foreground"
+									>{option.description}</span
+								>
 							</Label>
+						{/each}
+					</RadioGroup.Root>
 
-							<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+					{#if exportsSettings}
+						<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
+							<div class="flex items-center justify-between gap-12">
+								<Label class="text-body-sm font-normal" for="export-sensitive">
+									{TEXT.INCLUDE_SENSITIVE}
+								</Label>
+
+								<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+							</div>
+
+							<p
+								class="text-caption {includeSensitiveData
+									? 'text-destructive'
+									: 'text-muted-foreground'}"
+							>
+								{@render sensitiveNote()}
+							</p>
 						</div>
+					{/if}
 
-						<p
-							class="text-caption {includeSensitiveData
-								? 'text-destructive'
-								: 'text-muted-foreground'}"
-						>
-							{@render sensitiveNote()}
-						</p>
-					</div>
-				{/if}
+					<Button class="justify-self-start" onclick={handleExport} variant="outline">
+						<Download class={ICON_CLASS_DEFAULT} />
 
-				<Button class="justify-self-start" onclick={handleExport} variant="outline">
-					<Download class={ICON_CLASS_DEFAULT} />
-
-					{TEXT.EXPORT}
-				</Button>
-			</div>
+						{TEXT.EXPORT}
+					</Button>
+				</div>
+			</SettingsGroup>
 		{/if}
 
 		{#if parts.includes('delete')}
