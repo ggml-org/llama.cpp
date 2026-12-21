@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common-context.cuh"
 #include "mm.cuh"
 
