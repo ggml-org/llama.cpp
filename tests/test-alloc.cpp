@@ -453,6 +453,63 @@ static void test_view_inplace() {
     GGML_ASSERT(backend.context->allocated_total() <= 24);
 }
 
+static void test_inplace_reuse_broadcast() {
+    dummy_backend    backend = dummy_backend_init(1024);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+
+    const auto build = [](ggml_context * ctx, ggml_cgraph * graph, int64_t rows) {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 4);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, rows);
+        ggml_set_input(a);
+        ggml_set_input(b);
+        ggml_tensor * sum = ggml_add(ctx, a, b);
+        ggml_tensor * out = ggml_add(ctx, sum, a);
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        return std::make_pair(b, sum);
+    };
+
+    auto [ctx_r, graph_r, ctx_ptr_r] = make_context();
+    build(ctx_r, graph_r, 4);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph_r));
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    auto [b, sum] = build(ctx, graph, 1);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    check_all_allocated(graph);
+    GGML_ASSERT(!memory_overlap(sum, b));
+}
+
+static void test_inplace_reuse_strided_view() {
+    dummy_backend    backend = dummy_backend_init(1024);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+
+    const auto build = [](ggml_context * ctx, ggml_cgraph * graph, int64_t ne0, int64_t n_pad) {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0 + n_pad, 2);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0 + n_pad, 2);
+        ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, 2);
+        ggml_set_input(a);
+        ggml_set_input(b);
+        ggml_set_input(c);
+        ggml_tensor * src = ggml_add(ctx, a, b);
+        ggml_tensor * v   = ggml_view_2d(ctx, src, ne0, 2, src->nb[1], 0);
+        ggml_tensor * out = ggml_add(ctx, v, c);
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        return std::make_pair(v, out);
+    };
+
+    auto [ctx_r, graph_r, ctx_ptr_r] = make_context();
+    build(ctx_r, graph_r, 8, 0);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph_r));
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    auto [v, out] = build(ctx, graph, 4, 2);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    check_all_allocated(graph);
+    GGML_ASSERT(!memory_overlap(out, v));
+}
+
 static void test_reuse_and_free() {
     dummy_backend backend      = dummy_backend_init(40);
     auto [ctx, graph, ctx_ptr] = make_context();
@@ -1441,6 +1498,8 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
+    run("test_inplace_reuse_broadcast", test_inplace_reuse_broadcast);
+    run("test_inplace_reuse_strided_view", test_inplace_reuse_strided_view);
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
