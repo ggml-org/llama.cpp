@@ -15,6 +15,12 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
+// [tp2-topk] meta 后端导出（定义在 ggml/src/ggml-backend-meta.cpp，声明见 ggml-backend-impl.h；
+// src/ 的 include 路径不含 ggml/src，这里直接前向声明，extern "C" 匹配 C linkage 符号）
+extern "C" bool ggml_backend_is_meta(ggml_backend_t backend);
+extern "C" ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -1403,6 +1409,17 @@ bool llama_context::topk_compute(ggml_backend_t backend, const ggml_tensor * t_l
         return false;
     }
     using top_k_t = void (*)(ggml_backend_t, const ggml_tensor *, int64_t, void *);
+    // [tp2-topk] tensor-split target 下 backend_res 是 meta 后端：meta 设备没有 get_backend_reg（接口表为 null）、
+    // 查不到 CUDA 的 top-k 入口，且 ggml_backend_dev_host_buffer_type(meta) 为 null → 原来直接回退整行全量回读（12.93MB/步）。
+    // 先 unwrap 到 rank0 的 CUDA 子后端 + rank0 simple tensor（t_logits 是 MIRRORED，rank0 副本是完整全量 logits），
+    // 再用 rank0 设备的 reg 查 top-k 入口、用 rank0 设备的 host buffer type（pinned）分配 host buffer。
+    // 非 meta（单卡）路径完全不变。stream 顺序：top-k kernel 入队在 rank0 子后端的 stream 上，
+    // t_logits 由同一 stream 上 target 最后一个子图产出；topk.backend 记 rank0 子后端，topk_fetch/get_top_k_ith 与之一致。
+    if (ggml_backend_is_meta(backend)) {
+        backend = ggml_backend_meta_simple_backend(backend, 0);
+        GGML_ASSERT(backend != nullptr && "meta backend has no rank0 simple backend");
+        t_logits = ggml_backend_meta_get_rank_tensor(t_logits, 0);
+    }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     const auto top_k = (top_k_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_top_k_async");
     if (!top_k) {
@@ -1797,9 +1814,7 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
-// [tp2-H1] meta 后端导出（定义在 ggml/src/ggml-backend-meta.cpp，声明见 ggml-backend-impl.h；
-// src/ 的 include 路径不含 ggml/src，这里直接前向声明，extern "C" 匹配 C linkage 符号）
-extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
+// [tp2-H1] meta 后端导出的前向声明已移到文件顶部（topk_compute 之前），见文件头。
 
 // [tp2-H1] tensor-split（meta）target 下，layer_inp_dev 是 MIRRORED 的 meta buffer 张量（每卡一份完整副本）。
 // 取 rank0 的 simple tensor —— 它是草稿器所在卡（CUDA0）普通 CUDA buffer 上的普通张量，草稿图可直接读，

@@ -156,6 +156,12 @@ static __global__ void smallops_top_k_merge(const ggml_cuda_top_k_row * parts, g
 
 // host must be pinned and stay valid until the backend is synchronized
 void ggml_backend_cuda_top_k_async(ggml_backend_t backend, const ggml_tensor * logits, const int64_t n_rows, void * host) {
+    // [tp2-topk] backend 允许是 meta 包装（tensor-split target）：调用方已把 logits 换成 rank0 的 simple tensor，
+    // 这里 unwrap 到 rank0 的 CUDA 子后端执行（kernel 入队在该子后端的 stream 上，与产出 logits 的子图同一 stream）。
+    if (ggml_backend_is_meta(backend)) {
+        backend = ggml_backend_meta_simple_backend(backend, 0);
+        GGML_ASSERT(backend != nullptr);
+    }
     ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
     GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits) && n_rows <= ggml_nrows(logits) && logits->ne[0] % 4 == 0 &&
         logits->ne[0] <= SO_PARTS*SO_STEPS*4096);
@@ -174,6 +180,11 @@ void ggml_backend_cuda_top_k_async(ggml_backend_t backend, const ggml_tensor * l
 }
 
 void ggml_backend_cuda_top_k_get_row(ggml_backend_t backend, const int64_t row, float * dst) {
+    // [tp2-topk] 与 top_k_async 对称：允许 meta 包装（topk.backend 记的是 rank0 子后端，正常不会走到这里）
+    if (ggml_backend_is_meta(backend)) {
+        backend = ggml_backend_meta_simple_backend(backend, 0);
+        GGML_ASSERT(backend != nullptr);
+    }
     ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
     GGML_ASSERT(ctx.top_k_rows.ptr != nullptr); // a graph ran since, the caller must fetch what it needs before that
     ggml_cuda_set_device(ctx.device);
