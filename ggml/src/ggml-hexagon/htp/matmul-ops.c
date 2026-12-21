@@ -1284,24 +1284,21 @@ static int htp_mmid_prepare_mapping(
         struct htp_mmid_mapping * map,
         void ** out_ids_alloc,
         void ** out_map_alloc) {
-    const size_t ids_bytes  = hex_round_up(htp_tensor_nbytes(ids), 128);
-    uint8_t *    ids_buf    = NULL;
-    void *       ids_alloc  = NULL;
-    uint8_t *    spad_base  = (uint8_t *) octx->ctx->ddr_spad_base;
-    size_t       spad_avail = octx->ctx->ddr_spad_size;
+    const size_t ids_bytes = hex_round_up(htp_tensor_nbytes(ids), 128);
+    uint8_t *    ids_buf   = NULL;
+    void *       ids_alloc = NULL;
 
     if (ids_bytes <= ids_stack_size) {
         ids_buf = ids_stack;
-    } else if (ids_bytes <= spad_avail) {
-        ids_buf     = spad_base;
-        spad_base  += ids_bytes;
-        spad_avail -= ids_bytes;
     } else {
-        ids_alloc = memalign(128, ids_bytes);
-        if (!ids_alloc) {
-            return HTP_STATUS_INTERNAL_ERR;
+        ids_buf = (uint8_t *) htp_ddr_spad_alloc(octx, ids_bytes);
+        if (!ids_buf) {
+            ids_alloc = memalign(128, ids_bytes);
+            if (!ids_alloc) {
+                return HTP_STATUS_INTERNAL_ERR;
+            }
+            ids_buf = (uint8_t *) ids_alloc;
         }
-        ids_buf = (uint8_t *) ids_alloc;
     }
 
     if (htp_tensor_read(&octx->ctx->main_th, ids_buf, ids_bytes, ids) == 0) {
@@ -1312,15 +1309,17 @@ static int htp_mmid_prepare_mapping(
     const int32_t * ids_data = (const int32_t *) ids_buf;
 
     void *                    map_alloc         = NULL;
-    uint8_t *                 mapping_buf       = spad_base;
+    uint8_t *                 mapping_buf       = NULL;
     uint32_t                  mapping_stride    = 1;
     uint32_t *                matrix_row_counts = NULL;
     struct mmid_row_mapping * matrix_rows       = NULL;
     uint32_t                  n_skipped         = 0;
 
     if (act_nrows > 1) {
+        const size_t map_mark               = octx->ddr_spad_used;
         const size_t matrix_row_counts_size = n_as * sizeof(uint32_t);
-        if (matrix_row_counts_size > spad_avail) {
+        mapping_buf = (uint8_t *) htp_ddr_spad_alloc(octx, matrix_row_counts_size);
+        if (!mapping_buf) {
             map_alloc = memalign(128, matrix_row_counts_size);
             if (!map_alloc) {
                 free(ids_alloc);
@@ -1339,7 +1338,12 @@ static int htp_mmid_prepare_mapping(
         size_t       matrix_row_map_size = n_as * mapping_stride * sizeof(struct mmid_row_mapping);
         const size_t total_map_size      = matrix_row_counts_size + matrix_row_map_size;
 
-        if (total_map_size > spad_avail) {
+        htp_ddr_spad_restore(octx, map_mark);
+        mapping_buf = (uint8_t *) htp_ddr_spad_alloc(octx, total_map_size);
+        if (mapping_buf) {
+            free(map_alloc);
+            map_alloc = NULL;
+        } else {
             free(map_alloc);
             map_alloc = memalign(128, total_map_size);
             if (!map_alloc) {

@@ -64,7 +64,7 @@ void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     const cl_ulong nbt2 = net1*nbt1;
     const cl_ulong nbt3 = net2*nbt2;
 
-    static ggml_cl_buffer tmp_buffer;
+    ggml_cl_buffer & tmp_buffer = backend_ctx->prealloc_cumsum;
     tmp_buffer.allocate(backend_ctx->context, net0*ne01*ne02*ne03*sizeof(float));
 
     CL_CHECK(clSetKernelArg(kernel,   0, sizeof(cl_mem),   &extra0->data_device));

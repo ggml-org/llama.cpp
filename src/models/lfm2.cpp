@@ -134,6 +134,15 @@ void llama_model_lfm2::load_arch_tensors(llama_model_loader &) {
     dense_2_out_layers_b = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "bias"),   {hparams.n_embd_out()        }, TENSOR_NOT_REQUIRED);
 }
 
+llama_memory_i * llama_model_lfm2::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the non-causal decision graph reads the whole prompt in one batch, nothing is kept
+    if (!hparams.causal_attn && hparams.n_layer_decision > 0) {
+        return nullptr;
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 llama_rope_params llama_model_lfm2::get_rope_params(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params(cparams, il);
 
