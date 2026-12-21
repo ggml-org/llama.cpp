@@ -2494,6 +2494,8 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
     const int row_dst = row_x;
     const int idst = channel*nrows_dst + row_dst;
 
+    GGML_UNUSED(stride3_x);
+
     float tmp = 0.0f;
 
     for (int col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
@@ -2538,6 +2540,8 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const int idst = channel*nrows_dst + row_dst;
 
     float tmp = 0.0f;
+
+    GGML_UNUSED(stride3_x);
 
     for (int col_x0 = 0; col_x0 < ncols_x;
          col_x0 += item_ct1.get_local_range(2)) {
