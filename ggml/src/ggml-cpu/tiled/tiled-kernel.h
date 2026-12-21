@@ -1,5 +1,14 @@
 #pragma once
 
+// Tiled matmul kernel API: tile structs, kernel definitions
+
+// Currently only optimized for x86, new architectures should implement:
+// ggml_tiled_run_microtile:  16x16 microkernel
+// ggml_tiled_repack_src0: Optional repack/recalculation of src0, per macrotile
+// ggml_tiled_repack_src1: Optional repack/recalculation of src1, per microtile-band
+// bit unpacking routines: ggml_tiled_unpk_nib4, ggml_tiled_unpk_2bit, ggml_tiled_unpk_or
+// LUT value expansion routines: ggml_tiled_lut8, ggml_tiled_unpk_sign32, ggml_tiled_unpk_tern8
+
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 #include "ggml-quants.h"
