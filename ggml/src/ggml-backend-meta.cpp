@@ -1499,7 +1499,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     }
 
     if (tensor->extra != nullptr) {
-        // remap .extra links between compute tensors (e.g. scratch tensors from graph_optimize add_scratch)
+        // - ggml_tensor::extra can hold arbitrary data
+        // - the CUDA backend stores a pointer to a scratch tensor
+        // - this is NOT the case in general so casting ggml_tensor::extra is also not valid in general
+        // - however, because stc.simple_tensors only uses valid pointers as keys this is safe to do here
         auto it = stc.simple_tensors.find((const ggml_tensor *) tensor->extra);
         if (it != stc.simple_tensors.end()) {
             const ggml_tensor * extra_meta = (const ggml_tensor *) tensor->extra;
