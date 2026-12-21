@@ -2008,7 +2008,8 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         }
     }
     const bool empty = tensor->ne[0] == 0 || tensor->ne[1] == 0 || tensor->ne[2] == 0 || tensor->ne[3] == 0;
-    if (!empty && ggml_blck_size(type) > 1 && tensor->nb[0] < ggml_type_size(type)) {
+    // rpc_tensor_nbytes assumes nb[0] covers a whole element (or block), and CPU kernels write full rows
+    if (!empty && tensor->nb[0] < ggml_type_size(type)) {
         LOG_ERROR("[%s] nb[0] = %u is smaller than the %s type size (%zu)\n",
                   __func__, tensor->nb[0], ggml_type_name(type), ggml_type_size(type));
         return nullptr;
