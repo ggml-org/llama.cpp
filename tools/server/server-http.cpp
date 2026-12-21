@@ -104,16 +104,21 @@ static std::string host_name(const std::string & host) {
     return ascii_lower(host.substr(0, host.find(':')));
 }
 
-// DNS rebinding guard: a page whose own name resolves to 127.0.0.1 reaches a loopback
-// connection with that name in Host, so Host names loopback or the host of an allowed origin
+static bool host_is_ip_literal(const std::string & name) {
+    unsigned char buf[16];
+    return inet_pton(AF_INET, name.c_str(), buf) == 1 || inet_pton(AF_INET6, name.c_str(), buf) == 1;
+}
+
+// DNS rebinding guard, on every address: a page can rebind its name to a LAN or container address too
 static bool request_host_is_allowed(const std::string & cors_origins, const httplib::Request & req) {
-    if (!addr_is_loopback(req.local_addr)) {
-        return true;
-    }
     const std::string host = req.get_header_value("Host");
     const std::string name = host_name(host);
     // the unspecified addresses only reach this machine, e.g. curl http://0.0.0.0:8080
     if (name == "localhost" || name == "0.0.0.0" || name == "::" || addr_is_loopback(name)) {
+        return true;
+    }
+    // a page cannot rebind an IP address; no Host is not a browser
+    if (!addr_is_loopback(req.local_addr) && (name.empty() || host_is_ip_literal(name))) {
         return true;
     }
     if (cors_origins == "localhost") {
