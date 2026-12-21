@@ -1067,7 +1067,7 @@ build\ReleaseOV\bin\llama-cli.exe -m C:\models\Qwen_Qwen3.6-35B-A3B-Q4_0.gguf -c
 
 Notes:
 
-- The backend sets `NPUW_MOE_POOL_SIZE=0` and `NPUW_MOE_TOKEN_CHUNK_SIZE=16` for MoE models. Keep these values: without them, the load can hang on a 32 GB system. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
+- The backend sets `NPUW_MOE_POOL_SIZE=0` and `NPUW_MOE_TOKEN_CHUNK_SIZE=64` for MoE models. Keep `NPUW_MOE_POOL_SIZE=0`: without it, the load can hang on a 32 GB system. `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK` sets the chunk size. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
 - `NPU_COMPILER_TYPE` can stay unset: the backend then selects the compiler for Qwen3.6, see [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties). `NPU_COMPILER_TYPE=PREFER_PLUGIN` gives the same result.
 - `llama-perplexity` with this model: see [Perplexity](#perplexity).
 - A longer context can fail at inference with `ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY` on Windows. Also set `GGML_OPENVINO_COMPILE_MEM_SPILL=1` and `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB=256`: the compute buffer then leaves Level Zero host memory. See the notes in [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).

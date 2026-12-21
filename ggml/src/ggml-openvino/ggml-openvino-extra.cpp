@@ -705,6 +705,11 @@ int ggml_openvino_gdn_decompose_chunk() {
     return 16;
 }
 
+int ggml_openvino_npu_moe_token_chunk() {
+    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
+    return chunk > 0 ? chunk : 64;
+}
+
 float ggml_openvino_gdn_q_scale() {
     constexpr float default_scale = 64.0f;
     const char * v = ggml_openvino_getenv_str("GGML_OPENVINO_GDN_Q_SCALE", nullptr);

@@ -457,9 +457,6 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, "GGML_OPENVINO_DEBUG_NODE", sizeof("GGML_OPENVINO_DEBUG_NODE"));
         h = fnv1a(h, debug_nodes, strlen(debug_nodes) + 1);
     }
-    if (const int moe_chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", 16); moe_chunk != 16) {
-        h = fnv1a_u64(h, static_cast<uint64_t>(moe_chunk));
-    }
     if (ggml_openvino_is_gpu() && ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) == 0) {
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
     }
@@ -472,6 +469,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // graphs that share weights but differ structurally).
     h = fnv1a_u64(h, static_cast<uint64_t>(cgraph->n_nodes));
     bool has_gdn = false;
+    bool has_moe = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
@@ -479,6 +477,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
+        has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
     if (has_gdn && ggml_openvino_is_npu()) {
         // The GDN q pre-scale factor is a constant in the graph (0: no pre-scale).
@@ -486,6 +485,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, &q_scale, sizeof(q_scale));
         // GDN graphs switch to the PLUGIN compiler unless the environment sets the compiler type.
         h = fnv1a_u64(h, ggml_openvino_npu_gdn_uses_plugin_compiler() ? 1u : 0u);
+    }
+    if (has_moe && ggml_openvino_is_npu()) {
+        // NPUW compiles the routed experts for this many prefill tokens per call.
+        h = fnv1a_u64(h, static_cast<uint64_t>(ggml_openvino_npu_moe_token_chunk()));
     }
 
     // Weights: the model identity.
