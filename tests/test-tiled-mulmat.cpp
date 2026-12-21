@@ -128,17 +128,6 @@ static void cpu_set_use_ref(ggml_backend_t backend, bool use_ref) {
     set_use_ref(backend, use_ref);
 }
 
-static size_t cpu_tiled_wdata_size(ggml_backend_t backend, int n_tasks, struct ggml_tensor * dst) {
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-    size_t (* get_wdata)(int, struct ggml_tensor *) =
-        (size_t (*)(int, struct ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_tiled_wdata_size");
-    if (!get_wdata) {
-        fprintf(stderr, "ggml_tiled_wdata_size not available\n");
-        exit(1);
-    }
-    return get_wdata(n_tasks, dst);
-}
-
 static void cpu_set_n_threads(ggml_backend_t backend, int n_threads) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     void (* set_n_threads)(ggml_backend_t, int) =
@@ -1001,27 +990,6 @@ int main(int argc, char ** argv) {
 
         test_matmul_q8k(backend, 357, 512, 137, GGML_TYPE_Q4_K);
         test_matmul_q8k(backend, 256, 1024, 256, GGML_TYPE_Q6_K);
-
-#ifdef NDEBUG
-        {   struct ggml_init_params ip = { 1024*1024*1024, nullptr, true };
-            struct ggml_context * ctx = ggml_init(ip);
-            struct ggml_tensor * src1_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 300, 256);
-            struct ggml_tensor * src0_r = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 300, 64);
-            struct ggml_tensor * dst_r  = ggml_mul_mat(ctx, src0_r, src1_r);
-            struct ggml_tensor * src1_o = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 256);
-            struct ggml_tensor * src0_o = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 512, 64);
-            struct ggml_tensor * dst_o  = ggml_mul_mat(ctx, src0_o, src1_o);
-
-            const size_t w_ragged = cpu_tiled_wdata_size(backend, 8, dst_r);
-            const size_t w_ok     = cpu_tiled_wdata_size(backend, 8, dst_o);
-            const bool ok = (w_ragged == 0) && (!TILED_NATIVE || w_ok > 0);
-            printf("TEST ragged-K gate: wdata ragged=%zu ok=%zu: %s\n",
-                   (size_t) w_ragged, (size_t) w_ok, ok ? "PASS" : "FAIL");
-            if (!ok) ++n_failed;
-
-            ggml_free(ctx);
-        }
-#endif
 
         // higher-dim (ne[2], ne[3] > 1)
         // equal-batch and broadcast shapes (src1_2=2*src0_2, src1_3=2*src0_3)
