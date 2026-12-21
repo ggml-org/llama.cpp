@@ -1925,7 +1925,7 @@ static constexpr uint32_t ggml_vk_ssm_scan_prefill_shmem_size() {
     return 2 * T * (2 * d_state + rows + 1) * sizeof(float);
 }
 
-static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+static uint32_t ggml_vk_matmul_shmem_size(const std::vector<uint32_t> & warptile, bool mul_mat_id, ggml_type src0_type, bool fp16, bool coopmat_support, uint32_t bank_conflict_offset) {
 
     uint32_t lut_size = 0;
     switch (src0_type) {
@@ -1965,17 +1965,21 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
 
     // Needs to be kept up to date on shader changes
     // Needs to stay aligned with ggml_vk_mul_mm_spec.
-    const bool intel_shmem_stride_pad_zero = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
-                                              device->driver_id == vk::DriverId::eIntelProprietaryWindows;
-    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
-    const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
+    const uint32_t type_size = fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
 
     const uint32_t load_bufs = (warptile[1] + warptile[2]) * (warptile[3] + bank_conflict_offset) * type_size;
     const uint32_t mmid_row_ids = mul_mat_id ? (warptile[2] * 2 * sizeof(uint16_t)) : 0;
-    const uint32_t coopmat_stage = device->coopmat_support ? warptile[7] * warptile[8] * warps * sizeof(float) : 0;
+    const uint32_t coopmat_stage = coopmat_support ? warptile[7] * warptile[8] * warps * sizeof(float) : 0;
 
-    const uint32_t total_size = load_bufs + mmid_row_ids + coopmat_stage + lut_size;
+    return load_bufs + mmid_row_ids + coopmat_stage + lut_size;
+}
+
+static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+    const bool intel_shmem_stride_pad_zero = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+                                              device->driver_id == vk::DriverId::eIntelProprietaryWindows;
+    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
+    const uint32_t total_size = ggml_vk_matmul_shmem_size(warptile, mul_mat_id, src0_type, device->fp16, device->coopmat_support, bank_conflict_offset);
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_matmul_shmem_support(warptile=(" << warptile[0] << "," << warptile[1] << "," << warptile[2] << "), "
@@ -2202,6 +2206,91 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
             k_type == GGML_TYPE_Q8_0);
 }
+
+// ARM Mali 16-wide 16x32x32 coopmat tile (tuned on Mali-G715).
+static const std::vector<uint32_t> ggml_vk_mali_16x32x32_warptile = { 64, 32, 64, 32, 16, 32, 1, 16, 32, 32, 16 };
+
+static bool ggml_vk_mali_coopmat_16x32x32(const vk_device & device) {
+    return device->vendor_id == VK_VENDOR_ID_ARM && device->coopmat_support &&
+           device->subgroup_size == 16 &&
+           device->coopmat_m == 16 && device->coopmat_n == 32 && device->coopmat_k == 32;
+}
+
+#if defined(VK_KHR_cooperative_matrix)
+static std::vector<VkCooperativeMatrixPropertiesKHR> ggml_vk_get_coopmat_props(vk::PhysicalDevice physical_device) {
+    auto pfn = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+        vk_instance.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!pfn) {
+        return {};
+    }
+    uint32_t num = 0;
+    if (pfn(physical_device, &num, nullptr) != VK_SUCCESS || num == 0) {
+        return {};
+    }
+    std::vector<VkCooperativeMatrixPropertiesKHR> cm_props(num);
+    for (auto & prop : cm_props) {
+        prop.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    }
+    if (pfn(physical_device, &num, cm_props.data()) != VK_SUCCESS) {
+        return {};
+    }
+    cm_props.resize(num);
+    return cm_props;
+}
+
+static const VkCooperativeMatrixPropertiesKHR * ggml_vk_mali_coopmat_shape(
+        const std::vector<VkCooperativeMatrixPropertiesKHR> & cm_props,
+        const vk::PhysicalDeviceProperties & props, uint32_t subgroup_size, bool fp16) {
+    if (!fp16 || subgroup_size < 8 || subgroup_size > 32 ||
+        props.limits.maxComputeWorkGroupInvocations < 128 || props.limits.maxComputeWorkGroupSize[0] < 128) {
+        return nullptr;
+    }
+
+    const VkCooperativeMatrixPropertiesKHR * fallback = nullptr;
+    for (const auto & prop : cm_props) {
+        if (prop.scope != VK_SCOPE_SUBGROUP_KHR || prop.saturatingAccumulation ||
+            prop.AType != VK_COMPONENT_TYPE_FLOAT16_KHR || prop.BType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+            prop.CType != VK_COMPONENT_TYPE_FLOAT32_KHR || prop.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR) {
+            continue;
+        }
+
+        const uint32_t m = prop.MSize, n = prop.NSize, k = prop.KSize;
+        // The 4x8x8 shape is slower than scalar matmul on Mali-G715.
+        if (m == 4 && n == 8 && k == 8) {
+            continue;
+        }
+
+        const bool tuned = m == 16 && n == 32 && k == 32;
+        if (tuned && subgroup_size != 16) {
+            continue;
+        }
+        if (!tuned) {
+            // The native matrix must fit the smallest generic tile and its tail stores.
+            if (fallback || m == 0 || n == 0 || k == 0 || k % 2 != 0 || 32 % m != 0 || 32 % n != 0 || 16 % k != 0) {
+                continue;
+            }
+            if (subgroup_size % m != 0 || n % (subgroup_size / m) != 0) {
+                continue;
+            }
+        }
+
+        const auto tile = tuned ? ggml_vk_mali_16x32x32_warptile :
+            std::vector<uint32_t>{ std::max(subgroup_size, 32u), 32, 32, 32, std::min(subgroup_size, 32u), 32, 2, m, n, k, subgroup_size };
+        uint32_t required = 0;
+        for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
+            required = std::max(required, ggml_vk_matmul_shmem_size(tile, true, (ggml_type)i, true, true, 8));
+        }
+        if (required > props.limits.maxComputeSharedMemorySize) {
+            continue;
+        }
+        if (tuned) {
+            return &prop;
+        }
+        fallback = &prop;
+    }
+    return fallback;
+}
+#endif
 
 // Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
 // Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
@@ -2441,6 +2530,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     uint32_t l_align, m_align, s_align;
 
+    const std::vector<uint32_t> s_warptile_bf16_fb = { subgroup_size_32, 32,  32,  16, s_warptile_wm_8, 32, 2, 2, 2, 1, subgroup_size_8 };
+    const std::vector<uint32_t> m_warptile_bf16_fb = { 128,              64,  64,  16, mm_warp_8,       32, 2, 4, 2, 1, mm_warp_8 };
+    const std::vector<uint32_t> l_warptile_bf16_fb = { 128,              128, 128, 16, mm_warp_8 * 2,   64, 2, 4, 4, 1, mm_warp_8 };
+
     // RDNA3.5 preferred wave32 here
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
@@ -2588,6 +2681,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_align =  64;
         s_align =  32;
 
+        const bool alchemist_cm = device->coopmat_support && ggml_vk_intel_alchemist(device);
+        const bool mali_cm      = ggml_vk_mali_coopmat_16x32x32(device);
+
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, mm_warp_8, 32, 2, tm_l, tn_l, tk_l, mm_warp_8 };
@@ -2607,15 +2703,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 l_mmq_wg_denoms = { 128, 256, 1 };
                 l_align         = 32;  //set as BK
             }
+        } else if (mali_cm) {
+            // Use a 32x64 tile with one 16x32 accumulator per subgroup (tuned on Mali-G715).
+            m_warptile       = ggml_vk_mali_16x32x32_warptile;
+            m_warptile_mmq   = m_warptile;
+            m_warptile_mmqid = m_warptile;
+            s_warptile       = m_warptile;
+            s_warptile_mmq   = m_warptile;
+            s_warptile_mmqid = m_warptile;
         }
 
         const bool use_cm1_int = device->coopmat_int_support &&
                                  (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
 
-        const bool alchemist_cm = device->coopmat_support && ggml_vk_intel_alchemist(device);
-
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
+            const bool mali_bf16_fb = mali_cm && !device->coopmat_bf16_support && t == GGML_TYPE_BF16;
 
             if (alchemist_cm) {
                 // Alchemist coopmat uses the s and m tiles only, for both coopmat and int8 dot product
@@ -2623,30 +2726,51 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->mul_mat_id_l[i]     = false;
                 device->mul_mat_l_int[i]    = false;
                 device->mul_mat_id_l_int[i] = false;
+            } else if (mali_cm && !mali_bf16_fb) {
+                // Use only the 32x64 m tile for 16x32x32 coopmat on Mali.
+                device->mul_mat_s[i]        = false;
+                device->mul_mat_l[i]        = false;
+                device->mul_mat_id_s[i]     = false;
+                device->mul_mat_id_l[i]     = false;
             }
+
+            const auto & s_wt    = mali_bf16_fb ? s_warptile_bf16_fb : s_warptile_mmq;
+            const auto & m_wt    = mali_bf16_fb ? m_warptile_bf16_fb : m_warptile_mmq;
+            const auto & l_wt    = mali_bf16_fb ? l_warptile_bf16_fb : l_warptile_mmq;
+            const auto & s_wt_id = mali_bf16_fb ? s_warptile_bf16_fb : s_warptile_mmqid;
+            const auto & m_wt_id = mali_bf16_fb ? m_warptile_bf16_fb : m_warptile_mmqid;
+            const auto & l_wt_id = mali_bf16_fb ? l_warptile_bf16_fb : l_warptile_mmqid;
+            auto matmul_shmem_support = [&](const std::vector<uint32_t> & wt, bool mul_mat_id) {
+                if (mali_bf16_fb) {
+                    // Scalar BF16 fallback uses (BK / 2 + 1) vec2 elements = BK + 2 floats per row.
+                    return ggml_vk_matmul_shmem_size(wt, mul_mat_id, t, false, false, 2) <=
+                           device->properties.limits.maxComputeSharedMemorySize;
+                }
+                return ggml_vk_matmul_shmem_support(device, wt, mul_mat_id, t);
+            };
 
             // Disable medium and large matrix multiplication if not enough shared memory is available
             // Check mmq warptiles as the largest configuration
             // Throw an error if not enough for any matrix multiplication is available
-            if (!ggml_vk_matmul_shmem_support(device, s_warptile_mmq, false, t)) {
+            if (!matmul_shmem_support(s_wt, false)) {
                 std::cerr << "ggml_vulkan: Error: Shared memory size too small for matrix multiplication." << std::endl;
                 throw std::runtime_error("Shared memory size too small for matrix multiplication.");
-            } else if (!ggml_vk_matmul_shmem_support(device, m_warptile_mmq, false, t)) {
+            } else if (!matmul_shmem_support(m_wt, false)) {
                 device->mul_mat_m[i] = false;
                 device->mul_mat_l[i] = false;
-            } else if (!ggml_vk_matmul_shmem_support(device, l_warptile_mmq, false, t)) {
+            } else if (!matmul_shmem_support(l_wt, false)) {
                 device->mul_mat_l[i] = false;
             }
 
             // Disable mul_mat_id if not enough shared memory is available
-            if (!ggml_vk_matmul_shmem_support(device, s_warptile_mmqid, true, t)) {
+            if (!matmul_shmem_support(s_wt_id, true)) {
                 device->mul_mat_id_s[i] = false;
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
-            } else if (!ggml_vk_matmul_shmem_support(device, m_warptile_mmqid, true, t)) {
+            } else if (!matmul_shmem_support(m_wt_id, true)) {
                 device->mul_mat_id_m[i] = false;
                 device->mul_mat_id_l[i] = false;
-            } else if (!ggml_vk_matmul_shmem_support(device, l_warptile_mmqid, true, t)) {
+            } else if (!matmul_shmem_support(l_wt_id, true)) {
                 device->mul_mat_id_l[i] = false;
             }
 
@@ -3013,7 +3137,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     continue;
                 }
 
-                // Intel coopmat1 pins the required subgroup size to each warptile's WARP element.
+                // Use the warptile's WARP element for pipelines that require a fixed subgroup size.
                 const bool pin_sg = pin_subgroup_to_warp || (!device->coopmat2 && tc.narrow_n_max != 0 && required_subgroup_size == 0);
                 const uint32_t rsgs = pin_sg ? tc.warptile[WARP_SIZE_IDX] : required_subgroup_size;
                 const bool     rfs  = require_full_subgroups || pin_sg;
@@ -3141,8 +3265,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         add_narrow_n_cm1_tile(configs, type, 32);
     };
 
-    std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
-    std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
+    const bool mali_cm_tc = ggml_vk_mali_coopmat_16x32x32(device);
+    const std::array<uint32_t, 3> mali_cm_wg_denoms = { ggml_vk_mali_16x32x32_warptile[1], ggml_vk_mali_16x32x32_warptile[2], 1 };
+    const std::array<uint32_t, 3> m_cm_wg_denoms     = mali_cm_tc ? mali_cm_wg_denoms : m_wg_denoms;
+    const std::array<uint32_t, 3> m_cm_mmq_wg_denoms = mali_cm_tc ? mali_cm_wg_denoms : m_mmq_wg_denoms;
+    const uint32_t                m_cm_align         = mali_cm_tc ? ggml_vk_mali_16x32x32_warptile[3] : m_align;
+    std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_cm_wg_denoms, m_cm_align}, {l_warptile, l_wg_denoms, l_align}};
+    std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_cm_mmq_wg_denoms, m_cm_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
 
     // N-first improves the GCN prefill sweep for these types.
     static constexpr std::array<ggml_type, 8> gcn_mmq_n_first_types = {
@@ -3341,12 +3470,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->coopmat_support) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
-        // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
-        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
+        // Intel and Mali pin the coopmat1 subgroup size to WARP when supported.
+        const bool intel_cm1 = device->vendor_id == VK_VENDOR_ID_INTEL;
+        const bool cm1_pin   = intel_cm1 || (device->vendor_id == VK_VENDOR_ID_ARM && device->subgroup_min_size <= device->subgroup_size && device->subgroup_size <= device->subgroup_max_size);
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
-        if (cm1_pin) {
+        if (intel_cm1) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
@@ -3571,8 +3701,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   MATMUL_SHADERS(matmul_id_subgroup_q6_k_q8_1_cm1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  MATMUL_SHADER_F32(matmul_id_subgroup_nvfp4_q8_1_cm1),  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
-        if (ggml_vk_intel_alchemist(device) && device->integer_dot_product) {
-            // int8 dot product beats coopmat for quants on Alchemist, use it as without coopmat
+        if ((ggml_vk_intel_alchemist(device) || ggml_vk_mali_coopmat_16x32x32(device)) && device->integer_dot_product) {
+            // int8 dot product beats coopmat for quants on Alchemist and Mali-G715, use it as without coopmat
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
                 create_mmqid_int();
@@ -3780,9 +3910,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         && !device->coopmat_bf16_support
         ) {
         std::vector<vk_tile_config> tc_bf16_fb = {
-            {{ subgroup_size_32, 32, 32, 16, s_warptile_wm_8, 32, 2, 2, 2, 1, subgroup_size_8 }, {32, 32, 1}, s_align},
-            {{ 128, 64, 64, 16, mm_warp_8, 32, 2, 4, 2, 1, mm_warp_8 }, {64, 64, 1}, m_align},
-            {{ 128, 128, 128, 16, mm_warp_8 * 2, 64, 2, 4, 4, 1, mm_warp_8 }, {128, 128, 1}, l_align},
+            {s_warptile_bf16_fb, {32, 32, 1}, s_align},
+            {m_warptile_bf16_fb, {64, 64, 1}, m_align},
+            {l_warptile_bf16_fb, {128, 128, 1}, l_align},
         };
         auto tc_bf16_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, false);
         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
@@ -6001,7 +6131,21 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
 
 #if defined(VK_KHR_cooperative_matrix)
+        std::vector<VkCooperativeMatrixPropertiesKHR> cm_props;
         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
+        if (device->coopmat_support) {
+            cm_props = ggml_vk_get_coopmat_props(device->physical_device);
+            if (device->vendor_id == VK_VENDOR_ID_ARM) {
+                const auto * shape = ggml_vk_mali_coopmat_shape(cm_props, device->properties, device->subgroup_size, device->fp16);
+                device->coopmat_support = shape != nullptr;
+                coopmat_features.cooperativeMatrix = device->coopmat_support;
+                if (shape) {
+                    device->coopmat_m = shape->MSize;
+                    device->coopmat_n = shape->NSize;
+                    device->coopmat_k = shape->KSize;
+                }
+            }
+        }
         device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
 #endif
 
@@ -6196,24 +6340,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
 #if defined(VK_KHR_cooperative_matrix)
         if (device->coopmat_support) {
-            // Query supported shapes
-            std::vector<VkCooperativeMatrixPropertiesKHR> cm_props;
-
-            PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
-                (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
-
-            uint32_t cm_props_num;
-
-            pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physical_device, &cm_props_num, nullptr);
-
-            cm_props.resize(cm_props_num);
-
-            for (auto& prop : cm_props) {
-                prop.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-            }
-
-            pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(device->physical_device, &cm_props_num, cm_props.data());
-
             VK_LOG_DEBUG("ggml_vulkan: Cooperative Matrix Shapes: " << cm_props.size());
 
             const bool can_use_cm1_fp8 = can_use_fp8 && fp8_limits.maxComputeSharedMemorySize >= 2 * 64 * 80 + 64 * 64 * sizeof(float);
@@ -6282,7 +6408,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat_int_k = prop.KSize;
                 }
 #if defined(VK_KHR_shader_bfloat16)
-                if (bfloat16_support &&
+                if (bfloat16_support && (device->vendor_id != VK_VENDOR_ID_ARM || (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16)) &&
                     prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
                     prop.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
                     prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
@@ -6718,6 +6844,12 @@ static void ggml_vk_print_gpu_info(size_t idx) {
                    && coopmat_features.cooperativeMatrix
 #endif
                    && ggml_vk_khr_cooperative_matrix_support(props2.properties, driver_props, device_architecture);
+#if defined(VK_KHR_cooperative_matrix)
+    if (coopmat_support && props2.properties.vendorID == VK_VENDOR_ID_ARM) {
+        const auto cm_props = ggml_vk_get_coopmat_props(physical_device);
+        coopmat_support = ggml_vk_mali_coopmat_shape(cm_props, props2.properties, subgroup_size, fp16) != nullptr;
+    }
+#endif
 
 #if defined(VK_NV_cooperative_matrix2)
     coopmat2_support = coopmat2_support &&
@@ -7880,6 +8012,20 @@ static uint32_t ggml_vk_batch_stride(const ggml_tensor * tensor) {
     return (uint32_t)(tensor->nb[2] / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type));
 }
 
+// mul_mm.comp divides the batch and expert strides by the vector load widths.
+static bool ggml_vk_mul_mm_batch_aligned(const vk_device & device, ggml_type type_a,
+        uint64_t batch_a, uint32_t stride_batch_a, uint64_t batch_b, uint32_t stride_batch_b) {
+    if (device->coopmat2 && (type_a != GGML_TYPE_BF16 || device->coopmat_bf16_support)) {
+        return true;
+    }
+    const bool fp16 = device->fp16 || device->coopmat_support;
+    const uint32_t vec_b = fp16 && type_a != GGML_TYPE_BF16 ? matmul_fp16_vector_width : 4;
+    // Block-quantized A strides are already multiples of a full block.
+    const uint32_t vec_a = type_a == GGML_TYPE_F8_E4M3 ? 4 : vec_b;
+    return (batch_a <= 1 || stride_batch_a % vec_a == 0) &&
+           (batch_b <= 1 || stride_batch_b % vec_b == 0);
+}
+
 vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to) {
 
     // Choose "contiguous copy" shader if src/dst are contiguous
@@ -8381,12 +8527,9 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
-    // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
     const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
-    const bool batch_aligned = !f16_cm1 ||
-        ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
-         (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
-    const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
+    const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 &&
+        ggml_vk_mul_mm_batch_aligned(ctx->device, mmp_type_a, ne02 * ne03, stride_batch_x, ne12 * ne13, stride_batch_y);
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
@@ -9815,14 +9958,16 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1 || quantize_y_fp8;
     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
 
+    ggml_type mmp_type_a = src0->type;
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
+        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
 
     const bool qx_needs_dequant = mmp_map == nullptr || (x_non_contig && !quantize_y_fp8);
 
     if (qx_needs_dequant) {
         // dequant src0 to f16
-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
+        mmp_type_a = f16_type;
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
     }
 
     GGML_ASSERT(mmp_map != nullptr);
@@ -9835,9 +9980,13 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
+
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
-                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
+                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 &&
+                                        ggml_vk_mul_mm_batch_aligned(ctx->device, mmp_type_a, n_as, stride_batch_x, nei1, stride_batch_y);
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
 
@@ -10060,9 +10209,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
 
-    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
     uint32_t stride_b_y = quantize_y_fp8 ? fp8_stride : y_staged_row_stride;
-    uint32_t stride_batch_y = y_needs_k_padding ? y_staged_row_stride * ne11 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
     if (quantize_y_fp8) {
         stride_batch_y = fp8_stride * fp8_cols;
     }
