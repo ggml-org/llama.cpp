@@ -611,6 +611,12 @@ static constexpr uint32_t num_topk_pipelines = 11;
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
 static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
+// small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
+static constexpr int64_t mul_mat_small_k_max_k = 8;
+static constexpr int64_t mul_mat_small_k_max_m = 16;
+// GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
+static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
+
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
@@ -1112,6 +1118,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};

@@ -1250,6 +1250,29 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, 33, k, {2, 3}, {2, 1}));
         }
     }
+    // K up to 8 and M up to 16, and 9 and 17, just past the Vulkan small-K limits
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3}) {
+        for (int64_t k : {1, 3, 4, 7, 8, 9}) {
+            for (int64_t m : {1, 3, 16, 17}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 4099, k, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {2, 3}, {2, 1}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {1, 2}, {2, 3}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {1, 1}, {2, 3}));
+            }
+        }
+        // non-contiguous: permuted dims, rows wider than K; then a weight scale per row of A
+        for (int64_t k : {3, 8, 9}) {
+            for (int64_t m : {3, 17}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {3, 2}, {1, 1}, {0, 2, 1, 3}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {1, 1}, {2, 1}, {0, 2, 1, 3}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {2, 3}, {1, 1}, {0, 3, 2, 1}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {2, 1}, {1, 1}, {0, 1, 2, 3}, k + 5));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 37, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2));
+            }
+        }
+    }
+    // more elements of D than 65535 workgroups of 256 invocations cover
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 1048577, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
@@ -2015,6 +2038,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 3, n, 3, {1, 1}, {1, 1})); // mix
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 1, {1, 1}, {1, 1})); // write
     }
+
+    // hyper-connection stream mixes: 3 streams, 3072 features, 512 tokens
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 3072*512, 3, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 3072*512, 3, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 3072*512, 1, {1, 1}, {1, 1}));
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {

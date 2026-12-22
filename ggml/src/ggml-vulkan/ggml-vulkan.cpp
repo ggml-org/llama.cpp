@@ -4838,6 +4838,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32_wg512, "cross_entropy_loss_back_f32_wg512", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F32],     "mul_mat_small_k_f32",     mul_mat_small_k_f32_len,     mul_mat_small_k_f32_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F16],     "mul_mat_small_k_f16",     mul_mat_small_k_f16_len,     mul_mat_small_k_f16_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_BF16],    "mul_mat_small_k_bf16",    mul_mat_small_k_bf16_len,    mul_mat_small_k_bf16_data,    "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F8_E4M3], "mul_mat_small_k_f8_e4m3", mul_mat_small_k_f8_e4m3_len, mul_mat_small_k_f8_e4m3_data, "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
         !ggml_vk_intel_windows_driver_in_range(device->properties.driverVersion, 101, 8509, 101, 8860);
@@ -9399,6 +9403,52 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
 }
 
+static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
+    return device->architecture == AMD_GCN ? mul_mat_small_k_max_m_gcn : mul_mat_small_k_max_m;
+}
+
+// With K this small, the mat-vec and matmul shaders leave most lanes idle.
+static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return ctx->num_additional_fused_ops == 0 &&
+        src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(ctx->device) &&
+        // shapes that mul_mat_vec can take on any device keep their path, and their fused epilogues
+        src1->ne[1] > mul_mat_vec_max_cols &&
+        ctx->device->pipeline_mul_mat_small_k[src0->type] != nullptr &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(dst) && ggml_nelements(dst) <= INT32_MAX;
+}
+
+static void ggml_vk_mul_mat_small_k(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_small_k[src0->type];
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t ts0 = ggml_type_size(src0->type);
+    const uint32_t ts1 = ggml_type_size(src1->type);
+    vk_op_mul_mat_small_k_push_constants pc = {
+        (uint32_t)src0->ne[1], (uint32_t)src0->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2], (uint32_t)src1->ne[3],
+        (uint32_t)(src0->nb[0] / ts0), (uint32_t)(src0->nb[1] / ts0), (uint32_t)(src0->nb[2] / ts0), (uint32_t)(src0->nb[3] / ts0),
+        (uint32_t)(src1->nb[0] / ts1), (uint32_t)(src1->nb[1] / ts1), (uint32_t)(src1->nb[2] / ts1), (uint32_t)(src1->nb[3] / ts1),
+        get_misalign_bytes(ctx, src0) / ts0, get_misalign_bytes(ctx, src1) / ts1, get_misalign_bytes(ctx, dst) / (uint32_t)ggml_type_size(dst->type),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        (uint32_t)ggml_nelements(dst),
+    };
+    // fold the batch dims of B into its columns when A does not broadcast, so the shader skips the batch index math
+    if (src0->ne[2] == 1 && src0->ne[3] == 1 && src1->nb[2] == src1->ne[1] * src1->nb[1] && src1->nb[3] == src1->ne[2] * src1->nb[2]) {
+        pc.ne11 *= pc.ne12 * pc.ne13;
+        pc.ne12 = 1;
+        pc.ne13 = 1;
+    }
+    init_pushconst_fastdiv(pc, (uint32_t)(src1->ne[2] / src0->ne[2]), (uint32_t)(src1->ne[3] / src0->ne[3]));
+
+    const uint32_t workgroups = (uint32_t)std::min<uint64_t>(CEIL_DIV((uint64_t)pc.total, 256),
+                                                             ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, src0, true), ggml_vk_tensor_subbuffer(ctx, src1, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
+        pc, { workgroups, 1, 1 });
+}
+
 static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
     return (uint32_t)(t->nb[i] / ggml_type_size(t->type));
 }
@@ -9750,6 +9800,10 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
         src1->ne[2] <= limits.maxComputeWorkGroupCount[2]) {
         return VK_MUL_MAT_VEC_NC;
     }
+    // ahead of VEC_TRANSPOSED, which it beats for K this small
+    if (ggml_vk_can_use_mul_mat_small_k(ctx, dst)) {
+        return VK_MUL_MAT_SMALL_K;
+    }
     // With one output row, B^T*A has the same flat output as A^T*B.
     if (ctx->num_additional_fused_ops == 0 &&
         dst->type == GGML_TYPE_F32 &&
@@ -9819,6 +9873,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             break;
         case VK_MUL_MAT_VEC_NC:
             ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
+            break;
+        case VK_MUL_MAT_SMALL_K:
+            ggml_vk_mul_mat_small_k(ctx, subctx, src0, src1, dst);
             break;
         case VK_MUL_MAT_VEC_TRANSPOSED:
             ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);

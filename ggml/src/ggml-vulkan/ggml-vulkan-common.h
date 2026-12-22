@@ -148,6 +148,7 @@ enum vk_mul_mat_path {
     VK_MUL_MAT_FWHT,           // A is a Hadamard matrix
     VK_MUL_MAT_VEC_P021,       // mat-vec, 0213-permuted f16 A
     VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A
+    VK_MUL_MAT_SMALL_K,        // K <= mul_mat_small_k_max_k and M <= mul_mat_small_k_max_m (_gcn)
     VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
     VK_MUL_MAT_MAT,            // matmul
