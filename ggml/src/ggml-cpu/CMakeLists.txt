@@ -629,6 +629,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_REPACK)
     endif()
 
+    if (GGML_CPU_TILED)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_TILED)
+    endif()
+
     if (GGML_CPU_KLEIDIAI)
         # upstream repo requires at least cmake 3.16
         if (CMAKE_VERSION VERSION_LESS 3.16)
