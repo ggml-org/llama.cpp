@@ -242,7 +242,6 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
                 hparams.swa_type,
                 nullptr,
                 filter,
-                nullptr,
                 nullptr);
     }
 
@@ -259,7 +258,7 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
                 *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
-                filter_mla, filter_lid, nullptr,
+                filter_mla, filter_lid,
                 cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
     }
 
@@ -277,7 +276,6 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
             hparams.swa_type,
             filter_mla,
             filter_lid,
-            nullptr,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 

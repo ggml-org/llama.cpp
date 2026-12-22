@@ -64,7 +64,6 @@ llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & pa
             LLAMA_SWA_TYPE_STANDARD,
             nullptr,
             nullptr,
-            nullptr,
             nullptr);
 }
 

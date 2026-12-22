@@ -470,7 +470,6 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
                 hparams.swa_type,
                 nullptr,
                 filter,
-                nullptr,
                 nullptr);
     }
 
@@ -494,8 +493,7 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
             cparams.n_seq_max,
             cparams.n_ubatch,
             filter_mla,
-            filter_lid,
-            nullptr);
+            filter_lid);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_hy_v4_flash::build_arch_graph(const llm_graph_params & params) const {

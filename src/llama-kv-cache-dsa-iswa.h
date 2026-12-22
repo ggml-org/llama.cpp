@@ -26,7 +26,6 @@ public:
                      uint32_t   n_ubatch,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse,
                  const char *   mmap_dir = nullptr,
         const layer_filter_cb & filter_mmap = nullptr);
 

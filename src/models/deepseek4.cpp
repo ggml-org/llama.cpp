@@ -197,7 +197,6 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 cparams.n_ubatch,
                 nullptr,
                 filter_mtp,
-                nullptr,
                 nullptr);
     }
 
@@ -214,7 +213,6 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
             cparams.n_seq_max,
             cparams.n_ubatch,
             cparams.n_rs_seq,
-            nullptr,
             nullptr);
 }
 

@@ -169,7 +169,6 @@ llama_memory_i * llama_model_deepseek32::create_memory(const llama_memory_params
                 hparams.swa_type,
                 nullptr,
                 filter,
-                nullptr,
                 nullptr);
     }
 
@@ -195,7 +194,6 @@ llama_memory_i * llama_model_deepseek32::create_memory(const llama_memory_params
             hparams.swa_type,
             filter_mla,
             filter_lid,
-            nullptr,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
