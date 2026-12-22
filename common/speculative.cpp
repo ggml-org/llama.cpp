@@ -3559,7 +3559,10 @@ common_speculative_output_limits common_speculative_get_output_limits(const comm
         if (!rows || rows > params.n_batch || rows > params.n_ubatch) {
             throw std::invalid_argument("SoloSpec needs a positive draft depth fitting one microbatch");
         }
-        return {rows, rows};
+        if (params.speculative.requires_exclusive_decode()) {
+            return {rows, rows};
+        }
+        // Two-pass verification can also receive longer drafts from other implementations.
     }
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
@@ -3611,13 +3614,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
 
-        if (params.use_solo()) {
-            const uint32_t allowed = (1u << COMMON_SPECULATIVE_TYPE_SOLOSPEC) | (1u << COMMON_SPECULATIVE_TYPE_NONE);
-            if ((enabled_configs & ~allowed) || params.has_synth() || params.draft.ctx_dft || params.draft.probabilistic) {
-                throw std::invalid_argument("SoloSpec requires standalone target verification");
-            }
-            add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SOLOSPEC);
-        }
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SOLOSPEC);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
@@ -3625,6 +3622,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+    }
+
+    if (params.requires_exclusive_decode()) {
+        if (configs.size() != 1) {
+            throw std::invalid_argument("Exclusive target decoding cannot be combined with other drafters");
+        }
+        // Synthetic acceptance could emit the initial mask tokens without verification.
+        if (params.has_synth()) {
+            throw std::invalid_argument("Exclusive target decoding requires real verification");
+        }
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3736,9 +3743,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         return nullptr;
     }
 
-    // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
+    // SoloSpec and the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
         switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_SOLOSPEC:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:

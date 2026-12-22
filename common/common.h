@@ -406,6 +406,7 @@ struct common_params_speculative {
 
     int32_t solo_rows() const;
 
+    bool requires_exclusive_decode() const { return use_solo() && !solo_two_pass; }
     bool requires_logits() const { return use_solo(); }
     bool required() const { return has_synth() || use_solo(); }
 

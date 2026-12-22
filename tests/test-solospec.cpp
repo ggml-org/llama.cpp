@@ -88,6 +88,12 @@ int main() {
     check(rejected);
     p.solo_two_pass = true;
     check(p.solo_rows() == 13);
+    params.n_parallel = 1;
+    p.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+    p.ngram_simple.size_m = 20;
+    const auto mixed = common_speculative_get_output_limits(params);
+    check(mixed.total == 21 && mixed.per_seq == 21);
+    p.types.pop_back();
     p.draft.n_max = INT_MAX;
     check(p.solo_rows() == 0);
     p.draft.n_max = 5;
