@@ -1,4 +1,6 @@
 #include "../src/llama-batch.h"
+#include "../src/llama-adapter.h"
+#include "solospec.h"
 #include "speculative.h"
 
 #include <climits>
@@ -11,6 +13,28 @@ static void check(bool result) {
 }
 
 int main() {
+    llama_adapter_lora adapter(nullptr);
+    check(common_solospec_mask(&adapter, 1, 3) == 1);
+    adapter.gguf_kv["solospec.mask_token_id"] = "0";
+    check(common_solospec_mask(&adapter, 1, 3) == 0);
+    adapter.gguf_kv["adapter.solospec.mask_token_id"] = "2";
+    check(common_solospec_mask(&adapter, LLAMA_TOKEN_NULL, 3) == 2);
+    for (const char * invalid : {"", "-1", "3", "1x", "2147483648", "000000000000000000000000000000001"}) {
+        adapter.gguf_kv["adapter.solospec.mask_token_id"] = invalid;
+        bool rejected = false;
+        try {
+            common_solospec_mask(&adapter, 1, 3);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected);
+    }
+
+    const float logits[] = { 2, 3, 2 };
+    check(common_solospec_pick(logits, 3, 0) == 1);
+    check(common_solospec_pick(logits, 3, 1) == 0);
+    check(common_solospec_pick(logits, 3, 2) == 1);
+
     for (int d : { INT_MIN, -1, 0, 65536, INT_MAX }) {
         check(!llama_solo_layout::valid(d));
     }

@@ -2471,7 +2471,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo) {
     if (solo.depth) {
-        if (!llama_solo_layout::valid(solo.depth) || model.arch != LLM_ARCH_MUSE_GLIMMER ||
+        if (!llama_solo_layout::valid(solo.depth) || !memory ||
+            llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
             !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
             !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
             batch_inp.tokens.size() != size_t(solo.rows()) || batch_inp.tokens.size() > cparams.n_ubatch ||

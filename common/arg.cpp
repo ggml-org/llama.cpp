@@ -4311,7 +4311,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-solospec-mode"}, "one-pass|two-pass",
-        "Glimmer SoloSpec mode (default: one-pass). Depth is set by --spec-draft-n-max. Wider drafts may exceed training width.",
+        "SoloSpec mode (default: one-pass). Depth is set by --spec-draft-n-max. Wider drafts may exceed training width.",
         [](common_params & params, const std::string & mode) {
             if (mode != "one-pass" && mode != "two-pass") {
                 throw std::invalid_argument("expected one-pass or two-pass");

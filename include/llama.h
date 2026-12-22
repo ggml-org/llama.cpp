@@ -1123,7 +1123,7 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
-    // Experimental single-sequence Glimmer verification. The first depth+1
+    // Experimental single-sequence SoloSpec verification. The first depth+1
     // tokens are causal. The remaining 2*depth+1 tokens share draft attention.
     // In draft-only mode all depth+1 rows receive the adapter and share attention.
     // Requires explicit contiguous positions and all logits in one microbatch.

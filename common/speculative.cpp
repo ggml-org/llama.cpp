@@ -10,6 +10,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "solospec.h"
 
 #include <algorithm>
 #include <cassert>
@@ -222,7 +223,7 @@ struct common_speculative_impl {
 // One round verifies the previous proposals and produces the next block.
 // Keep the provisional tail out of server prompt accounting and cache snapshots.
 struct common_speculative_solo final : common_speculative_impl {
-    static constexpr llama_token mask = 201818;
+    llama_token mask;
     llama_context * ctx;
     llama_adapter_lora_ptr adapter;
     const bool two_pass;
@@ -241,16 +242,11 @@ struct common_speculative_solo final : common_speculative_impl {
         }
         auto * model = llama_get_model(ctx);
         auto * vocab = llama_model_get_vocab(model);
-        char arch[64] = {};
-        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0 ||
-                std::strcmp(arch, "muse-glimmer") || llama_vocab_n_tokens(vocab) <= mask ||
-                std::strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>")) {
-            throw std::invalid_argument("SoloSpec requires the matching Muse Glimmer tokenizer");
-        }
         adapter.reset(llama_adapter_lora_init(const_cast<llama_model *>(model), p.draft.mparams.path.c_str()));
         if (!adapter) {
             throw std::runtime_error("cannot load SoloSpec adapter");
         }
+        mask = common_solospec_mask(adapter.get(), llama_vocab_mask(vocab), llama_vocab_n_tokens(vocab));
     }
 
     void begin(llama_seq_id, const llama_tokens &) override {
@@ -342,9 +338,7 @@ struct common_speculative_solo final : common_speculative_impl {
                 result.clear();
                 return;
             }
-            auto * a = std::max_element(logits, logits+mask);
-            auto * b = std::max_element(logits+mask+1, logits+n);
-            result.push_back(llama_token((*a >= *b ? a : b) - logits));
+            result.push_back(common_solospec_pick(logits, n, mask));
         }
     }
 };
