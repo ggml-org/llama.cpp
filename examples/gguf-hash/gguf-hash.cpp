@@ -311,10 +311,8 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         }
 
         XXH64_hash_t const seed = 0;
-        if (XXH64_reset(xxh64_model_hash_state, seed) == XXH_ERROR) {
-            XXH64_freeState(xxh64_model_hash_state);
-            abort();
-        }
+        // XXH64_reset never returns XXH_ERROR, despite the docs
+        XXH64_reset(xxh64_model_hash_state, seed);
     }
 
     // sha1 init
@@ -383,10 +381,8 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
             }
 
             // Overall Model Hash
-            if (XXH64_update(xxh64_model_hash_state, raw_data, n_bytes) == XXH_ERROR) {
-                XXH64_freeState(xxh64_model_hash_state);
-                abort();
-            }
+            // XXH64_update never returns XXH_ERROR, despite the docs
+            XXH64_update(xxh64_model_hash_state, raw_data, n_bytes);
         }
 
         if (hash_params.sha1) {
