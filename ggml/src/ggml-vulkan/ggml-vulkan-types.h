@@ -565,6 +565,8 @@ static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 // small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
 static constexpr int64_t mul_mat_small_k_max_k = 8;
 static constexpr int64_t mul_mat_small_k_max_m = 16;
+// GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
+static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to

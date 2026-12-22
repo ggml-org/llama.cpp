@@ -9006,12 +9006,16 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
 }
 
+static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
+    return device->architecture == AMD_GCN ? mul_mat_small_k_max_m_gcn : mul_mat_small_k_max_m;
+}
+
 // With K this small, the mat-vec and matmul shaders leave most lanes idle.
 static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     return ctx->num_additional_fused_ops == 0 &&
-        src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= mul_mat_small_k_max_m &&
+        src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(ctx->device) &&
         // shapes that mul_mat_vec can take on any device keep their path, and their fused epilogues
         src1->ne[1] > mul_mat_vec_max_cols &&
         ctx->device->pipeline_mul_mat_small_k[src0->type] != nullptr &&
