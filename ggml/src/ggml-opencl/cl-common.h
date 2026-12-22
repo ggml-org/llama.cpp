@@ -453,6 +453,10 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+    // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
+    bool sparse_kernels_attempted = false;
+    cl_kernel kernel_flash_attn_sparse_compact = nullptr;
+    cl_kernel kernel_flash_attn_sparse_gather = nullptr;
     // prefill in on-chip global memory, key is (dk, dv, gqa)
     std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
     // the same for a few query rows, key is (dk, dv, rows per job)
@@ -545,6 +549,10 @@ struct ggml_backend_opencl_context {
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
+    // Some Adreno compilers fail (build error -6, or a crash) on a program that defines any kernel
+    // after one that calls a subgroup builtin (sub_group_reduce_*, _scan_*, _shuffle_*). Such a
+    // device gets one program per kernel (see cl_create_kernel_for).
+    bool split_kernel_programs = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
     // The dp4a MoE GEMM paths (and the load-time layouts they read) gate on the
@@ -611,6 +619,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
+    // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+    ggml_cl_buffer prealloc_flash_attn_sparse;
     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
     ggml_cl_buffer prealloc_moe_qa;   // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da;   // per-block d  [tok_slots * ne00/32] (half)
@@ -2555,6 +2565,14 @@ cl_program build_program_from_source_ex(
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal = true);
+// Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
+// use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
+// the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
+// that program is released once the kernel holds it.
+cl_kernel cl_create_kernel_for(
+        ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+        const std::string & compile_opts, cl_program & shared, int idx,
+        const char * name, cl_int * err);
 cl_program build_program_from_source_cached_ex(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal,

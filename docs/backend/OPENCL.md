@@ -237,7 +237,8 @@ The library is enabled by default (`GGML_OPENCL_USE_ADRENO_BIN_KERNELS=ON`).
   - The download is verified against a SHA256 hash.
   - If the download fails, configuration continues with a warning.
 - **Install.** The build copies the library (`adreno-opencl-kernels.dll` on Windows, `libadreno-opencl-kernels.so` on Android) and `LICENSE-adreno-opencl-kernels.txt` alongside the executables.
-  - On Android, the library is loaded with `dlopen`: push it to the device with the executables and add its directory to `LD_LIBRARY_PATH`.
+  - The backend looks for the library next to the `ggml-opencl` library (or the executable in a static build) first, then by name through the system search (`LD_LIBRARY_PATH` on Android, `PATH` and the executable directory on Windows).
+  - On Android, push the library to the device next to `libggml-opencl.so` (or the executable in a static build), or add its directory to `LD_LIBRARY_PATH`.
 - **Another release.** Add `-DGGML_OPENCL_ADRENO_BIN_KERNELS_VERSION=<version>` and `-DGGML_OPENCL_ADRENO_BIN_KERNELS_SHA256=<sha256 of the zip>`; no need to edit the CMake file.
   - Without the hash, the download is not verified, and configuration prints a warning with the hash of the downloaded zip.
 - **No download.** Add `-DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF`, then extract the library from the zip downloaded from the URL above and put it alongside the executables yourself.
