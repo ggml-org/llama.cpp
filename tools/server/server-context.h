@@ -12,6 +12,7 @@
 #include <set>
 
 struct server_context_impl; // private implementation
+struct mtmd_helper_video_decoder; // see mtmd-helper.h
 
 struct server_context_meta {
     std::string build_info;
@@ -30,6 +31,7 @@ struct server_context_meta {
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
+    int n_ubatch;
     enum llama_pooling_type pooling_type;
 
     // chat params
@@ -74,7 +76,7 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
-    // terminate main loop (will unblock start_loop)
+    // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
     // get the underlaying llama_context, can return nullptr if sleeping
@@ -90,6 +92,10 @@ struct server_context {
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
+
+    // decode video with a custom decoder instead of ffmpeg, the decoder must outlive the server
+    // note: must be set before load_model() is called
+    void set_video_decoder(const mtmd_helper_video_decoder * decoder);
 };
 
 

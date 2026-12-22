@@ -22,11 +22,24 @@ Identify what actually changed and which area checklists below apply. Run `git d
 - `ggml/` (any backend, op, or `ggml.h`) -> **ggml / backend**
 - `include/llama.h` and other public headers -> **Public API**
 - `tools/server/` -> **Server**
-- `tools/ui/` (or the legacy `tools/server/webui/`) -> **WebUI**
+- `ui/apps/chat/` (or the legacy `tools/ui/`, `tools/server/webui/`) -> **Llama Chat**
 - `tests/`, `tools/server/tests/`, or any other added/changed test -> **Tests**
 - anything else, plus all of the above -> **General** (always runs)
 
-Always run the **Scope and quick-reject gate**, the **Security review**, and the **General** checklist. Run each area checklist whose paths were touched. Additionally, if the diff introduces a new component, subsystem, or piece of infrastructure (a new file/class/module, a new abstraction, or hand-rolled machinery), run the **Approach and design** review. Tell the user which checklists you're running and why.
+Some areas have a developer README that documents internals and conventions the review must enforce. If the diff touches one of these areas, read the matching file into context before reviewing (required, not optional):
+
+- `tools/server/` -> [tools/server/README-dev.md](../../tools/server/README-dev.md)
+- `tools/mtmd/` -> [tools/mtmd/README-dev.md](../../tools/mtmd/README-dev.md)
+
+Always run the **Prior review context** step, the **Scope and quick-reject gate**, the **Security review**, and the **General** checklist. Run each area checklist whose paths were touched. Additionally, if the diff introduces a new component, subsystem, or piece of infrastructure (a new file/class/module, a new abstraction, or hand-rolled machinery), run the **Approach and design** review. Tell the user which checklists you're running and why.
+
+## Prior review context (always)
+
+Maintainers tend to repeat the same comments on the same parts of the code. Before reviewing, find out what they said last time so this diff doesn't repeat a mistake that was already flagged.
+
+- For each touched file (or the hot spots in a large diff), find recent PRs that changed the same code: `git log --oneline -n 20 -- <file>` (merged PR numbers appear as `(#NNNNN)` in the subject), and `git blame -L <start>,<end> master -- <file>` for the exact lines being changed. For in-flight work, `gh pr list --state all --search "<file or symbol>"`.
+- Read the reviewer feedback on the most relevant few: `gh pr view <n> --comments` for the conversation and `gh api repos/ggml-org/llama.cpp/pulls/<n>/comments` for inline review comments.
+- Note recurring reviewer requests and frequently-occurring mistakes for this area (e.g. a helper that should be reused, a naming or layering rule, a backend that keeps getting broken, a test that is always asked for), then check the current diff against each one. Report a match as a finding and cite the earlier PR so the user can read the original context.
 
 ## Scope and quick-reject gate (always)
 
@@ -35,7 +48,13 @@ These are the patterns that get PRs closed without a full review. Check them fir
 - Is there a prior issue/discussion for this? Features are supposed to start as an issue, not a PR (`CONTRIBUTING.md`). If this is a nontrivial feature with no linked issue, flag it and suggest opening one first.
 - Is it a duplicate of existing/in-flight work? Suggest `gh search prs` / `gh search issues` for the feature. Many closed PRs were duplicates of something already queued.
 - Is it self-contained and single-purpose? Multiple unrelated changes/optimizations bundled together get sent back to be split. Flag unrelated changes and suggest separate PRs.
+- Is the scope as small as it can be? This matters most for routine work, like adding a model or fixing a small bug: change only what the task needs. Each of these areas normally gets its own PR; flag a PR that mixes two of them:
+  - New model support (conversion, `src/models/`, arch and hparams).
+  - ggml backend changes. Exception: new CPU ops needed by a new model can go in the same PR as the model. CUDA, Metal, Vulkan, etc. go in follow-up PRs.
+  - Jinja engine changes (`common/jinja`). These are almost always a dedicated PR, even when a new model needs them.
+- For a new model, the first PR should focus on making it run correctly in the basic case. More complex work, like model state save/load, perf or memory usage improvements, or anything that changes a large part of the code, should go in follow-up PRs.
 - Does it touch multiple ggml backends at once? Initial support should be CPU-only, other backends as follow-ups (`CONTRIBUTING.md`). Flag CUDA/Metal/Vulkan/etc. changes bundled into a feature's first PR.
+- Does it add a new CLI tool (a new binary under `tools/` or `examples/`)? This is a no-go without a prior discussion with maintainers. Each new tool adds significant maintenance work and fragments the UX. Extend an existing tool instead.
 - Does it add a new `ggml_type` / quantization type? That carries a disproportionate maintenance burden and needs the full justification package (GGUF sample upload, perplexity vs FP16/BF16 and similar sizes, KL-divergence data, CPU perf numbers). Absent that, it will be rejected regardless of code quality.
 - Is it invasive - new subsystem, core-API reshaping, changes to shared graph/sampler code that other models don't need? Flag it and suggest a discussion with maintainers before investing further.
 - Does it add a model-specific CLI argument to any binary (`common/arg.cpp`, tools, examples) or conversion script (`convert_*.py`)? Not allowed - model-specific behavior must come from GGUF metadata or be detected automatically, not from a per-model flag.
@@ -77,6 +96,7 @@ Run this whenever the diff adds a new component, subsystem, or piece of infrastr
 See the `add-new-model` skill and `docs/development/HOWTO-add-model.md` for the full workflow; this is the review-time subset that reviewers most often catch:
 
 - Don't branch on `model.arch` when the real dependency is a config/capability value - gate on the hparam/capability, not the architecture enum.
+- Keep the code clean and follow the existing patterns. No hacks or extra branches just to load GGUFs made by a fork or another unofficial converter; only GGUFs from the official conversion scripts are supported.
 - If the model is a close variant of an existing arch, is the delta justified? Prefer reusing or subclassing the existing arch/model class over duplicating it. A near-duplicate class or `src/models/<name>.cpp` will be asked to merge with its sibling.
 - New tensor names go through `tensor_mapping.py`, not ad-hoc name matching.
 - For QKV, split the *activation* with `ggml_view`, not the *weight* tensor; rely on ggml broadcasting instead of manually duplicating tensors.
@@ -87,6 +107,7 @@ See the `add-new-model` skill and `docs/development/HOWTO-add-model.md` for the 
 - Don't hack RoPE with a custom sin/cos implementation. If `ggml_rope_ext` genuinely can't express it, that's an issue for discussion, not a PR.
 - In `src/models/`, apply RoPE with `build_rope(cur, pos, il)`, not a direct `ggml_rope_ext`/`ggml_rope_multi` call (see #31683). Per-layer differences go in a `get_rope_params` override: the KV-cache K-shift reads the same params, so a direct call lets the graph and the shift drift apart. The remaining direct calls (deepseek4/41, dflash, sensenova-u1) are not a pattern to copy.
 - Test the quantized-KV path (`-ctk`/`-ctv q8_0`), not just default f16 - new speculative/attention features silently break there.
+- New decision model (`/v1/systemone`): run `scripts/server-test-decision.py -- -m <model.gguf> [--mmproj <mmproj.gguf>]` and report the result. It sends many request shapes (long prompts, many questions and options, images, audio, concurrent requests) with `GGML_SCHED_DEBUG_REALLOC=1`, so a graph realloc or crash shows up. Add a tiny model of it to `TINY_DECISION_MODELS` in `tools/server/tests/utils.py` so the server tests cover it.
 - Preserve existing explanatory comments about model-specific quirks when copying code; note the provenance ("copied from X, with Y added").
 - Remove dead code/branches left over from adapting a reference implementation.
 
@@ -118,10 +139,11 @@ Public API changes carry a higher bar than internal ones (`CONTRIBUTING.md`). Re
 - Is the feature within server's defined scope? Check `tools/server/README-dev.md` - out-of-scope features get declined.
 - Security: don't trust client-supplied headers (e.g. `X-Forwarded-For`) or add footguns; things like IP allowlisting belong at a reverse proxy unless there's a trusted-proxy design.
 - Wire new behavior into the existing request/response and checkpoint paths correctly; watch for resource leaks across requests.
+- Keep `server.cpp` clean: it only calls the highest-level functions (route registration, startup, shutdown). Feature logic goes into the matching `server-*.cpp` file, not into `server.cpp`.
 
-## WebUI (`tools/ui/`)
+## Llama Chat (`ui/apps/chat/`)
 
-These apply only to changes under `tools/ui/` (formerly `tools/server/webui/`) - the SvelteKit + Svelte 5 frontend. They are frontend conventions, not repo-wide ones, so do not apply them to C++ or other tool code.
+These apply only to changes under `ui/apps/chat/` (formerly `tools/ui/`, `tools/server/webui/`) - the SvelteKit + Svelte 5 frontend. They are frontend conventions, not repo-wide ones, so do not apply them to C++ or other tool code.
 
 The dominant review theme in this area is placement: most accepted nits are about putting a value, function, or piece of logic in the layer where it belongs.
 
@@ -192,7 +214,7 @@ Adjacent data-shape rule: empty string is not a valid "unset" initial state - us
 - Sanitize anything rendered from model or remote data: the rehype/`{@html}` pipeline, SVG content, and URLs (use the `$lib/utils` URL sanitizer rather than ad-hoc checks or a third-party lib for trivial cases).
 - Proxy headers and agent/tool filesystem access are security boundaries - scope enforcement (e.g. browse-root sandboxing) must be validated end-to-end, not just in the UI; loop in server reviewers for the C++ side.
 
-### PR hygiene specific to `tools/ui`
+### PR hygiene specific to `ui/apps/chat`
 
 - Build artifacts are not committed - the UI is built by CI (`.github/workflows/ui-build.yml`) and downloaded/bundled at release time. `npm run build` must still succeed locally; a red UI build job is blocking.
 - `npm run lint && npm run check` (and `npm run format`) must pass; a failing Storybook test is blocking.
@@ -230,7 +252,11 @@ Enforce the `AGENTS.md` / `CONTRIBUTING.md` coding and naming guidelines on ever
 - 4-space indentation, brackets on the same line, `void * ptr`, `int & a`, no trailing whitespace; match the surrounding style.
 - Before pushing the PR, run the code style check and editorconfig check locally (see `.github/workflows/code-style.yml` and `.github/workflows/editorconfig.yml`). If the change touches Python code, also run the Python type check (`.github/workflows/python-type-check.yml`).
 - Reuse existing infrastructure over introducing new components; no new third-party dependencies, extra headers, or files unless clearly justified.
+- Before adding a new source file, check if the feature relates to an existing file. If it does, extend that file. A big file is fine: maintainers refactor periodically, once the feature is mature and the right split is clear.
 - Keep it simple: a simpler change doing 90% is often preferable to a complex one doing 100%. Flag unnecessary templates/fancy STL; basic `for` loops are fine here.
+- Avoid `mutable` unless it is absolutely needed. Flag a `mutable` member used to work around `const` instead of fixing the design.
+- Code shared by many models (graph helpers, `llama-graph`, KV cache, `llama-model` loading, sampling, chat parsing, etc.) can break models other than the target. Do a static check of every caller, and test the affected models with real weights or at least with a slice (see the `slice-model` skill). The PR description must state explicitly which models were tested this way. A missing test or statement is a blocking finding.
+- Perf changes: the PR description must include reproducible steps and full `llama-bench` / `llama-perplexity` (or equivalent) output in a collapsible `<details>` block, plus the hardware and backend used. Flag headline-style or overstated claims, and gains measured on one setup presented as general.
 - Every added line should be something the contributor can explain and defend to a reviewer without AI help - flag anything that looks copied-in without understanding.
 - `Co-authored-by:` must be reserved for human co-authors; AI contributions (claude, cursor, codex, etc.) must use `Assisted-by:`; if this point is violated, it's a blocking finding.
 - Any mentions of Minja must be treated as blocking; see `AGENTS.md` for why.

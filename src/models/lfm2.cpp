@@ -134,6 +134,15 @@ void llama_model_lfm2::load_arch_tensors(llama_model_loader &) {
     dense_2_out_layers_b = create_tensor(tn(LLM_TENSOR_DENSE_2_OUT, "bias"),   {hparams.n_embd_out()        }, TENSOR_NOT_REQUIRED);
 }
 
+llama_memory_i * llama_model_lfm2::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the non-causal decision graph reads the whole prompt in one batch, nothing is kept
+    if (!hparams.causal_attn && hparams.n_layer_decision > 0) {
+        return nullptr;
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 llama_rope_params llama_model_lfm2::get_rope_params(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params(cparams, il);
 
@@ -184,7 +193,7 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
         k = build_rope(k, inp_pos, il);
 
         cur = build_attn(inp_attn,
-                model.layers[il].wo, NULL, model.layers[il].wo_s,
+                model.layers[il].wo, NULL,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
 
         cb(cur, "model.layers.{}.self_attn.out_proj", il);
@@ -247,12 +256,10 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (!cparams.embeddings) {
-        cur = build_lora_mm(model.output, cur, model.output_s);
-        cb(cur, "result_output", -1);
+    cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
 
-        res->t_logits = cur;
-    }
+    res->t_logits = cur;
 }
 
 // media entries (an image or audio prefix) are embeddings, text entries are tokens
@@ -396,7 +403,7 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
             k = build_rope(k, inp_pos, il);
 
             cur = build_attn(inp_attn[0],
-                    layer.wo, NULL, layer.wo_s,
+                    layer.wo, NULL,
                     q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
             cb(cur, "model.layers.{}.self_attn.out_proj", il);
         }
@@ -405,9 +412,9 @@ llama_model_lfm2::graph_decision::graph_decision(const llm_graph_params & params
 
         ggml_tensor * ffn_out = build_norm(cur, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
         ffn_out = build_ffn(ffn_out,
-                layer.ffn_up,   NULL, layer.ffn_up_s,
-                layer.ffn_gate, NULL, layer.ffn_gate_s,
-                layer.ffn_down, NULL, layer.ffn_down_s,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
+                layer.ffn_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
 
         cur = ggml_add(ctx0, cur, ffn_out);
@@ -448,7 +455,7 @@ ggml_tensor * llama_model_lfm2::graph_decision::build_decision_head(
             auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, hparams.n_head(il), hparams.n_head_kv(il), il);
 
             cur = build_attn(inp_attn,
-                        layer.wo, layer.wo_b, layer.wo_s,
+                        layer.wo, layer.wo_b,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
             cb(cur, "kqv_out", il);
 
@@ -464,9 +471,9 @@ ggml_tensor * llama_model_lfm2::graph_decision::build_decision_head(
             cb(cur, "ffn_norm", il);
 
             cur = build_ffn(cur,
-                    layer.ffn_up,   layer.ffn_up_b,   NULL,
-                    NULL,           NULL,             NULL,
-                    layer.ffn_down, layer.ffn_down_b, NULL,
+                    layer.ffn_up,   layer.ffn_up_b,
+                    NULL,           NULL,
+                    layer.ffn_down, layer.ffn_down_b,
                     NULL,
                     LLM_FFN_RELU,
                     LLM_FFN_SEQ, il);

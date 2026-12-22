@@ -455,7 +455,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 std::string type = json_value(block, "type", std::string());
 
                 if (type == "text") {
-                    converted_content.push_back(block);
+                    converted_content.push_back({{"type", "text"}, {"text", json_value(block, "text", std::string())}});
                 } else if (type == "thinking") {
                     reasoning_content += json_value(block, "thinking", std::string());
                 } else if (type == "image") {
@@ -573,7 +573,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
             if (!converted_content.empty() || has_tool_calls || !reasoning_content.empty()) {
                 json new_msg = {{"role", role}};
-                if (!converted_content.empty()) {
+                if (converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text") {
+                    new_msg["content"] = converted_content[0].at("text");
+                } else if (!converted_content.empty()) {
                     new_msg["content"] = converted_content;
                 } else if (has_tool_calls || !reasoning_content.empty()) {
                     new_msg["content"] = "";
@@ -624,7 +626,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             std::string type = json_value(tc, "type", std::string());
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
-            } else if (type == "any" || type == "tool") {
+            } else if (type == "tool") {
+                oai_body["tool_choice"] = {
+                    {"type", "function"},
+                    {"function", {{"name", tc.at("name")}}},
+                };
+            } else if (type == "any") {
                 oai_body["tool_choice"] = "required";
             }
         }
@@ -656,6 +663,15 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (thinking_type == "enabled") {
             int budget_tokens = json_value(thinking, "budget_tokens", 10000);
             oai_body["thinking_budget_tokens"] = budget_tokens;
+        }
+    }
+
+    // Handle Anthropic-specific output_config param
+    if (body.contains("output_config")) {
+        json output_config = json_value(body, "output_config", json::object());
+        std::string effort = json_value(output_config, "effort", std::string());
+        if (!effort.empty()) {
+            oai_body["reasoning_effort"] = effort;
         }
     }
 
@@ -712,7 +728,8 @@ json convert_transcriptions_to_chatcmpl(
         const json & inp_body,
         const common_chat_templates * tmpls,
         const std::map<std::string, uploaded_file> & in_files,
-        std::vector<raw_buffer> & out_files) {
+        std::vector<raw_buffer> & out_files,
+        bool force_pure_content) {
     // TODO @ngxson : this function may need to be improved in the future
     // handle input files
     out_files.clear();
@@ -730,23 +747,55 @@ json convert_transcriptions_to_chatcmpl(
     if (response_format != "json") {
         throw std::invalid_argument("Only 'json' response_format is supported for transcription");
     }
-    const common_chat_prompt_preset preset = common_chat_get_asr_prompt(tmpls, language);
-    if (prompt.empty()) {
+    common_chat_prompt_preset preset = common_chat_get_asr_prompt(tmpls, language, 0.0, prompt);
+    if (preset.needs_audio_length) {
+        mtmd_helper_media_meta meta;
+        if (mtmd_helper_get_media_meta(out_files[0].data(), out_files[0].size(), mtmd_helper_init_opt_default(), &meta) != 0 ||
+                meta.type != MTMD_HELPER_MEDIA_TYPE_AUDIO || meta.duration < 0) {
+            throw std::invalid_argument("the input file is not a supported audio file");
+        }
+        preset = common_chat_get_asr_prompt(tmpls, language, meta.duration, prompt);
+    }
+    if (prompt.empty() || preset.has_context) {
         prompt = preset.user;
     }
     if (!language.empty() && !preset.has_language) {
         prompt += string_format(" (language: %s)", language.c_str());
     }
-    prompt += get_media_marker();
+    // the media marker part is only accepted with allow_media_marker_parts in oaicompat_chat_params_parse()
+    json content = json::array();
+    auto add_media = [&]() { content.push_back({{"type", "media_marker"}, {"text", get_media_marker()}}); };
+    if (preset.media_first) {
+        add_media();
+    }
+    if (!prompt.empty()) {
+        content.push_back({{"type", "text"}, {"text", prompt}});
+    }
+    if (!preset.media_first) {
+        add_media();
+    }
 
     json messages = json::array();
     if (!preset.system.empty()) {
         messages.push_back({{"role", "system"}, {"content", preset.system}});
     }
-    messages.push_back({{"role", "user"}, {"content", prompt}});
+    messages.push_back({{"role", "user"}, {"content", content}});
+    // the pure content parser does not continue a prefill, so let the model detect the language
+    if (force_pure_content) {
+        preset.assistant_prefix.clear();
+    }
+    if (!preset.assistant_prefix.empty()) {
+        messages.push_back({{"role", "assistant"}, {"content", preset.assistant_prefix}});
+    }
 
     json chatcmpl_body = inp_body; // copy all fields
     chatcmpl_body["messages"] = messages;
+    if (!preset.assistant_prefix.empty()) {
+        // continue the prefix also with --no-prefill-assistant or client fields, and parse it out of the transcript
+        chatcmpl_body["continue_final_message"] = true;
+        chatcmpl_body["add_generation_prompt"]  = false;
+        chatcmpl_body["reasoning_format"]       = "auto";
+    }
 
     // because input from form-data, everything is string, we need to correct the types here
     std::string stream = json_value(inp_body, "stream", std::string("false"));
@@ -788,10 +837,6 @@ json convert_speech_to_tts(const json & inp_body) {
         tts_body["stream"] = true;
     } else if (!stream_format.empty()) {
         throw std::invalid_argument("Only 'audio' stream_format is supported for speech");
-    }
-
-    if (json_value(inp_body, "speed", 1.0) != 1.0) {
-        throw std::invalid_argument("'speed' is not supported for speech");
     }
 
     if (!json_value(inp_body, "instructions", std::string()).empty()) {

@@ -8,6 +8,7 @@
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
+#include "llama-cpp.h"
 #include "../src/llama-ext.h"
 
 // fix problem with std::min and std::max
@@ -48,7 +49,7 @@ std::string mtmd_format(const char * fmt, ...) {
 }
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 4
+#define MTMD_SERIALIZATION_VERSION 5
 
 // oldest compat version that can be loaded
 #define MTMD_SERIALIZATION_VERSION_MIN 2
@@ -137,6 +138,7 @@ void mtmd_image_f32::serialize(mtmd_serialization & ser) const {
     ser.write((int32_t)anyres.orig_ny);
     ser.write((int32_t)nx_);
     ser.write((int32_t)ny_);
+    ser.write(audio_n_ctx);
 }
 void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
     add_viewsep = ser.read<bool>();
@@ -155,6 +157,12 @@ void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
     }
     nx_ = ser.read<int32_t>();
     ny_ = ser.read<int32_t>();
+    if (ser.version >= 5) {
+        audio_n_ctx = ser.read<int32_t>();
+        if (audio_n_ctx < 0 || audio_n_ctx > nx_) {
+            throw std::runtime_error("invalid audio_n_ctx");
+        }
+    }
     buf.clear(); // always a placeholder after loading
 }
 
@@ -196,6 +204,7 @@ struct mtmd_bitmap {
     std::shared_ptr<const mtmd_gen_ref> gen_ref; // gen-side reference of a predefined voice, if any
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
     bool is_video  = false; // see mtmd_bitmap_set_is_video()
+    std::string transcript; // see mtmd_bitmap_set_transcript()
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -544,8 +553,22 @@ struct mtmd_input_chunks {
 struct mtmd_batch {
     mtmd_context * ctx;
     std::vector<const mtmd_input_chunk *> entries;
-    std::vector<float> output_embd; // aggregated output embedding for the whole batch
+    mtmd_output output;
+    bool encoded = false;
     mtmd_batch(mtmd_context * ctx): ctx(ctx) {}
+    int32_t output_offset(const mtmd_input_chunk * chunk) const {
+        if (!encoded) {
+            return -1;
+        }
+        int32_t offset = 0;
+        for (const auto * entry : entries) {
+            if (entry == chunk) {
+                return offset;
+            }
+            offset += mtmd_input_chunk_get_n_tokens(entry);
+        }
+        return -1;
+    }
     int32_t n_tokens() const {
         int32_t n = 0;
         for (const auto * chunk : entries) {
@@ -606,6 +629,207 @@ static bool cbx_is_mtl(const mtmd_model & model) {
     return model.cbx_read_tensor("a.cenc.perceiver.pre_attention_query", nullptr, 0) > 0;
 }
 
+// a stage of the mmproj that is a libllama text model: its layers are stored under a prefix, with the libllama names
+// libllama loads them from a synthetic GGUF: gdst holds the arch hparams, the tensor data is read from the mmproj file
+struct mtmd_owned_llama_source {
+    std::ifstream f;
+    std::map<std::string, std::pair<size_t, size_t>> tensors; // name in the synthetic model -> offset and size in the mmproj
+};
+
+static void mtmd_owned_llama_set_tensor_data(ggml_tensor * t, void * user_data) {
+    auto * src = (mtmd_owned_llama_source *) user_data;
+    std::vector<uint8_t> buf(ggml_nbytes(t), 0);
+    const std::string name = t->name;
+    auto it = src->tensors.find(name);
+    if (it != src->tensors.end()) {
+        if (it->second.second != buf.size()) {
+            throw std::runtime_error(mtmd_format("unexpected size of %s", t->name));
+        }
+        src->f.seekg((std::streamoff) it->second.first, std::ios::beg);
+        if (!src->f.read((char *) buf.data(), (std::streamsize) buf.size())) {
+            throw std::runtime_error(mtmd_format("failed to read %s", t->name));
+        }
+    } else {
+        // optional tensors that libllama creates by itself, give them neutral values (scale = 1, dense_2 = identity, others = 0)
+        // any other missing tensor is an error: a weight left at 0 gives wrong output without any error
+        // (e.g. a model built from metadata has separate q, k, v and no fused qkv)
+        auto ends_with = [&](const char * suffix) {
+            const size_t n = strlen(suffix);
+            return name.size() >= n && name.compare(name.size() - n, n, suffix) == 0;
+        };
+        const bool optional = ends_with("scale") || ends_with(".bias") || name == "dense_2.weight" ||
+                              name == "cls.output.weight" || // Qwen3 reranking head, unused by YuE2 NAR
+                              name == "rope_freqs.weight" || // granite, voxcpm2 residual LM
+                              name == "token_embd.weight" || name == "output.weight"; // inputs are embedding rows, outputs are hidden states
+        if (!optional || t->type != GGML_TYPE_F32) {
+            throw std::runtime_error(mtmd_format("tensor %s is missing from the mmproj", t->name));
+        }
+        float * w = (float *) buf.data();
+        if (ends_with("scale") || name == "rope_freqs.weight") {
+            std::fill(w, w + ggml_nelements(t), 1.0f);
+        } else if (name == "dense_2.weight") {
+            GGML_ASSERT(t->ne[0] == t->ne[1]);
+            for (int64_t i = 0; i < t->ne[0]; i++) {
+                w[i * t->ne[0] + i] = 1.0f;
+            }
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
+// the layers are the tensors "<prefix>blk.*" and "<prefix>output_norm.*" of the mmproj, n_tensors receives their count
+static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_t device, gguf_context * gdst, const std::string & prefix, size_t & n_tensors) {
+    ggml_context * meta = nullptr;
+    gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
+    gguf_context_ptr gsrc(gguf_init_from_file(fname, gparams));
+    ggml_context_ptr meta_ptr(meta);
+    if (!gsrc) {
+        throw std::runtime_error(mtmd_format("failed to read %s", fname));
+    }
+
+    mtmd_owned_llama_source src;
+    for (int64_t i = 0; i < gguf_get_n_tensors(gsrc.get()); i++) {
+        const std::string name = gguf_get_tensor_name(gsrc.get(), i);
+        if (name.rfind(prefix + "blk.", 0) != 0 && name.rfind(prefix + "output_norm.", 0) != 0) {
+            continue;
+        }
+        // the synthetic model only takes the type from here, the shapes come from the hparams
+        ggml_tensor t = *ggml_get_tensor(meta, name.c_str());
+        ggml_set_name(&t, name.substr(prefix.size()).c_str());
+        gguf_add_tensor(gdst, &t);
+        src.tensors[t.name] = { gguf_get_data_offset(gsrc.get()) + gguf_get_tensor_offset(gsrc.get(), i), ggml_nbytes(&t) };
+    }
+    n_tensors = src.tensors.size();
+    src.f = open_ifstream_binary(fname);
+    if (!src.f) {
+        throw std::runtime_error(mtmd_format("failed to open %s", fname));
+    }
+
+    llama_model_params mparams = llama_model_default_params();
+    std::vector<ggml_backend_dev_t> devs;
+    if (device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        devs = { device, nullptr };
+        mparams.devices      = devs.data();
+        mparams.n_gpu_layers = -1;
+    } else {
+        mparams.n_gpu_layers = 0;
+    }
+    llama_model * model = llama_model_init_from_user(gdst, mtmd_owned_llama_set_tensor_data, &src, mparams);
+    if (!model) {
+        throw std::runtime_error(mtmd_format("failed to load the layers under %s", prefix.c_str()));
+    }
+    return model;
+}
+
+// yue2: the NAR layers are a qwen3 text model
+static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams) {
+    const llm_arch arch = LLM_ARCH_QWEN3;
+    gguf_context_ptr gdst(gguf_init_empty());
+    auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
+    gguf_set_val_str(gdst.get(), key(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llama_arch_name(arch));
+    gguf_set_val_str(gdst.get(), key(LLM_KV_TOKENIZER_MODEL).c_str(),       "none");
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_VOCAB_SIZE).c_str(),                    1);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_CONTEXT_LENGTH).c_str(),                mtmd_graph_yue2_gen::n_ctx_max);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_EMBEDDING_LENGTH).c_str(),              hparams.n_embd);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_FEED_FORWARD_LENGTH).c_str(),           hparams.n_ff);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_BLOCK_COUNT).c_str(),                   hparams.n_layer);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_ATTENTION_HEAD_COUNT).c_str(),          hparams.n_head);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(),       hparams.n_head_kv);
+    gguf_set_val_f32(gdst.get(), key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS).c_str(),   hparams.eps);
+    gguf_set_val_f32(gdst.get(), key(LLM_KV_ROPE_FREQ_BASE).c_str(),                mtmd_graph_yue2_gen::rope_theta);
+
+    size_t n_tensors = 0;
+    llama_model * model = mtmd_owned_llama_load(fname, device, gdst.get(), "a.gen.nar.", n_tensors);
+    if (n_tensors != (size_t) hparams.n_layer * 11 + 1) {
+        llama_model_free(model);
+        throw std::runtime_error("yue2: unexpected NAR tensors in the mmproj");
+    }
+    return model;
+}
+
+// tiny-voca: the prosody and acoustic stacks, same arch as the text model
+static llama_model * mtmd_tiny_voca_stack_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams, const char * prefix, int n_layer) {
+    const llm_arch arch = LLM_ARCH_TINY_VOCA;
+    gguf_context_ptr gdst(gguf_init_empty());
+    auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
+    gguf_set_val_str(gdst.get(), key(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llama_arch_name(arch));
+    gguf_set_val_str(gdst.get(), key(LLM_KV_TOKENIZER_MODEL).c_str(),       "none");
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_VOCAB_SIZE).c_str(),                    1);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_CONTEXT_LENGTH).c_str(),                mtmd_graph_tiny_voca::n_max_frames);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_EMBEDDING_LENGTH).c_str(),              hparams.n_embd);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_FEED_FORWARD_LENGTH).c_str(),           hparams.n_ff);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_BLOCK_COUNT).c_str(),                   n_layer);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_ATTENTION_HEAD_COUNT).c_str(),          hparams.n_head);
+    gguf_set_val_u32(gdst.get(), key(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(),       hparams.n_head);
+    gguf_set_val_f32(gdst.get(), key(LLM_KV_ATTENTION_LAYERNORM_EPS).c_str(),       hparams.eps);
+    gguf_set_val_f32(gdst.get(), key(LLM_KV_ROPE_FREQ_BASE).c_str(),                mtmd_graph_tiny_voca::rope_theta);
+    gguf_set_val_bool(gdst.get(), key(LLM_KV_ATTENTION_CAUSAL).c_str(),             false);
+
+    size_t n_tensors = 0;
+    llama_model * model = mtmd_owned_llama_load(fname, device, gdst.get(), prefix, n_tensors);
+    if (n_tensors != (size_t) n_layer * 18 + 2) {
+        llama_model_free(model);
+        throw std::runtime_error(mtmd_format("tiny_voca: unexpected tensors under %s in the mmproj", prefix));
+    }
+    return model;
+}
+
+// voxcpm2: the residual LM is a granite text model with RoPE off, its sizes come from the tensor shapes
+static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams) {
+    using g = mtmd_graph_voxcpm2_gen;
+    ggml_context * meta = nullptr;
+    gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
+    gguf_context_ptr gsrc(gguf_init_from_file(fname, gparams));
+    ggml_context_ptr meta_ptr(meta);
+    if (!gsrc) {
+        throw std::runtime_error(mtmd_format("failed to read %s", fname));
+    }
+    auto shape = [&](const char * name) {
+        const ggml_tensor * t = ggml_get_tensor(meta, name);
+        if (!t) {
+            throw std::runtime_error(mtmd_format("voxcpm2: missing tensor %s", name));
+        }
+        return t;
+    };
+    uint32_t n_layer = 0;
+    while (ggml_get_tensor(meta, mtmd_format("a.gen.res.blk.%u.attn_norm.weight", n_layer).c_str())) {
+        n_layer++;
+    }
+    const ggml_tensor * q    = shape("a.gen.res.blk.0.attn_q.weight");
+    const ggml_tensor * k    = shape("a.gen.res.blk.0.attn_k.weight");
+    const ggml_tensor * gate = shape("a.gen.res.blk.0.ffn_gate.weight");
+    if (q->ne[1] % g::head_dim != 0 || k->ne[1] % g::head_dim != 0) {
+        throw std::runtime_error(mtmd_format("voxcpm2: the residual LM heads are not of size %d", g::head_dim));
+    }
+
+    const llm_arch arch = LLM_ARCH_GRANITE;
+    gguf_context_ptr gdst(gguf_init_empty());
+    gguf_context * dst = gdst.get();
+    auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
+    gguf_set_val_str (dst, key(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llama_arch_name(arch));
+    gguf_set_val_str (dst, key(LLM_KV_TOKENIZER_MODEL).c_str(),       "none");
+    gguf_set_val_u32 (dst, key(LLM_KV_VOCAB_SIZE).c_str(),                    1);
+    gguf_set_val_u32 (dst, key(LLM_KV_CONTEXT_LENGTH).c_str(),                g::n_ctx_res);
+    gguf_set_val_u32 (dst, key(LLM_KV_EMBEDDING_LENGTH).c_str(),              (uint32_t) q->ne[0]);
+    gguf_set_val_u32 (dst, key(LLM_KV_FEED_FORWARD_LENGTH).c_str(),           (uint32_t) gate->ne[1]);
+    gguf_set_val_u32 (dst, key(LLM_KV_BLOCK_COUNT).c_str(),                   n_layer);
+    gguf_set_val_u32 (dst, key(LLM_KV_ATTENTION_HEAD_COUNT).c_str(),          (uint32_t) (q->ne[1] / g::head_dim));
+    gguf_set_val_u32 (dst, key(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(),       (uint32_t) (k->ne[1] / g::head_dim));
+    gguf_set_val_u32 (dst, key(LLM_KV_ATTENTION_KEY_LENGTH).c_str(),          g::head_dim); // kv_channels, may differ from n_embd / n_head
+    gguf_set_val_u32 (dst, key(LLM_KV_ATTENTION_VALUE_LENGTH).c_str(),        g::head_dim);
+    gguf_set_val_f32 (dst, key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS).c_str(),   hparams.eps);
+    gguf_set_val_f32 (dst, key(LLM_KV_LOGIT_SCALE).c_str(),                   1.0f);
+    gguf_set_val_bool(dst, key(LLM_KV_ROPE_SCALING_FINETUNED).c_str(),        false);
+
+    size_t n_tensors = 0;
+    llama_model * model = mtmd_owned_llama_load(fname, device, dst, "a.gen.res.", n_tensors);
+    if (n_tensors != (size_t) n_layer * 9 + 1) {
+        llama_model_free(model);
+        throw std::runtime_error("voxcpm2: unexpected residual LM tensors in the mmproj");
+    }
+    return model;
+}
+
 struct mtmd_context {
     // must outlive the subcontexts below
     mtmd_models models;
@@ -616,10 +840,23 @@ struct mtmd_context {
 
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
-    std::vector<float> out_embd; // image embedding vector
+    mtmd_output output;
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
+
+    // yue2: the NAR layers, run on a llama_context of their own, see mtmd_gen_flow_yue2()
+    llama_model_ptr       yue2_nar;
+    llama_flash_attn_type yue2_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+    // voxcpm2: the residual LM, each gen state has a llama_context of it, see mtmd_gen_code_voxcpm2()
+    llama_model_ptr       voxcpm2_res;
+    llama_flash_attn_type voxcpm2_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+    // tiny-voca: the frame stacks, run on llama_contexts of their own, see mtmd_gen_wav_tiny_voca()
+    llama_model_ptr       tiny_voca_prosody;
+    llama_model_ptr       tiny_voca_acoustic;
+    llama_flash_attn_type tiny_voca_flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
     // gen-side reference data of the last encoded chunk (chatterbox), see mtmd_gen_state_set_ref()
     mtmd_gen_ref gen_ref;
@@ -754,6 +991,21 @@ struct mtmd_context {
         if (models.gen_a) {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
         }
+        if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
+            yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
+            yue2_flash_attn = ctx_params.flash_attn_type;
+        }
+        if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_VOXCPM2_GEN && !no_alloc) {
+            voxcpm2_res.reset(mtmd_voxcpm2_res_load(mmproj_fname, device, models.gen_a->hparams));
+            voxcpm2_flash_attn = ctx_params.flash_attn_type;
+        }
+        if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_TINY_VOCA && !no_alloc) {
+            using g = mtmd_graph_tiny_voca;
+            const auto & hp = models.gen_a->hparams;
+            tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
+            tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
+            tiny_voca_flash_attn = ctx_params.flash_attn_type;
+        }
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
@@ -763,18 +1015,23 @@ struct mtmd_context {
         }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd
+        // deepstack vision rows are wider (e.g. Qwen3-Omni); the audio rows are zero-padded to that width
         if (ctx_v && ctx_a) {
             int n_embd_v = ctx_v->model.n_mmproj_embd();
             int n_embd_a = ctx_a->model.n_mmproj_embd();
-            if (n_embd_v != n_embd_a) {
+            if (n_embd_a <= 0) {
                 throw std::runtime_error(mtmd_format(
-                    "mismatch between vision and audio mmproj (n_embd_v = %d, n_embd_a = %d)\n",
+                    "invalid audio mmproj, its width is %d\n", n_embd_a));
+            }
+            if (n_embd_v != (int64_t) n_embd_a * (1 + ctx_v->model.n_deepstack_layers)) {
+                throw std::runtime_error(mtmd_format(
+                    "mismatch between vision and audio mmproj (n_embd_v = %d, n_embd_a = %d),"
+                    " the vision width must be the audio width times (1 + deepstack layers of the vision model)\n",
                     n_embd_v, n_embd_a));
             }
         }
 
-        // since we already validate n_embd of vision and audio mmproj,
-        // we can safely assume that they are the same
+        // the vision width is the row width of the context, the audio rows are padded to it
         // a gen-only mmproj is validated below
         int n_embd_mmproj = ctx_v || ctx_a ? (ctx_v ? ctx_v : ctx_a)->model.n_mmproj_embd() : n_embd_text;
         if (n_embd_text > 0 && n_embd_text != n_embd_mmproj) {
@@ -796,7 +1053,19 @@ struct mtmd_context {
             init_vision();
         }
         if (ctx_a) {
-            init_audio();
+            init_audio(ctx_params.warmup);
+        }
+        if (backends->backend != backends->backend_cpu) {
+            if (batch_max_tokens > 0 && ((ctx_v && ctx_v->support_batch) || (ctx_a && ctx_a->support_batch))) {
+                const size_t row_size = sizeof(float) * (size_t) n_embd_mmproj;
+                if (row_size > SIZE_MAX / (size_t) batch_max_tokens) {
+                    throw std::runtime_error("mtmd output buffer too large");
+                }
+                backends->output_size = std::max(backends->output_size, row_size * batch_max_tokens);
+            }
+            if (ctx_params.warmup && !no_alloc) {
+                backends->reserve_output();
+            }
         }
     }
 
@@ -905,10 +1174,19 @@ struct mtmd_context {
                     img_end = "</img>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // the chat template code gives the image its own message block
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
+                    vid_beg = "<|vid_start|>";
+                    vid_end = "<|vid_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_LFM3VL:
@@ -1148,6 +1426,15 @@ struct mtmd_context {
                     img_end = "<｜hy_place▁holder▁no▁101｜>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_HY_V4_FLASH:
+                {
+                    if (text_model && pos_type != MTMD_POS_TYPE_MROPE) {
+                        throw std::runtime_error("the hy_v4_flash projector needs a text model with M-RoPE rope sections");
+                    }
+                    img_beg = "<｜hy_image▁start:opensource｜>";
+                    img_end = "<｜hy_image▁end:opensource｜>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_EXAONE4_5:
                 {
                     // <vision> ... (image embeddings) ... </vision>
@@ -1169,7 +1456,7 @@ struct mtmd_context {
         GGML_ASSERT(image_preproc != nullptr);
     }
 
-    void init_audio() {
+    void init_audio(bool warmup) {
         GGML_ASSERT(ctx_a != nullptr);
         audio_preproc.reset();
 
@@ -1188,6 +1475,19 @@ struct mtmd_context {
                     aud_end = "<|audio_eos|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_HIGGS_AUDIO:
+                {
+                    // the 4s chunks are joined in one <|audio_bos|> ... <|audio_eos|> span
+                    aud_beg = "<|audio_bos|>";
+                    aud_end = "<|audio_eos|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_higgs_audio>(models.a.get());
+                } break;
+            case PROJECTOR_TYPE_VIBEVOICE_ASR:
+                {
+                    aud_beg = "<|object_ref_start|>";
+                    aud_end = "<|object_ref_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_vibevoice_asr>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
                 {
                     aud_beg = "<|soft_audio_start|>";
@@ -1199,6 +1499,13 @@ struct mtmd_context {
                     aud_beg = "<|audio_start|>";
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(models.a.get());
+                } break;
+            case PROJECTOR_TYPE_FISH_RT_A:
+                {
+                    // see mtmd_fish_rt_encode() for the markers between the blocks
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_fish_rt>(models.a.get());
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
@@ -1213,6 +1520,7 @@ struct mtmd_context {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_whisper>(models.a.get());
                 } break;
             case PROJECTOR_TYPE_VOXTRAL_RT:
+            case PROJECTOR_TYPE_MOSHI:
                 {
                     // audio and text share positions, only usable via mtmd_audio_stream
                 } break;
@@ -1257,6 +1565,10 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_cohere_asr_v2>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_GEMMA4UA:
                 {
                     aud_beg = "<|audio>";
@@ -1280,9 +1592,25 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3tts_spk>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_ZONOS3_SPKENC:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_zonos3_spk>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_POCKETTTS_SPKENC:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_pockettts>(models.a.get());
+                } break;
+            case PROJECTOR_TYPE_FISH_S2_SPKENC:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_spk_ref>(models.a.get(), mtmd_hparams::fish_s2_max_spk_seconds);
+                } break;
+            case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_spk_ref>(models.a.get(), mtmd_hparams::voxcpm2_max_spk_seconds);
+                } break;
+            case PROJECTOR_TYPE_REVERB_SPKENC:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_spk_ref>(models.a.get(), mtmd_graph_reverb_spkenc::max_spk_seconds);
                 } break;
             case PROJECTOR_TYPE_CHATTERBOX_SPKENC:
                 {
@@ -1297,6 +1625,10 @@ struct mtmd_context {
             audio_preproc->mel_config.n_threads = n_threads;
             audio_preproc->mel_config.sched     = backends->sched.get();
             audio_preproc->initialize();
+            // only the preprocessors that use the log-mel graph fill n_fft_bins
+            if (audio_preproc->mel_config.n_fft_bins > 0 && warmup) {
+                mtmd_audio_log_mel_reserve(audio_preproc->mel_config);
+            }
         }
     }
 
@@ -1399,6 +1731,47 @@ std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::
         output.push_back({parts[i].bitmap});
     }
     return output;
+}
+
+// MiniCPM-V 4.7: the suffix after each tile. The overview is </image>, or </image><slice> when there are crops
+// a crop is </slice><slice>, </slice>\n<slice> at the end of a row, and </slice> on the last crop
+static void mtmd_canvas_assign_suffixes(mtmd_image_preproc_out & preproc) {
+    const int n_col = preproc.grid_x;
+    const int n_row = preproc.grid_y;
+    if (preproc.entries.empty()) {
+        preproc.overview.suffix_type = MTMD_SUFFIX_MINICPMV_OV;
+        return;
+    }
+    preproc.overview.suffix_type = MTMD_SUFFIX_MINICPMV_OV_SLICE;
+    preproc.overview.anyres.grid_x = n_col;
+    preproc.overview.anyres.grid_y = n_row;
+    for (int y = 0; y < n_row; y++) {
+        for (int x = 0; x < n_col; x++) {
+            auto & suffix = preproc.entries[y * n_col + x].suffix_type;
+            const bool end_of_row = x == n_col - 1;
+            const bool end_of_grid = end_of_row && y == n_row - 1;
+            if (end_of_grid) {
+                suffix = MTMD_SUFFIX_MINICPMV_LAST;
+            } else if (end_of_row) {
+                suffix = MTMD_SUFFIX_MINICPMV_ROW_END;
+            } else {
+                suffix = MTMD_SUFFIX_MINICPMV_SLICE;
+            }
+        }
+    }
+}
+
+// Overview first, then slices row by row. nx and ny are the token grid of the last entry.
+static void mtmd_canvas_fill_tokens(mtmd_image_tokens & image_tokens, mtmd_image_preproc_out && preproc, uint32_t nx, uint32_t ny) {
+    mtmd_canvas_assign_suffixes(preproc);
+    image_tokens.pos = MTMD_POS_TYPE_CANVAS;
+    image_tokens.nx = nx;
+    image_tokens.ny = ny;
+    auto & entries = image_tokens.batch_f32.entries;
+    entries.push_back(std::move(preproc.overview));
+    for (auto & slice : preproc.entries) {
+        entries.push_back(std::move(slice));
+    }
 }
 
 struct mtmd_tokenizer {
@@ -1524,7 +1897,7 @@ struct mtmd_tokenizer {
                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
-                            expanded.push_back({ptr, nullptr, parse_special});
+                            expanded.push_back({ptr, nullptr, parse_special || is_video});
                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                         }
                     } else if (res == -1) {
@@ -1582,21 +1955,35 @@ struct mtmd_tokenizer {
         }
 
         if (vocab != nullptr) {
-            if (add_special && llama_vocab_get_add_bos(vocab)) {
+            // an encoder-decoder model starts the decoder sequence with its decoder start token instead of BOS
+            // its media chunks go to the encoder, so the token goes to the first text chunk, after them
+            const llama_model * tmodel = ctx->text_model;
+            const bool is_enc_dec = tmodel && llama_model_has_encoder(tmodel) && llama_model_has_decoder(tmodel);
+            llama_token tok_first = LLAMA_TOKEN_NULL;
+            if (is_enc_dec) {
+                tok_first = llama_model_decoder_start_token(tmodel);
+            } else if (llama_vocab_get_add_bos(vocab)) {
+                tok_first = llama_vocab_bos(vocab);
+            }
+            if (add_special && tok_first != LLAMA_TOKEN_NULL) {
+                size_t i_first = 0;
+                while (is_enc_dec && i_first < cur.entries.size() && cur.entries[i_first].type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                    i_first++;
+                }
                 // if first chunk is text, we add BOS token to first text chunk
                 // otherwise, create a new text chunk with BOS token
-                if (!cur.entries.empty() && cur.entries[0].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                if (i_first < cur.entries.size() && cur.entries[i_first].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
                     // add BOS token to the beginning of first text chunk
-                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), llama_vocab_bos(vocab));
+                    cur.entries[i_first].tokens_text.insert(cur.entries[i_first].tokens_text.begin(), tok_first);
                 } else {
                     // create a new text chunk with BOS token at the beginning
                     mtmd_input_chunk bos_chunk{
                         MTMD_INPUT_CHUNK_TYPE_TEXT,
-                        {llama_vocab_bos(vocab)},
+                        {tok_first},
                         nullptr, // image tokens
                         nullptr, // audio tokens
                     };
-                    cur.entries.insert(cur.entries.begin(), std::move(bos_chunk));
+                    cur.entries.insert(cur.entries.begin() + i_first, std::move(bos_chunk));
                 }
             }
 
@@ -1665,7 +2052,13 @@ struct mtmd_tokenizer {
                 return 2;
             }
 
-            if (!ctx->img_beg.empty()) {
+            // MuseGlimmer wraps the whole video with <|vid_start|>...<|vid_end|> and separates groups with
+            // <|vid_frame_separator|> (no <|image_start|>/<|image_end|> around individual video frame pairs).
+            const bool is_video = bitmaps[0]->is_video_frame();
+            const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+            const bool emit_img_markers = !(is_glimmer && is_video);
+            if (emit_img_markers && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
             if (ctx->has_prompt_img_size) {
@@ -1824,7 +2217,7 @@ struct mtmd_tokenizer {
 
                 size_t n_tokens = 0;
                 for (auto & e : preproc_out.entries) {
-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e);
+                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
                     if (ctx->ctx_v->model.n_temporal_merge() == 2) {
                         // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                         break;
@@ -1838,8 +2231,8 @@ struct mtmd_tokenizer {
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0]);
-                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0]);
+                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
+                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -1862,7 +2255,7 @@ struct mtmd_tokenizer {
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = false;
-                batch_f32.is_video = bitmaps[0]->is_video_frame();
+                batch_f32.is_video = is_video;
                 batch_f32.entries = std::move(preproc_out.entries);
                 // do NOT use preproc_out from this point on, it's moved
 
@@ -1882,7 +2275,7 @@ struct mtmd_tokenizer {
                 cur.entries.emplace_back(std::move(chunk));
             }
 
-            if (!ctx->img_end.empty()) {
+            if (emit_img_markers && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
             }
 
@@ -1916,6 +2309,12 @@ struct mtmd_tokenizer {
             // sanity check
             GGML_ASSERT(ctx->audio_preproc != nullptr);
 
+            // qwen3tts: a clip with a transcript also gives the reference codes, see mtmd_qwen3tts_ref_encode()
+            mtmd_image_f32 ref_wav;
+            bool with_ref_codes = ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC &&
+                                  ctx->ctx_gen_a && ctx->ctx_gen_a->model.has_ref_encoder() &&
+                                  !bitmap->transcript.empty();
+
             // preprocess audio
             auto source = std::make_shared<mtmd_audio_preproc_out>();
             {
@@ -1931,7 +2330,10 @@ struct mtmd_tokenizer {
                     n_samples = dummy.size();
                 } else {
                     const auto & buf = bitmap->get_ro_buf();
-                    GGML_ASSERT(buf.size() > sizeof(float));
+                    if (buf.size() <= sizeof(float)) {
+                        LOG_ERR("%s: error: audio data is too short\n", __func__);
+                        return 2;
+                    }
                     GGML_ASSERT(buf.size() % sizeof(float) == 0);
 
                     samples = (const float *)buf.data();
@@ -1940,6 +2342,19 @@ struct mtmd_tokenizer {
                 if (!ctx->audio_preproc) {
                     LOG_ERR("%s: this model takes audio input only via mtmd_audio_stream\n", __func__);
                     return 2;
+                }
+                if (with_ref_codes) {
+                    // a cut clip no longer matches its transcript, so a long clip gives no codes at all
+                    const size_t sample_rate = (size_t) ctx->ctx_gen_a->model.hparams.audio_sample_rate;
+                    const size_t max_samples = (size_t) mtmd_hparams::qwen3tts_max_ref_seconds * sample_rate;
+                    if (n_samples > max_samples) {
+                        LOG_WRN("%s: speaker reference is %.1f s, longer than %d s, the reference codes are skipped\n", __func__,
+                                (double) n_samples / sample_rate, mtmd_hparams::qwen3tts_max_ref_seconds);
+                        with_ref_codes = false;
+                    } else {
+                        ref_wav.set_size({(int) n_samples, 1}, false, true);
+                        ref_wav.cpy_buf(std::vector<float>(samples, samples + n_samples));
+                    }
                 }
                 *source = ctx->audio_preproc->preprocess(samples, n_samples);
                 if (source->entries.empty()) {
@@ -1978,10 +2393,24 @@ struct mtmd_tokenizer {
                 mtmd_image_f32 mel_f32 = source->entries[i];
 
                 size_t n_tokens = ctx->ctx_a->model.n_output_tokens(&mel_f32);
+                if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+                    n_tokens = mtmd_graph_fish_rt_a::n_tokens(n_tokens);
+                }
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = true;
                 batch_f32.entries.push_back(std::move(mel_f32));
+
+                // the reference waveform is a second entry, its frames follow the speaker row
+                if (with_ref_codes && i == 0) {
+                    const auto & gen_hparams = ctx->ctx_gen_a->model.hparams;
+                    int64_t samples_per_frame = gen_hparams.mimi_downsample;
+                    for (int32_t ratio : gen_hparams.seanet_ratios) {
+                        samples_per_frame *= ratio;
+                    }
+                    n_tokens += (ref_wav.nx() + samples_per_frame - 1) / samples_per_frame;
+                    batch_f32.entries.push_back(std::move(ref_wav));
+                }
 
                 mtmd_audio_tokens_ptr audio_tokens(new mtmd_audio_tokens);
                 audio_tokens->n_tokens = n_tokens;
@@ -2096,46 +2525,19 @@ struct mtmd_tokenizer {
     // MiniCPM-V 4.7: the overview and all slices go in one chunk, the graph appends the separators after each tile:
     //   [ov] </image><slice> [S00] </slice><slice> [S01] </slice>\n<slice> [S10] </slice><slice> [S11] </slice>
     void add_canvas_chunk(mtmd_image_preproc_out && preproc_out, const std::string & id) {
-        const int n_col = preproc_out.grid_x;
-        const int n_row = preproc_out.grid_y;
-        auto & slices = preproc_out.entries;
         GGML_ASSERT(preproc_out.has_overview());
-        GGML_ASSERT((int) slices.size() == n_col * n_row);
-
-        auto & ov = preproc_out.overview;
-        ov.suffix_type = MTMD_SUFFIX_MINICPMV_OV;
-        if (!slices.empty()) {
-            ov.suffix_type = MTMD_SUFFIX_MINICPMV_OV_SLICE;
-            ov.anyres.grid_x = n_col;
-            ov.anyres.grid_y = n_row;
-        }
-        for (int y = 0; y < n_row; y++) {
-            for (int x = 0; x < n_col; x++) {
-                auto & suffix = slices[y * n_col + x].suffix_type;
-                if (y == n_row - 1 && x == n_col - 1) {
-                    suffix = MTMD_SUFFIX_MINICPMV_LAST;
-                } else if (x == n_col - 1) {
-                    suffix = MTMD_SUFFIX_MINICPMV_ROW_END;
-                } else {
-                    suffix = MTMD_SUFFIX_MINICPMV_SLICE;
-                }
-            }
-        }
+        GGML_ASSERT((int) preproc_out.entries.size() == preproc_out.grid_x * preproc_out.grid_y);
+        // token grid of the last entry, the grids of the other entries are scaled from it
+        const mtmd_image_f32 * ref = preproc_out.entries.empty() ? &preproc_out.overview : &preproc_out.entries.back();
+        const uint32_t nx = ctx->ctx_v->model.n_output_tokens_x(ref);
+        const uint32_t ny = ctx->ctx_v->model.n_output_tokens_y(ref);
 
         mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
-        image_tokens->pos = MTMD_POS_TYPE_CANVAS;
-        image_tokens->id  = id;
-        auto & entries = image_tokens->batch_f32.entries;
-        entries.push_back(std::move(ov));
-        for (auto & slice : slices) {
-            entries.push_back(std::move(slice));
-        }
-        // token grid of the last entry, the grids of the other entries are scaled from it
-        image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&entries.back());
-        image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&entries.back());
+        image_tokens->id = id;
+        mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out), nx, ny);
 
         size_t n_tokens = 0;
-        for (const auto & entry : entries) {
+        for (const auto & entry : image_tokens->batch_f32.entries) {
             n_tokens += ctx->ctx_v->model.n_output_tokens(&entry);
         }
         GGML_ASSERT(n_tokens == image_tokens->n_tokens());
@@ -2274,7 +2676,8 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
+static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, mtmd_output & output) {
+    auto & out_embd = output.host;
     mtmd_subcontext * sctx = ctx->ctx_v.get();
     if (!sctx) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
@@ -2283,7 +2686,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
     int n_embd_out = ctx->n_embd_out();
     auto n_tokens_out = image_tokens->n_tokens();
-    out_embd.resize((size_t)n_embd_out * n_tokens_out);
+    output.n_elements = (size_t) n_embd_out * n_tokens_out;
 
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
@@ -2292,6 +2695,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
         // the tiles differ in size, encode them one by one
+        out_embd.resize(output.n_elements);
         size_t offset = 0;
         for (const auto & entry : image_tokens->batch_f32.entries) {
             mtmd_image_f32_batch one;
@@ -2310,15 +2714,17 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
     bool ok = sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
-        out_embd);
+        out_embd, &output);
 
     return ok ? 0 : 1;
 }
 
 static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd);
+static int32_t voxcpm2_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd);
 
-static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd) {
-    mtmd_image_f32_batch batch = batch_f32.clone();
+// copy of batch_f32, the mel is computed from source when there is one
+static bool mtmd_audio_batch_prepare(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, mtmd_image_f32_batch & batch) {
+    batch = batch_f32.clone();
     if (source) {
         if (!ctx->audio_preproc->compute(*source)) {
             LOG_ERR("%s: unable to compute the mel\n", __func__);
@@ -2327,15 +2733,135 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
         GGML_ASSERT(idx < source->entries.size());
         batch.entries[0] = source->entries[idx];
     }
-    return ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
+    return true;
 }
 
-static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd) {
+static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_batch & batch_f32, mtmd_audio_preproc_out * source, uint32_t idx, std::vector<float> & out_embd, mtmd_output * output = nullptr) {
+    mtmd_image_f32_batch batch;
+    return mtmd_audio_batch_prepare(ctx, batch_f32, source, idx, batch) && ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd, output);
+}
+
+static bool mtmd_audio_stream_marker_rows(const mtmd_context * ctx, const std::string & text, std::vector<float> & rows);
+
+// fish_rt_a: <|audio_end|><|audio_start|> between two blocks of rows
+static int32_t mtmd_fish_rt_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    using g = mtmd_graph_fish_rt_a;
+
+    if (!ctx->text_model) {
+        LOG_ERR("%s: this model needs the text model to embed the audio markers\n", __func__);
+        return 1;
+    }
+
+    GGML_ASSERT(audio_tokens->batch_f32.entries.size() == 1);
+    const size_t n_embd = ctx->ctx_a->model.n_mmproj_embd();
+    const int64_t n_rows = ctx->ctx_a->model.n_output_tokens(&audio_tokens->batch_f32.entries[0]);
+    GGML_ASSERT(g::n_tokens(n_rows) == (int64_t) audio_tokens->n_tokens);
+
+    std::vector<float> rows((size_t) n_rows * n_embd);
+    if (!mtmd_audio_batch_encode(ctx, audio_tokens->batch_f32, audio_tokens->source.get(), audio_tokens->source_idx, rows)) {
+        return 1;
+    }
+
+    std::vector<float> sep;
+    if (!mtmd_audio_stream_marker_rows(ctx, ctx->aud_end + ctx->aud_beg, sep) || sep.size() != 2 * n_embd) {
+        LOG_ERR("%s: cannot get the embeddings of the audio markers\n", __func__);
+        return 1;
+    }
+
+    out_embd.clear();
+    out_embd.reserve((size_t) audio_tokens->n_tokens * n_embd);
+    for (int64_t r = 0; r < n_rows; r += g::block_rows) {
+        if (r > 0) {
+            out_embd.insert(out_embd.end(), sep.begin(), sep.end());
+        }
+        const int64_t n = std::min(g::block_rows, n_rows - r);
+        out_embd.insert(out_embd.end(), rows.begin() + r * n_embd, rows.begin() + (r + n) * n_embd);
+    }
+    return 0;
+}
+
+// fish_s2_spkenc: one backbone row per reference frame, the codes go to ctx->gen_ref, see mtmd_gen_state_set_ref()
+static int32_t mtmd_fish_s2_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    mtmd_image_f32_batch batch;
+    if (!mtmd_audio_batch_prepare(ctx, audio_tokens->batch_f32, audio_tokens->source.get(), audio_tokens->source_idx, batch)) {
+        return 1;
+    }
+    std::vector<int32_t> codes;
+    out_embd.resize((size_t) audio_tokens->n_tokens * ctx->n_embd_out());
+
+    mtmd_subctx_encode_params params;
+    params.imgs      = &batch;
+    params.n_threads = ctx->n_threads;
+    params.out_embd  = &out_embd;
+    params.out_codes = &codes;
+    if (!ctx->ctx_a->encode(&params)) {
+        return 1;
+    }
+    const size_t n_cb = ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC ? (size_t) mtmd_graph_reverb_gen::n_codebooks
+                                                                                       : (size_t) ctx->ctx_a->model.gen_code_embd_w->ne[2];
+    if (codes.size() != (size_t) audio_tokens->n_tokens * n_cb) {
+        LOG_ERR("%s: %zu reference codes for %u frames\n", __func__, codes.size(), audio_tokens->n_tokens);
+        return 1;
+    }
+    ctx->gen_ref.tokens = std::move(codes);
+    return 0;
+}
+
+// qwen3tts: the speaker row, then one talker input row per reference frame
+// the reference codes go to ctx->gen_ref, so GEN_WAV continues from them, see mtmd_gen_state_set_ref()
+static int32_t mtmd_qwen3tts_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    const size_t n_embd  = ctx->n_embd_out();
+    const auto & entries = audio_tokens->batch_f32.entries;
+    GGML_ASSERT(entries.size() == 2);
+
+    mtmd_image_f32_batch mel;
+    mel.is_audio = true;
+    mel.entries.push_back(entries[0]);
+
+    std::vector<float> speaker(n_embd);
+    if (!mtmd_audio_batch_encode(ctx, mel, audio_tokens->source.get(), audio_tokens->source_idx, speaker)) {
+        return 1;
+    }
+
+    mtmd_image_f32_batch wav;
+    wav.is_audio = true;
+    wav.entries.push_back(entries[1]);
+
+    std::vector<int32_t> codes;
+    std::vector<float>   rows;
+
+    mtmd_subctx_encode_params params;
+    params.imgs          = &wav;
+    params.n_threads     = ctx->n_threads;
+    params.gen_process   = MTMD_SUBCTX_GEN_PROCESS_TOKENIZE;
+    params.out_codes     = &codes;
+    params.out_code_embd = &rows;
+
+    if (!ctx->ctx_gen_a->encode(&params)) {
+        LOG_ERR("%s: encode failed (reference codes)\n", __func__);
+        return 1;
+    }
+    if (rows.size() != (size_t) (audio_tokens->n_tokens - 1) * n_embd) {
+        LOG_ERR("%s: %zu reference rows, expected %u\n", __func__, rows.size() / n_embd, audio_tokens->n_tokens - 1);
+        return 1;
+    }
+
+    out_embd = std::move(speaker);
+    out_embd.insert(out_embd.end(), rows.begin(), rows.end());
+    ctx->gen_ref.tokens = std::move(codes);
+    return 0;
+}
+
+static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, mtmd_output & output) {
+    auto & out_embd = output.host;
     ctx->gen_ref = {}; // see mtmd_gen_state_set_ref()
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
-    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    }
+    output.release_buffer();
+    out_embd.clear();
+    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
         if (!ctx->ctx_v) {
             LOG_ERR("%s: model does not support vision input\n", __func__);
             return 1;
@@ -2348,7 +2874,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
             LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
             return 1;
         }
-        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), out_embd);
+        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), output);
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         if (chunk->tokens_audio == nullptr) {
             LOG_ERR("%s: audio tokens are null\n", __func__);
@@ -2366,6 +2892,8 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         }
         if (track) {
             if (track->embd.empty()) {
+                // no padding here: this path requires n_embd_out() to equal the audio width
+                // (soundtrack tracks are LFM3-only today, models without deepstack vision)
                 track->embd.resize((size_t) track->n_tokens * ctx->n_embd_out());
                 if (!mtmd_audio_batch_encode(ctx, track->batch_f32, track->source.get(), 0, track->embd)) {
                     track->embd.clear();
@@ -2384,8 +2912,30 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_CHATTERBOX_SPKENC) {
             return cbx_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
-        out_embd.resize((size_t)chunk->tokens_audio->n_tokens * ctx->n_embd_out());
-        bool ok = mtmd_audio_batch_encode(ctx, chunk->tokens_audio->batch_f32, chunk->tokens_audio->source.get(), chunk->tokens_audio->source_idx, out_embd);
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_SPKENC) {
+            return voxcpm2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC || ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_REVERB_SPKENC) {
+            return mtmd_fish_s2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
+            return mtmd_qwen3tts_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+            return mtmd_fish_rt_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        }
+        // the audio graph writes rows of the audio width; pad to the vision width if wider
+        const size_t n_tokens = chunk->tokens_audio->n_tokens;
+        const size_t n_embd_a = ctx->ctx_a->model.n_mmproj_embd();
+        const size_t n_embd_out = ctx->n_embd_out();
+        output.n_elements = n_tokens * n_embd_a;
+        if (n_embd_out != n_embd_a) {
+            out_embd.resize(output.n_elements);
+        }
+        bool ok = mtmd_audio_batch_encode(ctx, chunk->tokens_audio->batch_f32, chunk->tokens_audio->source.get(), chunk->tokens_audio->source_idx, out_embd, n_embd_out == n_embd_a ? &output : nullptr);
+        if (ok && n_embd_out != n_embd_a) {
+            mtmd_audio_embd_pad_rows(out_embd, n_tokens, n_embd_a, n_embd_out);
+        }
         return ok ? 0 : 1;
     }
 
@@ -2397,7 +2947,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
-        return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
+        return mtmd_encode_chunk_impl(ctx, chunk, ctx->output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
@@ -2407,7 +2957,8 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
-        return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
+        ctx->output.release_buffer();
+        return mtmd_encode_impl(ctx, image_tokens, ctx->output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
@@ -2415,7 +2966,51 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
 }
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {
-    return ctx->out_embd.data();
+    float * data = ctx->output.data();
+    ctx->output.release_buffer();
+    return data;
+}
+
+int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
+                                   llama_seq_id seq_id, llama_pos pos, int32_t offset, int32_t n_tokens) {
+    const int32_t start = batch->output_offset(chunk);
+    if (start < 0 || !dst || offset < 0 || n_tokens <= 0 ||
+            (int64_t) start + offset + n_tokens > INT32_MAX || (int64_t) pos + offset + n_tokens - 1 > INT32_MAX ||
+            (size_t) offset + n_tokens > mtmd_input_chunk_get_n_tokens(chunk)) {
+        return -1;
+    }
+
+    auto & output = batch->output;
+    ggml_context_ptr meta;
+    auto * src = output.tensor;
+    if (!src) {
+        const size_t width = batch->ctx->n_embd_out();
+        if (output.host.size() != width*batch->n_tokens()) {
+            return -1;
+        }
+        meta.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        src = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, width, batch->n_tokens());
+        src->data = output.host.data();
+    }
+    const int32_t first = llama_batch_ext_add_embd_tensor(dst, seq_id, src, start + offset, n_tokens);
+    if (first < 0) {
+        return first;
+    }
+    const bool mrope = mtmd_decode_use_mrope(batch->ctx);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t row = offset + i;
+        const llama_pos p = pos + row;
+        llama_pos positions[4] = { p, p, p, p };
+        if (mrope && chunk->tokens_image) {
+            const auto v = mtmd_image_tokens_get_decoder_pos(chunk->tokens_image.get(), pos, row);
+            positions[0] = v.t;
+            positions[1] = v.y;
+            positions[2] = v.x;
+            positions[3] = v.z;
+        }
+        llama_batch_ext_set_pos(dst, first + i, positions);
+    }
+    return first;
 }
 
 //
@@ -2425,6 +3020,7 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
 mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
     mtmd_gen_audio_info info{};
     info.model_variant = "";
+    info.n_channels    = 1;
     if (!ctx->ctx_gen_a) {
         info.type = MTMD_GEN_AUDIO_TYPE_NONE;
         return info;
@@ -2438,6 +3034,10 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
             break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_POCKETTTS;
+            info.sample_rate = 24000;
+            break;
+        case PROJECTOR_TYPE_MOSHI_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_MOSHI;
             info.sample_rate = 24000;
             break;
         case PROJECTOR_TYPE_SOPRANO:
@@ -2455,6 +3055,42 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
         case PROJECTOR_TYPE_DRAMA3_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_DRAMA3;
             info.sample_rate = 44100;
+            break;
+        case PROJECTOR_TYPE_ZONOS3_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_ZONOS3;
+            info.sample_rate = 44100;
+            break;
+            info.sample_rate = 24000;
+            break;
+        case PROJECTOR_TYPE_YUE2_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_YUE2;
+            info.sample_rate = 48000;
+            info.n_channels  = mtmd_graph_yue2_gen::n_channels;
+            break;
+        case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3;
+            info.sample_rate = 44100;
+            info.n_channels  = mtmd_graph_music3_gen::n_channels;
+            break;
+        case PROJECTOR_TYPE_FISH_S2_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_FISH_S2;
+            info.sample_rate = 44100;
+            break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_REVERB;
+            info.sample_rate = 24000;
+            break;
+        case PROJECTOR_TYPE_VOXCPM2_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_VOXCPM2;
+            info.sample_rate = 48000;
+            break;
+        case PROJECTOR_TYPE_KOKORO:
+            info.type = MTMD_GEN_AUDIO_TYPE_KOKORO;
+            info.sample_rate = 24000;
+            break;
+        case PROJECTOR_TYPE_TINY_VOCA:
+            info.type = MTMD_GEN_AUDIO_TYPE_TINY_VOCA;
+            info.sample_rate = 24000;
             break;
         default:
             info.type = MTMD_GEN_AUDIO_TYPE_NONE;
@@ -2812,12 +3448,84 @@ static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audi
     return 0;
 }
 
+// the AudioVAE encoder of the audio model gives the latent patches, LocEnc of the gen model turns them into backbone rows
+static int32_t voxcpm2_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
+    using g = mtmd_graph_voxcpm2_gen;
+    if (!ctx->ctx_gen_a) {
+        LOG_ERR("%s: reference encoding needs the audio generation context\n", __func__);
+        return 1;
+    }
+    std::vector<float> latents((size_t) audio_tokens->n_tokens * g::n_latent * g::n_patch);
+    if (!mtmd_audio_batch_encode(ctx, audio_tokens->batch_f32, audio_tokens->source.get(), audio_tokens->source_idx, latents)) {
+        return 1;
+    }
+
+    // the batch entry is unused, present to satisfy the encode interface
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    // LocEnc reads each patch alone, so the patches go in pieces of n_rows_max
+    const size_t n_frame = g::n_latent * g::n_patch;
+    out_embd.clear();
+    for (size_t i = 0; i < latents.size(); i += n_frame * g::n_rows_max) {
+        const size_t n = std::min(n_frame * g::n_rows_max, latents.size() - i);
+        const std::vector<float> piece(latents.begin() + i, latents.begin() + i + n);
+        std::vector<float> piece_out;
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+        params.feats       = &piece;
+        params.out_feats   = &piece_out;
+        if (!ctx->ctx_gen_a->encode(&params)) {
+            LOG_ERR("%s: encode failed (LocEnc)\n", __func__);
+            return 1;
+        }
+        out_embd.insert(out_embd.end(), piece_out.begin(), piece_out.end());
+    }
+    return 0;
+}
+
+int32_t mtmd_gen_audio_g2p(const mtmd_context * ctx, const char * word, char * buf, size_t buf_size) {
+    if (!ctx || !ctx->ctx_gen_a || !word || !buf || buf_size == 0) {
+        return 0;
+    }
+    std::string out;
+    if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_TINY_VOCA) {
+        out = mtmd_graph_tiny_voca::g2p(ctx->ctx_gen_a->model.tiny_voca, word);
+    }
+    if (out.size() + 1 > buf_size) {
+        return -1;
+    }
+    memcpy(buf, out.c_str(), out.size() + 1);
+    return (int32_t) out.size();
+}
+
 const char * mtmd_gen_audio_voice_name(const mtmd_context * ctx, int32_t idx) {
     if (!ctx->ctx_gen_a || idx < 0) {
         return nullptr;
     }
-    const auto & voices = ctx->ctx_gen_a->model.gen_voices;
-    return idx < (int32_t) voices.size() ? std::next(voices.begin(), idx)->first.c_str() : nullptr;
+    const auto & model = ctx->ctx_gen_a->model;
+    const auto & voices = model.gen_voices;
+    if (idx >= (int32_t) voices.size()) {
+        return nullptr;
+    }
+    // the default voice goes first, the others keep their order
+    const auto def = voices.find(model.hparams.gen_default_voice);
+    if (def != voices.end() && idx == 0) {
+        return def->first.c_str();
+    }
+    int32_t i = def != voices.end() ? 1 : 0;
+    for (auto it = voices.begin(); it != voices.end(); ++it) {
+        if (it != def && i++ == idx) {
+            return it->first.c_str();
+        }
+    }
+    return nullptr;
 }
 
 mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * name) {
@@ -2838,7 +3546,8 @@ mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * na
 
 mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
     mtmd_gen_inp inp{};
-    inp.type = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+    inp.type  = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+    inp.speed = 1.0f;
     if (!ctx->ctx_gen_a) {
         return inp;
     }
@@ -2857,13 +3566,41 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             inp.temp  = 0.3f;
             break;
         case PROJECTOR_TYPE_SOPRANO:
+        case PROJECTOR_TYPE_KOKORO:
+        case PROJECTOR_TYPE_TINY_VOCA:
             inp.type = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+            break;
+        case PROJECTOR_TYPE_MOSHI_GEN:
+            // lm_gen_config of the checkpoint (audio codes), the text token is sampled by the caller
+            inp.top_k = 250;
+            inp.top_p = 1.0f;
+            inp.temp  = 0.8f;
+            break;
+        case PROJECTOR_TYPE_VOXCPM2_GEN:
+            // UnifiedCFM.forward(): unit gaussian noise, see VoxCPM2Model._inference() for the steps and the guidance
+            inp.temp      = 1.0f;
+            inp.n_steps   = mtmd_graph_voxcpm2_gen::n_steps_default;
+            inp.cfg_scale = mtmd_graph_voxcpm2_gen::cfg_default;
+            break;
+        case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
+            // top-k 50 is fixed in the graph, like the reference
+            inp.top_k = 50;
+            inp.top_p = 1.0f;
+            inp.temp  = 1.0f;
             break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
             // codebook heads, same as the reference (sglang-omni fishaudio_drama3)
             inp.top_k = 30;
             inp.top_p = 0.9f;
             inp.temp  = 1.0f;
+            break;
+        case PROJECTOR_TYPE_ZONOS3_GEN:
+            // sampled in the helper, defaults of registries/generation.json
+            inp.top_k          = 80;
+            inp.top_p          = 0.69f;
+            inp.temp           = 0.75f;
+            inp.penalty_repeat = 2.4f;
+            inp.penalty_last_n = 96;
             break;
         case PROJECTOR_TYPE_LFM3A_GEN:
             {
@@ -2891,10 +3628,23 @@ struct mtmd_gen_state {
     std::vector<float>   out_audio; // decoded PCM samples for the current frame (GEN_WAV)
 
     // voice reference for GEN_WAV, from a speaker clip or a predefined voice (chatterbox)
+    // qwen3tts: the reference codes, decoded with the first GEN_WAV call so the speech continues from them
     mtmd_gen_ref ref;
+    bool ref_decoded = false;
 
     // lfm3a: the codec graph yields STFT frames, the ISTFT runs on the host
     std::unique_ptr<mtmd_audio_streaming_istft> istft;
+
+    // zonos3: the iSTFT head runs on the host
+    std::unique_ptr<mtmd_audio_zonos3_synth> zonos3_synth;
+
+    // voxcpm2: residual LM context of the sequence (its KV keeps the previous rows), and the patch of the last frame
+    llama_context_ptr  voxcpm2_res;
+    llama_pos          voxcpm2_n_past = 0;
+    std::vector<float> voxcpm2_cond;
+    // minimax_music3: tail of the previous window, the next one starts from it, see mtmd_gen_wav_music3()
+    std::vector<float> flow_prev_latent;
+    std::vector<float> flow_prev_cond;
 
     ~mtmd_gen_state() {
         delete gen_state;
@@ -2922,6 +3672,26 @@ mtmd_gen_state * mtmd_gen_state_init(mtmd_context * ctx, mtmd_gen_state_params p
         const auto * hparams = &ctx->ctx_gen_a->model.hparams;
         st->istft = std::make_unique<mtmd_audio_streaming_istft>(hparams->audio_n_fft, hparams->audio_hop_len);
     }
+    if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN) {
+        using g = mtmd_graph_voxcpm2_gen;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = g::n_ctx_res;
+        cparams.n_seq_max       = 1;
+        cparams.n_threads       = ctx->n_threads;
+        cparams.n_threads_batch = ctx->n_threads;
+        cparams.embeddings      = true;
+        cparams.pooling_type    = LLAMA_POOLING_TYPE_NONE;
+        cparams.flash_attn_type = ctx->voxcpm2_flash_attn;
+        cparams.no_perf         = true;
+        if (ctx->voxcpm2_res) {
+            st->voxcpm2_res.reset(llama_init_from_model(ctx->voxcpm2_res.get(), cparams));
+        }
+        if (!st->voxcpm2_res) {
+            LOG_ERR("%s: cannot create the residual LM context\n", __func__);
+            return nullptr;
+        }
+        st->voxcpm2_cond.assign(g::n_latent * g::n_patch, 0.0f);
+    }
     return st.release();
 }
 
@@ -2931,10 +3701,72 @@ void mtmd_gen_state_free(mtmd_gen_state * state) {
 
 void mtmd_gen_state_reset(mtmd_gen_state * state) {
     state->gen_state->reset();
+    state->ref_decoded = false;
     if (state->istft) {
         const auto * hparams = &state->sctx->model.hparams;
         state->istft = std::make_unique<mtmd_audio_streaming_istft>(hparams->audio_n_fft, hparams->audio_hop_len);
     }
+    state->zonos3_synth.reset();
+    if (state->voxcpm2_res) {
+        llama_memory_clear(llama_get_memory(state->voxcpm2_res.get()), true);
+        state->voxcpm2_n_past = 0;
+        std::fill(state->voxcpm2_cond.begin(), state->voxcpm2_cond.end(), 0.0f);
+    }
+    state->flow_prev_latent.clear();
+    state->flow_prev_cond.clear();
+}
+
+// zonos3 GEN_WAV: n_codes == 0 flushes and resets the state
+static int32_t mtmd_gen_wav_zonos3(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    mtmd_subcontext * sctx = ctx->ctx_gen_a.get();
+    const auto & z = sctx->model.zonos3;
+    using g = mtmd_graph_zonos3_gen;
+
+    if (!state->zonos3_synth) {
+        state->zonos3_synth = std::make_unique<mtmd_audio_zonos3_synth>(z.mixer, z.resample, g::n_fft[0], g::n_fft[1], g::hop, g::rs_orig, g::rs_new);
+    }
+    auto & audio = state->out_audio;
+    audio.clear();
+
+    if (!inp->codes || inp->n_codes == 0) {
+        state->zonos3_synth->flush(audio);
+        mtmd_gen_state_reset(state);
+    } else {
+        if (inp->n_codes % g::n_codebooks != 0) {
+            LOG_ERR("%s: expected whole frames of %d codes\n", __func__, g::n_codebooks);
+            return 1;
+        }
+        std::vector<int32_t> in_codes(inp->codes, inp->codes + inp->n_codes);
+        std::vector<float>   spec;
+
+        // no hidden-state input, the batch entry is an unused placeholder
+        mtmd_image_f32 dummy;
+        dummy.set_size({1, 1}, false, true);
+        dummy.cpy_buf(std::vector<float>(1, 0.0f));
+
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(dummy));
+
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+        params.codes       = &in_codes;
+        params.out_feats   = &spec;
+        params.gen_state   = state->gen_state;
+        if (!sctx->encode(&params)) {
+            LOG_ERR("%s: encode failed (codec)\n", __func__);
+            return 1;
+        }
+        const int64_t n_rows = (g::n_fft[0] + 2) + (g::n_fft[1] + 2);
+        GGML_ASSERT(spec.size() % (size_t) n_rows == 0);
+        state->zonos3_synth->push(spec.data(), (int64_t) (spec.size() / n_rows), audio);
+    }
+
+    out->audio     = audio.data();
+    out->n_samples = audio.size();
+    return 0;
 }
 
 // lfm3a GEN_WAV: ISTFT of the codec output, n_codes == 0 flushes and resets the state
@@ -2999,6 +3831,794 @@ static int32_t mtmd_gen_wav_lfm3a(mtmd_context * ctx, mtmd_gen_state * state, co
     return 0;
 }
 
+// one pass of an mtmd graph, rows in -> rows out (PCM for GEN_WAV), used by yue2 and tiny-voca
+static bool gen_encode_rows(mtmd_context * ctx, mtmd_gen_state * state, mtmd_subctx_gen_process proc, const std::vector<float> & in, std::vector<float> & out) {
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    mtmd_subctx_encode_params params;
+    params.imgs        = &batch;
+    params.n_threads   = ctx->n_threads;
+    params.gen_process = proc;
+    params.feats       = &in;
+    if (proc == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+        params.out_audio = &out;
+        params.gen_state = state->gen_state;
+    } else {
+        params.out_feats = &out;
+    }
+    return ctx->ctx_gen_a->encode(&params);
+}
+
+// NAR context: the backbone keys/values, then the NAR rows of each pass
+// the state only loads into the same KV layout, try both flash attention settings
+static llama_context_ptr yue2_nar_context(mtmd_context * ctx, const mtmd_gen_inp * inp, int32_t n_rows) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx          = (uint32_t) (inp->backbone_n_past + n_rows);
+    cparams.n_batch        = (uint32_t) n_rows;
+    cparams.n_ubatch       = (uint32_t) n_rows; // non-causal, the rows of a pass must be in one ubatch
+    cparams.n_seq_max      = 1;
+    cparams.n_threads      = ctx->n_threads;
+    cparams.n_threads_batch = ctx->n_threads;
+    cparams.embeddings     = true;
+    cparams.pooling_type   = LLAMA_POOLING_TYPE_NONE;
+    cparams.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+    cparams.no_perf        = true;
+
+    std::vector<llama_flash_attn_type> fa_types = { ctx->yue2_flash_attn };
+    if (ctx->yue2_flash_attn == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+        fa_types = { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED };
+    }
+    for (llama_flash_attn_type fa : fa_types) {
+        cparams.flash_attn_type = fa;
+        llama_context_ptr lctx(llama_init_from_model(ctx->yue2_nar.get(), cparams));
+        if (!lctx) {
+            continue;
+        }
+        if (llama_state_seq_set_data(lctx.get(), inp->backbone_state, inp->backbone_state_size, 0) == 0) {
+            continue;
+        }
+        if (llama_memory_seq_pos_max(llama_get_memory(lctx.get()), 0) != inp->backbone_n_past - 1) {
+            LOG_ERR("%s: the backbone state does not hold %d positions\n", __func__, inp->backbone_n_past);
+            return nullptr;
+        }
+        return lctx;
+    }
+    LOG_ERR("%s: cannot load the backbone state, the backbone context must use an F16 KV cache\n", __func__);
+    return nullptr;
+}
+
+// yue2 GEN_CODE: flow matching from noise to the VAE latents of one chunk, see synthesize() in the reference (nar.py)
+static int32_t mtmd_gen_flow_yue2(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_yue2_gen;
+    const auto & y = ctx->ctx_gen_a->model.yue2;
+    const int64_t n_embd = ctx->ctx_gen_a->model.hparams.n_embd;
+
+    if (!ctx->yue2_nar || inp->n_codes == 0 || !inp->backbone_state || inp->backbone_n_past <= 0) {
+        LOG_ERR("%s: yue2 needs the frame count and the backbone state\n", __func__);
+        return 1;
+    }
+    const int64_t n_frames = (int64_t) inp->n_codes;
+    const int64_t n_rows   = n_frames + 2; // latent start, frames, latent end
+    const int64_t n_past   = inp->backbone_n_past;
+    if (n_past + n_rows > g::n_ctx_max) {
+        LOG_ERR("%s: song too long: %lld prompt positions + %lld frames, max %d positions\n", __func__,
+                (long long) n_past, (long long) n_frames, g::n_ctx_max);
+        return 1;
+    }
+    llama_context_ptr lctx = yue2_nar_context(ctx, inp, (int32_t) n_rows);
+    if (!lctx) {
+        return 1;
+    }
+    llama_memory_t mem = llama_get_memory(lctx.get());
+
+    // sinusoidal position of each NAR row (AudioPositionEmbedding), interleaved sin/cos
+    std::vector<float> pos_embd((size_t) (n_rows * n_embd));
+    for (int64_t i = 0; i < n_rows; i++) {
+        for (int64_t j = 0; j < n_embd / 2; j++) {
+            const double a = (double) i * std::exp((double) (2 * j) * -std::log(10000.0) / (double) n_embd);
+            pos_embd[i * n_embd + 2 * j]     = (float) std::sin(a);
+            pos_embd[i * n_embd + 2 * j + 1] = (float) std::cos(a);
+        }
+    }
+
+    // TimestepEmbedder: [cos, sin] of t * freqs -> linear -> silu -> linear
+    auto time_embd = [&](double t) {
+        const double raw = std::clamp(std::log(t / (1.0 - t)), -20.0, 20.0);
+        const double ts  = 1.0 / (1.0 + std::exp(-raw)); // timestep_shift = 1
+        const int64_t half = g::n_freq / 2;
+        std::vector<float> f(g::n_freq);
+        for (int64_t j = 0; j < half; j++) {
+            const double a = ts * std::exp(-std::log(10000.0) * (double) j / (double) half);
+            f[j]        = (float) std::cos(a);
+            f[half + j] = (float) std::sin(a);
+        }
+        std::vector<float> h(y.time0_b), o(y.time2_b);
+        for (int64_t r = 0; r < n_embd; r++) {
+            for (int64_t c = 0; c < g::n_freq; c++) {
+                h[r] += y.time0_w[r * g::n_freq + c] * f[c];
+            }
+            h[r] = h[r] / (1.0f + std::exp(-h[r]));
+        }
+        for (int64_t r = 0; r < n_embd; r++) {
+            for (int64_t c = 0; c < n_embd; c++) {
+                o[r] += y.time2_w[r * n_embd + c] * h[c];
+            }
+        }
+        return o;
+    };
+
+    // the projections are per row, run them in passes of at most n_proj_rows_max rows
+    std::vector<float> piece_in, piece_out;
+    auto encode_rows = [&](mtmd_subctx_gen_process proc, const std::vector<float> & in, std::vector<float> & res) -> bool {
+        const size_t n_col = in.size() / (size_t) n_rows;
+        res.clear();
+        for (int64_t r0 = 0; r0 < n_rows; r0 += g::n_proj_rows_max) {
+            const int64_t r1 = std::min<int64_t>(r0 + g::n_proj_rows_max, n_rows);
+            piece_in.assign(in.begin() + r0 * n_col, in.begin() + r1 * n_col);
+            if (!gen_encode_rows(ctx, state, proc, piece_in, piece_out)) {
+                return false;
+            }
+            res.insert(res.end(), piece_out.begin(), piece_out.end());
+        }
+        return true;
+    };
+
+    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+    std::vector<float> x_rows((size_t) (n_rows * g::n_latent), 0.0f);
+    std::vector<float> embd, hidden, vel;
+    auto velocity = [&](const std::vector<float> & x, double t, std::vector<float> & v) -> bool {
+        std::copy(x.begin(), x.end(), x_rows.begin() + g::n_latent); // the start and end rows stay 0
+        if (!encode_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_IN, x_rows, embd)) {
+            return false;
+        }
+        const std::vector<float> temb = time_embd(t);
+        llama_batch_ext_clear(batch.get());
+        for (int64_t i = 0; i < n_rows; i++) {
+            for (int64_t j = 0; j < n_embd; j++) {
+                embd[i * n_embd + j] = embd[i * n_embd + j] + temb[j] + pos_embd[i * n_embd + j];
+            }
+            const llama_embd row = { embd.data() + i * n_embd, 1, (size_t) n_embd };
+            const llama_pos  p   = (llama_pos) (n_past + i);
+            const int32_t    idx = llama_batch_ext_add_embd(batch.get(), 0, row);
+            if (idx < 0) {
+                LOG_ERR("%s: failed to add a row to the batch (error %d)\n", __func__, idx);
+                return false;
+            }
+            llama_batch_ext_set_pos(batch.get(), idx, &p);
+            llama_batch_ext_set_output_embd(batch.get(), idx, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            LOG_ERR("%s: NAR decode failed\n", __func__);
+            return false;
+        }
+        const float * h = llama_get_embeddings(lctx.get());
+        hidden.assign(h, h + n_rows * n_embd);
+        llama_memory_seq_rm(mem, 0, (llama_pos) n_past, -1);
+        if (!encode_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT, hidden, vel)) {
+            return false;
+        }
+        v.assign(vel.begin() + g::n_latent, vel.end() - g::n_latent);
+        return true;
+    };
+
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x((size_t) (n_frames * g::n_latent));
+    for (auto & v : x) {
+        v = dist(state->gen_state->rng);
+    }
+
+    // midpoint solver from t = 1 (noise) to t = 0
+    std::vector<float> v1, v2, mid(x.size());
+    const int    n_steps = inp->n_steps > 0 ? inp->n_steps : g::ode_steps;
+    const double dt = 1.0 / n_steps;
+    bool ok = true;
+    for (int step = 0; step < n_steps && ok; step++) {
+        const double t = 1.0 - step * dt;
+        ok = velocity(x, t, v1);
+        for (size_t i = 0; ok && i < x.size(); i++) {
+            mid[i] = x[i] - v1[i] * (float) (dt / 2);
+        }
+        ok = ok && velocity(mid, t - dt / 2, v2);
+        for (size_t i = 0; ok && i < x.size(); i++) {
+            x[i] -= v2[i] * (float) dt;
+        }
+    }
+    if (!ok) {
+        return 1;
+    }
+
+    state->out_feats = std::move(x);
+    out->feats   = state->out_feats.data();
+    out->n_feats = state->out_feats.size();
+    return 0;
+}
+
+// tiny-voca: one pass of a frame stack, embedding rows in -> hidden rows out
+static bool tiny_voca_stack(mtmd_context * ctx, llama_model * model, const std::vector<float> & in, std::vector<float> & out) {
+    const int64_t n_embd = llama_model_n_embd(model);
+    const int32_t n_rows = (int32_t) (in.size() / n_embd);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = (uint32_t) n_rows;
+    cparams.n_batch         = (uint32_t) n_rows;
+    cparams.n_ubatch        = (uint32_t) n_rows; // non-causal, all rows must be in one ubatch
+    cparams.n_seq_max       = 1;
+    cparams.n_threads       = ctx->n_threads;
+    cparams.n_threads_batch = ctx->n_threads;
+    cparams.embeddings      = true;
+    cparams.pooling_type    = LLAMA_POOLING_TYPE_NONE;
+    cparams.attention_type  = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+    cparams.flash_attn_type = ctx->tiny_voca_flash_attn;
+    cparams.no_perf         = true;
+    llama_context_ptr lctx(llama_init_from_model(model, cparams));
+    if (!lctx) {
+        LOG_ERR("%s: failed to create the context of a frame stack\n", __func__);
+        return false;
+    }
+
+    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+    for (int32_t i = 0; i < n_rows; i++) {
+        const llama_embd row = { in.data() + (size_t) i * n_embd, 1, (size_t) n_embd };
+        const llama_pos  p   = i;
+        const int32_t    idx = llama_batch_ext_add_embd(batch.get(), 0, row);
+        if (idx < 0) {
+            LOG_ERR("%s: failed to add a row to the batch (error %d)\n", __func__, idx);
+            return false;
+        }
+        llama_batch_ext_set_pos(batch.get(), idx, &p);
+        llama_batch_ext_set_output_embd(batch.get(), idx, true);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("%s: frame stack decode failed\n", __func__);
+        return false;
+    }
+    const float * h = llama_get_embeddings(lctx.get());
+    out.assign(h, h + (size_t) n_rows * n_embd);
+    return true;
+}
+
+// tiny-voca GEN_WAV: phoneme tokens + encoder states -> waveform, see TinyVoca.synthesize() in the reference (model.py)
+// codes: the tokens; feats: the voice row (encoder half, frame half), then the encoder state of each token
+static int32_t mtmd_gen_wav_tiny_voca(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_tiny_voca;
+    const auto &  tv     = ctx->ctx_gen_a->model.tiny_voca;
+    const int64_t n_embd = ctx->ctx_gen_a->model.hparams.n_embd;
+    const int64_t n_tok  = (int64_t) inp->n_codes;
+
+    if (inp->type != MTMD_GEN_PROCESS_TYPE_GEN_WAV || !inp->codes || n_tok == 0 || !inp->feats ||
+            inp->n_feats != (size_t) ((2 + n_tok) * n_embd)) {
+        LOG_ERR("%s: tiny_voca requires the phoneme tokens, the voice row and the encoder state of each token\n", __func__);
+        return 1;
+    }
+    if (n_tok > g::n_max_tokens) {
+        LOG_ERR("%s: the utterance has %lld tokens, at most %d are allowed, split the text\n", __func__, (long long) n_tok, g::n_max_tokens);
+        return 1;
+    }
+    if (!std::isfinite(inp->speed) || inp->speed < 0.25f || inp->speed > 4.0f) {
+        LOG_ERR("%s: speed must be between 0.25 and 4\n", __func__);
+        return 1;
+    }
+    for (int64_t i = 0; i < n_tok; i++) {
+        if (inp->codes[i] < 0 || inp->codes[i] >= (int32_t) tv.token_class.size()) {
+            LOG_ERR("%s: token out of range (%d)\n", __func__, inp->codes[i]);
+            return 1;
+        }
+    }
+    const float * frame_voice = inp->feats + n_embd;
+    const std::vector<float> hidden(inp->feats + 2 * n_embd, inp->feats + inp->n_feats);
+
+    std::vector<float> dur_out;
+    if (!gen_encode_rows(ctx, state, MTMD_SUBCTX_GEN_PROCESS_LATENT_IN, hidden, dur_out) || dur_out.size() != (size_t) (2 * n_tok)) {
+        LOG_ERR("%s: duration predictor failed\n", __func__);
+        return 1;
+    }
+
+    // frames per token: a phone lasts at least one frame, a pause token only when its presence logit is > 0
+    std::vector<int64_t> dur(n_tok);
+    int64_t n_frames = 0;
+    for (int64_t i = 0; i < n_tok; i++) {
+        const float  o0     = std::clamp(dur_out[2 * i], 0.0f, std::log1p(g::max_dur));
+        const double frames = std::max(1.0, std::nearbyint((double) std::expm1(o0) / inp->speed));
+        const bool   phone  = tv.token_class[inp->codes[i]] > 0.0f;
+        dur[i] = phone || dur_out[2 * i + 1] > 0.0f ? (int64_t) frames : 0;
+        n_frames += dur[i];
+    }
+    if (n_frames < 1 || n_frames > g::n_max_frames) {
+        LOG_ERR("%s: the utterance has %lld frames, it must have 1 to %d, split the text\n", __func__, (long long) n_frames, g::n_max_frames);
+        return 1;
+    }
+
+    // token states repeated by their duration, plus the position inside the token and the frame voice
+    std::vector<float>   x((size_t) (n_frames * n_embd));
+    std::vector<int64_t> owner(n_frames);
+    for (int64_t i = 0, f = 0; i < n_tok; i++) {
+        for (int64_t o = 0; o < dur[i]; o++, f++) {
+            const float rel  = ((float) o + 0.5f) / (float) dur[i];
+            const float feat[3] = { rel, 1.0f - rel, std::log1p((float) dur[i]) / 4.0f };
+            float * row = x.data() + f * n_embd;
+            for (int64_t c = 0; c < n_embd; c++) {
+                const float * w = tv.frame_pos_w.data() + c * 3;
+                row[c] = hidden[i * n_embd + c] + tv.frame_pos_b[c] + w[0] * feat[0] + w[1] * feat[1] + w[2] * feat[2] + frame_voice[c];
+            }
+            owner[f] = i;
+        }
+    }
+
+    std::vector<float> h_pro;
+    if (!tiny_voca_stack(ctx, ctx->tiny_voca_prosody.get(), x, h_pro)) {
+        return 1;
+    }
+
+    // pitch, voicing and energy; the frames of a vowel are always voiced
+    std::vector<float> f0(n_frames);
+    for (int64_t f = 0; f < n_frames; f++) {
+        float p[3];
+        const float * h = h_pro.data() + f * n_embd;
+        for (int k = 0; k < 3; k++) {
+            const float * w = tv.prosody_head_w.data() + k * n_embd;
+            float acc = tv.prosody_head_b[k];
+            for (int64_t c = 0; c < n_embd; c++) {
+                acc += w[c] * h[c];
+            }
+            p[k] = acc;
+        }
+        if (tv.token_class[inp->codes[owner[f]]] == 2.0f) {
+            p[1] = std::max(p[1], 2.0f);
+        }
+        f0[f] = std::clamp(g::f0_ref * std::exp(p[0]), g::f0_min, g::f0_max);
+
+        // the acoustic stack is conditioned on the clamped pitch and energy and the hard voicing decision
+        const float cond[3] = { std::clamp(p[0], -2.0f, 1.5f), p[1] > 0.0f ? 1.0f : 0.0f, std::clamp(p[2], -4.5f, 3.0f) };
+        float * row = x.data() + f * n_embd;
+        for (int64_t c = 0; c < n_embd; c++) {
+            const float * w = tv.prosody_proj_w.data() + c * 3;
+            row[c] = h[c] + tv.prosody_proj_b[c] + w[0] * cond[0] + w[1] * cond[1] + w[2] * cond[2];
+        }
+    }
+
+    std::vector<float> h_ac, voc;
+    if (!tiny_voca_stack(ctx, ctx->tiny_voca_acoustic.get(), x, h_ac)) {
+        return 1;
+    }
+    if (!gen_encode_rows(ctx, state, MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT, h_ac, voc) || voc.size() != (size_t) (n_frames * g::n_voc)) {
+        LOG_ERR("%s: source-filter heads failed\n", __func__);
+        return 1;
+    }
+
+    g::synth(voc, f0, state->gen_state->rng, state->out_audio);
+    out->audio     = state->out_audio.data();
+    out->n_samples = state->out_audio.size();
+    return 0;
+}
+
+// soprano GEN_WAV: hidden states -> STFT frames -> waveform
+// a long input is decoded in pieces, each with enough context frames on both sides to match one pass over the whole input
+static int32_t mtmd_gen_wav_soprano(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_soprano;
+    const auto & model  = ctx->ctx_gen_a->model;
+    const size_t n_embd = (size_t) model.n_mmproj_embd();
+    if (inp->type != MTMD_GEN_PROCESS_TYPE_GEN_WAV || !inp->feats || inp->n_feats < 2 * n_embd || inp->n_feats % n_embd != 0 || inp->codes) {
+        LOG_ERR("%s: soprano requires at least 2 frames of features, without codes\n", __func__);
+        return 1;
+    }
+    const int64_t n_frames = (int64_t) (inp->n_feats / n_embd);
+    const int64_t n_row    = model.vocos.output_w->ne[1];
+
+    // receptive field of the convs on the upsampled frames, then in input frames
+    int64_t n_ctx_up = ggml_n_dims(model.vocos.input_w) == 3 ? model.vocos.input_w->ne[0] / 2 : 0;
+    for (const auto & b : model.vocos.blocks) {
+        n_ctx_up += b.dwconv_w->ne[0] / 2;
+    }
+    const int64_t n_ctx  = (n_ctx_up + g::upscale - 1) / g::upscale;
+    const int64_t n_core = g::n_frames_max - 2 * n_ctx - 1;
+    GGML_ASSERT(n_core > 0);
+
+    // a piece outputs the upsampled frames [upscale * s, upscale * e), the last one also the final frame
+    std::vector<float> spectrum;
+    std::vector<float> spec;
+    for (int64_t s = 0; s < n_frames - 1;) {
+        const int64_t a    = std::max<int64_t>(0, s - n_ctx);
+        const bool    last = n_frames - a <= g::n_frames_max;
+        const int64_t e    = last ? n_frames - 1 : s + n_core;
+        const int64_t b    = std::min(n_frames - 1, e + n_ctx);
+        const std::vector<float> feats(inp->feats + a * n_embd, inp->feats + (b + 1) * n_embd);
+        if (!gen_encode_rows(ctx, state, MTMD_SUBCTX_GEN_PROCESS_GEN_WAV, feats, spec)) {
+            LOG_ERR("%s: encode failed (gen_wav)\n", __func__);
+            return 1;
+        }
+        const int64_t r0 = g::upscale * (s - a);
+        const int64_t r1 = g::upscale * (e - a) + (last ? 1 : 0);
+        GGML_ASSERT((int64_t) spec.size() >= r1 * n_row);
+        spectrum.insert(spectrum.end(), spec.begin() + r0 * n_row, spec.begin() + r1 * n_row);
+        s = e;
+    }
+
+    g::decode_spectrum(model, spectrum, state->out_audio);
+    out->audio     = state->out_audio.data();
+    out->n_samples = state->out_audio.size();
+    return 0;
+}
+
+// yue2 GEN_WAV: latents -> interleaved stereo PCM in one VAE pass, the caller splits a long song into tiles
+static int32_t mtmd_gen_wav_yue2(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_yue2_gen;
+    if (!inp->feats || inp->n_feats == 0 || inp->n_feats % g::n_latent != 0) {
+        LOG_ERR("%s: yue2 needs whole latent frames\n", __func__);
+        return 1;
+    }
+    // the VAE has no state across calls, the caller tiles a long song with overlaps
+    if (inp->n_feats / g::n_latent > (size_t) g::n_vae_rows_max) {
+        LOG_ERR("%s: too many latent frames (%zu, max %d per call)\n", __func__, inp->n_feats / g::n_latent, g::n_vae_rows_max);
+        return 1;
+    }
+    const std::vector<float> feats(inp->feats, inp->feats + inp->n_feats);
+    auto & audio = state->out_audio;
+    if (!gen_encode_rows(ctx, state, MTMD_SUBCTX_GEN_PROCESS_GEN_WAV, feats, audio)) {
+        LOG_ERR("%s: encode failed (vae)\n", __func__);
+        return 1;
+    }
+    for (auto & v : audio) {
+        v = std::clamp(v, -1.0f, 1.0f);
+    }
+
+    out->audio     = audio.data();
+    out->n_samples = audio.size();
+    return 0;
+}
+
+// reverb GEN_CODE: codes -> backbone rows, or hidden states (feats) -> head logits
+// the rows are independent, so they go in pieces of n_rows_max; GEN_WAV is one tile
+static int32_t mtmd_gen_reverb(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_reverb_gen;
+    const size_t n_embd    = (size_t) ctx->ctx_gen_a->model.n_mmproj_embd();
+    const bool   has_codes = inp->codes && inp->n_codes > 0;
+    const bool   has_feats = inp->feats && inp->n_feats > 0;
+    if (has_codes == has_feats || (has_codes && inp->n_codes % g::n_codebooks != 0) || (has_feats && inp->n_feats % n_embd != 0)) {
+        LOG_ERR("%s: reverb needs whole frames of codes, or whole hidden states\n", __func__);
+        return 1;
+    }
+    const bool   is_wav = inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+    const size_t n_in   = has_codes ? (size_t) g::n_codebooks : n_embd;
+    const size_t n_rows = (has_codes ? inp->n_codes : inp->n_feats) / n_in;
+    if (is_wav && (!has_codes || n_rows > (size_t) g::n_wav_frames_max)) {
+        LOG_ERR("%s: reverb gen_wav takes at most %d frames of codes per call\n", __func__, g::n_wav_frames_max);
+        return 1;
+    }
+
+    // the batch entry is unused, present to satisfy the encode interface
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    std::vector<float> & dst = is_wav ? state->out_audio : state->out_feats;
+    dst.clear();
+    const size_t n_piece = is_wav ? n_rows : (size_t) g::n_rows_max;
+    for (size_t i0 = 0; i0 < n_rows; i0 += n_piece) {
+        const size_t n = std::min(n_piece, n_rows - i0);
+        std::vector<int32_t> codes;
+        std::vector<float>   feats;
+        std::vector<float>   piece_out;
+        if (has_codes) {
+            codes.assign(inp->codes + i0 * n_in, inp->codes + (i0 + n) * n_in);
+        } else {
+            feats.assign(inp->feats + i0 * n_in, inp->feats + (i0 + n) * n_in);
+        }
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = is_wav ? MTMD_SUBCTX_GEN_PROCESS_GEN_WAV : has_codes ? MTMD_SUBCTX_GEN_PROCESS_LATENT_IN : MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT;
+        params.codes       = has_codes ? &codes : nullptr;
+        params.feats       = has_feats ? &feats : nullptr;
+        params.out_feats   = is_wav ? nullptr : &piece_out;
+        params.out_audio   = is_wav ? &piece_out : nullptr;
+        params.gen_state   = state->gen_state;
+        if (!ctx->ctx_gen_a->encode(&params)) {
+            LOG_ERR("%s: encode failed (%s)\n", __func__, is_wav ? "codec decoder" : "gen_code");
+            return 1;
+        }
+        dst.insert(dst.end(), piece_out.begin(), piece_out.end());
+    }
+    if (is_wav) {
+        out->audio     = dst.data();
+        out->n_samples = dst.size();
+    } else {
+        out->feats   = dst.data();
+        out->n_feats = dst.size();
+    }
+    return 0;
+}
+
+// voxcpm2 GEN_CODE: the backbone rows go through the residual LM, then code0 >= 0 makes the next frame
+// see VoxCPM2Model._inference(): the prompt rows are read in batches, then each frame is one call
+static int32_t mtmd_gen_code_voxcpm2(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_voxcpm2_gen;
+    mtmd_subcontext * sctx = ctx->ctx_gen_a.get();
+    const size_t n_text = (size_t) sctx->model.n_mmproj_embd();
+    const bool   prompt = inp->code0 < 0;
+    const int    n_rows = prompt && inp->n_codes > 1 ? (int) inp->n_codes : 1;
+
+    if (!inp->embd || (inp->feats && inp->n_feats != n_text * n_rows)) {
+        LOG_ERR("%s: voxcpm2 needs the hidden states, and the input rows for audio rows\n", __func__);
+        return 1;
+    }
+    const int n_steps = inp->n_steps > 0 ? inp->n_steps : g::n_steps_default;
+    if (!prompt && (n_steps < 2 || n_steps > g::n_steps_max)) {
+        LOG_ERR("%s: flow steps must be in [2, %d]\n", __func__, g::n_steps_max);
+        return 1;
+    }
+    if (state->voxcpm2_n_past + n_rows > g::n_ctx_res) {
+        LOG_ERR("%s: the residual LM holds at most %d rows\n", __func__, g::n_ctx_res);
+        return 1;
+    }
+
+    auto make_batch = [&](const float * rows, int n) {
+        mtmd_image_f32 img;
+        img.set_size({(int) n_text, n}, false, true);
+        img.cpy_buf(std::vector<float>(rows, rows + n_text * n));
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(img));
+        return batch;
+    };
+
+    // FSQ (audio rows), residual LM inputs, and the stop score of a single row
+    // the rows are independent, so the prompt rows go in pieces of n_rows_max
+    std::vector<float> res_out; // residual LM input rows, then the (FSQ'd) hidden states
+    bool is_eos = false;
+    {
+        std::vector<float> h_rows;
+        for (int i0 = 0; i0 < n_rows; i0 += g::n_rows_max) {
+            const int n = std::min(g::n_rows_max, n_rows - i0);
+            mtmd_image_f32_batch piece = make_batch(inp->embd + (size_t) i0 * n_text, n);
+            std::vector<float> x_rows;
+            if (inp->feats) {
+                x_rows.assign(inp->feats + (size_t) i0 * n_text, inp->feats + (size_t) (i0 + n) * n_text);
+            }
+            std::vector<float> piece_out;
+            mtmd_subctx_encode_params params;
+            params.imgs        = &piece;
+            params.n_threads   = ctx->n_threads;
+            params.gen_process = MTMD_SUBCTX_GEN_PROCESS_RES_INP;
+            params.feats       = inp->feats ? &x_rows : nullptr;
+            params.out_feats   = &piece_out;
+            params.out_is_eos  = &is_eos;
+            if (!sctx->encode(&params)) {
+                LOG_ERR("%s: encode failed (res_inp)\n", __func__);
+                return 1;
+            }
+            res_out.insert(res_out.end(), piece_out.begin(), piece_out.begin() + (size_t) n * n_text);
+            h_rows.insert(h_rows.end(), piece_out.begin() + (size_t) n * n_text, piece_out.end());
+        }
+        res_out.insert(res_out.end(), h_rows.begin(), h_rows.end());
+    }
+
+    // residual LM, causal over all the rows of the sequence
+    llama_context * lctx = state->voxcpm2_res.get();
+    {
+        llama_batch_ext_ptr lbatch(llama_batch_ext_init(lctx));
+        for (int i = 0; i < n_rows; i++) {
+            const llama_embd row = { res_out.data() + (size_t) i * n_text, 1, n_text };
+            const int32_t    idx = llama_batch_ext_add_embd(lbatch.get(), 0, row);
+            if (idx < 0) {
+                LOG_ERR("%s: failed to add a row to the batch (error %d)\n", __func__, idx);
+                return 1;
+            }
+            const llama_pos p = state->voxcpm2_n_past + i;
+            llama_batch_ext_set_pos(lbatch.get(), idx, &p);
+            llama_batch_ext_set_output_embd(lbatch.get(), idx, true); // required with embeddings on, only the last is read
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, lbatch.get()) != 0) {
+            LOG_ERR("%s: residual LM decode failed\n", __func__);
+            return 1;
+        }
+        state->voxcpm2_n_past += n_rows;
+    }
+
+    state->out_embd.clear();
+    state->out_feats.clear();
+    if (prompt) {
+        return 0;
+    }
+
+    // flow matching from [FSQ'd hidden state, residual LM output], then LocEnc of the new patch
+    const float * r = llama_get_embeddings_ith(lctx, -1);
+    std::vector<float> rows(res_out.begin() + n_text, res_out.end());
+    rows.insert(rows.end(), r, r + n_text);
+    mtmd_image_f32_batch batch = make_batch(rows.data(), 2);
+    std::vector<float> next_embd(n_text);
+    std::vector<float> patch;
+    {
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+        params.feats       = &state->voxcpm2_cond;
+        params.temp        = inp->temp;
+        params.n_steps     = n_steps;
+        params.cfg_scale   = inp->cfg_scale > 0.0f ? inp->cfg_scale : g::cfg_default;
+        params.out_embd    = &next_embd;
+        params.out_feats   = &patch;
+        params.gen_state   = state->gen_state;
+        if (!sctx->encode(&params)) {
+            LOG_ERR("%s: encode failed (flow)\n", __func__);
+            // drop the row of this frame, so the state stays as before the call
+            state->voxcpm2_n_past -= n_rows;
+            llama_memory_seq_rm(llama_get_memory(lctx), 0, (llama_pos) state->voxcpm2_n_past, -1);
+            return 1;
+        }
+    }
+    state->voxcpm2_cond = patch;
+    state->out_embd     = std::move(next_embd);
+    state->out_feats    = std::move(patch);
+
+    out->embd    = state->out_embd.data();
+    out->feats   = state->out_feats.data();
+    out->n_feats = state->out_feats.size();
+    out->is_eos  = is_eos;
+    return 0;
+}
+
+// minimax_music3: one pass of an mtmd graph on rows of floats
+static bool music3_encode(mtmd_context * ctx, mtmd_gen_state * state, mtmd_subctx_encode_params & params, const std::vector<float> & in) {
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    params.imgs      = &batch;
+    params.n_threads = ctx->n_threads;
+    params.feats     = &in;
+    params.gen_state = state->gen_state;
+    return ctx->ctx_gen_a->encode(&params);
+}
+
+// minimax_music3 GEN_CODE: the depth decoder of one frame, see _generate_depth_codes() of the reference (encoders.py)
+static int32_t mtmd_gen_code_music3(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_music3_gen;
+    const size_t n_embd = (size_t) ctx->ctx_gen_a->model.n_mmproj_embd();
+    if (!inp->feats || (inp->n_feats != n_embd && inp->n_feats != 2 * n_embd)) {
+        LOG_ERR("%s: minimax_music3 needs 1 or 2 backbone hidden rows\n", __func__);
+        return 1;
+    }
+    const std::vector<float> rows(inp->feats, inp->feats + inp->n_feats);
+
+    std::vector<float> out_embd(n_embd);
+    mtmd_subctx_encode_params params;
+    params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+    params.out_embd    = &out_embd;
+    params.out_codes   = &state->out_codes;
+    params.out_feats   = &state->out_feats;
+    params.code0       = inp->code0;
+    params.cfg_scale   = inp->cfg_scale > 0.0f ? inp->cfg_scale : g::depth_cfg;
+    params.temp        = inp->temp;
+    if (!music3_encode(ctx, state, params, rows)) {
+        LOG_ERR("%s: encode failed (depth decoder)\n", __func__);
+        return 1;
+    }
+    state->out_embd = std::move(out_embd);
+
+    out->embd    = state->out_embd.data();
+    out->codes   = state->out_codes.data();
+    out->n_codes = state->out_codes.size();
+    out->feats   = state->out_feats.data();
+    out->n_feats = state->out_feats.size();
+    return 0;
+}
+
+// minimax_music3 GEN_WAV: condition rows of one window -> flow matching -> vocoder, see denoise.py of the reference
+// a window starts from the tail of the previous one, kept in the state
+static int32_t mtmd_gen_wav_music3(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_music3_gen;
+    const auto & m = ctx->ctx_gen_a->model.music3;
+    const size_t n_embd = (size_t) ctx->ctx_gen_a->model.hparams.n_embd;
+    const size_t n_cond = (size_t) m.cond_w->ne[2];
+    const size_t n_in   = (size_t) m.pre_w->ne[0]; // [latent, zeros, condition]
+    const size_t n_lc   = g::n_latent;
+    if (!inp->feats || inp->n_feats == 0 || inp->n_feats % n_embd != 0) {
+        LOG_ERR("%s: minimax_music3 needs whole condition rows\n", __func__);
+        return 1;
+    }
+    // the DiT attends over the whole window, the caller splits a song into overlapping windows
+    if (inp->n_feats / n_embd > (size_t) g::n_win_frames_max) {
+        LOG_ERR("%s: window too long (%zu frames, max %d)\n", __func__, inp->n_feats / n_embd, g::n_win_frames_max);
+        return 1;
+    }
+    const std::vector<float> rows(inp->feats, inp->feats + inp->n_feats);
+
+    std::vector<float> cond;
+    {
+        mtmd_subctx_encode_params params;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_FLOW_COND;
+        params.out_feats   = &cond;
+        if (!music3_encode(ctx, state, params, rows)) {
+            LOG_ERR("%s: encode failed (condition)\n", __func__);
+            return 1;
+        }
+    }
+    const size_t n_lat = cond.size() / n_cond;
+
+    // the overlap takes the condition of the previous window, its latents are blended toward the previous ones
+    auto & prev_lat  = state->flow_prev_latent;
+    auto & prev_cond = state->flow_prev_cond;
+    const size_t n_ov = std::min(prev_lat.size() / n_lc, n_lat);
+    std::copy(prev_cond.begin(), prev_cond.begin() + n_ov * n_cond, cond.begin());
+
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x(n_lat * n_lc);
+    for (auto & v : x) {
+        v = dist(state->gen_state->rng);
+    }
+    const std::vector<float> noise_ov(x.begin(), x.begin() + n_ov * n_lc);
+
+    // batch 0 is conditioned, batch 1 has a zero condition
+    std::vector<float> dit_in(2 * n_lat * n_in, 0.0f);
+    for (size_t i = 0; i < n_lat; i++) {
+        std::copy(cond.begin() + i * n_cond, cond.begin() + (i + 1) * n_cond, dit_in.begin() + i * n_in + 2 * n_lc);
+    }
+
+    // FlowMatchEulerDiscreteScheduler with invert_sigmas: t = 1 - linspace(1, 1 / n, n), then 1
+    const int n_steps = inp->n_steps > 0 ? inp->n_steps : g::flow_steps;
+    std::vector<float> ts(n_steps + 1, 1.0f);
+    for (int i = 0; i < n_steps; i++) {
+        const double sigma = n_steps > 1 ? 1.0 + i * (1.0 / n_steps - 1.0) / (n_steps - 1) : 1.0;
+        ts[i] = 1.0f - (float) sigma;
+    }
+
+    std::vector<float> vel;
+    for (int i = 0; i < n_steps; i++) {
+        const float t = ts[i];
+        for (size_t j = 0; j < n_ov * n_lc; j++) {
+            x[j] = (1.0f - (1.0f - 1e-6f) * t) * noise_ov[j] + t * prev_lat[j];
+        }
+        for (size_t b = 0; b < 2; b++) {
+            for (size_t r = 0; r < n_lat; r++) {
+                std::copy(x.begin() + r * n_lc, x.begin() + (r + 1) * n_lc, dit_in.begin() + (b * n_lat + r) * n_in);
+            }
+        }
+        mtmd_subctx_encode_params params;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP;
+        params.flow_t      = t;
+        params.cfg_scale   = g::dit_cfg;
+        params.out_feats   = &vel;
+        if (!music3_encode(ctx, state, params, dit_in) || vel.size() != x.size()) {
+            LOG_ERR("%s: encode failed (flow step %d)\n", __func__, i);
+            return 1;
+        }
+        const float dt = ts[i + 1] - ts[i];
+        for (size_t j = 0; j < x.size(); j++) {
+            x[j] += dt * vel[j];
+        }
+    }
+    std::copy(prev_lat.begin(), prev_lat.begin() + n_ov * n_lc, x.begin());
+
+    // the next window starts from latent frames [L - 2 * n_overlap, L - n_overlap) of this one
+    const size_t s0 = n_lat > 2 * (size_t) g::n_overlap ? n_lat - 2 * g::n_overlap : 0;
+    const size_t s1 = n_lat > (size_t) g::n_overlap ? n_lat - g::n_overlap : 0;
+    prev_lat.assign(x.begin() + s0 * n_lc, x.begin() + s1 * n_lc);
+    prev_cond.assign(cond.begin() + s0 * n_cond, cond.begin() + s1 * n_cond);
+
+    mtmd_subctx_encode_params params;
+    params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+    params.out_audio   = &state->out_audio;
+    if (!music3_encode(ctx, state, params, x)) {
+        LOG_ERR("%s: encode failed (vocoder)\n", __func__);
+        return 1;
+    }
+    out->audio     = state->out_audio.data();
+    out->n_samples = state->out_audio.size();
+    return 0;
+}
+
 int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {
     if (!state || state->sctx != ctx->ctx_gen_a.get()) {
         LOG_ERR("%s: invalid gen state\n", __func__);
@@ -3009,7 +4629,15 @@ int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {
         return 1;
     }
     state->ref = ctx->gen_ref;
+    state->ref_decoded = false;
     return 0;
+}
+
+const int32_t * mtmd_gen_state_get_ref_codes(const mtmd_gen_state * state, size_t * n_codes) {
+    if (n_codes) {
+        *n_codes = state ? state->ref.tokens.size() : 0;
+    }
+    return state && !state->ref.tokens.empty() ? state->ref.tokens.data() : nullptr;
 }
 
 static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
@@ -3025,16 +4653,83 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
 
     *out = {};
 
-    if (sctx->model.proj_type == PROJECTOR_TYPE_SOPRANO) {
-        const size_t n_embd = (size_t) sctx->model.n_mmproj_embd();
-        if (inp->type != MTMD_GEN_PROCESS_TYPE_GEN_WAV || !inp->feats || inp->n_feats < 2 * n_embd || inp->n_feats % n_embd != 0 || inp->codes) {
-            LOG_ERR("%s: soprano requires at least 2 frames of features, without codes\n", __func__);
+    if (sctx->model.proj_type == PROJECTOR_TYPE_YUE2_GEN) {
+        return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_flow_yue2(ctx, state, inp, out)
+                                                           : mtmd_gen_wav_yue2(ctx, state, inp, out);
+    }
+    if (sctx->model.proj_type == PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
+        return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_code_music3(ctx, state, inp, out)
+                                                           : mtmd_gen_wav_music3(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN) {
+        if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
+            return mtmd_gen_code_voxcpm2(ctx, state, inp, out);
+        }
+        const size_t n_frame = mtmd_graph_voxcpm2_gen::n_latent * mtmd_graph_voxcpm2_gen::n_patch;
+        if (!inp->feats || inp->n_feats == 0 || inp->n_feats % n_frame != 0 || inp->codes) {
+            LOG_ERR("%s: voxcpm2 gen_wav needs whole patches of latents\n", __func__);
             return 1;
         }
     }
 
+    if (sctx->model.proj_type == PROJECTOR_TYPE_TINY_VOCA) {
+        return mtmd_gen_wav_tiny_voca(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_REVERB_GEN) {
+        return mtmd_gen_reverb(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_SOPRANO) {
+        return mtmd_gen_wav_soprano(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_KOKORO) {
+        if (inp->type != MTMD_GEN_PROCESS_TYPE_GEN_WAV || !inp->codes || inp->n_codes == 0 || !inp->feats || inp->n_feats == 0) {
+            LOG_ERR("%s: kokoro requires the phoneme tokens and their features\n", __func__);
+            return 1;
+        }
+        if (!std::isfinite(inp->speed) || inp->speed <= 0.0f) {
+            LOG_ERR("%s: speed must be > 0\n", __func__);
+            return 1;
+        }
+        const std::vector<int32_t> in_codes(inp->codes, inp->codes + inp->n_codes);
+        const std::vector<float>   in_feats(inp->feats, inp->feats + inp->n_feats);
+
+        // the batch entry is unused, present to satisfy the encode interface
+        mtmd_image_f32 dummy;
+        dummy.set_size({1, 1}, false, true);
+        dummy.cpy_buf(std::vector<float>(1, 0.0f));
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(dummy));
+
+        mtmd_subctx_encode_params params;
+        params.imgs        = &batch;
+        params.n_threads   = ctx->n_threads;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+        params.codes       = &in_codes;
+        params.feats       = &in_feats;
+        params.speed       = inp->speed;
+        params.out_audio   = &state->out_audio;
+        params.gen_state   = state->gen_state;
+
+        if (!sctx->encode(&params)) {
+            LOG_ERR("%s: encode failed (gen_wav)\n", __func__);
+            return 1;
+        }
+
+        out->audio     = state->out_audio.data();
+        out->n_samples = state->out_audio.size();
+        return 0;
+    }
+
     if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV && sctx->model.proj_type == PROJECTOR_TYPE_LFM3A_GEN) {
         return mtmd_gen_wav_lfm3a(ctx, state, inp, out);
+    }
+    if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV && sctx->model.proj_type == PROJECTOR_TYPE_ZONOS3_GEN) {
+        return mtmd_gen_wav_zonos3(ctx, state, inp, out);
     }
 
     if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
@@ -3102,6 +4797,17 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
             LOG_ERR("%s: gen_wav needs a voice reference, see mtmd_gen_state_set_ref()\n", __func__);
             return 1;
         }
+        // the flow decoder runs the whole utterance in one graph, its size is bounded at warmup
+        using cbx = mtmd_graph_chatterbox;
+        if (inp->n_codes > (size_t) cbx::n_gen_tokens_max) {
+            LOG_ERR("%s: too many speech tokens (%zu, max %d)\n", __func__, inp->n_codes, cbx::n_gen_tokens_max);
+            return 1;
+        }
+        if (state->ref.tokens.size() > (size_t) cbx::n_ref_tokens_max || state->ref.feat.size() != 2 * 80 * state->ref.tokens.size()) {
+            LOG_ERR("%s: unexpected voice reference (%zu tokens, max %d, %zu mel values)\n", __func__,
+                    state->ref.tokens.size(), cbx::n_ref_tokens_max, state->ref.feat.size());
+            return 1;
+        }
         std::vector<int32_t> in_codes(inp->codes, inp->codes + inp->n_codes);
 
         // the batch entry is unused, present to satisfy the encode interface
@@ -3159,14 +4865,35 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     params.imgs        = &batch;
     params.n_threads   = ctx->n_threads;
     params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
-    params.codes       = has_codes ? &in_codes : nullptr;
-    params.feats       = has_feats ? &in_feats : nullptr;
     params.out_audio   = &state->out_audio;
     params.gen_state   = state->gen_state;
 
+    // qwen3tts: the first call puts the end of the reference before its codes, so the speech continues from it
+    // a batch shorter than the window carries a wrong state, so the reference only fills the free part of this window
+    size_t n_ref_used = 0;
+    size_t n_frames   = 0;
+    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && has_codes) {
+        const size_t n_codes = (size_t) sctx->model.gen_code_head_w->ne[2] + 1;
+        if (!state->ref.tokens.empty() && !state->ref_decoded) {
+            state->ref_decoded = true;
+            const size_t n_win = (size_t) sctx->model.hparams.wav_tfm_swa;
+            const size_t n_in  = in_codes.size() / n_codes;
+            n_ref_used = std::min(state->ref.tokens.size() / n_codes, n_win > n_in ? n_win - n_in : 0);
+            in_codes.insert(in_codes.begin(), state->ref.tokens.end() - (std::ptrdiff_t) (n_ref_used * n_codes), state->ref.tokens.end());
+        }
+        n_frames = in_codes.size() / n_codes;
+    }
+
+    params.codes = has_codes ? &in_codes : nullptr;
+    params.feats = has_feats ? &in_feats : nullptr;
     if (!sctx->encode(&params)) {
         LOG_ERR("%s: encode failed (code2wav)\n", __func__);
         return 1;
+    }
+
+    if (n_ref_used > 0) {
+        const size_t hop = state->out_audio.size() / n_frames;
+        state->out_audio.erase(state->out_audio.begin(), state->out_audio.begin() + (std::ptrdiff_t) (n_ref_used * hop));
     }
 
     out->audio      = state->out_audio.data();
@@ -3193,6 +4920,12 @@ void mtmd_batch_free(mtmd_batch * batch) {
     if (batch) {
         delete batch;
     }
+}
+
+void mtmd_batch_clear(mtmd_batch * batch) {
+    batch->entries.clear();
+    batch->output.release_buffer();
+    batch->encoded = false;
 }
 
 int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
@@ -3226,6 +4959,8 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     auto & first_chunk = batch->entries[0];
     if (first_chunk->can_batch_with(*chunk)) {
         batch->entries.push_back(chunk);
+        batch->output.release_buffer();
+        batch->encoded = false;
         return 0;
     }
 
@@ -3242,6 +4977,10 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
             LOG_ERR("%s: chunk is placeholder\n", __func__);
             return 1;
         }
+    }
+
+    if (batch->entries.size() == 1) {
+        return mtmd_encode_chunk_impl(batch->ctx, batch->entries.front(), batch->output);
     }
 
     // represent the whole batch as one single chunk
@@ -3280,14 +5019,17 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
-        batch->output_embd);
+        batch->output);
     return res;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    batch->encoded = false;
     try {
-        return mtmd_batch_encode_impl(batch);
+        const int32_t ret = mtmd_batch_encode_impl(batch);
+        batch->encoded = ret == 0;
+        return ret;
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
@@ -3295,23 +5037,13 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
 }
 
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
-    if (batch->output_embd.empty()) {
-        LOG_ERR("%s: batch has not been encoded yet\n", __func__);
+    const int32_t offset = batch->output_offset(chunk);
+    if (offset < 0) {
         return nullptr;
     }
-    size_t offset = 0;
-    const size_t n_embd = batch->ctx->n_embd_out();
-    for (const auto * c : batch->entries) {
-        size_t offset_prev = offset;
-        size_t n_tokens = mtmd_input_chunk_get_n_tokens(c);
-        offset += n_tokens * n_embd;
-        GGML_ASSERT(offset_prev <  batch->output_embd.size());
-        GGML_ASSERT(offset      <= batch->output_embd.size());
-        if (c == chunk) {
-            return &batch->output_embd.data()[offset_prev];
-        }
-    }
-    return nullptr; // not found
+    float * data = batch->output.data();
+    const size_t width = batch->ctx->n_embd_out();
+    return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
@@ -3371,6 +5103,17 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
         return cfg;
     }
 
+    if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+        const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
+                                 ? preproc->get_video_max_frames() : 600;
+        int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
+        n = std::min(n, std::min(max_frames, src_n_frames));
+        n = std::max(2, (n / 2) * 2);
+        cfg.n_frames = std::min(n, src_n_frames);
+        // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
+        return cfg;
+    }
+
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
     n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
     n = std::min(n, src_n_frames);
@@ -3394,6 +5137,10 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
             break;
         case PROJECTOR_TYPE_QWEN3VL:
             tmpl = MTMD_VIDEO_TEMPLATE_QWEN3VL;
+            break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            tmpl = MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
             break;
         default:
             break;
@@ -3476,6 +5223,14 @@ void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {
 
 void mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video) {
     bitmap->is_video = is_video;
+}
+
+void mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript) {
+    if (transcript) {
+        bitmap->transcript = std::string(transcript);
+    } else {
+        bitmap->transcript.clear();
+    }
 }
 
 mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,
@@ -3668,63 +5423,122 @@ size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
     return image_tokens->ny;
 }
 
-// map a tile coordinate onto the canvas like the reference: round(linspace(0, canvas - 1, grid)), round() breaks ties to even
-static uint32_t mtmd_canvas_scale(uint32_t coord, uint32_t grid, uint32_t canvas) {
-    if (grid <= 1 || canvas <= 1) {
+// map a tile coordinate onto the canvas like the reference: round(linspace(0, span - 1, n)), round() breaks ties to even, matching nearbyint
+static uint32_t mtmd_canvas_scale(uint32_t index, uint32_t n, uint32_t span) {
+    if (n <= 1 || span <= 1) {
         return 0;
     }
-    const double v = (double) coord * (double) (canvas - 1) / (double) (grid - 1);
-    return std::min((uint32_t) std::nearbyint(v), canvas - 1);
+    const double v = (double) index * (double) (span - 1) / (double) (n - 1);
+    return std::min((uint32_t) std::nearbyint(v), span - 1);
+}
+
+// MTMD_POS_TYPE_CANVAS: canvas size (width, height) in tokens, the grid of slices, or the overview alone
+static std::pair<uint32_t, uint32_t> mtmd_canvas_size(const mtmd_image_tokens * image_tokens) {
+    const auto & grid = image_tokens->batch_f32.entries[0].anyres;
+    if (grid.is_tiled()) {
+        return {
+            (uint32_t) grid.grid_x * image_tokens->nx,
+            (uint32_t) grid.grid_y * image_tokens->ny,
+        };
+    }
+    return { image_tokens->nx, image_tokens->ny };
+}
+
+// The overview samples the whole canvas. A crop is its own row and column, shifted by the crop's top-left.
+static std::pair<uint32_t, uint32_t> mtmd_canvas_coord(const mtmd_image_tokens * image_tokens, size_t entry, uint32_t row, uint32_t col) {
+    if (entry == 0) {
+        const auto [width, height] = mtmd_canvas_size(image_tokens);
+        const auto [gw, gh] = image_tokens->canvas_tile_grid(0);
+        return {
+            mtmd_canvas_scale(row, gh, height),
+            mtmd_canvas_scale(col, gw, width),
+        };
+    }
+    const auto & grid = image_tokens->batch_f32.entries[0].anyres;
+    const uint32_t n_col = (uint32_t) grid.grid_x;
+    const uint32_t crop = (uint32_t) entry - 1;
+    return {
+        (crop / n_col) * image_tokens->ny + row,
+        (crop % n_col) * image_tokens->nx + col,
+    };
 }
 
 // MTMD_POS_TYPE_CANVAS: every tile shares the <image> token before the chunk as origin
-// the overview is stretched over the whole canvas, each slice fills its own cell; the time component is the origin, in slot z
-// a tile takes one position in slot t (the KV cache position), the separators after it take one position each
-static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
+// the overview is stretched over the whole canvas, each slice fills its own cell; slot z is that origin
+// slot t is the KV cache position: a token keeps the previous t when it comes later on the canvas, otherwise it takes the next t
+static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t index) {
     const auto & entries = image_tokens->batch_f32.entries;
-    const auto & grid    = entries[0].anyres;
+    const uint32_t origin = (uint32_t) (pos_0 - 1);
     const uint32_t nx = image_tokens->nx;
     const uint32_t ny = image_tokens->ny;
-    const uint32_t canvas_w = grid.is_tiled() ? grid.grid_x * nx : nx;
-    const uint32_t canvas_h = grid.is_tiled() ? grid.grid_y * ny : ny;
-    const uint32_t base = pos_0 - 1;
+    const auto [canvas_w, canvas_h] = mtmd_canvas_size(image_tokens);
+    const uint32_t n_col = (uint32_t) entries[0].anyres.grid_x;
+    uint32_t t = (uint32_t) pos_0;
+    bool seen = false;
+    uint32_t prev_h = 0;
+    uint32_t prev_w = 0;
+    auto advance = [&](uint32_t h, uint32_t w) {
+        if (seen && (h < prev_h || (h == prev_h && w <= prev_w))) {
+            t++;
+        }
+        seen = true;
+        prev_h = h;
+        prev_w = w;
+    };
 
-    mtmd_decoder_pos pos;
-    uint32_t t = pos_0;
-    for (size_t k = 0; k < entries.size(); ++k) {
-        const auto [gw, gh] = image_tokens->canvas_tile_grid(k);
-        if (i < gw * gh) {
-            const uint32_t row = i / gw;
-            const uint32_t col = i % gw;
-            uint32_t h;
-            uint32_t w;
-            if (k == 0) {
-                h = mtmd_canvas_scale(row, gh, canvas_h);
-                w = mtmd_canvas_scale(col, gw, canvas_w);
+    auto at = [&](uint32_t h, uint32_t w) {
+        mtmd_decoder_pos pos;
+        pos.t = t;
+        pos.x = origin + w;
+        pos.y = origin + h;
+        pos.z = origin;
+        return pos;
+    };
+
+    for (size_t entry = 0; entry < entries.size(); ++entry) {
+        const auto [gw, gh] = image_tokens->canvas_tile_grid(entry);
+        const size_t n_content = (size_t) gw * (size_t) gh;
+        const auto [h0, w0] = mtmd_canvas_coord(image_tokens, entry, 0, 0);
+        const auto [h1, w1] = mtmd_canvas_coord(image_tokens, entry, gh - 1, gw - 1);
+        // Cells of a crop increase strictly in (h, w) and share the first cell's t.
+        // An overview only stays non-decreasing: a very wide or tall image can put two tokens on the same (h, w).
+        // The following marker is compared against the last cell.
+        advance(h0, w0);
+        if (index < n_content) {
+            const auto [h, w] = mtmd_canvas_coord(image_tokens, entry, (uint32_t) (index / gw), (uint32_t) (index % gw));
+            return at(h, w);
+        }
+        prev_h = h1;
+        prev_w = w1;
+        index -= n_content;
+
+        const auto & markers = mtmd_suffix_rows(entries[entry].suffix_type);
+        for (size_t j = 0; j < markers.size(); ++j) {
+            std::pair<uint32_t, uint32_t> cell;
+            if (markers[j] == 0) {
+                // </image>, one past the far corner
+                cell = { canvas_h, canvas_w };
+            } else if (markers[j] == 1) {
+                // <slice>, top-left of the next crop
+                GGML_ASSERT(n_col > 0);
+                cell = { ((uint32_t) entry / n_col) * ny, ((uint32_t) entry % n_col) * nx };
+            } else if (markers[j] == 2) {
+                // </slice>, last cell of this crop
+                cell = mtmd_canvas_coord(image_tokens, entry, gh - 1, gw - 1);
+            } else if (markers[j] == 3) {
+                // "\n", just past the right edge of this row of crops
+                GGML_ASSERT(n_col > 0 && entry > 0);
+                cell = { (((uint32_t) entry - 1) / n_col + 1) * ny - 1, n_col * nx };
             } else {
-                const uint32_t s = k - 1;
-                h = (s / grid.grid_x) * ny + row;
-                w = (s % grid.grid_x) * nx + col;
+                GGML_ABORT("invalid canvas marker");
             }
-            pos.t = t;
-            pos.x = base + w;
-            pos.y = base + h;
-            pos.z = base;
-            return pos;
+            const auto [h, w] = cell;
+            advance(h, w);
+            if (index == j) {
+                return at(h, w);
+            }
         }
-        i -= gw * gh;
-
-        const size_t n_sep = mtmd_suffix_rows(entries[k].suffix_type).size();
-        if (i < n_sep) {
-            const uint32_t p = t + 1 + i;
-            pos.t = p;
-            pos.x = p;
-            pos.y = p;
-            pos.z = p;
-            return pos;
-        }
-        i -= n_sep;
-        t += 1 + n_sep;
+        index -= markers.size();
     }
     GGML_ABORT("token index out of range");
 }
@@ -3813,12 +5627,15 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
             return image_tokens->n_tokens();
         case MTMD_POS_TYPE_CANVAS:
             {
-                // one position per tile, plus one per separator
-                llama_pos n_pos = 0;
-                for (const auto & entry : image_tokens->batch_f32.entries) {
-                    n_pos += 1 + (llama_pos) mtmd_suffix_rows(entry.suffix_type).size();
+                // Text starts at origin + max(height, width) + 1. pos_0 == 1 puts the origin at 0, so the span is that max.
+                // Markers on a 1x1 crop walk t past the canvas. Text then starts one position after that t.
+                const auto [canvas_w, canvas_h] = mtmd_canvas_size(image_tokens);
+                const llama_pos n_canvas = std::max(canvas_w, canvas_h);
+                const llama_pos n_kv = mtmd_canvas_decoder_pos(image_tokens, 1, image_tokens->n_tokens() - 1).t;
+                if (n_kv > n_canvas) {
+                    return n_kv;
                 }
-                return n_pos;
+                return n_canvas;
             }
         default:
             GGML_ABORT("invalid position type");
@@ -3826,6 +5643,31 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
 }
 
 // test function
+
+mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny) {
+    mtmd_image_preproc_out preproc_out;
+    preproc_out.overview.set_size({ ov_nx, ov_ny }, true, false);
+    preproc_out.grid_x = n_col;
+    preproc_out.grid_y = n_row;
+    for (int i = 0; i < n_col * n_row; i++) {
+        mtmd_image_f32 slice;
+        slice.set_size({ nx, ny }, true, false);
+        preproc_out.entries.push_back(std::move(slice));
+    }
+    const bool has_slices = n_col * n_row > 0;
+
+    // create a canvas chunk
+    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+    mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out),
+                            has_slices ? (uint32_t) nx : (uint32_t) ov_nx,
+                            has_slices ? (uint32_t) ny : (uint32_t) ov_ny);
+    return new mtmd_input_chunk{
+        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+        {}, // text tokens
+        std::move(image_tokens),
+        nullptr, // audio tokens
+    };
+}
 
 mtmd_input_chunks * mtmd_test_create_input_chunks() {
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
@@ -3992,6 +5834,18 @@ static void stub_log_callback(enum ggml_log_level, const char *, void *) {
     // do nothing
 }
 
+int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
+    return ctx->backends->n_reallocs_unexpected;
+}
+
+size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
+    size_t res = 0;
+    for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
+        res += size;
+    }
+    return res;
+}
+
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                                         struct mtmd_context_params ctx_params) {
     mtmd::context_ptr ctx;
@@ -4006,6 +5860,9 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+        if (ctx->backends->output_size) {
+            total_mem[ggml_backend_get_device(ctx->backends->backend)] += ctx->backends->output_size;
+        }
         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
             if (m) {
                 for (auto & [dev, size] : m->mem_weights) {
@@ -4145,6 +6002,46 @@ struct mtmd_audio_stream_lfm3a : mtmd_audio_stream {
     int32_t step_live(llama_token last_token);
 };
 
+// Fish Realtime1 thinker: the rows of a chat turn, the encoder runs on whole 1 s blocks (100 mel frames)
+// the rows go out like mtmd_fish_rt_encode(), with <|audio_end|><|audio_start|> between two blocks
+struct mtmd_audio_stream_fish_rt : mtmd_audio_stream_lfm3a {
+    std::vector<float> sep_rows;
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+};
+
+// Moshi family (e.g. Hibiki): full duplex, one row per 80 ms frame of input audio
+// row = embeddings of the input codes (the acoustic ones lag by acoustic_delay frames) + the text token sampled from the previous row
+// the codes the model generates are added by the caller, see the moshi pipeline of mtmd_helper_gen_audio
+struct mtmd_audio_stream_moshi : mtmd_audio_stream {
+    static constexpr int acoustic_delay = 2;
+    static constexpr int n_frames_max   = 4; // frames per encoder call
+
+    mtmd_subctx_enc_state * enc_state = nullptr;
+
+    int n_q = 0;
+    llama_token tok_text_start = LLAMA_TOKEN_NULL;
+
+    std::vector<float> codes_embd; // n_q rows per encoded frame, from frame codes_off
+    int64_t codes_off = 0;
+    int64_t n_frames_enc = 0;
+    std::vector<float> init_embd;  // n_q rows of the initial codes
+    std::vector<float> tok_embd;
+
+    ~mtmd_audio_stream_moshi() override {
+        delete enc_state;
+    }
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+
+    bool encode();
+    const float * code_row(int64_t frame, int k) const;
+};
+
 // Gemma 4: the encoder is causal
 struct mtmd_audio_stream_gemma4a : mtmd_audio_stream {
     mtmd_subctx_enc_state * enc_state = nullptr;
@@ -4173,12 +6070,59 @@ struct mtmd_audio_stream_gemma4a : mtmd_audio_stream {
     bool    encode(int n);
 };
 
+// Higgs Audio: each 4 s chunk is encoded on its own, so a chunk goes out once it is complete
+// a flush encodes the partial chunk as a chunk of its own, the reference also cuts chunks at VAD boundaries
+struct mtmd_audio_stream_higgs_audio : mtmd_audio_stream {
+    int64_t chunk_len = 0; // samples per complete chunk
+
+    std::vector<float> beg_rows;
+    std::vector<float> end_rows;
+    bool beg_done = false;
+    bool end_done = false;
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+
+    int64_t n_chunk_rows(int64_t n) const;
+    bool    encode(int64_t n);
+};
+
+// VibeVoice-ASR: the encoder is causal, its convs keep their left context in the state
+// the reference scales the whole clip to -25 dBFS, here the gain comes from the audio pushed so far (see mtmd_audio_vibevoice_gain)
+struct mtmd_audio_stream_vibevoice_asr : mtmd_audio_stream {
+    mtmd_subctx_enc_state * enc_state = nullptr;
+
+    int64_t n_step     = 0; // samples per encoder call
+    int64_t n_step_max = 0; // largest call, the warmup size
+    int64_t n_stat     = 0; // pushed samples counted in sum_sq and peak
+    double  sum_sq     = 0.0;
+    double  peak       = 0.0;
+
+    std::vector<float> beg_rows;
+    std::vector<float> end_rows;
+    bool beg_done = false;
+    bool end_done = false;
+
+    ~mtmd_audio_stream_vibevoice_asr() override {
+        delete enc_state;
+    }
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+
+    bool    encode(int64_t n);
+};
+
 bool mtmd_support_audio_stream(const mtmd_context * ctx) {
     if (!ctx->ctx_a || !ctx->text_model) {
         return false;
     }
     const projector_type proj = ctx->ctx_a->model.proj_type;
-    return proj == PROJECTOR_TYPE_VOXTRAL_RT || proj == PROJECTOR_TYPE_LFM3A || proj == PROJECTOR_TYPE_GEMMA4A;
+    return proj == PROJECTOR_TYPE_VOXTRAL_RT || proj == PROJECTOR_TYPE_LFM3A || proj == PROJECTOR_TYPE_GEMMA4A ||
+           proj == PROJECTOR_TYPE_HIGGS_AUDIO || proj == PROJECTOR_TYPE_VIBEVOICE_ASR || proj == PROJECTOR_TYPE_MOSHI ||
+           proj == PROJECTOR_TYPE_FISH_RT_A;
 }
 
 mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
@@ -4200,7 +6144,11 @@ mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream
     switch (ctx->ctx_a->model.proj_type) {
         case PROJECTOR_TYPE_VOXTRAL_RT: s = std::make_unique<mtmd_audio_stream_voxtral_rt>(); break;
         case PROJECTOR_TYPE_LFM3A:      s = std::make_unique<mtmd_audio_stream_lfm3a>();      break;
+        case PROJECTOR_TYPE_FISH_RT_A:  s = std::make_unique<mtmd_audio_stream_fish_rt>();    break;
         case PROJECTOR_TYPE_GEMMA4A:    s = std::make_unique<mtmd_audio_stream_gemma4a>();    break;
+        case PROJECTOR_TYPE_HIGGS_AUDIO:   s = std::make_unique<mtmd_audio_stream_higgs_audio>();   break;
+        case PROJECTOR_TYPE_VIBEVOICE_ASR: s = std::make_unique<mtmd_audio_stream_vibevoice_asr>(); break;
+        case PROJECTOR_TYPE_MOSHI:         s = std::make_unique<mtmd_audio_stream_moshi>();         break;
         default:                        GGML_ABORT("unsupported projector");
     }
     s->ctx      = ctx;
@@ -4567,9 +6515,10 @@ static bool mtmd_audio_stream_compute_mel(mtmd_audio_stream_lfm3a * s) {
         LOG_ERR("%s: unable to preprocess audio\n", __func__);
         return false;
     }
+    // fish_rt_a pads the window to 640 samples, the frames after n_new are dropped
     const auto & mel = out.entries[0];
     const auto & data = mel.get_ro_buf();
-    GGML_ASSERT(mel.nx() == n_new && mel.ny() == s->n_mel);
+    GGML_ASSERT(mel.nx() >= n_new && mel.ny() == s->n_mel);
     for (int64_t t = 0; t < n_new; t++) {
         for (int m = 0; m < s->n_mel; m++) {
             s->mel.push_back(data[(size_t) m * mel.nx() + t]);
@@ -4648,6 +6597,96 @@ int32_t mtmd_audio_stream_lfm3a::step(llama_token last_token) {
             out = beg_rows;
         }
         out.insert(out.end(), embd.begin() + embd_off * n_embd, embd.end());
+        embd.clear();
+        embd_off = 0;
+        if (ended && !end_done) {
+            end_done = true;
+            out.insert(out.end(), end_rows.begin(), end_rows.end());
+        }
+    }
+    const int64_t n_out = (int64_t) (out.size() / n_embd);
+    if (n_out == 0) {
+        return ended ? -1 : 0;
+    }
+    n_rows      += n_out;
+    n_rows_done += n_avail; // the markers are not audio rows
+    return (int32_t) n_out;
+}
+
+//
+// Fish Realtime1 thinker
+//
+
+bool mtmd_audio_stream_fish_rt::init(const mtmd_audio_stream_params & params) {
+    using g = mtmd_graph_fish_rt_a;
+    const mtmd_hparams * hparams = &sctx->model.hparams;
+
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: the Fish Realtime1 thinker takes no prompt\n", __func__);
+        return false;
+    }
+
+    win             = hparams->audio_window_len;
+    frames_per_tok  = g::chunk_frames;
+    samples_per_tok = frames_per_tok * hop;
+
+    const int n_step = (int) ((int64_t) params.step_ms * hparams->audio_sample_rate / 1000 / hop);
+    n_step_mel = MTMD_ALIGN(std::max(n_step, frames_per_tok), frames_per_tok);
+
+    enc_state = sctx->enc_state_init(n_step_mel);
+    if (!enc_state) {
+        return false;
+    }
+
+    if (!mtmd_audio_stream_marker_rows(ctx, ctx->aud_beg, beg_rows) || !mtmd_audio_stream_marker_rows(ctx, ctx->aud_end, end_rows) ||
+            !mtmd_audio_stream_marker_rows(ctx, ctx->aud_end + ctx->aud_beg, sep_rows)) {
+        return false;
+    }
+    if (sep_rows.size() != 2 * (size_t) n_embd) {
+        LOG_ERR("%s: the audio markers are not single tokens\n", __func__);
+        return false;
+    }
+    return true;
+}
+
+// end: pad the tail like mtmd_audio_preprocessor_fish_rt, the last block can be partial
+// otherwise only whole blocks are encoded
+int32_t mtmd_audio_stream_fish_rt::flush(bool end) {
+    using g = mtmd_graph_fish_rt_a;
+    if (end && n_samples > 0) {
+        add_silence((g::pad_multiple - n_samples % g::pad_multiple) % g::pad_multiple);
+    }
+    const int64_t n_frames_avail = n_samples >= win ? (n_samples - win) / hop + 1 : 0;
+    n_rows_flushed = mtmd_graph_qwen3a::qwen3a_tokens_for_frames(end ? n_frames_avail : n_frames_avail / frames_per_tok * frames_per_tok);
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+int32_t mtmd_audio_stream_fish_rt::step(llama_token /*last_token*/) {
+    using g = mtmd_graph_fish_rt_a;
+    const bool flush = pending_flush;
+    pending_flush = false;
+
+    if (!mtmd_audio_stream_compute_mel(this) || !mtmd_audio_stream_encode(this, flush)) {
+        return -2;
+    }
+
+    const int64_t n_avail = (int64_t) (embd.size() / n_embd) - embd_off;
+    out.clear();
+    if (n_avail > 0 || ended) {
+        if (!beg_done) {
+            beg_done = true;
+            out = beg_rows;
+        }
+        for (int64_t i = 0; i < n_avail; i++) {
+            const int64_t r = n_rows_done + i;
+            if (r > 0 && r % g::block_rows == 0) {
+                out.insert(out.end(), sep_rows.begin(), sep_rows.end());
+            }
+            const auto row = embd.begin() + (embd_off + i) * n_embd;
+            out.insert(out.end(), row, row + n_embd);
+        }
         embd.clear();
         embd_off = 0;
         if (ended && !end_done) {
@@ -4939,10 +6978,331 @@ int32_t mtmd_audio_stream_gemma4a::step(llama_token /* last_token */) {
     return (int32_t) n_out;
 }
 
+// encodes one audio entry, the rows are appended to embd
+static bool mtmd_audio_stream_encode(mtmd_audio_stream & s, mtmd_image_f32 && img, mtmd_subctx_enc_state * enc_state) {
+    const int n_out = s.sctx->model.n_output_tokens(&img);
+
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(img));
+
+    std::vector<float> res((size_t) s.n_embd * n_out);
+    mtmd_subctx_encode_params params;
+    params.n_threads = s.ctx->n_threads;
+    params.imgs      = &batch;
+    params.out_embd  = &res;
+    params.enc_state = enc_state;
+    if (!s.sctx->encode(&params)) {
+        LOG_ERR("%s: failed to encode audio\n", __func__);
+        return false;
+    }
+    s.embd.insert(s.embd.end(), res.begin(), res.end());
+    return true;
+}
+
+// rows carry no text: all of them go out at once between the audio markers, last_token is not used
+static int32_t mtmd_audio_stream_emit_rows(mtmd_audio_stream & s, const std::vector<float> & beg_rows, const std::vector<float> & end_rows,
+                                           bool & beg_done, bool & end_done) {
+    const int64_t n_avail = (int64_t) (s.embd.size() / s.n_embd);
+    s.out.clear();
+    if (n_avail > 0 || s.ended) {
+        if (!beg_done) {
+            beg_done = true;
+            s.out = beg_rows;
+        }
+        s.out.insert(s.out.end(), s.embd.begin(), s.embd.end());
+        s.embd.clear();
+        if (s.ended && !end_done) {
+            end_done = true;
+            s.out.insert(s.out.end(), end_rows.begin(), end_rows.end());
+        }
+    }
+    const int64_t n_out = (int64_t) (s.out.size() / s.n_embd);
+    if (n_out == 0) {
+        return s.ended ? -1 : 0;
+    }
+    s.n_rows      += n_out;
+    s.n_rows_done += n_avail; // the markers are not audio rows
+    return (int32_t) n_out;
+}
+
+//
+// Higgs Audio
+//
+
+bool mtmd_audio_stream_higgs_audio::init(const mtmd_audio_stream_params & params) {
+    const mtmd_hparams * hparams = &sctx->model.hparams;
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: Higgs Audio takes no prompt, its audio is a chat turn\n", __func__);
+        return false;
+    }
+    if (!ctx->audio_preproc) {
+        LOG_ERR("%s: the audio preprocessor is not initialized\n", __func__);
+        return false;
+    }
+    chunk_len       = (int64_t) hparams->audio_chunk_len * hparams->audio_sample_rate;
+    frames_per_tok  = 8; // stride-2 conv, avgpool, stride-2 projector conv
+    samples_per_tok = frames_per_tok * hop;
+    return mtmd_audio_stream_marker_rows(ctx, ctx->aud_beg, beg_rows) && mtmd_audio_stream_marker_rows(ctx, ctx->aud_end, end_rows);
+}
+
+// rows of a chunk with n samples, see mtmd_audio_preprocessor_higgs_audio
+int64_t mtmd_audio_stream_higgs_audio::n_chunk_rows(int64_t n) const {
+    const int64_t n_frames = n / hop;
+    if (n_frames < 3) {
+        return 0;
+    }
+    return ((n_frames + 1) / 2 / 2 + 1) / 2;
+}
+
+bool mtmd_audio_stream_higgs_audio::encode(int64_t n) {
+    mtmd_audio_preproc_out pre = ctx->audio_preproc->preprocess(buf.data(), (size_t) n);
+    if (pre.entries.empty() || !ctx->audio_preproc->compute(pre)) {
+        LOG_ERR("%s: unable to preprocess the audio\n", __func__);
+        return false;
+    }
+    for (auto & entry : pre.entries) {
+        if (!mtmd_audio_stream_encode(*this, std::move(entry), nullptr)) {
+            return false;
+        }
+    }
+    buf.erase(buf.begin(), buf.begin() + n);
+    buf_pos += n;
+    return true;
+}
+
+int32_t mtmd_audio_stream_higgs_audio::flush(bool end) {
+    const int64_t n_pending = n_samples - buf_pos;
+    n_rows_flushed = n_rows_done + (int64_t) (embd.size() / n_embd) + (n_pending / chunk_len) * n_chunk_rows(chunk_len) + n_chunk_rows(n_pending % chunk_len);
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+int32_t mtmd_audio_stream_higgs_audio::step(llama_token /* last_token */) {
+    const bool flush = pending_flush;
+    pending_flush = false;
+
+    while ((int64_t) buf.size() >= chunk_len) {
+        if (!encode(chunk_len)) {
+            return -2;
+        }
+    }
+    // a tail too short for a row is kept until the next flush, or dropped at the end
+    if ((flush || ended) && !buf.empty()) {
+        if (n_chunk_rows((int64_t) buf.size()) > 0) {
+            if (!encode((int64_t) buf.size())) {
+                return -2;
+            }
+        } else if (ended) {
+            buf_pos += (int64_t) buf.size();
+            buf.clear();
+        }
+    }
+    return mtmd_audio_stream_emit_rows(*this, beg_rows, end_rows, beg_done, end_done);
+}
+
+//
+// VibeVoice-ASR
+//
+
+bool mtmd_audio_stream_vibevoice_asr::init(const mtmd_audio_stream_params & params) {
+    const mtmd_hparams * hparams = &sctx->model.hparams;
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: VibeVoice-ASR takes no prompt, its audio is a chat turn\n", __func__);
+        return false;
+    }
+    hop             = hparams->audio_samples_per_token();
+    frames_per_tok  = 1;
+    samples_per_tok = hop;
+    n_step     = std::max<int64_t>(1, ((int64_t) params.step_ms * hparams->audio_sample_rate / 1000 + hop - 1) / hop) * hop;
+    n_step_max = std::max(n_step, (int64_t) hparams->audio_chunk_len * hparams->audio_sample_rate / hop * hop);
+
+    enc_state = sctx->enc_state_init(0);
+    if (!enc_state) {
+        return false;
+    }
+    return mtmd_audio_stream_marker_rows(ctx, ctx->aud_beg, beg_rows) && mtmd_audio_stream_marker_rows(ctx, ctx->aud_end, end_rows);
+}
+
+// n is a multiple of hop, see mtmd_audio_preprocessor_vibevoice_asr for the gain
+bool mtmd_audio_stream_vibevoice_asr::encode(int64_t n) {
+    const double gain = mtmd_audio_vibevoice_gain(sum_sq, n_stat, peak);
+
+    std::vector<float> data((size_t) n);
+    for (int64_t i = 0; i < n; i++) {
+        data[i] = (float) (buf[i] * gain);
+    }
+    mtmd_image_f32 img;
+    img.set_size({(int) n, 1}, false, /* is_audio */ true);
+    img.cpy_buf(data);
+    if (!mtmd_audio_stream_encode(*this, std::move(img), enc_state)) {
+        return false;
+    }
+    buf.erase(buf.begin(), buf.begin() + n);
+    buf_pos += n;
+    return true;
+}
+
+int32_t mtmd_audio_stream_vibevoice_asr::flush(bool end) {
+    n_rows_flushed = end ? (n_samples + hop - 1) / hop : n_samples / hop;
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+int32_t mtmd_audio_stream_vibevoice_asr::step(llama_token /* last_token */) {
+    const bool flush = pending_flush;
+    pending_flush = false;
+
+    // the padding added at the end does not count in the gain
+    for (int64_t i = n_stat - buf_pos; i < (int64_t) buf.size(); i++) {
+        sum_sq += (double) buf[i] * buf[i];
+        peak    = std::max(peak, (double) std::fabs(buf[i]));
+    }
+    n_stat = n_samples;
+    if (ended && n_samples % hop != 0) {
+        add_silence(hop - n_samples % hop);
+        n_stat = n_samples;
+    }
+
+    // whole rows only: a partial row would put its zero padding into the state
+    int64_t n = (int64_t) buf.size();
+    n -= n % hop;
+    if (!flush && !ended) {
+        n -= n % n_step;
+    }
+    while (n > 0) {
+        const int64_t m = std::min(n, n_step_max);
+        if (!encode(m)) {
+            return -2;
+        }
+        n -= m;
+    }
+    return mtmd_audio_stream_emit_rows(*this, beg_rows, end_rows, beg_done, end_done);
+}
+
 int64_t mtmd_audio_stream_get_n_rows(const mtmd_audio_stream * s) {
     return s->n_rows_done;
 }
 
 int64_t mtmd_audio_stream_get_n_rows_flushed(const mtmd_audio_stream * s) {
     return s->n_rows_flushed;
+}
+
+//
+// Moshi
+//
+
+bool mtmd_audio_stream_moshi::init(const mtmd_audio_stream_params & params) {
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: moshi takes no prompt\n", __func__);
+        return false;
+    }
+    n_q = (int) sctx->model.mm_a_code_embd->ne[2];
+    samples_per_tok = mtmd_graph_moshi::n_samples_per_frame;
+
+    const std::string name = "<|text_start|>";
+    std::vector<llama_token> toks(4);
+    if (llama_tokenize(ctx->vocab, name.c_str(), (int32_t) name.size(), toks.data(), (int32_t) toks.size(), false, true) != 1) {
+        LOG_ERR("%s: cannot find the %s token\n", __func__, name.c_str());
+        return false;
+    }
+    tok_text_start = toks[0];
+
+    enc_state = sctx->enc_state_init(0);
+    return enc_state != nullptr;
+}
+
+int32_t mtmd_audio_stream_moshi::flush(bool end) {
+    // pad to a whole frame
+    const int64_t n_align = (samples_per_tok - n_samples % samples_per_tok) % samples_per_tok;
+    add_silence(n_align);
+    n_rows_flushed = n_samples / samples_per_tok;
+    ended = end;
+    return 0;
+}
+
+// encodes the whole frames of buf, n_frames_max per call
+bool mtmd_audio_stream_moshi::encode() {
+    while (true) {
+        const int64_t n = std::min<int64_t>((int64_t) buf.size() / samples_per_tok, n_frames_max);
+        if (n <= 0) {
+            return true;
+        }
+        const size_t n_in = (size_t) (n * samples_per_tok);
+
+        mtmd_image_f32 img;
+        img.set_size({(int) n_in, 1}, false, /* is_audio */ true);
+        img.cpy_buf(std::vector<float>(buf.begin(), buf.begin() + n_in));
+        mtmd_image_f32_batch batch;
+        batch.is_audio = true;
+        batch.entries.push_back(std::move(img));
+
+        std::vector<float> res((size_t) n_embd * n_q * (n + 1));
+        mtmd_subctx_encode_params params;
+        params.n_threads = ctx->n_threads;
+        params.imgs      = &batch;
+        params.out_embd  = &res;
+        params.enc_state = enc_state;
+        if (!sctx->encode(&params)) {
+            LOG_ERR("%s: failed to encode audio\n", __func__);
+            return false;
+        }
+        const size_t n_codes = (size_t) n_embd * n_q * n;
+        codes_embd.insert(codes_embd.end(), res.begin(), res.begin() + n_codes);
+        init_embd.assign(res.begin() + n_codes, res.end());
+        n_frames_enc += n;
+
+        buf.erase(buf.begin(), buf.begin() + n_in);
+        buf_pos += (int64_t) n_in;
+    }
+}
+
+const float * mtmd_audio_stream_moshi::code_row(int64_t frame, int k) const {
+    return codes_embd.data() + ((size_t) (frame - codes_off) * n_q + k) * n_embd;
+}
+
+int32_t mtmd_audio_stream_moshi::step(llama_token last_token) {
+    n_rows_done = n_rows;
+    out.clear();
+
+    if (!encode()) {
+        return -2;
+    }
+    // row p goes with frame p
+    if (n_rows >= n_frames_enc) {
+        return ended ? -1 : 0;
+    }
+    const int64_t p = n_rows;
+
+    // the text of the previous row, see _get_initial_token() of the reference
+    const llama_token tok = p == 0 ? tok_text_start : last_token;
+    if (tok == LLAMA_TOKEN_NULL) {
+        LOG_ERR("%s: the token sampled from the previous row is required\n", __func__);
+        return -2;
+    }
+    tok_embd.resize(n_embd);
+    if (llama_model_get_tok_embd_rows(ctx->text_model, &tok, 1, tok_embd.data()) == 0) {
+        return -2;
+    }
+
+    // the semantic code has no delay; a stream starts with initial codes, the first frame is never seen, like the reference
+    out = tok_embd;
+    for (int k = 0; k < n_q; k++) {
+        const int64_t delay = k == 0 ? 0 : acoustic_delay;
+        const float * row = p <= delay ? init_embd.data() + (size_t) k * n_embd : code_row(p - delay, k);
+        for (int i = 0; i < n_embd; i++) {
+            out[i] += row[i];
+        }
+    }
+    n_rows++;
+
+    // drop the frames no row will need again
+    const int64_t keep_from = std::max<int64_t>(0, n_rows - acoustic_delay);
+    if (keep_from - codes_off >= 64) {
+        codes_embd.erase(codes_embd.begin(), codes_embd.begin() + (size_t) (keep_from - codes_off) * n_q * n_embd);
+        codes_off = keep_from;
+    }
+    return 1;
 }

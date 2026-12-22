@@ -31,6 +31,10 @@ set(MTMD_CORE_SOURCES
     mtmd-graph.h
 )
 
+if (MTMD_VIDEO)
+    list(APPEND MTMD_CORE_SOURCES mtmd-helper-video-ffmpeg.cpp)
+endif()
+
 add_library(mtmd
             ${MTMD_CORE_SOURCES}
             models/models.h
@@ -50,6 +54,8 @@ add_library(mtmd
             models/granite-speech.cpp
             models/granite4-vision.cpp
             models/hunyuanvl.cpp
+            models/hy-v4.cpp
+            models/inkling2v.cpp
             models/internvl.cpp
             models/kimivl.cpp
             models/kimik25.cpp
@@ -58,6 +64,7 @@ add_library(mtmd
             models/nemotron-transcribe.cpp
             models/muse-glimmer.cpp
             models/muse-spark-audio.cpp
+            models/vibevoice-asr.cpp
             models/llama4.cpp
             models/llava.cpp
             models/minicpmv.cpp
@@ -74,14 +81,28 @@ add_library(mtmd
             models/ling3vl.cpp
             models/mimovl.cpp
             models/qwen3a.cpp
+            models/fish-rt-a.cpp
             models/mimo-audio.cpp
             models/qwen3tts-spkenc.cpp
             models/qwen3tts-gen.cpp
             models/drama3-gen.cpp
+            models/fish-s2-gen.cpp
+            models/fish-s2-spkenc.cpp
+            models/zonos3-gen.cpp
+            models/yue2-gen.cpp
+            models/voxcpm2-gen.cpp
+            models/voxcpm2-spkenc.cpp
+            models/reverb.cpp
+            models/snake-vae.cpp
+            models/music3-gen.cpp
+            models/zonos3-spkenc.cpp
             models/pockettts-seanet.cpp
             models/pockettts-spkenc.cpp
             models/pockettts-gen.cpp
+            models/moshi.cpp
             models/soprano.cpp
+            models/kokoro.cpp
+            models/tiny-voca.cpp
             models/step3vl.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
@@ -92,6 +113,7 @@ add_library(mtmd
             models/youtuvl.cpp
             models/yasa2.cpp
             models/parakeet.cpp
+            models/cohere-asr-v2.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
@@ -107,7 +129,7 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
-target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
 target_include_directories(mtmd PUBLIC  .)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
 
@@ -143,7 +165,7 @@ set_target_properties(mtmd
 install(TARGETS mtmd LIBRARY PUBLIC_HEADER)
 
 if (NOT MSVC)
-    # for stb_image.h and miniaudio.h
+    # for miniaudio.h
     target_compile_options(mtmd PRIVATE -Wno-cast-qual)
 endif()
 

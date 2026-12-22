@@ -56,7 +56,8 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
 
-    RESIZE_ALGO_FLAG_TORCH = 1 << 8,
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
@@ -86,6 +87,7 @@ struct mtmd_hparams {
     int32_t image_longest_edge = 0;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
+    int32_t image_input_max_pixels = 0; // a larger input image is first downscaled to this many pixels, 0 = off
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     pad_style image_resize_pad = PAD_CEIL; // padding style when resizing
     bool image_round_half_even = false;    // smart_resize rounds .5 to even, like Python round() in the HF processor
@@ -143,10 +145,14 @@ struct mtmd_hparams {
     int32_t downsample_query_side;
     int32_t downsample_window_side;
 
-    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
+    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
     // NOTE: these perhaps shouldn't have the architecture prefix
-    int32_t muse_glimmer_patch_temporal = 0;
-    int32_t muse_glimmer_sparse_factor  = 0;
+    int32_t muse_glimmer_patch_temporal          = 0;
+    int32_t muse_glimmer_sparse_factor           = 0;
+
+    int32_t video_pool_factor      = 1;
+    int32_t video_max_frame_tokens = 0;
+    int32_t video_max_frames       = 0;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor
@@ -160,7 +166,7 @@ struct mtmd_hparams {
     int32_t audio_proj_downsample_rate = 0;
     int32_t audio_proj_head_count      = 0;
 
-    // audio pyramid (muse-spark): widths, folded samples and blocks per stage
+    // audio pyramid (muse-spark, vibevoice): widths, folded samples (vibevoice: conv strides) and blocks per stage
     std::vector<int32_t> audio_hidden_sizes;
     std::vector<int32_t> audio_patch_sizes;
     std::vector<int32_t> audio_depths;
@@ -173,6 +179,9 @@ struct mtmd_hparams {
         }
         return (int32_t) n;
     }
+
+    // vibevoice: leading samples of a chunk that only feed the causal convs, at least their receptive field
+    int32_t audio_n_ctx = 0;
 
     // audio-to-mel preprocessor params
     int32_t audio_chunk_len   = -1; // in seconds
@@ -200,6 +209,7 @@ struct mtmd_hparams {
 
     // name of the weight variant, some pipelines tune themselves on it
     std::string gen_model_variant;
+    std::string gen_default_voice;
 
     // sampling defaults of the generated audio: greedy, no top-k, no repetition penalty
     float   gen_temp           = 0.0f;
@@ -209,11 +219,20 @@ struct mtmd_hparams {
 
     // pocket-tts
     static constexpr int32_t pockettts_max_spk_seconds = 30;
+    // qwen3tts: the reference encoder mask is dense, so cost is quadratic in the clip
+    static constexpr int32_t qwen3tts_max_ref_seconds = 30;
+    // fish_s2: the codec encoder runs at 44.1 kHz, memory grows with the clip
+    static constexpr int32_t fish_s2_max_spk_seconds = 30;
+    // voxcpm2: the AudioVAE encoder runs at 16 kHz, memory grows with the clip
+    static constexpr int32_t voxcpm2_max_spk_seconds = 30;
+    // zonos3: the reference uses the first 60 s
+    static constexpr int32_t zonos3_max_spk_seconds = 60;
     int32_t seanet_n_stage    = 0;
     std::vector<int32_t> seanet_ratios; // encoder order (reversed compared to the config)
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
+    bool    flow_time_rms_norm = false; // phonon: plain RMSNorm at the end of the time embedding
 
     // qwen3tts code2wav
     int32_t wav_tfm_n_layer      = 0;
@@ -229,6 +248,9 @@ struct mtmd_hparams {
     int32_t wav_tfm_swa          = 0; // pre_transformer's KV cache size, in frames
     int32_t wav_frame_stack      = 0; // lfm3a codec: decoder positions per frame
 
+    // fish_s2_spkenc in a drama3_gen mmproj: backbone rows as drama3_gen builds them
+    bool spkenc_drama3_rows = false;
+
     // mimo-v2.5: LLM-side connector (input_local_transformer)
     int32_t audio_local_n_layer = 0;
     int32_t audio_local_group_size = 0;
@@ -242,6 +264,9 @@ struct mtmd_hparams {
     // custom value provided by user, can be undefined if not set
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
+
+    // max image tokens of the model, set if set_default_max_tokens() lowered it, -1 otherwise
+    int32_t model_image_max_tokens = -1;
 
     void set_image_resize_algo(resize_algo algo, bool torch = false) {
         GGML_ASSERT(!(torch && algo == RESIZE_ALGO_LANCZOS) && "torchvision has no lanczos");
@@ -266,15 +291,58 @@ struct mtmd_hparams {
         }
     }
 
-    void set_warmup_n_tokens(int n_tokens) {
-        int n_tok_per_side = static_cast<int>(std::sqrt(n_tokens));
-        GGML_ASSERT(n_tok_per_side * n_tok_per_side == n_tokens && "n_tokens must be n*n");
-        // do not warmup with more tokens than the max allowed
-        if (custom_image_max_tokens > 0 && n_tokens > custom_image_max_tokens) {
-            n_tok_per_side = std::max(1, static_cast<int>(std::sqrt(custom_image_max_tokens)));
-        }
-        warmup_image_size = n_tok_per_side * patch_size * n_merge;
+    // encoder patches of the default image cap: the cost of qwen-vl at 46x46 merged tokens
+    static constexpr int default_max_patches = 46 * 46 * 4;
+
+    // cap the max image tokens so that the encoder sees at most default_max_patches patches
+    void set_default_max_patches() {
+        const int merge = std::max(1, n_merge);
+        set_default_max_tokens(default_max_patches / (merge * merge));
     }
+
+    // cap the max image tokens to n_tokens, unless the user sets a custom max
+    // warmup reserves the final max, so no image needs a bigger compute buffer than the warmup
+    void set_default_max_tokens(int n_tokens) {
+        GGML_ASSERT(n_tokens > 0);
+        const int merge      = std::max(1, n_merge);
+        const int patch_area = patch_size * patch_size * merge * merge;
+        if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            if (image_max_pixels > 0) {
+                model_image_max_tokens = image_max_pixels / patch_area;
+            }
+            image_max_pixels = n_tokens * patch_area;
+        }
+        image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        const int n_max_tokens   = image_max_pixels > 0 ? image_max_pixels / patch_area : n_tokens;
+        const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
+        warmup_image_size = n_tok_per_side * patch_size * merge;
+    }
+
+    // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
+    static constexpr int kimik25_side_limit = 512;
+
+    // the preprocessor floors the patch counts to get the scale, then aligns up: each side has up to n_merge + 1 patches more than the cap
+    // the worst case is a strip with the long side at the limit
+    void set_warmup_kimik25() {
+        const int    side      = kimik25_side_limit;
+        const int    merge     = std::max(1, n_merge);
+        const int    n_extra   = merge + 1;
+        const double n_patches = std::min(image_max_pixels / (patch_size * patch_size), side * side);
+        const double n_tokens  = (side + n_extra) * (n_patches / side + n_extra) / (merge * merge);
+        warmup_image_size = static_cast<int>(std::ceil(std::sqrt(n_tokens))) * patch_size * merge;
+    }
+
+    // llava-uhd: max pixels of a slice (or of the overview) with an area of slice_size^2 before its edges are rounded to align_size
+    // the worst case is a short edge of 1.5*align_size, rounded up to 2*align_size
+    static int uhd_max_pixels(int slice_size, int align_size) {
+        return slice_size * slice_size / 3 * 4 + align_size * align_size;
+    }
+
+    void set_warmup_uhd(int align_size) {
+        const double side = std::sqrt((double) uhd_max_pixels(image_size, align_size));
+        warmup_image_size = static_cast<int>(std::ceil(side / align_size)) * align_size;
+    }
+
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {
         return {  2,  5,  8, 11 };
@@ -378,6 +446,8 @@ struct mtmd_layer {
     ggml_tensor * ff_norm_1_b   = nullptr;
     ggml_tensor * ff_up_1_w     = nullptr;
     ggml_tensor * ff_up_1_b     = nullptr;
+    ggml_tensor * ff_gate_1_w   = nullptr;
+    ggml_tensor * ff_gate_1_b   = nullptr;
     ggml_tensor * ff_down_1_w   = nullptr;
     ggml_tensor * ff_down_1_b   = nullptr;
     ggml_tensor * pos_bias_u    = nullptr;
@@ -527,6 +597,14 @@ struct mtmd_seanet {
     std::vector<stage> stages;
 };
 
+// vibevoice-asr: causal conv pyramid over the raw waveform
+// stage = strided conv -> ConvNeXt blocks (RMS norm, depthwise conv, layer scale, then RMS norm, MLP, layer scale)
+struct mtmd_cnx_encoder {
+    std::vector<ggml_tensor *> conv_w; // stem, one downsample conv per stage, head
+    std::vector<ggml_tensor *> conv_b;
+    std::vector<mtmd_layer>    blocks; // ln_1, conv (depthwise), ls_1, ln_2, ffn_up, ffn_down, ls_2
+};
+
 // pocket-tts flow-matching decoder (SimpleMLPAdaLN)
 struct mtmd_flow_net {
     // AdaLN res block: in_ln -> modulate -> Linear -> SiLU -> Linear, gated residual
@@ -609,6 +687,12 @@ struct mtmd_code2wav {
     ggml_tensor * quant_rest_in_w   = nullptr; // acoustic RVQ
     ggml_tensor * quant_rest_out_w  = nullptr;
     ggml_tensor * quant_rest_cb_w   = nullptr; // codebooks, merged 3D [15, vocab, dim]
+
+    // fish_s2 codec encoder: in_proj bias and l2-normalized codebooks for the nearest-entry search
+    ggml_tensor * quant_first_in_b      = nullptr;
+    ggml_tensor * quant_rest_in_b       = nullptr;
+    ggml_tensor * quant_first_cb_norm_w = nullptr;
+    ggml_tensor * quant_rest_cb_norm_w  = nullptr;
 
     ggml_tensor * pre_conv_w = nullptr;
     ggml_tensor * pre_conv_b = nullptr;
@@ -869,6 +953,313 @@ struct mtmd_drama3_layer {
     ggml_tensor * out_norm_w = nullptr;
 };
 
+// zonos3 ZAC codec decoder (a.gen.wav.*)
+struct mtmd_zonos3_wav {
+    struct convnext {
+        ggml_tensor * dw_w   = nullptr; // [K, C]
+        ggml_tensor * dw_b   = nullptr;
+        ggml_tensor * norm_w = nullptr;
+        ggml_tensor * norm_b = nullptr;
+        ggml_tensor * pw1_w  = nullptr;
+        ggml_tensor * pw1_b  = nullptr;
+        ggml_tensor * pw2_w  = nullptr;
+        ggml_tensor * pw2_b  = nullptr;
+    };
+    struct layer {
+        ggml_tensor * norm1_w    = nullptr;
+        ggml_tensor * norm1_b    = nullptr;
+        ggml_tensor * qkv_w      = nullptr;
+        ggml_tensor * wo_w       = nullptr;
+        ggml_tensor * attn_scale = nullptr;
+        ggml_tensor * norm2_w    = nullptr;
+        ggml_tensor * norm2_b    = nullptr;
+        ggml_tensor * ffn1_w     = nullptr;
+        ggml_tensor * ffn2_w     = nullptr;
+        ggml_tensor * ffn_scale  = nullptr;
+    };
+    struct stage {
+        ggml_tensor * in_w  = nullptr;
+        ggml_tensor * out_w = nullptr; // nullptr in the last stage
+        std::vector<layer> layers;
+    };
+
+    ggml_tensor * sem_table = nullptr; // folded through its out_proj
+    ggml_tensor * sem_bias  = nullptr;
+    std::vector<convnext> sem;
+    ggml_tensor * sem_out_w = nullptr;
+    ggml_tensor * sem_out_b = nullptr;
+    ggml_tensor * res_table = nullptr; // merged
+    ggml_tensor * res_bias  = nullptr; // [latent, n_codebooks - 1]
+
+    std::vector<stage> stages;
+
+    std::vector<convnext> head;
+    ggml_tensor * head_norm_w = nullptr;
+    ggml_tensor * head_norm_b = nullptr;
+    ggml_tensor * head_out_w  = nullptr; // both iSTFT branches
+    ggml_tensor * head_out_b  = nullptr;
+
+    // read on the host
+    std::vector<float> mixer;    // [2, fir_kernel]
+    std::vector<float> resample; // [rs_new, rs_kernel_len]
+    int64_t fir_kernel    = 0;
+    int64_t rs_new        = 0;
+    int64_t rs_kernel_len = 0;
+};
+
+// tiny-voca: duration predictor and source-filter heads (graphs), the small linear layers between the stacks (host)
+// the prosody and acoustic stacks are loaded by libllama, see mtmd_owned_llama_load()
+struct mtmd_tiny_voca {
+    ggml_tensor * dur_conv1_w = nullptr; // [3, n_embd, n_pred]
+    ggml_tensor * dur_conv1_b = nullptr;
+    ggml_tensor * dur_norm1_w = nullptr;
+    ggml_tensor * dur_norm1_b = nullptr;
+    ggml_tensor * dur_conv2_w = nullptr; // [3, n_pred, n_pred]
+    ggml_tensor * dur_conv2_b = nullptr;
+    ggml_tensor * dur_norm2_w = nullptr;
+    ggml_tensor * dur_norm2_b = nullptr;
+    ggml_tensor * dur_out_w   = nullptr; // [n_pred, 2]: log(1 + frames), pause logit
+    ggml_tensor * dur_out_b   = nullptr;
+    ggml_tensor * harm_w      = nullptr; // [n_embd, n_cep_causal + n_cep_anti + harm_steps]
+    ggml_tensor * harm_b      = nullptr;
+    ggml_tensor * noise_w     = nullptr; // [n_embd, n_noise_cep + noise_steps]
+    ggml_tensor * noise_b     = nullptr;
+
+    // read on the host, row-major as in the reference
+    std::vector<float> token_class;    // [n_vocab]: 0 = pause, 1 = consonant, 2 = vowel
+    std::vector<float> frame_pos_w;    // [n_embd, 3]
+    std::vector<float> frame_pos_b;    // [n_embd]
+    std::vector<float> prosody_head_w; // [3, n_embd]: log(F0 / 200 Hz), voiced logit, energy
+    std::vector<float> prosody_head_b;
+    std::vector<float> prosody_proj_w; // [n_embd, 3]
+    std::vector<float> prosody_proj_b;
+
+    // unknown-word model of the phonemizer, run on the host by mtmd_gen_audio_g2p(): letters -> CMUdict phonemes
+    // embedding (each letter takes n_slot positions), bidirectional GRU layers, CTC output read greedily
+    struct g2p_gru {
+        std::vector<float> w_ih; // [3 * n_hidden, n_in]: reset, update, new
+        std::vector<float> w_hh; // [3 * n_hidden, n_hidden]
+        std::vector<float> b_ih;
+        std::vector<float> b_hh;
+    };
+    std::vector<float> g2p_embd;     // [n_letter + 1, n_width], row 0 unused
+    std::vector<float> g2p_slot;     // [n_slot, n_width]
+    std::vector<g2p_gru> g2p_layers; // forward, reverse, for each layer
+    std::vector<float> g2p_out_w;    // [n_symbol + 1, 2 * n_hidden], output 0 is the CTC blank
+    std::vector<float> g2p_out_b;
+    int64_t g2p_n_width  = 0;
+    int64_t g2p_n_hidden = 0;
+};
+
+// snake-activated conv decoder of the DAC / Oobleck family (a.gen.vae.*): yue2 VAE, minimax_music3 vocoder
+struct mtmd_snake_vae {
+    // x + beta * sin(alpha * x)^2, alpha and beta folded at conversion
+    struct snake {
+        ggml_tensor * alpha = nullptr;
+        ggml_tensor * beta  = nullptr;
+    };
+    struct res_unit {
+        snake         act1;
+        ggml_tensor * conv1_w = nullptr; // k = 7, dilated
+        ggml_tensor * conv1_b = nullptr;
+        snake         act2;
+        ggml_tensor * conv2_w = nullptr; // k = 1
+        ggml_tensor * conv2_b = nullptr;
+    };
+    struct block {
+        snake         act;
+        ggml_tensor * up_w = nullptr; // ConvTranspose1d, k = 2 * stride
+        ggml_tensor * up_b = nullptr;
+        std::vector<res_unit> res;
+    };
+
+    ggml_tensor * in_proj_w = nullptr; // optional k = 1 conv before conv_in
+    ggml_tensor * in_proj_b = nullptr;
+    ggml_tensor * in_w      = nullptr;
+    ggml_tensor * in_b      = nullptr;
+    std::vector<block> blocks;
+    snake         post;
+    ggml_tensor * out_w     = nullptr;
+    ggml_tensor * out_b     = nullptr; // optional
+    bool out_pad = false; // ConvTranspose1d output_padding = stride % 2 (higgs audio v2)
+
+    // output samples per latent frame
+    int64_t ratio() const {
+        int64_t r = 1;
+        for (const auto & blk : blocks) {
+            r *= blk.up_w->ne[0] / 2;
+        }
+        return r;
+    }
+    int64_t n_latent() const {
+        return (in_proj_w ? in_proj_w : in_w)->ne[1];
+    }
+};
+
+// yue2: projections of the flow-matching NAR (a.gen.nar.*), the VAE is mtmd_model::snake_vae
+// the NAR transformer layers are loaded by libllama, see mtmd_yue2_nar_load()
+struct mtmd_yue2 {
+    ggml_tensor * inp_w = nullptr; // latent -> backbone embd
+    ggml_tensor * inp_b = nullptr;
+    ggml_tensor * out_w = nullptr; // backbone hidden -> velocity
+    ggml_tensor * out_b = nullptr;
+
+    // time embedder MLP, read on the host
+    std::vector<float> time0_w; // [256, n_embd]
+    std::vector<float> time0_b;
+    std::vector<float> time2_w; // [n_embd, n_embd]
+    std::vector<float> time2_b;
+};
+
+// minimax_music3: condition encoder (a.gen.cond.*) and flow-matching DiT (a.gen.flow.*)
+// the depth decoder is the generic a.gen.code.* layers, the vocoder is mtmd_model::snake_vae
+struct mtmd_music3 {
+    ggml_tensor * cond_layer_w = nullptr; // mix of the hidden states of a frame, softmax and scale folded in
+    ggml_tensor * cond_w       = nullptr; // k = 3 conv
+    ggml_tensor * cond_b       = nullptr;
+
+    ggml_tensor * time_freq  = nullptr; // random Fourier features, 2 * pi folded in
+    ggml_tensor * time_in_w  = nullptr;
+    ggml_tensor * time_in_b  = nullptr;
+    ggml_tensor * time_out_w = nullptr;
+    ggml_tensor * time_out_b = nullptr;
+    ggml_tensor * pre_w      = nullptr; // k = 1 conv over [latent, zeros, cond], residual
+    ggml_tensor * proj_in_w  = nullptr;
+    ggml_tensor * proj_out_w = nullptr;
+    ggml_tensor * post_w     = nullptr; // k = 1 conv, residual
+    std::vector<mtmd_layer> dit;
+};
+
+// reverb gen: code tables and heads, the codec decoder is mtmd_model::snake_vae
+// reverb spkenc: DAC encoder, HuBERT (mtmd_model::layers), semantic encoder, RVQ
+struct mtmd_reverb {
+    ggml_tensor * code_embd = nullptr; // [n_embd, n_codes, n_codebooks]
+    ggml_tensor * code_head = nullptr;
+    ggml_tensor * rvq_w     = nullptr; // codes -> decoder latent, [n_latent, n_codebooks * 1024]
+    ggml_tensor * rvq_b     = nullptr;
+
+    struct res_unit {
+        ggml_tensor * snake1_alpha = nullptr;
+        ggml_tensor * snake1_beta  = nullptr;
+        ggml_tensor * conv1_w      = nullptr;
+        ggml_tensor * conv1_b      = nullptr;
+        ggml_tensor * snake2_alpha = nullptr;
+        ggml_tensor * snake2_beta  = nullptr;
+        ggml_tensor * conv2_w      = nullptr;
+        ggml_tensor * conv2_b      = nullptr;
+    };
+    struct enc_block {
+        std::vector<res_unit> res;
+        ggml_tensor * snake_alpha = nullptr;
+        ggml_tensor * snake_beta  = nullptr;
+        ggml_tensor * down_w      = nullptr; // k = 2 * stride
+        ggml_tensor * down_b      = nullptr;
+    };
+    ggml_tensor * enc_in_w = nullptr;
+    ggml_tensor * enc_in_b = nullptr;
+    std::vector<enc_block> enc;
+    ggml_tensor * enc_post_alpha = nullptr;
+    ggml_tensor * enc_post_beta  = nullptr;
+    ggml_tensor * enc_out_w      = nullptr;
+    ggml_tensor * enc_out_b      = nullptr;
+
+    // HuBERT
+    ggml_tensor * resample_w = nullptr; // 24 kHz -> 16 kHz
+    std::vector<ggml_tensor *> fe_w;    // feature extractor convs
+    ggml_tensor * fe_norm_w  = nullptr; // first conv only, one group per channel
+    ggml_tensor * fe_norm_b  = nullptr;
+    ggml_tensor * fp_norm_w  = nullptr;
+    ggml_tensor * fp_norm_b  = nullptr;
+    ggml_tensor * fp_w       = nullptr;
+    ggml_tensor * fp_b       = nullptr;
+    ggml_tensor * pos_conv_w = nullptr; // grouped, [IC / G, OC / G, G, K]
+    ggml_tensor * pos_conv_b = nullptr;
+    ggml_tensor * norm_w     = nullptr;
+    ggml_tensor * norm_b     = nullptr;
+
+    // semantic encoder, ELU convs without bias
+    struct sem_block {
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> res; // conv1 (k = 3), conv2 (k = 1)
+        ggml_tensor * conv_w = nullptr;
+        ggml_tensor * conv_b = nullptr;
+    };
+    ggml_tensor * sem_in_w = nullptr;
+    std::vector<sem_block> sem;
+
+    ggml_tensor * fc_w = nullptr;
+    ggml_tensor * fc_b = nullptr;
+
+    struct vq {
+        ggml_tensor * in_w     = nullptr;
+        ggml_tensor * in_b     = nullptr;
+        ggml_tensor * codebook = nullptr; // [codebook_dim, 1024]
+        ggml_tensor * out      = nullptr; // entry through out_proj, [n_latent, 1024]
+    };
+    std::vector<vq> rvq;
+};
+
+// voxcpm2: LocEnc, LocDiT projections, FSQ, residual LM fusion, stop head and the causal AudioVAE
+// the LocDiT layers are model.layers, the residual LM layers are loaded by libllama, see mtmd_voxcpm2_res_load()
+struct mtmd_voxcpm2 {
+    ggml_tensor * rope_factors = nullptr; // LongRoPE factors of LocEnc and LocDiT
+
+    // LocEnc: [special token, patch latents] -> output of the special token -> backbone input row
+    std::vector<mtmd_layer> enc_layers;
+    ggml_tensor * enc_special = nullptr;
+    ggml_tensor * enc_in_w    = nullptr;
+    ggml_tensor * enc_in_b    = nullptr;
+    ggml_tensor * enc_norm_w  = nullptr;
+    ggml_tensor * enc_to_lm_w = nullptr;
+    ggml_tensor * enc_to_lm_b = nullptr;
+
+    // LocDiT: [lm, res, time, cond patch, noisy patch] -> velocity of the noisy patch
+    ggml_tensor * dit_in_w     = nullptr;
+    ggml_tensor * dit_in_b     = nullptr;
+    ggml_tensor * dit_cond_w   = nullptr;
+    ggml_tensor * dit_cond_b   = nullptr;
+    ggml_tensor * dit_out_w    = nullptr;
+    ggml_tensor * dit_out_b    = nullptr;
+    ggml_tensor * time0_w      = nullptr; // time_mlp, the constant dt term is folded into time1_b
+    ggml_tensor * time0_b      = nullptr;
+    ggml_tensor * time1_w      = nullptr;
+    ggml_tensor * time1_b      = nullptr;
+    ggml_tensor * lm_to_dit_w  = nullptr;
+    ggml_tensor * lm_to_dit_b  = nullptr;
+    ggml_tensor * res_to_dit_w = nullptr;
+    ggml_tensor * res_to_dit_b = nullptr;
+
+    // backbone hidden state: FSQ (audio rows), residual LM input, stop head
+    ggml_tensor * fsq_in_w    = nullptr;
+    ggml_tensor * fsq_in_b    = nullptr;
+    ggml_tensor * fsq_out_w   = nullptr;
+    ggml_tensor * fsq_out_b   = nullptr;
+    ggml_tensor * fusion_w    = nullptr;
+    ggml_tensor * fusion_b    = nullptr;
+    ggml_tensor * stop_proj_w = nullptr;
+    ggml_tensor * stop_proj_b = nullptr;
+    ggml_tensor * stop_head_w = nullptr;
+
+    // AudioVAE decoder (gen): depthwise conv, conv k = 1, upsample blocks with a sample-rate scale and bias, Snake, conv
+    ggml_tensor * dec_in_dw_w = nullptr;
+    ggml_tensor * dec_in_dw_b = nullptr;
+    ggml_tensor * dec_in_w    = nullptr;
+    ggml_tensor * dec_in_b    = nullptr;
+    std::vector<ggml_tensor *> dec_sr_scale;
+    std::vector<ggml_tensor *> dec_sr_bias;
+    std::vector<mtmd_code2wav::dac_block> dec;
+    ggml_tensor * dec_post_alpha = nullptr;
+    ggml_tensor * dec_post_beta  = nullptr;
+    ggml_tensor * dec_out_w      = nullptr;
+    ggml_tensor * dec_out_b      = nullptr;
+
+    // AudioVAE encoder (spkenc): conv, downsample blocks (residual units, Snake, strided conv), fc_mu
+    ggml_tensor * enc_conv_in_w = nullptr;
+    ggml_tensor * enc_conv_in_b = nullptr;
+    std::vector<mtmd_code2wav::dac_block> enc;
+    ggml_tensor * enc_mu_w = nullptr;
+    ggml_tensor * enc_mu_b = nullptr;
+};
+
 struct mtmd_vocos {
     ggml_tensor * input_w        = nullptr;
     ggml_tensor * input_b        = nullptr;
@@ -898,6 +1289,7 @@ struct mtmd_model {
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
+    ggml_tensor * class_position_embedding = nullptr;
     ggml_tensor * patch_embeddings_0 = nullptr;
     ggml_tensor * patch_embeddings_1 = nullptr;  // additional patch kernel; interpretation is model-specific (Qwen2VL, Nemotron Omni)
     ggml_tensor * patch_bias = nullptr;
@@ -1104,7 +1496,9 @@ struct mtmd_model {
     ggml_tensor * mm_norm_mid_w = nullptr;
 
     // mimo-audio-tokenizer: post-transformer downsample + RVQ codebook
-    ggml_tensor * downsample_conv_w = nullptr; // no bias
+    // higgs-audio: depthwise downsample conv of the projector
+    ggml_tensor * downsample_conv_w = nullptr;
+    ggml_tensor * downsample_conv_b = nullptr; // higgs-audio only
     ggml_tensor * downsample_norm_w = nullptr;
     ggml_tensor * downsample_norm_b = nullptr;
     ggml_tensor * rvq_codebook = nullptr; // merged 3D [n_q, max_bins, dim]
@@ -1139,17 +1533,39 @@ struct mtmd_model {
     ggml_tensor * gen_code_head_w     = nullptr; // per-codebook output head, merged 3D
     ggml_tensor * gen_code_out_embd_w = nullptr; // codebook-0 embedding, fed back into the talker
     ggml_tensor * gen_code_norm_w     = nullptr; // final norm
+    ggml_tensor * gen_code_tok_embd_w = nullptr; // fish_s2: input embedding shared by all codebooks
 
     // lfm3a depthformer (MaskGIT)
     ggml_tensor * gen_code_head_norm_w = nullptr; // per-codebook norm before the tied head, merged 2D
     ggml_tensor * gen_code_mask_embd   = nullptr;
 
+    // qwen3tts reference encoder: reference clip -> RVQ codes, uses seanet and downsample_w too
+    std::vector<mtmd_layer> ref_enc_layers;
+    ggml_tensor * ref_quant_first_in_w = nullptr;
+    ggml_tensor * ref_quant_first_cb   = nullptr;
+    ggml_tensor * ref_quant_rest_in_w  = nullptr;
+    ggml_tensor * ref_quant_rest_cb    = nullptr; // acoustic codebooks, merged 3D
+
+    bool has_ref_encoder() const {
+        return ref_quant_rest_cb != nullptr;
+    }
+
     // qwen3tts code2wav: RVQ codes -> raw PCM
     mtmd_code2wav c2w;
     std::vector<mtmd_drama3_layer> drama3_layers;
+    mtmd_zonos3_wav zonos3;
+    mtmd_yue2 yue2;
+    mtmd_voxcpm2 voxcpm2;
+    mtmd_music3 music3;
+    mtmd_reverb reverb;
+    mtmd_snake_vae snake_vae; // yue2, minimax_music3, reverb
+    mtmd_tiny_voca tiny_voca;
 
     // pocket-tts: SEANet stack, shared by the encoder (speaker path) and the decoder (gen path)
     mtmd_seanet seanet;
+
+    // vibevoice-asr: acoustic and semantic encoders
+    mtmd_cnx_encoder cnx_enc[2];
 
     // pocket-tts: voice latent -> backbone embd (speaker path)
     ggml_tensor * spk_proj_w      = nullptr;
@@ -1160,6 +1576,7 @@ struct mtmd_model {
     ggml_tensor * gen_out_eos_w   = nullptr;
     ggml_tensor * gen_out_eos_b   = nullptr;
     ggml_tensor * gen_input_lin_w = nullptr; // latent -> backbone embd
+    ggml_tensor * gen_input_lin_b = nullptr; // phonon: constant condition of the audio latent rows
     ggml_tensor * gen_emb_mean    = nullptr;
     ggml_tensor * gen_emb_std     = nullptr;
     ggml_tensor * gen_quant_out_w = nullptr; // latent -> decoder dim
@@ -1171,6 +1588,7 @@ struct mtmd_model {
 
     // chatterbox tensors read on the host, see cbx_read_tensor()
     std::map<std::string, ggml_tensor *> cbx_tensors;
+    std::map<std::string, ggml_tensor *> zonos3_spk; // a.spk.*
     // predefined voices, no rows if the voice is named in the prompt (lfm3a)
     std::map<std::string, mtmd_gen_voice> gen_voices;
 
@@ -1274,7 +1692,7 @@ struct mtmd_model {
 
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A
-            || proj_type == PROJECTOR_TYPE_VOXTRAL
+            || proj_type == PROJECTOR_TYPE_HIGGS_AUDIO
             || proj_type == PROJECTOR_TYPE_MUSIC_FLAMINGO;
     }
 
@@ -1287,12 +1705,12 @@ struct mtmd_model {
     // this should be equal to the embedding dimension of the text model
     int n_mmproj_embd() const;
 
-    int n_output_tokens(const mtmd_image_f32 * img) const;
+    int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // for M-RoPE, this will be the number of token positions in X and Y directions
     // for other models, X will be the total number of tokens and Y will be 1
-    int n_output_tokens_x(const mtmd_image_f32 * img) const;
-    int n_output_tokens_y(const mtmd_image_f32 * img) const;
+    int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
+    int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // max number of output tokens per image, -1 if not dynamic size
     int image_max_tokens() const;

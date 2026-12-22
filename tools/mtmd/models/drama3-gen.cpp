@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include <cmath>
+#include <map>
 #include <string>
 
 // tower RoPE: interleaved, first 64 dims of each head
@@ -23,7 +24,7 @@ std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams
 
 // h_out = out_norm(Block(eh_proj([enorm(mask * E[code] + extra); hnorm(h_in)])))
 ggml_tensor * mtmd_graph_drama3_gen::tower_layer(ggml_tensor * x, int il, ggml_tensor * code, ggml_tensor * mask, ggml_tensor * extra,
-                                                 ggml_tensor * inp_pos, ggml_tensor * k_slot, ggml_tensor * v_slot, int pos) {
+                                                 ggml_tensor * inp_pos, ggml_tensor * kq_mask, ggml_tensor * k_slot, ggml_tensor * v_slot, int pos) {
     const auto & layer = model.layers[il];
     const auto & tl    = model.drama3_layers[il];
     const int     n_head    = hparams.n_head;
@@ -31,6 +32,7 @@ ggml_tensor * mtmd_graph_drama3_gen::tower_layer(ggml_tensor * x, int il, ggml_t
     const int64_t d_head    = layer.q_w->ne[1] / n_head;
     const int64_t n_kv      = d_head * n_head_kv;
     const float   eps       = hparams.eps;
+    const int64_t n_rows    = kq_mask->ne[0];
 
     ggml_tensor * e = ggml_mul(ctx0, ggml_get_rows(ctx0, tl.embd_w, code), mask);
     if (extra) {
@@ -51,22 +53,16 @@ ggml_tensor * mtmd_graph_drama3_gen::tower_layer(ggml_tensor * x, int il, ggml_t
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, DRAMA3_N_ROT, GGML_ROPE_TYPE_NORMAL, 0, DRAMA3_ROPE_THETA, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     k = ggml_rope_ext(ctx0, k, inp_pos, nullptr, DRAMA3_N_ROT, GGML_ROPE_TYPE_NORMAL, 0, DRAMA3_ROPE_THETA, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-    // write K/V of this row to the slot, attention uses the cached rows + this row
+    // write K/V of this row to the slot, the mask hides the rows after pos
     ggml_tensor * k_new = ggml_reshape_2d(ctx0, k, n_kv, 1);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, k_new, ggml_view_2d(ctx0, k_slot, n_kv, 1, k_slot->nb[1], (size_t) pos * k_slot->nb[1])));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, v,     ggml_view_2d(ctx0, v_slot, n_kv, 1, v_slot->nb[1], (size_t) pos * v_slot->nb[1])));
-    ggml_tensor * k_all = k_new;
-    ggml_tensor * v_all = v;
-    if (pos > 0) {
-        k_all = ggml_concat(ctx0, ggml_view_2d(ctx0, k_slot, n_kv, pos, k_slot->nb[1], 0), k_new, 1);
-        v_all = ggml_concat(ctx0, ggml_view_2d(ctx0, v_slot, n_kv, pos, v_slot->nb[1], 0), v,     1);
-    }
 
     ggml_tensor * attn = build_attn(nullptr, nullptr,
-                                    ggml_reshape_4d(ctx0, q,     d_head, n_head,    1,       1),
-                                    ggml_reshape_4d(ctx0, k_all, d_head, n_head_kv, pos + 1, 1),
-                                    ggml_reshape_4d(ctx0, v_all, d_head, n_head_kv, pos + 1, 1),
-                                    nullptr, 1.0f / sqrtf((float) d_head), il);
+                                    ggml_reshape_4d(ctx0, q,      d_head, n_head,    1,         1),
+                                    ggml_view_4d(ctx0, k_slot, d_head, n_head_kv, n_rows, 1, d_head * k_slot->nb[0], k_slot->nb[1], n_rows * k_slot->nb[1], 0),
+                                    ggml_view_4d(ctx0, v_slot, d_head, n_head_kv, n_rows, 1, d_head * v_slot->nb[0], v_slot->nb[1], n_rows * v_slot->nb[1], 0),
+                                    kq_mask, 1.0f / sqrtf((float) d_head), il);
     attn = ggml_mul(ctx0, attn, ggml_sigmoid(ctx0, gate));
     cur = ggml_add(ctx0, mixed, ggml_mul_mat(ctx0, layer.o_w, attn));
 
@@ -96,12 +92,17 @@ ggml_cgraph * mtmd_graph_drama3_gen::build_tower() {
         pos = (int) pos_f;
         slots = gen_state->slots;
     } else {
-        // buffer reserve: no gen state, use stand-in slots
+        // buffer reserve: no gen state, use stand-in slots, one per shape as the data is not read
+        std::map<std::pair<int64_t, int64_t>, ggml_tensor *> stand_in;
         for (const auto & slot : slot_list) {
             ggml_tensor * t = nullptr;
             if (slot.in_place) {
-                t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
-                ggml_set_input(t);
+                ggml_tensor *& s = stand_in[{slot.ne0, slot.ne1}];
+                if (!s) {
+                    s = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, slot.ne0, slot.ne1);
+                    ggml_set_input(s);
+                }
+                t = s;
             }
             slots.push_back(t);
         }
@@ -130,9 +131,21 @@ ggml_cgraph * mtmd_graph_drama3_gen::build_tower() {
     ggml_set_name(inp_pos, "inp_pos");
     ggml_set_input(inp_pos);
 
-    ggml_tensor * inp_rand = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_heads);
-    ggml_set_name(inp_rand, "inp_rand");
-    ggml_set_input(inp_rand);
+    ggml_tensor * kq_mask = build_inp_attn_mask(n_kv_read(gen_state ? pos : -1), 1);
+
+    // teacher forcing (reference rows of a voice clone): codes 1.. of the frame are given, nothing is sampled
+    const bool forced = n_frames == 2;
+    ggml_tensor * inp_rand  = nullptr;
+    ggml_tensor * inp_force = nullptr;
+    if (forced) {
+        inp_force = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads);
+        ggml_set_name(inp_force, "inp_force");
+        ggml_set_input(inp_force);
+    } else {
+        inp_rand = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_heads);
+        ggml_set_name(inp_rand, "inp_rand");
+        ggml_set_input(inp_rand);
+    }
 
     ggml_tensor * mask     = ggml_view_1d(ctx0, inp_scale, 1, 0);
     ggml_tensor * extra_on = ggml_view_1d(ctx0, inp_scale, 1, sizeof(float));
@@ -147,11 +160,16 @@ ggml_cgraph * mtmd_graph_drama3_gen::build_tower() {
     ggml_tensor * code = inp_code0;
     ggml_tensor * x    = ggml_reshape_2d(ctx0, h, n_mmproj_embd, 1);
     for (int il = 0; il < n_layer; il++) {
-        x = tower_layer(x, il, code, mask, il == 0 ? extra : nullptr, inp_pos, slots[1 + 2 * il], slots[2 + 2 * il], pos);
+        x = tower_layer(x, il, code, mask, il == 0 ? extra : nullptr, inp_pos, kq_mask, slots[1 + 2 * il], slots[2 + 2 * il], pos);
         if (il < n_shared) {
             continue;
         }
         const int ih = il - n_shared;
+        if (forced) {
+            code = ggml_view_1d(ctx0, inp_force, 1, (size_t) ih * sizeof(int32_t));
+            out_codes = cg.cache_set(out_codes, ih + 1, code);
+            continue;
+        }
         ggml_tensor * head   = ggml_view_2d(ctx0, model.gen_code_head_w, model.gen_code_head_w->ne[0], model.gen_code_head_w->ne[1],
                                             model.gen_code_head_w->nb[1], (size_t) ih * model.gen_code_head_w->nb[2]);
         ggml_tensor * logits = ggml_mul_mat(ctx0, head, x);

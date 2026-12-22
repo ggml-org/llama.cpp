@@ -77,6 +77,23 @@ void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_gemma4_assistant::get_memory_layers(const llama_memory_params &, const llama_cparams & cparams) const {
+    memory_layers res;
+
+    // the KV cache of the target context: its last full and SWA layers
+    res.share = [this, &cparams](int32_t il) {
+        const llama_model * model_other = llama_get_model(cparams.ctx_other);
+
+        if (hparams.is_swa(il)) {
+            return llama_model_n_layer(model_other) - 2;
+        }
+
+        return llama_model_n_layer(model_other) - 1;
+    };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_gemma4_assistant::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -120,7 +137,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     ggml_tensor * xh = ggml_concat(ctx0, x, inp_h, 0);
     cb(xh, "inp_xh", -1);
 
-    ggml_tensor * cur = ggml_mul_mat(ctx0, model.nextn_proj_pre, xh);
+    ggml_tensor * cur = build_lora_mm(model.nextn_proj_pre, xh);
     cb(cur, "pre_proj", -1);
 
     auto *        inp_attn    = build_attn_inp_kv_iswa();
@@ -145,7 +162,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         Qcur = build_rope(Qcur, inp_pos, il);
         cb(Qcur, "Qcur_pos", il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+        cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
                 Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {
@@ -163,9 +180,9 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   nullptr, nullptr,
-                model.layers[il].ffn_gate, nullptr, nullptr,
-                model.layers[il].ffn_down, nullptr, nullptr,
+                model.layers[il].ffn_up,   nullptr,
+                model.layers[il].ffn_gate, nullptr,
+                model.layers[il].ffn_down, nullptr,
                 nullptr,
                 LLM_FFN_GELU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -189,7 +206,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     cb(logits, "result_output", -1);
     res->t_logits = logits;
 
-    ggml_tensor * h_next = ggml_mul_mat(ctx0, model.nextn_proj_post, cur);
+    ggml_tensor * h_next = build_lora_mm(model.nextn_proj_post, cur);
     cb(h_next, "h_nextn", -1);
     res->t_h_nextn = h_next;
 

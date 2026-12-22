@@ -5,6 +5,7 @@
 # routing through a copy of the cache logic (src/llama-moe-cache.cpp) to predict other sizes and shares.
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -26,6 +27,9 @@ SHARES = [0.0, 0.5, 0.8, 0.9, 0.95, 0.98]
 CALIB_SHARES = [0.0, 0.5, 0.95]
 N_FIRST = 2048  # tokens per request, first run
 N_CALIB = 512   # tokens per request, other runs
+# Windows cannot send SIGINT to a child, llama-server stops cleanly on CTRL_BREAK_EVENT sent to its own process group
+STOP_SIGNAL = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT
+NEW_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
 PROMPT = ("The lighthouse keeper had kept a logbook for thirty-one years, and in all that time he had never once written down a lie. "
           "So when the ship appeared on the horizon on the first calm morning of October, with no flag, no lights and no one on deck, "
           "he sat at his small wooden table for a long while before he picked up the pen. Below him the sea was flat and grey, and the "
@@ -400,9 +404,32 @@ GGUF_SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 1
 EXPS_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")  # LLM_FFN_EXPS_REGEX
 
 
-def model_files(path):
+def shard_args(cmd):
+    env = [os.environ["LLAMA_ARG_SHARD"]] if os.environ.get("LLAMA_ARG_SHARD") else []
+    vals = env + [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("--ple", "--shard")]
+    return [s for v in vals for row in csv.reader([v]) for s in row if s]
+
+
+def is_ple_only(path):
+    return tuple(gguf_tensor_sizes(path)) == ("per_layer_token_embd.weight",)
+
+
+def model_files(path, shards=()):
     m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
-    return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)] if m else [path]
+    backbone = [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)] if m else [path]
+    by_name = {os.path.basename(b): j for j, b in enumerate(backbone)} if m else {}
+    extras = []
+    for s in dict.fromkeys(shards):
+        if s == path:
+            continue
+        j = by_name.get(os.path.basename(s))
+        if j is not None:
+            backbone[j] = s
+        else:
+            extras.append(s)
+    if any(is_ple_only(e) for e in extras):
+        backbone = [backbone[0]] + [b for b in backbone[1:] if os.path.isfile(b) and not is_ple_only(b)]
+    return backbone + extras
 
 
 def gguf_tensor_sizes(path):
@@ -448,9 +475,9 @@ def gguf_tensor_sizes(path):
     return {name: (infos[i + 1][0] if i + 1 < len(infos) else end) - off for i, (off, name) in enumerate(infos)}
 
 
-def expert_mib(path):
+def expert_mib(path, shards=()):
     sizes = {}
-    for p in model_files(path):
+    for p in model_files(path, shards):
         sizes.update(gguf_tensor_sizes(p))
     return sum(v for k, v in sizes.items() if EXPS_RE.search(k)) / 2**20
 
@@ -502,7 +529,8 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
         timings: list = []
         for attempt in range(2):
             with open(base + ".log", "w") as log:
-                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace"))
+                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace"),
+                                        creationflags=NEW_GROUP)
             try:
                 while True:
                     if proc.poll() is not None:
@@ -517,11 +545,13 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
                 timings = [http(port, "/completion", {"prompt": PROMPT, "n_predict": n, "ignore_eos": True, "cache_prompt": False,
                                                       "temperature": 0.8, "top_p": 0.95, "seed": seed + k})["timings"] for k in (0, 1)]
             finally:
-                proc.send_signal(signal.SIGINT)
                 try:
+                    proc.send_signal(STOP_SIGNAL)
                     proc.wait(timeout=120)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    pass
+                finally:
+                    proc.kill()  # no-op once it exited, else the clean stop failed
             # the second generation has a warmer cache, it is much slower only if the machine is busy
             if timings[1]["predicted_per_second"] > timings[0]["predicted_per_second"] / 1.5 or attempt == 1:
                 break
@@ -545,13 +575,15 @@ def tune(cmd, out, max_mib):
             os.remove(os.path.join(out, f))
     open(command, "w").write(shlex.join(cmd))
 
+    shards = shard_args(cmd)
+    files = model_files(model, shards)
     load_mode = next((cmd[i + 1] for i, a in reversed(list(enumerate(cmd[:-1]))) if a in ("-lm", "--load-mode")), os.environ.get("LLAMA_ARG_LOAD_MODE", "auto"))
     warmed = []
 
     def warm():
         # read an mmap'd model once, so that no run reads it from disk
         if not warmed and load_mode in ("auto", "mmap", "mmap+mlock"):
-            for p in model_files(model):
+            for p in files:
                 with open(p, "rb") as f:
                     while f.read(64 << 20):
                         pass
@@ -561,7 +593,7 @@ def tune(cmd, out, max_mib):
         return max(64, int(x) // 64 * 64)
 
     n = 2 * len(CALIB_SHARES)
-    small = rnd(0.10 * expert_mib(model))
+    small = rnd(0.10 * expert_mib(model, shards))
     runs = [run_server(cmd, out, small, 0.0, N_FIRST, 1, f"1/{n}", warm)]
     host, dev, free, used = device_room(open(os.path.join(out, f"run-{small}-0.log"), errors="replace").read())
     room = int(free - used - 512)
