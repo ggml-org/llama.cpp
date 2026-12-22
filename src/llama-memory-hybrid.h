@@ -43,7 +43,8 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                 uint32_t   replay_window = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -88,6 +89,7 @@ public:
 
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    bool commit_tree(const llama_tree_batch & tree, int accepted);
 
 private:
     const llama_hparams & hparams;

@@ -212,6 +212,14 @@ struct test_generic_op : public test_case {
                         std::shuffle(data.begin(), data.end(), rng);
                         ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
                     }
+                } else if (op == GGML_OP_SSM_SCAN && i == 9) {
+                    // Replay counts are bounded by the pending buffer. Enable all writes in the optional second row.
+                    const int64_t capacity = sources[6].ne[2];
+                    std::vector<int32_t> data(ggml_nelements(t), 1);
+                    for (int64_t s = 0; s < t->ne[0]; ++s) {
+                        data[s] = (int32_t) ((s + 1) % (capacity + 1));
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
                 } else if (op == GGML_OP_SSM_SCAN) {
                     for (int64_t r = 0; r < ggml_nrows(t); r++) {
                         std::vector<int32_t> data(t->ne[0]);

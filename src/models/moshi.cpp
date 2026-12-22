@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+
 // backbone of the Moshi family (e.g. Hibiki): one position per audio frame, the input rows (text + audio codes)
 // are built by mtmd, the head predicts the next text token. Every layer attends to the same sliding window, see create_memory().
 

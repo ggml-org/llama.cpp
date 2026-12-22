@@ -457,7 +457,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_XS  &&
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
-                op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+                op->type != GGML_TYPE_IQ1_M   &&
+                op->type != GGML_TYPE_PRQ2    &&
+                op->type != GGML_TYPE_PRQ2_G32 &&
+                op->type != GGML_TYPE_PRQ2_G16 &&
+                op->type != GGML_TYPE_PRQ1    &&
+                op->type != GGML_TYPE_PRQ3    &&
+                op->type != GGML_TYPE_PRQ3_G16; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                 return false;
@@ -516,14 +522,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
-            // every input except ids is read as F32
-            for (int i = 0; i < 6; ++i) {
+        case GGML_OP_SSM_SCAN_TREE:
+            // Replay replaces ids with three pending inputs and a per-sequence count.
+            for (int i = 0; i < (op->src[9] ? 9 : 6); ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
             }
+            if (op->src[9]) {
+                return op->src[9]->type == GGML_TYPE_I32 && op->src[3]->ne[0] == 1;
+            }
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
         case GGML_OP_ADD:
+            // A packed source can be added into F32, but storing a packed result needs an encoder.
+            if (ggml_is_quantized(op->type) && !ggml_get_type_traits_cpu(op->type)->from_float) {
+                return false;
+            }
+            // fall through
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:

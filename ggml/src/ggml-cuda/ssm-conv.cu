@@ -208,6 +208,34 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void ssm_conv_tree_f32(const float * history, const int32_t * rows, const float * weights,
+                                         const float * bias, float * dst, int channels) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    const int node    = blockIdx.y;
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    float sum = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+        sum += history[rows[4*node + tap]*channels + channel] * weights[4*channel + tap];
+    }
+    dst[node*channels + channel] = ggml_cuda_op_silu_single(sum + bias[channel]);
+}
+
+void ggml_cuda_op_ssm_conv_tree(ggml_backend_cuda_context & ctx, const ggml_tensor * history, const ggml_tensor * indices,
+                                const ggml_tensor * weights, const ggml_tensor * bias, ggml_tensor * dst) {
+    const int channels = (int) history->ne[0];
+    const int threads  = 128;
+    GGML_ASSERT(channels % threads == 0);
+    const dim3 blocks(channels / threads, dst->ne[2]);
+    const ggml_cuda_kernel_launch_params params(blocks, threads, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ssm_conv_tree_f32, params, (const float *) history->data, (const int32_t *) indices->data,
+                            (const float *) weights->data, (const float *) bias->data, (float *) dst->data, channels);
+}
+#endif
+
+
 template <typename T>
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];

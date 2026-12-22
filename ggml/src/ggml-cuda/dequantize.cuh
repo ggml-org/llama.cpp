@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "common-float.cuh"
+#include "quantize-types.cuh"
 #include "convert.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
@@ -496,5 +497,20 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
     for (int j = 0; j < 4; ++j) {
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
+    }
+}
+
+template<ggml_type type, typename dst_t>
+static __device__ __forceinline__ void dequantize_prq(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    constexpr int ns = ggml_cuda_prq_n_scales(type);
+
+    const uint8_t * x = (const uint8_t *) vx + (ibs*(QK_K/QK_PRQ) + tid/(QK_PRQ/8))*ggml_cuda_type_traits<type>::bs;
+
+    const int l = tid%(QK_PRQ/8); // word in the block
+    dst_t * y = yy + 8*tid;
+    const uint32_t w = ggml_cuda_prq_word<type>(x + ns, l);
+    const float d = ggml_cuda_f8_e4m3_to_fp32(x[l*ns/(QK_PRQ/8)]);
+    for (int j = 0; j < 8; ++j) {
+        y[j] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[(w >> 4*j) & 0xf]*0.5f);
     }
 }

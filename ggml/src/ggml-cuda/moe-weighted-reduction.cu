@@ -43,6 +43,23 @@ static void launch_moe_weighted_reduction(const T *     experts,
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
+// Preserve the separately rounded products and the left-to-right F32 sum of the view/add graph.
+template <int n_embd, int n_expert_used>
+static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
+                                                  const float * __restrict__ weights,
+                                                  float *       __restrict__ dst) {
+    const int token = blockIdx.y;
+    const int col   = blockIdx.x * blockDim.x + threadIdx.x;
+    experts += token * n_expert_used * n_embd + col;
+    weights += token * n_expert_used;
+    float sum = __fmul_rn(experts[0], weights[0]);
+#pragma unroll
+    for (int i = 1; i < n_expert_used; ++i) {
+        sum = __fadd_rn(sum, __fmul_rn(experts[i*n_embd], weights[i]));
+    }
+    dst[token*n_embd + col] = sum;
+}
+
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,
                                          const ggml_tensor *         expert_scale,
@@ -63,7 +80,12 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     cudaStream_t  stream        = ctx.stream();
 
     const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
-    if (experts->type == GGML_TYPE_BF16) {
+    if (n_expert_used == 22 && n_embd == 1024 && n_tokens == 8 && experts->type == GGML_TYPE_F32 && !expert_scale) {
+        constexpr int threads = 128;
+        const dim3 blocks(1024/threads, 8);
+        moe_weighted_reduction_f32<1024, 22><<<blocks, threads, 0, stream>>>(
+            (const float *) experts->data, (const float *) weights->data, (float *) dst->data);
+    } else if (experts->type == GGML_TYPE_BF16) {
         launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     } else {

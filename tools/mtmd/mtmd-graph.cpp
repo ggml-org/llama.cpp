@@ -67,6 +67,12 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
 }
 
 ggml_tensor * mtmd_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    if (w->type == GGML_TYPE_F8_E4M3) {
+        auto it = model.fp8_scales.find(w);
+        if (it != model.fp8_scales.end()) {
+            return ggml_mul_mat_ext(ctx0, w, x, it->second.weight, it->second.input);
+        }
+    }
     return ggml_mul_mat(ctx0, w, x);
 }
 

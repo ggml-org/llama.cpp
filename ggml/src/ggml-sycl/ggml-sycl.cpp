@@ -7986,7 +7986,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0) {
+                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 || src0_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src0_type == GGML_TYPE_PRQ2_G32 || src0_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src0_type == GGML_TYPE_PRQ3     || src0_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 
@@ -8186,7 +8188,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
                     src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0 ||
-                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0) {
+                    src0_type == GGML_TYPE_PTQ1_0 || src1_type == GGML_TYPE_PTQ1_0 ||
+                    src0_type == GGML_TYPE_PRQ2  || src1_type == GGML_TYPE_PRQ2 ||
+                    src0_type == GGML_TYPE_PRQ2_G32 || src1_type == GGML_TYPE_PRQ2_G32 ||
+                    src0_type == GGML_TYPE_PRQ2_G16 || src1_type == GGML_TYPE_PRQ2_G16 ||
+                    src0_type == GGML_TYPE_PRQ1  || src1_type == GGML_TYPE_PRQ1 ||
+                    src0_type == GGML_TYPE_PRQ3  || src1_type == GGML_TYPE_PRQ3 ||
+                    src0_type == GGML_TYPE_PRQ3_G16 || src1_type == GGML_TYPE_PRQ3_G16) {
                     return false;
                 }
 
@@ -8333,7 +8341,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
-            if (op->src[3]->ne[0] == 1) {
+            if (ggml_get_op_params_i32(op, 1) == 0 && op->src[3]->ne[0] == 1) {
                 // Mamba2
                 // (kernel only supports (d_state == 128 || d_state == 256) && d_head % WARP_SIZE == 0)
                 return (op->src[0]->ne[0] == 128 || op->src[0]->ne[0] == 256) && op->src[0]->ne[1] % WARP_SIZE == 0;

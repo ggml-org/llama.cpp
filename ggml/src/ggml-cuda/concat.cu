@@ -161,8 +161,7 @@ static __device__ __forceinline__ void concat_non_cont_copy_elem(
     *y = *x;
 }
 
-// Flat 1D non-contiguous kernel for small dst->ne[0] (<= CUDA_CONCAT_BLOCK_SIZE / 2),
-// avoiding mostly-idle thread blocks when rows are much shorter than the block size.
+// Flatten the output when assigning one block per row would leave threads or SMs idle.
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     concat_non_cont_flat(
@@ -268,7 +267,10 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
         const int64_t total_elems = ggml_nelements(dst);
-        const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
+        // A strided batch of a few wide rows can use many blocks per row when both inner strides are contiguous.
+        const bool few_long_rows = dim == 1 && dst->ne[0] >= 16*CUDA_CONCAT_BLOCK_SIZE && ggml_nrows(dst) <= 16 &&
+                                   src0->nb[0] == sizeof(T) && src1->nb[0] == sizeof(T);
+        const bool use_flat = (dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2 || few_long_rows)
             && total_elems > 0
             && total_elems <= INT32_MAX;
 

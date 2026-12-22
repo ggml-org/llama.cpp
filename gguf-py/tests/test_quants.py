@@ -71,6 +71,7 @@ class GGMLQuants:
             "nvfp4",
             "q1_0", "q2_0",
             "f8_e4m3",
+            "prq2", "prq2_g32", "prq2_g16", "prq1", "prq3", "prq3_g16",
             "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
             "iq4_nl", "iq4_xs",
         ):
@@ -217,7 +218,8 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
                 logger.info(f"Quantization to {qtype.name} matches exactly ✅")
 
         if has_dequantize:
-            if ggq is None and not quick:
+            # there is no quantization to PRQ, only the random data below is dequantized
+            if ggq is None and not quick and not qtype.name.startswith("PRQ"):
                 logger.debug(f"Quantizing to {qtype.name} with C")
                 ggq = ggml_quants.quantize(rc, qtype)
 

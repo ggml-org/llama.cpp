@@ -18,6 +18,17 @@ void quantize_row_q8_1_cuda(
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// Quantize the squared ReLU of contiguous F32 routed expert activations.
+void quantize_row_q8_1_relu_sqr_cuda(const float * x, void * vy, int64_t ncols, int64_t ncols_padded,
+                                     int64_t n_expert_used, int64_t n_tokens, cudaStream_t stream);
+
+// For this routed shape, quantize the activations and order token/rank pairs by their 10-bit expert ID.
+static constexpr uint32_t PRQ_ROUTE_TOKENS = 8;
+static constexpr uint32_t PRQ_ROUTE_RANKS  = 22;
+static constexpr uint32_t PRQ_ROUTE_SKIP   = 1023;
+void quantize_row_q8_1_prq_ordered_cuda(const float * x, void * q8, const int32_t * ids, uint32_t ids_stride,
+                                       int32_t * order, uint32_t k, uint32_t padded_k, bool relu_sqr, cudaStream_t stream);
+
 void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

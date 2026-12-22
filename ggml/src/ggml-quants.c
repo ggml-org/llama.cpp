@@ -620,6 +620,66 @@ void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGM
     }
 }
 
+// the E2M1 codes of weights 8*l .. 8*l + 7 of a PRQ block with bits seed bits per weight
+static inline uint32_t prq_word(const uint8_t * GGML_RESTRICT qs, int l, int bits) {
+    if (bits == 1) {
+        const uint32_t s = qs[2*(l/2)] | (qs[2*(l/2) + 1] << 8);
+        return l % 2 ? PRQ1_LCG_A*s + PRQ1_LCG_C : PRQ_LCG_A*s + PRQ_LCG_C;
+    }
+    if (bits == 3) {
+        const uint32_t s = qs[3*l] | (qs[3*l + 1] << 8) | (qs[3*l + 2] << 16);
+        return ((PRQ_LCG_A*(s & 0xFFF) + PRQ_LCG_C) & 0xFFFF) | ((PRQ_LCG_A*(s >> 12) + PRQ_LCG_C) << 16);
+    }
+    return PRQ_LCG_A*(qs[2*l] | (qs[2*l + 1] << 8)) + PRQ_LCG_C;
+}
+
+// blocks of ns scales followed by the seeds
+static void dequantize_row_prq_impl(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int bits, int ns) {
+    static const int qk = QK_PRQ;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * d  = x + i*(ns + bits*qk/8);
+        const uint8_t * qs = d + ns;
+
+        for (int l = 0; l < qk/8; ++l) {
+            const float dl = 0.5f*ggml_f8_e4m3_to_fp32(d[l*ns/(qk/8)]);
+            const uint32_t w = prq_word(qs, l, bits);
+
+            for (int j = 0; j < 8; ++j) {
+                y[i*qk + 8*l + j] = kvalues_fp4[(w >> 4*j) & 0xF]*dl;
+            }
+        }
+    }
+}
+
+void dequantize_row_prq2(const block_prq2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 2, 1);
+}
+
+void dequantize_row_prq2_g32(const block_prq2_g32 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 2, QK_PRQ/32);
+}
+
+void dequantize_row_prq2_g16(const block_prq2_g16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 2, QK_PRQ/16);
+}
+
+void dequantize_row_prq1(const block_prq1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 1, 1);
+}
+
+void dequantize_row_prq3(const block_prq3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 3, 1);
+}
+
+void dequantize_row_prq3_g16(const block_prq3_g16 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_prq_impl((const uint8_t *) x, y, k, 3, QK_PRQ/16);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -5566,6 +5626,16 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
     return true;
 }
 
+// the signed E4M3 scales at the start of a PRQ block
+static size_t prq_n_scales(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_PRQ2_G32: return QK_PRQ/32;
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ3_G16: return QK_PRQ/16;
+        default:                 return 1;
+    }
+}
+
 #define VALIDATE_ROW_DATA_D_F16_IMPL(type, data, nb) \
     const type * q = (const type *) (data); \
     for (size_t i = 0; i < (nb); ++i) { \
@@ -5768,6 +5838,25 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     if ((q[i].bits & 0x7F) == 0x7F) {
                         fprintf(stderr, "%s: found NaN at index %zu in row of %zu F8_E4M3 values\n", __func__, i, nb);
                         return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
+            {
+                const size_t bs = ggml_type_size(type);
+                const size_t ns = prq_n_scales(type);
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (size_t j = 0; j < ns; ++j) {
+                        if ((q[i*bs + j] & 0x7F) == 0x7F) {
+                            fprintf(stderr, "%s: found NaN scale in block %zu of row of %zu %s blocks\n", __func__, i, nb, ggml_type_name(type));
+                            return false;
+                        }
                     }
                 }
             } break;

@@ -74,10 +74,10 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
-DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
+DFlash2, DSpark, LiliCorr and LiteTree drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
 `draft-dflash` runs each of them with the driver of its head.
 The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
-Without `--spec-type`, the type is detected from the draft model.
+Without `--spec-type`, the type is detected from the draft model. When a Bolt drafter contains both LiteTree and LiliCorr heads, the default is LiteTree. Select `--spec-type draft-lilicorr` to use its linear head.
 
 See:
 
@@ -176,6 +176,24 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on 
 See:
 
 - #30506
+
+### LiteTree (`draft-litetree`)
+
+The Bolt LiteTree draft GGUF contains a DFlash backbone and a trained tree head. The draft
+proposes up to seven tokens across alternative continuations. The Nemotron-H target verifies
+them together and keeps the attention and recurrent state for the accepted path.
+
+To use the CPU implementation with one server slot:
+
+```bash
+llama-server -m Bolt.gguf -md Bolt-LiteTree.gguf -ngl 0 -ngld 0 -np 1 -fa on
+```
+
+For GPU verification with ReplaySSM, use one server slot, offload both models, and pass `--use-replayssm`. The explicit `--spec-draft-n-max` sets the number of proposed nodes across the tree. Seven is the default for a detected LiteTree head. The trained tree uses natural target verification. Synthetic acceptance is available for chain drafters.
+
+### Adaptive node selection
+
+For a chain drafter that returns a probability per proposed token, ANS chooses how much of its suffix to verify. With `--ans-widths 5,8` it learns online and chooses between four and seven proposals. Each width includes the pending token. Use `--ans on` to learn across every eligible width, `--ans on --ans-calibration FILE` for a fixed calibration, or `--ans off` to disable pruning even if a width menu was supplied. A LiteTree proposal carries a branching topology and uses its configured node budget.
 
 ### n-gram Cache (`ngram-cache`)
 

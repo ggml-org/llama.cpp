@@ -160,6 +160,30 @@ struct ggml_cuda_mmvq_config {
                 case 8:  return vec_dot_nvfp4_q8_1<8>;
                 default: return nullptr;
             }
+            case GGML_TYPE_PRQ2: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ2>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_PRQ2_G32: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ2_G32>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_PRQ2_G16: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ2_G16>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_PRQ1: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ1>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_PRQ3: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ3>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_PRQ3_G16: switch (vdr) {
+                case 2:  return vec_dot_prq_q8_1<GGML_TYPE_PRQ3_G16>;
+                default: return nullptr;
+            }
             default:
                 return nullptr;
         }
@@ -205,8 +229,23 @@ struct ggml_cuda_mmvq_config {
 
 #undef CASE
 
+// All PRQ layouts process one Q8_1 block per thread.
+static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_prq(
+        ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    if (k_mode == GGML_CUDA_MMVQ_K_SMALL && J == 1) {
+        return ggml_cuda_mmvq_config(type, 128, 1, 4, 1, 2, 0, k_mode);
+    }
+    if (k_mode == GGML_CUDA_MMVQ_K_DEFAULT && J >= 1 && J <= MMVQ_MAX_BATCH_SIZE) {
+        return ggml_cuda_mmvq_config(type, J <= 4 ? 128 : 64, 1, J == 1 ? 1 : 2, J, 2, 0, k_mode);
+    }
+    return ggml_cuda_mmvq_config();
+}
+
 static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         const ggml_type type, const int J, const ggml_cuda_mmvq_k_mode k_mode, const int cc) {
+    if (ggml_cuda_is_prq(type)) {
+        return ggml_cuda_mmvq_get_config_prq(type, J, k_mode);
+    }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
@@ -274,6 +313,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
 
 static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    if (ggml_cuda_is_prq(type)) {
+        return ggml_cuda_mmvq_get_config_prq(type, J, k_mode);
+    }
 #ifdef GGML_USE_HIP
 #if defined(CDNA1)
     return ggml_cuda_mmvq_get_config_cdna1(type, J, k_mode);
@@ -343,6 +385,9 @@ static constexpr __device__ int ggml_cuda_mmvq_get_prefetch_dist(ggml_type type,
 
 static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         const ggml_type type, const int J, const ggml_cuda_mmvq_k_mode k_mode, const int cc) {
+    if (ggml_cuda_is_prq(type)) {
+        return ggml_cuda_mmvq_get_config_prq(type, J, k_mode);
+    }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
@@ -416,6 +461,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
 
 static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    if (ggml_cuda_is_prq(type)) {
+        return ggml_cuda_mmvq_get_config_prq(type, J, k_mode);
+    }
 #ifdef GGML_USE_HIP
 #if defined(CDNA1)
     return ggml_cuda_mmvq_get_config_moe_cdna1(type, J, k_mode);
