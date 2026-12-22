@@ -566,6 +566,10 @@ struct server_slot {
         if (!llama_get_memory(ctx_tgt)) {
             return false;
         }
+        // the spans of a batch are lost when the next one is decoded
+        if (!task->pool.span.empty()) {
+            return false;
+        }
         // context can be chunked/split if the pooling type is LAST
         const auto pooling = llama_pooling_type(ctx_tgt);
         if (pooling == LLAMA_POOLING_TYPE_LAST) {
