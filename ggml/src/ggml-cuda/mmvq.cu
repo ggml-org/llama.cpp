@@ -1367,7 +1367,7 @@ static void mul_mat_vec_q_moe_launch(
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
-        const bool has_ids) {
+        const int nrows_x, const bool has_ids) {
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -1394,6 +1394,9 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
             GGML_TYPE_Q2_K,
             GGML_TYPE_Q3_K,
         };
+        constexpr std::array<ggml_type, 5> hopper_long_k = {
+            GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+        };
 
         const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
@@ -1406,6 +1409,14 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {
             use = false;
+        }
+
+        // Hopper (measured on H100 and H200): nwarps rows per block is faster for most longer-K shapes with at least 2048 rows. Q8_0: at most 3 K loop iterations.
+        // rows % nwarps == 0: rows are read without a bounds check.
+        if (cc == GGML_CUDA_CC_HOPPER && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_HOPPER &&
+                std::find(hopper_long_k.begin(), hopper_long_k.end(), type) != hopper_long_k.end() && !has_ids && nrows_x >= 2048 && nrows_x % nwarps == 0 &&
+                (type != GGML_TYPE_Q8_0 || blocks_per_row_x <= 3 * nwarps * blocks_per_iter_1warp)) {
+            use = true;
         }
 
         return use;
@@ -1477,7 +1488,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Avoid compiling a second GB10 kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
-    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
+    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, nrows_x, has_ids) : std::pair<bool, bool>{};
     const bool small_k     = flags.first;
     const bool halve_iters = can_halve_iters && flags.second;
 
@@ -1742,14 +1753,20 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
 
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {
-        case 1:
+        case 1: {
             // small_k as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; halve_iters needs the cc 12.1 table, which groups never get
-            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false).first) {
+            // on Hopper small_k also depends on the rows: one MUL_MAT that qualifies is enough, the outputs still match as nwarps does not change
+            bool small_k = false;
+            for (int m = 0; m < args.n; ++m) {
+                small_k = small_k || mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, args.stride_col_dst[m], /*has_ids =*/ false).first;
+            }
+            if (small_k) {
                 mul_mat_vec_q_group_launch<type, 1, true>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
             } else {
                 mul_mat_vec_q_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
             }
             break;
+        }
         case 2: mul_mat_vec_q_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
         case 3: mul_mat_vec_q_group_launch<type, 3>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
         case 4: mul_mat_vec_q_group_launch<type, 4>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
