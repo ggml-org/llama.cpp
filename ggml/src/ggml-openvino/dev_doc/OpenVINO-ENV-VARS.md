@@ -220,7 +220,7 @@ Most of these options are off by default. They are not validated for general use
 Notes:
 
 - `GGML_OPENVINO_ENABLE_FALLBACK`: by default, the backend treats every graph as a complete model graph. Partial graphs do not use the compiled model cache.
-- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights ([openvinotoolkit/openvino#39555](https://github.com/openvinotoolkit/openvino/pull/39555)); without it the GPU graph fails to compile. Off, MXFP4 experts keep their 17-byte blocks and are decoded in the graph. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
+- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL`: needs a GPU plugin that runs `GatherMatmulCompressed` with f4e2m1 weights ([openvinotoolkit/openvino#39555](https://github.com/openvinotoolkit/openvino/pull/39555)); without it the GPU graph fails to compile. Off, MXFP4 experts are converted to i4 during loading, which is lossy. Layout: [MXFP4 expert weights](README.md#mxfp4-expert-weights).
 - `GGML_OPENVINO_FORCE_STATIC`: use it to separate translation bugs from NPU plugin or driver problems.
 - `GGML_OPENVINO_FORCE_STATIC` also runs the NPU translation of MoE blocks. It computes every expert on the CPU or the GPU and is slow.
 - `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`: a power of 2 from 2 to 128. Other values use `16`.
