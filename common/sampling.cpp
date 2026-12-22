@@ -7,6 +7,8 @@
 
 #include "ggml.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -124,6 +126,9 @@ struct common_sampler {
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+
+    // armed by common_sampler_verify_arm, -1 if none
+    llama_seq_id verify_seq_id = -1;
 
     void reset() {
         prev.clear();
@@ -695,11 +700,93 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+bool common_sampler_verify_arm(struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> * draft_q) {
+    // the backend verifier does not apply a grammar or a reasoning budget
+    if (!gsmpl->params.backend_sampling || gsmpl->grmr || gsmpl->rbudget) {
+        return false;
+    }
+
+    // the draft's candidates as n_q entries per draft token, a shorter list is padded with ids that match no token
+    size_t n_q = 0;
+    if (draft_q) {
+        GGML_ASSERT(draft_q->size() == draft.size());
+        for (const auto & q : *draft_q) {
+            n_q = std::max(n_q, q.size());
+        }
+    }
+
+    std::vector<llama_token> q_ids  (draft.size()*n_q, LLAMA_TOKEN_NULL);
+    std::vector<float>       q_probs(draft.size()*n_q, 0.0f);
+    for (size_t i = 0; draft_q && i < draft.size(); ++i) {
+        for (size_t k = 0; k < (*draft_q)[i].size(); ++k) {
+            q_ids  [i*n_q + k] = (*draft_q)[i][k].id;
+            q_probs[i*n_q + k] = (*draft_q)[i][k].p;
+        }
+    }
+
+    // the next draws of the rejection stream, which advances by the draws the backend takes
+    std::vector<float> u;
+    if (draft_q) {
+        std::mt19937 rng = gsmpl->rng;
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        for (size_t i = 0; i <= draft.size(); ++i) {
+            u.push_back(uni(rng));
+        }
+    }
+
+    const llama_spec_verify_inputs inp = {
+        /*.mode    =*/ draft_q ? LLAMA_SPEC_VERIFY_MODE_REJECTION : LLAMA_SPEC_VERIFY_MODE_MATCH,
+        /*.n_draft =*/ (int32_t) draft.size(),
+        /*.draft   =*/ draft.data(),
+        /*.n_q     =*/ (int32_t) n_q,
+        /*.q_ids   =*/ q_ids.data(),
+        /*.q_probs =*/ q_probs.data(),
+        /*.u       =*/ u.data(),
+    };
+
+    gsmpl->verify_seq_id = llama_spec_verify_arm(ctx, seq_id, &inp) ? seq_id : -1;
+
+    return gsmpl->verify_seq_id >= 0;
+}
+
+// false if the host verifies the step
+static bool common_sampler_verify_result(struct common_sampler * gsmpl, struct llama_context * ctx, size_t n_draft, std::vector<llama_token> & result) {
+    if (gsmpl->verify_seq_id < 0) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = gsmpl->verify_seq_id;
+    gsmpl->verify_seq_id = -1;
+
+    std::vector<int32_t> out(1 + n_draft + 1);
+
+    const int32_t n_emit = llama_spec_verify_result(ctx, seq_id, out.data(), (int32_t) out.size());
+    if (n_emit == 0) {
+        return false;
+    }
+
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    for (int32_t k = 0; k < out[0]; ++k) {
+        (void) uni(gsmpl->rng);
+    }
+
+    result.assign(out.begin() + 1, out.begin() + 1 + n_emit);
+    for (const llama_token id : result) {
+        common_sampler_accept(gsmpl, id, true);
+    }
+
+    return true;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
+
+    if (common_sampler_verify_result(gsmpl, ctx, draft.size(), result)) {
+        return result;
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
@@ -750,6 +837,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+
+    if (common_sampler_verify_result(gsmpl, ctx, draft.size(), result)) {
+        return result;
+    }
 
     std::vector<llama_token_data> residual;
 

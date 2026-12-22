@@ -91,6 +91,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+// ask the backend to verify the next draft in the decode (by rejection sampling if draft_q is set), false if it cannot; the next common_sampler_sample_and_accept_n or common_sampler_sample_and_accept_n_rejection call returns its result, or verifies on the host a step the backend did not
+bool common_sampler_verify_arm(struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> * draft_q);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
