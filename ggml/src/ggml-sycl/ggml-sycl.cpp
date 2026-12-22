@@ -8151,9 +8151,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_ROPE_BACK:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_IM2COL:
+            return ((op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                     || op->type == GGML_TYPE_BF16
+#endif
+                     ) &&
+                    op->src[1]->type == GGML_TYPE_F32);
         case GGML_OP_IM2COL_3D:
         case GGML_OP_UPSCALE:
-            return true;
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_COL2IM_1D:
             return ggml_is_contiguous(op->src[0]) &&
                    (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
