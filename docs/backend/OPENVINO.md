@@ -434,7 +434,7 @@ Debug output, switches that turn a default optimization off, experimental option
 
 - The backend supports a subset of GGML ops: see the `OPENVINO` column of [docs/ops.md](../ops.md). An unsupported op, or an unsupported shape or case of an op, fails during OpenVINO translation.
   - To log the unsupported ops, see [Profiling and debug dumps](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#profiling-and-debug-dumps).
-- Image input is experimental. Qwen3.5, Qwen3-VL and Gemma 4 E2B run on the CPU and the GPU with their matching projectors. For CPU and GPU examples and the single-slot Gemma 4 E2B NPU test, see [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input). Internals: [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal).
+- Image input is experimental. Qwen3.5, Qwen3-VL and Gemma 4 E2B run on the CPU and the GPU with their matching projectors. On these devices, four-slot llama-server serving was validated with the unified and the split KV cache. For single-slot Gemma 4 E2B and Qwen3-VL 4B on the NPU, see [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input). Internals: [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal).
 - Audio input is experimental. Gemma 4 E2B audio input runs on the CPU and the GPU, and needs a 32 GB system. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
@@ -464,8 +464,10 @@ Debug output, switches that turn a default optimization off, experimental option
 
 - A large context can run out of memory or fail on the NPU. On the Lunar Lake NPU, decode also slows down sharply when the context is large; the size at which this starts depends on the model. The default context is the training context of the model (for example 131072 for Llama 3.2 1B). `-lv 4` shows the value in use, on the `llama_context: n_ctx` line.
   - **Workaround:** pass the smallest context that fits the use, for example `-c 512`, or `-c 256` for larger models. See [NPU context and prefill chunk](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-context-and-prefill-chunk).
-- Gemma 4 E2B image input was tested on Windows with `llama-server`, `Q4_0` weights, the matching F16 projector, `-np 1 -c 4096` and no disk cache. The first image and a new patch grid can take minutes to compile. See [Gemma 4 E2B on the NPU](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#gemma-4-e2b-on-the-npu).
-- Other NPU image configurations, including Qwen3-VL, and NPU audio input remain a work in progress. With Gemma 4 E2B, the answer can repeat or drop words.
+- Image input was tested on Windows with OpenVINO 2026.5.1, Intel AI Boost NPU 5010, `llama-server -np 1 -c 4096`, the model's matching F16 projector and no disk cache. The first image and a new patch grid can take minutes to compile.
+  - [Gemma 4 E2B](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#gemma-4-e2b-on-the-npu) with `Q4_0` weights.
+  - [Qwen3-VL 4B Instruct](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#qwen3-vl-4b-on-the-npu) with `Q4_K_M` weights. On driver 32.0.201.14231, use the recipe's `NPU_DISABLE_IDLE_MEMORY_PRUNING=YES` setting for repeated image requests. The Gemma and Qwen projectors have the same file name but are not interchangeable.
+- Other NPU image configurations and NPU audio input remain a work in progress. With Gemma 4 E2B, the answer can repeat or drop words.
   - **Workaround:** use the CPU or the GPU. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - `llama-server -np N` with N greater than 1 needs the unified KV cache (`--kv-unified`). Without it, requests fail with `n_seq > 1 is not supported on NPU`. Without `-np`, llama-server uses 4 slots with the unified KV cache. See [llama-server](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#llama-server).
 - `llama-perplexity` can give a wrong result unless `-ub` equals the prefill chunk size and `-b` is at most `-c`. For example, the default `-ub 512` is wrong at `-c 1024` and above, and `-ub 128` with a chunk size of 256 is wrong on some models.

@@ -570,6 +570,13 @@ public:
         if (op->op == GGML_OP_MUL_MAT) {
             return op->src[1] == tensor && op->src[0] != nullptr && op->src[0]->op == GGML_OP_NONE;
         }
+        if (op->op == GGML_OP_VIEW) {
+            // Qwen3-VL views the main embedding and DeepStack features in each wide input row.
+            // Chunk the complete rows before slicing them, not the individual views.
+            return op->src[0] == tensor && std::strcmp(tensor->name, "inp_embd") == 0 &&
+                   ggml_is_matrix(tensor) && ggml_is_contiguous(tensor) &&
+                   op->ne[1] == tensor->ne[1] && op->nb[1] == tensor->nb[1];
+        }
         return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM) && op->src[0] == tensor;
     }
 

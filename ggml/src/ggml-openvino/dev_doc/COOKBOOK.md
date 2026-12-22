@@ -34,6 +34,8 @@
   - [Muse-Glimmer-30B with a DFlash draft on the GPU](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu)
 - [Image input](#image-input)
     - [Gemma 4 E2B on the NPU](#gemma-4-e2b-on-the-npu)
+    - [Qwen3-VL 4B on the NPU](#qwen3-vl-4b-on-the-npu)
+    - [Send a JPEG to the server](#send-a-jpeg-to-the-server)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
   - [Embeddings](#embeddings)
   - [Reranking](#reranking)
@@ -1177,7 +1179,7 @@ export GGML_OPENVINO_ROPE_SINCOS=device_f32     # long prompts
 
 ## Image input
 
-Use when: you send an image or an audio file with the prompt. Image and audio input are experimental. The CLI examples use the CPU or GPU. For Gemma 4 E2B image input on the NPU, use the [server example](#gemma-4-e2b-on-the-npu).
+Use when: you send an image or an audio file with the prompt. Image and audio input are experimental. The CLI examples use the CPU or GPU. For image input on the NPU, use the server examples for [Gemma 4 E2B](#gemma-4-e2b-on-the-npu) or [Qwen3-VL 4B](#qwen3-vl-4b-on-the-npu).
 
 - Internals: [Multimodal](README.md#multimodal). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - The projector (mmproj) file is in the same Hugging Face repository as the model. See [Models used](#models-used).
@@ -1234,7 +1236,35 @@ $env:GGML_OPENVINO_KV_ONLY_PREFILL = '1'
     --ctx-checkpoints 0 --cache-ram 0 --reasoning off --port 8080 -lv 4
 ```
 
-Check for `OpenVINO: using device NPU` and `mtmd_backends: using OPENVINO backend`. Once the server is listening, send a JPEG from another PowerShell session:
+[Send a JPEG to the server](#send-a-jpeg-to-the-server).
+
+### Qwen3-VL 4B on the NPU
+
+Put the [Unsloth Qwen3-VL 4B Instruct model and its F16 projector][hf-qwen3vl] in `C:\models\qwen3vl`. The Gemma projector has the same file name but is not compatible. Use a fresh PowerShell session with OpenVINO set up. Leave `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` and `GGML_OPENVINO_CACHE_DIR` unset.
+
+```powershell
+$env:GGML_OPENVINO_DEVICE = 'NPU'
+$env:GGML_OPENVINO_PREFILL_CHUNK_SIZE = '512'
+$env:GGML_OPENVINO_NPU_HOST_GATHER = '1'
+$env:GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT = 'q8_0_c'
+$env:GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB = '128'
+$env:GGML_OPENVINO_REDUCE_COMPILE_MEM = '1'
+$env:GGML_OPENVINO_KV_ONLY_PREFILL = '1'
+$env:GGML_OPENVINO_KV_SLICE = '256'
+$env:GGML_OPENVINO_NPU_DECODE_UNFOLD = '1'
+$env:GGML_OPENVINO_NPU_ENCODER_CONFIG = 'NPU_DISABLE_IDLE_MEMORY_PRUNING=YES'
+.\build\ReleaseOV\bin\llama-server.exe -m C:\models\qwen3vl\Qwen3-VL-4B-Instruct-Q4_K_M.gguf `
+    --mmproj C:\models\qwen3vl\mmproj-F16.gguf -c 4096 -np 1 -b 3072 -ub 1024 -fa 1 `
+    --ctx-checkpoints 0 --cache-ram 0 --no-cache-prompt --reasoning off --port 8080 -lv 4
+```
+
+`GGML_OPENVINO_KV_SLICE=256` sets the smallest KV window, not a limit on image tokens. The server builds decode graphs for larger windows in memory even without a disk cache. Keep projector offload enabled to run the vision encoder on the NPU. With `--no-cache-prompt`, sending the same request again tests a new image encode instead of reusing a prompt prefix.
+
+On Windows with OpenVINO 2026.5.1, NPU 5010 and driver 32.0.201.14231, the second image request failed inside the Level Zero driver with the default idle memory policy. Repeated requests succeeded with `NPU_DISABLE_IDLE_MEMORY_PRUNING=YES`. The encoder sets this property at compile time, but it affects the whole NPU context and can retain more memory while idle. Use it only on a driver that lists the property in `hello_query_device`.
+
+### Send a JPEG to the server
+
+For either NPU example, check for `OpenVINO: using device NPU` and `mtmd_backends: using OPENVINO backend`. Once the server is listening, send a JPEG from another PowerShell session:
 
 ```powershell
 $jpeg = [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\models\dog.jpg'))

@@ -79,6 +79,30 @@ static int kv_storage_rows(const ggml_cgraph * cgraph) {
     return static_cast<int>(rows);
 }
 
+// The language layers share the K write indices. Unlike V indices, these are row numbers even with -fa off.
+static int64_t kv_max_write_row(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_SET_ROWS || !node->view_src || strncmp(node->view_src->name, "cache_k_l", 9) != 0) {
+            continue;
+        }
+        const auto * idx = node->src[1];
+        if (!idx || !idx->data || !idx->buffer || !ggml_backend_buffer_is_host(idx->buffer) ||
+            !ggml_is_contiguous(idx) || ggml_nelements(idx) == 0) {
+            continue;
+        }
+        if (idx->type == GGML_TYPE_I64) {
+            const auto * rows = static_cast<const int64_t *>(idx->data);
+            return *std::max_element(rows, rows + ggml_nelements(idx));
+        }
+        if (idx->type == GGML_TYPE_I32) {
+            const auto * rows = static_cast<const int32_t *>(idx->data);
+            return *std::max_element(rows, rows + ggml_nelements(idx));
+        }
+    }
+    return -1;
+}
+
 std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                                     const std::string & name,
                                                     const ggml_tensor * ggml_tensor) {
@@ -1113,15 +1137,19 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {
-        // IMROPE: inp_pos stacks n_planes (t/h/w/e) position planes, each of length
-        // input_len; pad every plane independently so they stay aligned to chunk_size.
+        // As in decode, the stacked position planes are spaced by the tensor's physical row count.
+        // Pad each plane independently. Cacheless encoders bind the original tensor unchanged.
         const int n_planes = GgmlOvDecoder::get_inp_pos_n_planes(op);
+        const size_t plane_len = ggml_tensor->ne[0] / n_planes;
+        const size_t chunk_start = chunk_index * chunk_size;
+        if (ggml_tensor->ne[0] % n_planes != 0 || chunk_start >= input_len || input_len > plane_len) {
+            throw std::runtime_error("Invalid multi-plane position input for " + param_name);
+        }
         const size_t element_size = ggml_type_size(ggml_tensor->type);
         ov::Shape input_shape = {1, 1, 1, (size_t) n_planes * chunk_size};
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
         for (int p = 0; p < n_planes; p++) {
-            const char * src =
-                (const char *) ggml_tensor->data + (p * input_len + chunk_index * chunk_size) * element_size;
+            const char * src = static_cast<const char *>(ggml_tensor->data) + (p * plane_len + chunk_start) * element_size;
             char * dst = (char *) input_tensor.data() + p * chunk_size * element_size;
             std::memcpy(dst, src, chunk_valid_size * element_size);
             if (chunk_pad_size > 0) {
@@ -3331,12 +3359,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const bool prefill_window_aligned = decode_bucket > 0 && !ggml_openvino_npu_kv_head_major_enabled();
     if (decode_bucket > 0 && m_params.ctx_per_seq > 0) {
         const int last_pos = static_cast<const int32_t *>(inp_pos->data)[std::max<int64_t>(input_tokens, 1) - 1];
-        const int needed = last_pos + (is_prefill ? 2 : 1);
-        decode_window = decode_bucket;
-        while (decode_window < needed && decode_window < m_params.ctx_per_seq) {
-            decode_window *= 2;
-        }
-        decode_window = std::min(decode_window, m_params.ctx_per_seq);
+        // With M-RoPE an image advances the position by max(width, height), but writes one KV row per token.
+        // Account for those rows even on the text steps following the image. Prefill also writes a padding row.
+        const int64_t last_row = inp_pos->ne[0] > input_tokens ? kv_max_write_row(cgraph) : -1;
+        const int64_t needed = std::max<int64_t>(last_pos, last_row) + (is_prefill ? 2 : 1);
+        const int rows = static_cast<int>(std::min<int64_t>(needed, m_params.ctx_per_seq));
+        decode_window = ggml_openvino_static_kv_window(rows, m_params.ctx_per_seq, decode_bucket);
         if (ggml_openvino_npu_kv_head_major_enabled()) {
             // Head-major KV is bound whole, so prefill and decode both use the window of the storage capacity.
             decode_window = std::min(std::max(decode_window, kv_storage_rows(cgraph)), m_params.ctx_per_seq);

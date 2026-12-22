@@ -360,6 +360,9 @@ On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), mod
 Image and audio input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
 
 - Qwen3.5 reuses its vision graph across image resolutions. `GgmlOvDecoder::is_dynamic_vision_graph()` accepts the graph: image patches (`IM2COL`), vision RoPE and attention, with only inputs and weights at the graph boundary.
+- Qwen3-VL on the NPU uses the `inp_raw` dimensions in `graph_key` to distinguish patch grids. The encoder has no KV cache and takes all four position planes unchanged. For language model prefill, read each plane at a stride of `inp_pos->ne[0] / 4` and pad it separately.
+- Qwen3-VL 4B emits one row of 10240 floats per image token: the main embedding and three DeepStack features of 2560 floats each. Chunk and pad the full `inp_embd` rows before the `VIEW` operations select the features.
+- With M-RoPE, a 22 x 18 image grid advances the text position by 22 but occupies 396 KV rows. The NPU window must cover the physical K write indices, including on the text steps after the image. The first position plane alone does not give the KV length.
 - Gemma 4 uses resolution-specific encoder graphs. `graph_key` holds the image input shape. On the static path, `GET_ROWS` can read either full plane of the dense 3-D position table, so X and Y use separate indices without a CPU split.
 - In the Gemma 4 language model, an image batch supplies one padding ID to `inp_per_layer_multimodal`. Keep that ID (or its single host-gathered row) fixed across prefill chunks and broadcast its embedding over the image tokens. Ordinary text IDs still advance with the chunk.
 - The small preprocessing graph has no weights. It takes the naive path, which compiles it on every call (`naive_compute()` in `utils.cpp`).
