@@ -12945,6 +12945,211 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+static void ggml_li_fp16_to_fp32(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t n) {
+    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, n);
+}
+
+static void ggml_li_bf16_to_fp32(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t n) {
+    ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) x, y, n);
+}
+
+static inline ggml_to_float_t ggml_li_get_to_float(ggml_type k_type, ggml_to_float_t k_to_float) {
+    if (k_type == GGML_TYPE_F16) {
+        return ggml_li_fp16_to_fp32;
+    }
+    if (k_type == GGML_TYPE_BF16) {
+        return ggml_li_bf16_to_fp32;
+    }
+    return k_to_float;
+}
+
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+static constexpr ggml_fp16_t GGML_LI_FP16_NEG_INF = 0xFC00;
+
+static void ggml_compute_forward_lightning_indexer_tiled(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+    GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
+    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
+
+    const int64_t n_embd   = neq0;
+    const int64_t n_head   = neq1;
+    const int64_t n_tokens = neq2;
+    const int64_t n_stream = neq3;
+    const int64_t n_kv     = nek2;
+
+    ggml_to_float_t const k_to_float = ggml_li_get_to_float(k->type, ggml_get_type_traits(k->type)->to_float);
+
+    static constexpr int Q_TILE  = GGML_LI_TILE_Q;
+    static constexpr int KV_TILE = GGML_LI_TILE_KV;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const size_t per_thread = (size_t) ggml_li_tiled_work_floats(n_embd) + CACHE_LINE_SIZE_F32;
+    GGML_ASSERT(params->wsize >= sizeof(float) * per_thread * (size_t) nth);
+
+    float * base  = (float *) params->wdata + (size_t) ith * per_thread;
+    float * K_f32 = base;
+    float * Q_f32 = K_f32 + (size_t) n_embd * KV_TILE;
+    float * QK    = Q_f32 + (size_t) Q_TILE * n_embd;
+    float * k_tmp = QK    + (size_t) Q_TILE * KV_TILE;
+
+    const int64_t t_batch    = Q_TILE / n_head;
+    const int64_t n_kv_tiles = (n_kv + KV_TILE - 1) / KV_TILE;
+    const int64_t n_skv      = n_stream * n_kv_tiles;
+    const int64_t n_t_blocks = (n_tokens + t_batch - 1) / t_batch;
+
+    int64_t n_t_chunks = 1;
+    if (nth > 1 && n_t_blocks > 1 && n_skv < (int64_t) nth * 4) {
+        const int64_t target = ((int64_t) nth * 4 + n_skv - 1) / n_skv;
+        n_t_chunks = MIN(target, n_t_blocks);
+    }
+
+    const int64_t total_work = n_skv * n_t_chunks;
+    const int64_t tb_q       = n_t_blocks / n_t_chunks;
+    const int64_t tb_r       = n_t_blocks % n_t_chunks;
+
+    const bool q_row_contig = (nbq1 == (size_t) n_embd * sizeof(float));
+    const bool q_tok_contig = (nbq2 == (size_t) n_head * nbq1);
+
+    auto run_work = [&](int64_t work) {
+        const int64_t t_chunk = work % n_t_chunks;
+        const int64_t skv     = work / n_t_chunks;
+        const int64_t kv_tile = skv % n_kv_tiles;
+        const int64_t s       = skv / n_kv_tiles;
+
+        const int64_t ik0    = kv_tile * KV_TILE;
+        const int     kv_len = (int) MIN((int64_t) KV_TILE, n_kv - ik0);
+
+        const int64_t tb0     = t_chunk * tb_q + MIN(t_chunk, tb_r);
+        const int64_t tb1     = tb0 + tb_q + (t_chunk < tb_r ? 1 : 0);
+        const int64_t t_begin = tb0 * t_batch;
+        const int64_t t_end   = MIN(n_tokens, tb1 * t_batch);
+
+        bool k_packed = false;
+
+        for (int64_t t0 = t_begin; t0 < t_end; t0 += t_batch) {
+            const int nt = (int) MIN(t_batch, t_end - t0);
+
+            int64_t active_t[Q_TILE];
+            int n_active = 0;
+            for (int dt = 0; dt < nt; ++dt) {
+                const int64_t t = t0 + dt;
+                const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + t*nbm1 + (s % nem3)*nbm3) + ik0;
+                bool all_neg_inf = true;
+                for (int tk = 0; tk < kv_len; ++tk) {
+                    if (m_row[tk] != GGML_LI_FP16_NEG_INF) {
+                        all_neg_inf = false;
+                        break;
+                    }
+                }
+                if (all_neg_inf) {
+                    float * dst_row = (float *) ((char *) dst->data + t*nb1 + s*nb3) + ik0;
+                    for (int tk = 0; tk < kv_len; ++tk) {
+                        dst_row[tk] = -INFINITY;
+                    }
+                } else {
+                    active_t[n_active++] = t;
+                }
+            }
+            if (n_active == 0) {
+                continue;
+            }
+
+            if (!k_packed) {
+                if (kv_len < KV_TILE) {
+                    memset(K_f32, 0, (size_t) n_embd * KV_TILE * sizeof(float));
+                }
+                for (int tk = 0; tk < kv_len; ++tk) {
+                    const char * k_row = (const char *) k->data + (ik0 + tk)*nbk2 + s*nbk3;
+                    const float * k_src = (const float *) k_row;
+                    if (k_to_float) {
+                        k_to_float(k_row, k_tmp, n_embd);
+                        k_src = k_tmp;
+                    }
+                    for (int64_t dk = 0; dk < n_embd; ++dk) {
+                        K_f32[dk * KV_TILE + tk] = k_src[dk];
+                    }
+                }
+                k_packed = true;
+            }
+
+            const int M = (int) (n_active * n_head);
+            const float * Q_ptr;
+            if (n_active == nt && q_row_contig && (nt == 1 || q_tok_contig)) {
+                Q_ptr = (const float *) ((const char *) q->data + t0*nbq2 + s*nbq3);
+            } else {
+                for (int a = 0; a < n_active; ++a) {
+                    const int64_t t = active_t[a];
+                    for (int64_t h = 0; h < n_head; ++h) {
+                        const float * q_row = (const float *) ((const char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        memcpy(Q_f32 + (size_t) (a * n_head + h) * n_embd, q_row, (size_t) n_embd * sizeof(float));
+                    }
+                }
+                Q_ptr = Q_f32;
+            }
+
+            memset(QK, 0, (size_t) M * KV_TILE * sizeof(float));
+            simd_gemm(QK, Q_ptr, K_f32, M, (int) n_embd, KV_TILE);
+
+            for (int a = 0; a < n_active; ++a) {
+                const int64_t t = active_t[a];
+                const float       * w_row   = (const float *)       ((const char *) w->data   + t*nbw1 +        s*nbw3);
+                const ggml_fp16_t * m_row   = (const ggml_fp16_t *) ((const char *) m->data   + t*nbm1 + (s%nem3)*nbm3) + ik0;
+                float             * dst_row = (float *)             ((char *)       dst->data + t*nb1  +        s*nb3) + ik0;
+
+                float score[KV_TILE] = {};
+                for (int64_t h = 0; h < n_head; ++h) {
+                    const float wh = w_row[h];
+                    const float * qk_row = QK + (size_t) (a * n_head + h) * KV_TILE;
+                    for (int tk = 0; tk < KV_TILE; ++tk) {
+                        score[tk] += MAX(qk_row[tk], 0.0f) * wh;
+                    }
+                }
+
+                float mask_f32[KV_TILE];
+                ggml_cpu_fp16_to_fp32(m_row, mask_f32, kv_len);
+                for (int tk = 0; tk < kv_len; ++tk) {
+                    const float mv = mask_f32[tk];
+                    dst_row[tk] = (mv == -INFINITY) ? -INFINITY : score[tk] + mv;
+                }
+            }
+        }
+    };
+
+    const bool use_dynamic = nth > 1 && total_work > nth && !ggml_is_numa() && total_work <= INT32_MAX - nth;
+    if (use_dynamic) {
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        int current_chunk = ith;
+        while (current_chunk < total_work) {
+            run_work(current_chunk);
+            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+    } else {
+        for (int64_t work = ith; work < total_work; work += nth) {
+            run_work(work);
+        }
+    }
+}
+#endif // defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12963,11 +13168,9 @@ void ggml_compute_forward_lightning_indexer(
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
     GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
     GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
-    GGML_TENSOR_LOCALS(int64_t, new,  w, ne)
     GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
     GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
     GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
-    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
 
     GGML_ASSERT( nb0 == ggml_type_size(dst->type));
@@ -12975,52 +13178,70 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(nbk0 == ggml_type_size(  k->type));
     GGML_ASSERT(nbw0 == ggml_type_size(  w->type));
     GGML_ASSERT(nbm0 == ggml_type_size(  m->type));
-
-    const int n_embd    = q->ne[0];
-    const int n_head    = q->ne[1];
-    const int n_tokens  = q->ne[2];
-    const int n_stream  = q->ne[3];
-    const int n_kv      = k->ne[2];
+    GGML_ASSERT(q->ne[0] <= INT_MAX);
 
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
 
-    const int nr  = n_kv;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+    if (!params->use_ref) {
+        const int64_t n_kv_tiles = (nek2 + GGML_LI_TILE_KV - 1) / GGML_LI_TILE_KV;
+        size_t tiled_bytes = 0;
+        if (ggml_li_can_tile(neq0, neq1, neq2, nek2)
+                && (neq2 > 1 || neq3 * n_kv_tiles >= params->nth)
+                && ggml_li_tiled_work_bytes(neq0, params->nth, &tiled_bytes)
+                && params->wsize >= tiled_bytes + (size_t) CACHE_LINE_SIZE * (size_t) params->nth) {
+            ggml_compute_forward_lightning_indexer_tiled(params, dst);
+            return;
+        }
+    }
+#endif // defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+
+    const int64_t nr = nek2;
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    if (neq0 == 0 || neq1 == 0) {
+        for (int64_t s = 0; s < neq3; ++s) {
+            for (int64_t t = 0; t < neq2; ++t) {
+                const ggml_fp16_t *   m_row = (const ggml_fp16_t *) ((const char *) m->data   + t*nbm1 + (s%nem3)*nbm3);
+                float             * dst_row = (float *)             ((char *)       dst->data + t*nb1  +        s*nb3 );
+                for (int64_t ik = ir0; ik < ir1; ++ik) {
+                    dst_row[ik] = GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                }
+            }
+        }
+        return;
+    }
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    ggml_to_float_t const row_to_float = params->use_ref ? k_to_float : ggml_li_get_to_float(k->type, k_to_float);
+    const char * k_data = (const char *) k->data;
+    const char * q_data = (const char *) q->data;
+    float * k_tmp = (float *) params->wdata + (size_t) ith * ((size_t) neq0 + CACHE_LINE_SIZE_F32);
 
-    for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
+    for (int64_t s = 0; s < neq3; ++s) {
+        for (int64_t t = 0; t < neq2; ++t) {
+            const float       *   w_row = (const float *)       ((const char *) w->data   + t*nbw1 +        s*nbw3);
+            const ggml_fp16_t *   m_row = (const ggml_fp16_t *) ((const char *) m->data   + t*nbm1 + (s%nem3)*nbm3);
+            float             * dst_row = (float *)             ((char *)       dst->data + t*nb1  +        s*nb3 );
+            for (int64_t ik = ir0; ik < ir1; ++ik) {
+                const char * k_row = k_data + ik*nbk2 + s*nbk3;
+                const float * k_row_f32 = (const float *) k_row;
+                if (row_to_float) {
+                    row_to_float(k_row, k_tmp, neq0);
+                    k_row_f32 = k_tmp;
                 }
                 float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
+                for (int64_t h = 0; h < neq1; ++h) {
                     float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
+                    const float * q_row = (const float *) (q_data + h*nbq1 + t*nbq2 + s*nbq3);
+                    ggml_vec_dot_f32((int) neq0, &qk, 0, q_row, 0, k_row_f32, 0, 1);
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
-                // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }

@@ -3238,9 +3238,17 @@ struct ggml_cplan ggml_graph_plan(
                     }
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
-                        // temp buffer for dequantizing lightning indexer keys
-                        const int64_t ne10 = node->src[1]->ne[0];
-                        cur += sizeof(float)*ne10*n_tasks;
+                        if (!ggml_is_empty(node)) {
+                            const int64_t ne00 = node->src[0]->ne[0];
+                            size_t tiled_bytes = 0;
+                            if (ggml_li_can_tile(ne00, node->src[0]->ne[1], node->src[0]->ne[2], node->src[1]->ne[2])
+                                    && ggml_li_tiled_work_bytes(ne00, n_tasks, &tiled_bytes)) {
+                                cur += tiled_bytes;
+                            } else {
+                                GGML_ASSERT(ne00 >= 0 && (uint64_t) ne00 + CACHE_LINE_SIZE_F32 <= SIZE_MAX / sizeof(float) / (size_t) n_tasks);
+                                cur += sizeof(float) * ne00 * n_tasks;
+                            }
+                        }
                     } break;
                 default:
                     break;
