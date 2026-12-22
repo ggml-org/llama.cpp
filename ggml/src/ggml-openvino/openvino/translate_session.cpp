@@ -375,7 +375,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         if (inplace_src.empty()) {
             return;
         }
-        if (converted_outputs[0].get_node_shared_ptr() != nullptr) {
+        // Multi-output CPY already bound the updated buffer by name. Its first output is only the written block.
+        if (converted_outputs.size() == 1 && converted_outputs[0].get_node_shared_ptr() != nullptr) {
             (*tensor_map)[inplace_src] = converted_outputs[0];
         }
         refresh_inplace_aliases(decoder, node_idx, inplace_src);

@@ -72,13 +72,13 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
     set_input_output();
     compute_node_dynamic_dims();
     compute_model_inputs();
-    compute_model_outputs();
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         m_node_info_list[node_n].node_op_case = compute_op_case(m_node_info_list[node_n].node);
         m_node_info_list[node_n].node_op_type = compute_op_type(m_node_info_list[node_n].node);
     }
 
+    compute_model_outputs();
     add_extra_inputs();
 }
 
@@ -91,11 +91,11 @@ void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     set_input_output();
     compute_node_dynamic_dims();
     compute_model_inputs();
-    compute_model_outputs();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         m_node_info_list[i].node_op_case = compute_op_case(m_node_info_list[i].node);
         m_node_info_list[i].node_op_type = compute_op_type(m_node_info_list[i].node);
     }
+    compute_model_outputs();
 }
 
 // llama keeps separate graphs for batches with and without outputs, so a cache hit can come from a
@@ -121,17 +121,28 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::sh
     }
     set_input_output();
     compute_model_inputs();
-    compute_model_outputs();
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         m_node_info_list[node_n].node_op_case = compute_op_case(m_node_info_list[node_n].node);
         m_node_info_list[node_n].node_op_type = compute_op_type(m_node_info_list[node_n].node);
     }
+    compute_model_outputs();
 }
 
 namespace {
 bool is_inplace_op(const ggml_tensor * node) {
     const bool is_scale_or_fill = node->op == GGML_OP_SCALE || node->op == GGML_OP_FILL;
     return node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CPY || (is_scale_or_fill && node->view_src);
+}
+
+// The static block write and the flat scatter return the entire buffer. Quantized KV casts bypass the scatter.
+bool is_cpy_buffer_writeback(const GgmlOvDecoder::NodeInfo & info) {
+    const auto * node = info.node;
+    if (node->op != GGML_OP_CPY || !node->view_src) {
+        return false;
+    }
+    return info.node_op_case == 4 || ((info.node_op_case == 5 || info.node_op_case == 6) &&
+                                      !GgmlOvDecoder::is_quantized_kvcache(node) &&
+                                      !GgmlOvDecoder::is_quantized_kvcache(node->src[0]));
 }
 
 bool is_same_shape(const ggml_tensor * a, const ggml_tensor * b) {
@@ -981,6 +992,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_CPY: {
+        const auto * dst = node->src[1];
+        const auto * base = node->view_src;
+        const bool dst_view = dst && dst->op == GGML_OP_VIEW && base && dst->view_src == base;
+        const bool plain_view = dst_view && base->op == GGML_OP_NONE && ggml_is_contiguous(dst) &&
+                                !is_recurrent_cache(base) && strncmp(base->name, "cache_", strlen("cache_")) != 0;
         if (node->src[0]->op == GGML_OP_VIEW) {
             if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
                 if (is_gdn_snapshot_writeback(node)) {
@@ -997,12 +1013,7 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             } else if (GgmlOvDecoder::is_conv_state_writeback(node)) {
                 op_case = 2;
                 break;
-            } else if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW &&
-                       node->src[1]->view_src == node->view_src &&
-                       (is_conv_states_all_tensor(node->view_src) ||
-                        (node->view_src->op == GGML_OP_NONE && ggml_is_contiguous(node->src[1]) &&
-                         !is_recurrent_cache(node->view_src) &&
-                         strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0))) {
+            } else if (plain_view || (dst_view && is_conv_states_all_tensor(base))) {
                 // View writeback into a contiguous block of a plain (non-KV, non-recurrent) tensor at
                 // a static offset, e.g. the mamba-style conv state copy into its cache row.
                 op_case = 4;
@@ -1042,12 +1053,7 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                         break;
                     }
                 }
-            } else if (node->src[1]->view_src == node->view_src && node->view_src->op == GGML_OP_NONE &&
-                       ggml_is_contiguous(node->src[1]) && !is_recurrent_cache(node->view_src) &&
-                       strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0 &&
-                       get_tensor_used_op(node) == nullptr) {
-                // A contiguous block of a plain tensor at a static offset, as op_case 4 above. op_case 4 gives the
-                // whole updated tensor as the CPY result, so it fits only a CPY result that no node reads.
+            } else if (plain_view) {
                 op_case = 4;
             }
         }
@@ -2457,6 +2463,14 @@ void GgmlOvDecoder::compute_model_outputs() {
         if (::is_inplace_op(cur_node) && ggml_nbytes(cur_node) == 0 && !runtime_recurrent_write) {
             continue;
         }
+        if (is_cpy_buffer_writeback(m_node_info_list[node_n])) {
+            // CPY aliases a slice of the buffer. One write to the base also supplies explicit outputs and other splits.
+            auto * base = cur_node->view_src;
+            const auto name = get_tensor_ov_name(m_cgraph, base);
+            m_model_outputs[name] = base;
+            m_model_output_names.insert(name);
+            continue;
+        }
         const bool inactive_top_k = is_sampling_top_k(cur_node) && !(cur_node->flags & GGML_TENSOR_FLAG_COMPUTE);
         auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
         // llama flags result_norm in every graph but reads it only with embeddings on, when it has no consumer
@@ -3240,10 +3254,19 @@ bool GgmlOvDecoder::is_direct_gdn_view(const ggml_tensor * node) const {
 }
 
 std::vector<std::string> GgmlOvDecoder::get_output_names(int node_idx) const {
-    auto * node = m_node_info_list[node_idx].node;
+    const auto & info = m_node_info_list[node_idx];
+    auto * node = info.node;
+    if (is_cpy_buffer_writeback(info)) {
+        // Only readers inside this graph need a separate value for the written block.
+        const auto base_name = get_tensor_ov_name(m_cgraph, node->view_src);
+        if (get_tensor_used_op(node) == nullptr) {
+            return {base_name};
+        }
+        return {info.node_name, base_name};
+    }
     if (is_ssm_state_writeback(node)) {
         // the written state block plus the full updated cache (see translate_cpy op_case 13)
-        return {m_node_info_list[node_idx].node_name, get_tensor_ov_name(m_cgraph, node->view_src)};
+        return {info.node_name, get_tensor_ov_name(m_cgraph, node->view_src)};
     }
     // Naive (op test) graphs have no runtime slot inputs for the native state writeback, so they keep the packed
     // [attention | state] output, which the consumers slice through the generic view path.
