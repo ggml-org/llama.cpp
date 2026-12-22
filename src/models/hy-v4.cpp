@@ -172,7 +172,6 @@ llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & pa
                 hparams.swa_type,
                 nullptr,
                 nullptr,
-                nullptr,
                 nullptr);
     }
 
@@ -193,7 +192,6 @@ llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & pa
             hparams.swa_type,
             nullptr,
             filter_lid,
-            nullptr,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 

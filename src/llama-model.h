@@ -1094,7 +1094,6 @@ struct llama_model {
         llama_memory_i::layer_filter_cb attn;  // attention KV cache
         llama_memory_i::layer_filter_cb recr;  // recurrent state of hybrid models
         llama_memory_i::layer_filter_cb idx;   // indexer key cache of hybrid models, with use_idx
-        llama_memory_i::layer_reuse_cb  reuse; // layers that read the KV cache of another layer
         llama_memory_i::layer_share_cb  share; // layers that read the KV cache of cparams.ctx_other
 
         bool use_idx = false; // hybrid models: llama_memory_hybrid_idx, also when idx is null

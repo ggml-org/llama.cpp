@@ -169,7 +169,6 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
                 hparams.swa_type,
                 nullptr,
                 filter,
-                nullptr,
                 nullptr);
     }
 
@@ -194,7 +193,6 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
             cparams.n_ubatch,
             filter_mla,
             filter_lid,
-            nullptr,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
