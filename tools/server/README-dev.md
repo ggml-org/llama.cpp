@@ -313,7 +313,7 @@ The flow for downloading a new model:
 
 ### Service socket (`llama service`)
 
-The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file inherits the permissions of the config directory.
+The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file lives in the data directory (`~/.llama` or `$LLAMA_HOME`, created with `0700` permissions on POSIX).
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins

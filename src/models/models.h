@@ -1783,7 +1783,8 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // the cells picked by the indexer, nullptr while the whole cache fits in top_k
+        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };
@@ -2857,6 +2858,23 @@ struct llama_model_lfm2moe : public llama_model_base {
     template <bool iswa>
     using graph = llama_model_lfm2::graph<iswa>;
 
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_quark : public llama_model_base {
+    llama_model_quark(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+
+    struct graph : public llm_build_lfm_base {
+        graph(const llm_graph_params & params);
+
+        // multi-head gated value residual: mixes the anchor values of layer 0 into the values of layer il
+        ggml_tensor * build_value_residual(ggml_tensor * x, ggml_tensor * v, ggml_tensor * v0_t, int il);
+    };
+
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

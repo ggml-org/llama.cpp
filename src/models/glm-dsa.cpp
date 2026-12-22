@@ -226,7 +226,8 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
             hparams.swa_type,
             filter_mla,
             filter_lid,
-            nullptr);
+            nullptr,
+            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
 llama_rope_params llama_model_glm_dsa::get_rope_params_indexer(const llama_cparams & cparams, int il) const {
