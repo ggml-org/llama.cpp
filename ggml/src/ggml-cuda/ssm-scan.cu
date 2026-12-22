@@ -485,8 +485,8 @@ __global__ void ssm_ssd_prepare_dt_kernel(
 // C_scaled is always float (pairs with float s_cur in step 3c).
 // Computation is always FP32; only the final store converts to T_matmul.
 // Also materializes the causal M matrix = exp(A*(cs_out - cs_in)) * CB (fused with prep to save a launch).
-// Grid: (ceil(max(C*head_dim, d_state*C, chunk_len^2) / BLOCK), n_head, n_seqs)
-template <int BLOCK_SIZE, typename T_matmul>
+// Each warp prepares one output token for one head and sequence.
+template <typename T_matmul>
 __global__ void ssm_ssd_pre_matmul_kernel(
         const float * __restrict__ cs,         // {n_tok, n_head} cumulative dt sums
         const float * __restrict__ dt_sp,      // {n_tok, n_head} softplus(dt)
@@ -497,8 +497,9 @@ __global__ void ssm_ssd_pre_matmul_kernel(
         T_matmul * __restrict__ X_dt,          // {head_dim, C, n_head} x * dt, d-fastest
         T_matmul * __restrict__ B_weighted,    // {d_state, C, n_head} B * decay_from_end
         float * __restrict__ C_scaled,         // {d_state, C, n_head} C * decay_to_pos (always float)
-        const float * __restrict__ CB,         // {chunk_len, chunk_len, n_group, n_seqs}
-        half * __restrict__ M_out,             // {chunk_len, chunk_len, n_head, n_seqs}
+        const float * __restrict__ CB,         // {t_in, t_out, n_group, n_seqs}
+        float * __restrict__ row_scale,        // {chunk_len, n_head, n_seqs}
+        half * __restrict__ M_out,             // {t_in, t_out, n_head, n_seqs}
         const int chunk_len, const int head_dim, const int n_head, const int n_group,
         const int d_state, const int A_stride,
         const int x_stride_tok, const int x_stride_seq,
@@ -512,60 +513,77 @@ __global__ void ssm_ssd_pre_matmul_kernel(
     const int g = h / (n_head / n_group);
 
     const float A_h = A[h * A_stride];
-    const int idx = blockIdx.x * BLOCK_SIZE + threadIdx.x;
+    const int t = blockIdx.x * blockDim.y + threadIdx.y;
+    if (t >= chunk_len) {
+        return;
+    }
+    const int lane = threadIdx.x;
 
     const int cs_seq_off = s * n_tok_total * n_head;
     const float cs_base = (chunk_offset > 0) ? cs[cs_seq_off + (chunk_offset - 1) * n_head + h] : 0.0f;
     const float cs_last = cs[cs_seq_off + (chunk_offset + chunk_len - 1) * n_head + h] - cs_base;
 
-    // Prepare X_dt = x * dt, stored d-fastest for coalesced reads and writes.
-    const int n_xdt = chunk_len * head_dim;
-    if (idx < n_xdt) {
-        const int d = idx % head_dim;
-        const int t = idx / head_dim;
+    const int ht = (s * n_head + h) * chunk_len + t;
+    const int it = chunk_offset + t;
+    const float cs_t = cs[cs_seq_off + it * n_head + h] - cs_base;
 
-        const float x_val = x[s * x_stride_seq + (chunk_offset + t) * x_stride_tok + d + h * head_dim];
-        const float dt_val = dt_sp[cs_seq_off + (chunk_offset + t) * n_head + h];
-
-        X_dt[d + t * head_dim + h * n_xdt + s * n_xdt * n_head] = (T_matmul)(x_val * dt_val);
-    }
-
-    // Prepare B_weighted and C_scaled together: both share the same index space (d_state * chunk_len)
-    // and the same cs_t load, so merging halves the cs[] global memory traffic.
-    const int n_bw = d_state * chunk_len;
-    if (idx < n_bw) {
-        const int n = idx % d_state;
-        const int t = idx / d_state;
-
-        const float cs_t = cs[cs_seq_off + (chunk_offset + t) * n_head + h] - cs_base;
-
-        const float B_val = B[s * B_stride_seq + (chunk_offset + t) * B_stride_tok + g * d_state + n];
-        B_weighted[n + t * d_state + h * n_bw + s * n_bw * n_head] = (T_matmul)(B_val * __expf(A_h * (cs_last - cs_t)));
-
-        const float C_val = C_src[s * C_stride_seq + (chunk_offset + t) * C_stride_tok + g * d_state + n];
-        C_scaled[n + t * d_state + h * n_bw + s * n_bw * n_head] = C_val * __expf(A_h * cs_t);
-    }
-
-    // Materialize M = exp(A*(cs_out - cs_in)) * CB with causal mask.
-    const int n_M = chunk_len * chunk_len;
-    if (idx < n_M) {
-        const int t_out = idx % chunk_len;
-        const int t_in  = idx / chunk_len;
-
-        half val;
-        if (t_in <= t_out) {
-            const float cs_out = cs[cs_seq_off + (chunk_offset + t_out) * n_head + h] - cs_base;
-            const float cs_in  = cs[cs_seq_off + (chunk_offset + t_in)  * n_head + h] - cs_base;
-            const float decay  = __expf(A_h * (cs_out - cs_in));
-            const float * CB_g = CB + (int64_t)s * chunk_len * chunk_len * n_group
-                                   + (int64_t)g * chunk_len * chunk_len;
-            const float cb_val = CB_g[t_out + t_in * chunk_len];
-            val = __float2half(decay * cb_val);
-        } else {
-            val = __float2half(0.0f);
+    // Form one causal row. CB and M are transposed for contiguous access.
+    constexpr int ITEMS = SSM_SSD_CHUNK_SIZE / WARP_SIZE;
+    static_assert(SSM_SSD_CHUNK_SIZE % WARP_SIZE == 0);
+    const int64_t offset = ((int64_t) s * n_group + g) * chunk_len + t;
+    float m[ITEMS] = {};
+    float peak = 0.0f;
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int i = lane + j * WARP_SIZE;
+        if (i <= t) {
+            const float cs_in = cs[cs_seq_off + (chunk_offset + i) * n_head + h] - cs_base;
+            m[j] = __expf(A_h * (cs_t - cs_in)) * CB[offset * chunk_len + i];
+            peak = fmaxf(peak, fabsf(m[j]));
         }
+    }
 
-        M_out[(int64_t)s * n_M * n_head + (int64_t)h * n_M + t_in * chunk_len + t_out] = val;
+    const float dt_val = dt_sp[cs_seq_off + it * n_head + h];
+    for (int d = lane; d < head_dim; d += WARP_SIZE) {
+        const float x_val = x[s * x_stride_seq + it * x_stride_tok + d + h * head_dim];
+        X_dt[ht * head_dim + d] = (T_matmul) (x_val * dt_val);
+    }
+
+    const float decay_b = __expf(A_h * (cs_last - cs_t));
+    for (int n = lane; n < d_state; n += WARP_SIZE) {
+        const float B_val = B[s * B_stride_seq + it * B_stride_tok + g * d_state + n];
+        B_weighted[ht * d_state + n] = (T_matmul) (B_val * decay_b);
+    }
+
+    // Round-to-nearest converts magnitudes >= 65520 to FP16 infinity.
+    // Scale both output terms only on overflow. The state keeps its original range.
+    constexpr float overflow = 65520.0f;
+    peak = warp_reduce_max(peak);
+    float scale = 1.0f;
+    float inv_scale = 1.0f;
+    if (peak >= overflow) {
+        // Each doubling adds 1 << 23 to a positive normal float's bit pattern.
+        // Count the thresholds crossed to use the smallest safe power of two.
+        const int shift = 1 + ((__float_as_uint(peak) - __float_as_uint(overflow)) >> 23);
+        scale = ldexpf(1.0f, shift);
+        inv_scale = ldexpf(1.0f, -shift);
+    }
+    if (lane == 0) {
+        row_scale[ht] = scale;
+    }
+
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int i = lane + j * WARP_SIZE;
+        if (i < chunk_len) {
+            M_out[(int64_t) ht * chunk_len + i] = __float2half(m[j] * inv_scale);
+        }
+    }
+
+    const float decay_c = __expf(A_h * cs_t) * inv_scale;
+    for (int n = lane; n < d_state; n += WARP_SIZE) {
+        const float C_val = C_src[s * C_stride_seq + it * C_stride_tok + g * d_state + n];
+        C_scaled[ht * d_state + n] = C_val * decay_c;
     }
 }
 
@@ -576,6 +594,8 @@ __global__ void ssm_ssd_pre_matmul_kernel(
 // Grid: (ceil(d_state * head_dim / BLOCK), n_head, n_seqs)
 template <int BLOCK_SIZE>
 __global__ void ssm_ssd_scale_state_kernel(
+        float * __restrict__ dst,
+        const float * __restrict__ row_scale,
         float * __restrict__ s_cur,            // {d_state, head_dim, n_head, n_seqs}
         const float * __restrict__ cs,         // {n_tok, n_head} cumulative dt sums
         const float * __restrict__ A,          // {1, n_head}
@@ -587,6 +607,17 @@ __global__ void ssm_ssd_scale_state_kernel(
     const int s = blockIdx.z;
     const int idx = blockIdx.x * BLOCK_SIZE + threadIdx.x;
     const int state_per_head = d_state * head_dim;
+
+    // One warp restores each scaled output row after both GEMMs, before the state update.
+    for (int t = idx / WARP_SIZE; t < chunk_len; t += gridDim.x * (BLOCK_SIZE / WARP_SIZE)) {
+        const float scale = row_scale[(s * n_head + h) * chunk_len + t];
+        if (scale != 1.0f) {
+            const int64_t off = (((int64_t) s * n_tok_total + chunk_offset + t) * n_head + h) * head_dim;
+            for (int d = threadIdx.x % WARP_SIZE; d < head_dim; d += WARP_SIZE) {
+                dst[off + d] *= scale;
+            }
+        }
+    }
     if (idx >= state_per_head) return;
 
     const float A_h = A[h * A_stride];
@@ -682,19 +713,20 @@ static void ssm_scan_ssd_f32_cuda(
     const float alpha_one  = 1.0f;
     const float beta_zero  = 0.0f;
     const float beta_one   = 1.0f;
-    const int lda_C_src = C_stride_tok;  // leading dim for C in CB = C^T @ B
-    const int ldb_B_src = B_stride_tok;  // leading dim for B in CB = C^T @ B
+    const int lda_B_src = B_stride_tok;  // leading dim for B in CB = B^T @ C
+    const int ldb_C_src = C_stride_tok;  // leading dim for C in CB = B^T @ C
 
     // Scratch buffer for causal M matrix, reused across chunks (max size at chunk_size)
     const int64_t n_M_max = chunk_size * chunk_size;
     ggml_cuda_pool_alloc<half> M_buf(ctx.pool(), n_M_max * n_head * n_seq);
     half * M_mat = M_buf.get();
+    ggml_cuda_pool_alloc<float> row_scale(ctx.pool(), chunk_size * n_head * n_seq);
 
     for (int64_t k = 0; k < n_chunks; k++) {
         const int64_t chunk_offset = k * chunk_size;
         const int64_t chunk_len = (chunk_offset + chunk_size <= n_tok) ? chunk_size : (n_tok - chunk_offset);
 
-        // 3a: CB = C^T @ B per group
+        // 3a: CB = B^T @ C per group (transposed for row-wise scaling)
         for (int64_t s = 0; s < n_seq; s++) {
             const float * C_s = src5_d + s * C_stride_seq + chunk_offset * C_stride_tok;
             const float * B_s = src4_d + s * B_stride_seq + chunk_offset * B_stride_tok;
@@ -703,14 +735,14 @@ static void ssm_scan_ssd_f32_cuda(
             if (n_group == 1) {
                 CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     chunk_len, chunk_len, d_state,
-                    &alpha_one, C_s, lda_C_src, B_s, ldb_B_src,
+                    &alpha_one, B_s, lda_B_src, C_s, ldb_C_src,
                     &beta_zero, CB_s, (int)chunk_len));
             } else {
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     chunk_len, chunk_len, d_state,
                     &alpha_one,
-                    C_s, CUDA_R_32F, lda_C_src, d_state,
-                    B_s, CUDA_R_32F, ldb_B_src, d_state,
+                    B_s, CUDA_R_32F, lda_B_src, d_state,
+                    C_s, CUDA_R_32F, ldb_C_src, d_state,
                     &beta_zero,
                     CB_s, CUDA_R_32F, (int)chunk_len, (long long)(chunk_len * chunk_len),
                     n_group,
@@ -721,17 +753,13 @@ static void ssm_scan_ssd_f32_cuda(
         // 3b: prepare X_dt, B_weighted, C_scaled + materialize causal M matrix
         const int64_t n_M = chunk_len * chunk_len;
         {
-            constexpr int BLOCK = 256;
-            const int64_t n_xdt   = chunk_len * head_dim;
-            const int64_t n_bw    = d_state * chunk_len;
-            int64_t max_work = n_xdt;
-            if (n_bw  > max_work) max_work = n_bw;
-            if (n_M   > max_work) max_work = n_M;
-            dim3 grid((max_work + BLOCK - 1) / BLOCK, n_head, n_seq);
-            ssm_ssd_pre_matmul_kernel<BLOCK, matmul_t><<<grid, BLOCK, 0, stream>>>(
+            constexpr int WARPS = 4;
+            dim3 block(WARP_SIZE, WARPS);
+            dim3 grid((chunk_len + WARPS - 1) / WARPS, n_head, n_seq);
+            ssm_ssd_pre_matmul_kernel<matmul_t><<<grid, block, 0, stream>>>(
                 cs, dt_sp, src3_d, src1_d, src4_d, src5_d,
                 X_dt, B_weighted, C_scaled,
-                CB, M_mat,
+                CB, row_scale.get(), M_mat,
                 chunk_len, head_dim, n_head, n_group, d_state, A_stride,
                 x_stride_tok, x_stride_seq, B_stride_tok, B_stride_seq, C_stride_tok, C_stride_seq,
                 chunk_offset, n_tok);
@@ -759,14 +787,14 @@ static void ssm_scan_ssd_f32_cuda(
         }
 
         // 3d: dst += X_dt @ M^T (intra-chunk contribution, adds to 3c result)
-        // M is stored as M[t_out, t_in] (lower-triangular), transpose needed for Y = X @ M^T.
+        // M is already transposed by the preparation kernel.
         {
             const int64_t stride_M = n_M;
             const int64_t stride_X_h = (int64_t)chunk_len * head_dim;
 
             for (int64_t s = 0; s < n_seq; s++) {
                 float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
-                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                     head_dim, chunk_len, chunk_len,
                     &alpha_one,
                     X_dt       + s * stride_X_h * n_head, matmul_dtype, head_dim, stride_X_h,
@@ -784,7 +812,7 @@ static void ssm_scan_ssd_f32_cuda(
             constexpr int BLOCK = 256;
             dim3 grid((state_per_head + BLOCK - 1) / BLOCK, n_head, n_seq);
             ssm_ssd_scale_state_kernel<BLOCK><<<grid, BLOCK, 0, stream>>>(
-                s_cur, cs, src3_d,
+                dst_d, row_scale.get(), s_cur, cs, src3_d,
                 d_state, head_dim, n_head,
                 chunk_offset, chunk_len, n_tok, A_stride);
             CUDA_CHECK(cudaGetLastError());
