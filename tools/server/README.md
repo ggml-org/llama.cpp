@@ -435,6 +435,15 @@ Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP se
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
 
+### Llama Chat's settings in ui.json
+
+Llama Chat keeps its settings in `${XDG_CONFIG_HOME:-~/.config}/llama/ui.json` (`%APPDATA%\llama\ui.json` on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape `--ui-config-file` takes, and never holds the API key or the MCP servers. Sending with Enter and the MCP switch also stay in each browser, as their defaults depend on it.
+
+- `GET /storage/settings`: `{"writable", "path", "settings"}`, with `settings` null until the file exists.
+- `POST /storage/settings` with the settings object: replaces the file.
+
+The file is read and written only with `--cors-origins` other than `*` and on a loopback address or with `--api-key`. Elsewhere `GET` answers `{"writable": false}` and the settings stay in each browser.
+
 ### CORS
 
 By default the server reflects any `Origin` header back with credentials allowed. This matches the old, always-on `*` behavior and is fine as long as the server only exposes stateless, read-only endpoints.
