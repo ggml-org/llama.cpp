@@ -260,7 +260,7 @@ build-llamacpp-ov.bat
 ```
 
 <details>
-<summary>Full build script for Windows (<code>build-llamacpp-ov.bat</code>, 184 lines)</summary>
+<summary>Full build script for Windows (<code>build-llamacpp-ov.bat</code>, 199 lines)</summary>
 
 ```bat
 @echo off
@@ -285,6 +285,7 @@ echo ============================================
 echo Installing prerequisites...
 echo ============================================
 winget install --id Git.Git -e --accept-source-agreements --accept-package-agreements 2>nul
+REM winget refuses Ninja in an elevated window. Visual Studio Build Tools include Ninja, so the build still works.
 winget install --id Ninja-build.Ninja -e --accept-source-agreements --accept-package-agreements 2>nul
 winget install --id Kitware.CMake -e --accept-source-agreements --accept-package-agreements 2>nul
 
@@ -306,6 +307,20 @@ if defined VS_INSTALLED (
         echo Install manually from https://aka.ms/vs/17/release/vs_BuildTools.exe ^(select the "Desktop development with C++" workload^)
         echo and re-run this script from a "Developer Command Prompt for VS 2022".
     )
+)
+
+REM winget changes PATH for new windows only. If a tool is missing in this window, add the saved PATH.
+set "TOOL_MISSING="
+for %%t in (git ninja cmake) do (
+    where %%t >nul 2>nul || set "TOOL_MISSING=1"
+)
+if defined TOOL_MISSING (
+    for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')"`) do set "PATH=!PATH!;%%i"
+)
+where git >nul 2>nul
+if errorlevel 1 (
+    echo ERROR: Git was not found. Install it from https://git-scm.com, then run this script again in a new window.
+    exit /b 1
 )
 
 echo ============================================
@@ -436,7 +451,7 @@ cmake --build build\ReleaseOV --config Release
 if errorlevel 1 exit /b 1
 
 echo ============================================
-echo Build completed successfully!
+echo Build completed successfully^^!
 echo ============================================
 echo Binaries: %CD%\build\ReleaseOV\bin
 echo.

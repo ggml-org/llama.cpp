@@ -70,6 +70,7 @@ sudo apt-get install -y ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers i
    # Windows PowerShell
    winget install Git.Git
    winget install Ninja-build.Ninja
+   # Open a new PowerShell window here, so that git is on PATH
    # OpenCL with vcpkg, in C:\vcpkg
    cd C:\
    git clone https://github.com/microsoft/vcpkg
