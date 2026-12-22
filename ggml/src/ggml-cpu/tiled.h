@@ -28,10 +28,6 @@ bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * pa
 
 #ifdef __cplusplus
 }
-#endif
-
-#if defined(__cplusplus)
-
 
 // Tiled matmul kernel API: tile structs, kernel definitions
 
