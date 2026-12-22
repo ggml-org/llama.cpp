@@ -1,4 +1,5 @@
-// draft tree verification in one llama_decode vs plain one-token-at-a-time decoding (tiny random muse-glimmer, iSWA, FA, quantized KV)
+// Draft tree verification in one llama_decode vs plain one-token-at-a-time decoding.
+// Tiny random muse-glimmer, iSWA, FA, quantized KV.
 #define main archs_main
 #include "test-llama-archs.cpp"
 #undef main

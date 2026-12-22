@@ -734,7 +734,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         // lm_head is the full vocab (MIRRORED): the DFlash2 selector runs TOP_K on the shared lm_head logits.
-        // Splitting the vocab dim would fail handle_per_row; logits use vocab parallelism but candidates are computed over the full vocab.
+        // Splitting the vocab dim would fail handle_per_row.
+        // Logits use vocab parallelism but candidates are computed over the full vocab.
         if (std::regex_match(tensor_name, pattern_output_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }

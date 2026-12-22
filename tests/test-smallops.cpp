@@ -1,5 +1,6 @@
-// Runs the non-matmul part of a muse-glimmer layer (q/k/v -> cache -> attention -> gate, norm -> add -> norm) on CUDA and
-// prints the error against a double precision reference. SMALLOPS=0 takes the old kernels, so run it once with and once without.
+// Runs the non-matmul part of a muse-glimmer layer (q/k/v -> cache -> attention -> gate, norm -> add -> norm) on CUDA.
+// Prints the error against a double precision reference.
+// SMALLOPS=0 takes the old kernels, so run it once with and once without.
 // usage: test-smallops [n_kv] [rope 0|1] [tree mask 0|1] [first position] [N...]
 #include "ggml.h"
 #include "ggml-alloc.h"

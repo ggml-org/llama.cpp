@@ -1490,7 +1490,8 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 // ---------------------------------------------------------------------------
 // One-shot AllReduce (exactly 2 ranks, P2P DMA) -- GGML_CUDA_ALLREDUCE=oneshot.
 //
-// All work is enqueued on the local streams with no host sync or spin protocol; every wait is a cross-device cudaStreamWaitEvent that the driver schedules:
+// All work is enqueued on the local streams with no host sync or spin protocol.
+// Every wait is a cross-device cudaStreamWaitEvent that the driver schedules:
 //   Phase 0 (lossy wire only): compress local partial into tmp slot 0
 //   Phase A: record(ev_sub[i]) on stream[i]          (subgraph + compress done)
 //   Phase B: stream[i] waits ev_sub[1-i]             (peer subgraph done)
@@ -1499,13 +1500,18 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 //   Phase E: stream[i] waits ev_cpy[1-i]             (peer copy done)
 //   Phase F: tensors[i] += receive slot              (local ADD kernel)
 //
-// Phase E is required for correctness: the peer's Phase-C copy reads tensors[i] while the local Phase-F ADD writes it, so without the copy-completion handshake the read and the write can race (the meta backend's allreduce_fallback has this latent race; oneshot closes it).
+// Phase E is required for correctness: the peer's Phase-C copy reads tensors[i].
+// The local Phase-F ADD writes it, so without the handshake they can race.
 //
-// cudaEventRecord requires the event and the stream to live on the same device (an event handle is bound to the device it was created on); cudaStreamWaitEvent may cross devices once peer access is enabled.
+// cudaEventRecord requires the event and the stream to live on the same device:
+// an event handle is bound to the device it was created on.
+// cudaStreamWaitEvent may cross devices once peer access is enabled.
 // ---------------------------------------------------------------------------
 
 struct ggml_cuda_ar_oneshot_state {
-    // Wire type for F32 partials on the wire: F32 (lossless, default), BF16 or F16 (halves the P2P bytes; F16 keeps 3 more mantissa bits than BF16). Parsed once from GGML_CUDA_AR_COMPRESS.
+    // Wire type for F32 partials on the wire: F32 (lossless, default), BF16 or F16.
+    // F16 halves the P2P bytes and keeps 3 more mantissa bits than BF16.
+    // Parsed once from GGML_CUDA_AR_COMPRESS.
     ggml_type wire = GGML_TYPE_F32;
 
     cudaEvent_t ev_sub[GGML_CUDA_MAX_DEVICES] = {};
@@ -1568,7 +1574,8 @@ __global__ void ggml_cuda_ar_oneshot_add_bf16_k(float * dst, const nv_bfloat16 *
     }
 }
 
-// Wire type for lossy reduction of large F32 tensors, from GGML_CUDA_AR_COMPRESS (f32|bf16|f16; default bf16 for the NCCL path to keep previous behaviour).
+// Wire type for lossy reduction of large F32 tensors, from GGML_CUDA_AR_COMPRESS.
+// Values: f32|bf16|f16; default bf16 for the NCCL path to keep previous behaviour.
 static ggml_type ggml_cuda_ar_wire_type_from_env(ggml_type default_wire) {
     static const ggml_type t = [default_wire] {
         const char * env = getenv("GGML_CUDA_AR_COMPRESS");
@@ -1590,8 +1597,12 @@ static ggml_type ggml_cuda_ar_wire_type_from_env(ggml_type default_wire) {
     return t;
 }
 
-// Grade allreduce precision by tensor size: F32 tensors with num_elements <= GGML_CUDA_AR_F32_MAX_NE reduce in native F32 (lossless); larger tensors use GGML_CUDA_AR_COMPRESS.
-// Default 0 keeps the old behavior. 262144 (= 1MB of F32) makes decode verification steps use F32 while large prefill batches stay compressed; the single-GPU path never calls this.
+// Grade allreduce precision by tensor size.
+// F32 tensors with num_elements <= GGML_CUDA_AR_F32_MAX_NE reduce in native F32 (lossless);
+// larger tensors use GGML_CUDA_AR_COMPRESS.
+// Default 0 keeps the old behavior.
+// 262144 (= 1MB of F32) makes decode verification steps use F32.
+// Large prefill batches stay compressed; the single-GPU path never calls this.
 static int64_t ggml_cuda_ar_f32_max_ne_from_env() {
     static const int64_t v = [] () -> int64_t {
         const char * env = getenv("GGML_CUDA_AR_F32_MAX_NE");
@@ -1715,7 +1726,8 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
     // With F32_MAX_NE set, tensors up to that size also take this native F32 branch.
-    // Decode verification steps (106496 elements) use F32; ~10M-element prefill tensors stay compressed per GGML_CUDA_AR_COMPRESS.
+    // Decode verification steps (106496 elements) use F32;
+    // ~10M-element prefill tensors stay compressed per GGML_CUDA_AR_COMPRESS.
     const int64_t f32_max_ne = ggml_cuda_ar_f32_max_ne_from_env();
     const bool lossless_f32 = (type == GGML_TYPE_F32 && f32_max_ne > 0 && ne <= f32_max_ne);
     if (type != GGML_TYPE_F32 || small || lossless_f32) {
@@ -1735,11 +1747,15 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         return true;
     }
 
-    // For large F32 tensors it is faster to compress them for the reduction (bandwidth-bound). The wire type is parameterized via GGML_CUDA_AR_COMPRESS (f32|bf16|f16); the default keeps the previous BF16 behaviour.
-    // F16 halves the wire bytes like BF16 but keeps 3 more mantissa bits (10 vs 7), at about 2x the relative error of neither.
+    // For large F32 tensors it is faster to compress them for the reduction (bandwidth-bound).
+    // The wire type is parameterized via GGML_CUDA_AR_COMPRESS (f32|bf16|f16);
+    // the default keeps the previous BF16 behaviour.
+    // F16 halves the wire bytes like BF16 but keeps 3 more mantissa bits (10 vs 7).
+    // That is about 2x the relative error of neither.
     const ggml_type wire = ggml_cuda_ar_wire_type_from_env(GGML_TYPE_BF16);
 
-    // wire=f32: lossless F32 reduction (no compression), same code path as the "small" branch above; without this, f32 fell into the bf16 else-branch below and silently kept the BF16 wire.
+    // wire=f32: lossless F32 reduction, same code path as the "small" branch above.
+    // Without this, f32 fell into the bf16 else-branch below and silently kept the BF16 wire.
     if (wire == GGML_TYPE_F32) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -1898,7 +1914,8 @@ static bool ggml_backend_cuda_comm_allreduce_oneshot(
         ggml_cuda_set_device(cuda_ctx[i]->device);
         CUDA_CHECK(cudaEventRecord(st.ev_cpy[i], cuda_ctx[i]->stream()));
     }
-    // Phase E: wait for the peer's copy -- the peer's Phase-C read of our partial must be done before our Phase-F ADD overwrites it
+    // Phase E: wait for the peer's copy.
+    // The peer's Phase-C read of our partial must finish before our Phase-F ADD overwrites it.
     for (size_t i = 0; i < n_backends; ++i) {
         ggml_cuda_set_device(cuda_ctx[i]->device);
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), st.ev_cpy[1 - i], 0));
@@ -1933,10 +1950,13 @@ static bool ggml_backend_cuda_comm_try_allreduce_oneshot(
 
 static void ggml_backend_cuda_comm_init_oneshot(ggml_backend_cuda_comm_context * ret) {
     auto * st = new ggml_cuda_ar_oneshot_state;
-    // The NCCL path defaults its wire to BF16 (previous behaviour); one-shot defaults to F32 (lossless) unless GGML_CUDA_AR_COMPRESS says otherwise.
+    // The NCCL path defaults its wire to BF16 (previous behaviour);
+    // one-shot defaults to F32 (lossless) unless GGML_CUDA_AR_COMPRESS says otherwise.
     st->wire = ggml_cuda_ar_wire_type_from_env(GGML_TYPE_F32);
 
-    // One-shot relies on P2P DMA: make sure peer access is enabled between the devices of this context (cudaMalloc'd buffers need it explicitly; VMM allocations are handled in ggml_cuda_init when GGML_CUDA_P2P is set).
+    // One-shot relies on P2P DMA: enable peer access between the devices of this context.
+    // cudaMalloc'd buffers need it explicitly.
+    // VMM allocations are handled in ggml_cuda_init when GGML_CUDA_P2P is set.
     bool p2p_ok = true;
     for (size_t i = 0; i < ret->dev_ids.size() && p2p_ok; ++i) {
         for (size_t j = 0; j < ret->dev_ids.size(); ++j) {
@@ -1958,8 +1978,11 @@ static void ggml_backend_cuda_comm_init_oneshot(ggml_backend_cuda_comm_context *
                 p2p_ok = false;
                 break;
             }
-            // VMM allocation in NCCL builds enables peer access implicitly, so enabling it again returns cudaErrorPeerAccessAlreadyEnabled.
-            // That error stays in the per-thread error state and later CUDA_CHECK(cudaGetLastError()) calls can mistake it for a real failure; clear it right away.
+            // VMM allocation in NCCL builds enables peer access implicitly.
+            // Enabling it again returns cudaErrorPeerAccessAlreadyEnabled.
+            // That error stays in the per-thread error state.
+            // Later CUDA_CHECK(cudaGetLastError()) calls can mistake it for a real failure.
+            // Clear it right away.
             if (rc == cudaErrorPeerAccessAlreadyEnabled) {
                 (void) cudaGetLastError();
             }

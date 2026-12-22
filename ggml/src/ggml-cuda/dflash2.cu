@@ -177,13 +177,15 @@ static __global__ void dflash2_top_k(const float * logits, const dflash2_best * 
     }
 }
 
-// Partial logits: the rows at or above the n-th largest group maximum get the exact product, n depends on the position in the block.
-// The later ones are rarely reached by an accepted draft.
+// Partial logits: the rows at or above the n-th largest group maximum get the exact product.
+// n depends on the position in the block. The later ones are rarely reached by an accepted draft.
 static __device__ __forceinline__ int dflash2_min_groups(const int pos) {
     return pos <= 3 ? 384 : pos <= 6 ? 256 : pos <= 10 ? 192 : 128;
 }
-static constexpr int DFLASH2_SPREAD     = 48;  // blocks per position, each takes every 48th group: frequent tokens are neighbors
-static constexpr int DFLASH2_LIST       = 96;  // rows that one block can complete, about 17 are expected, 54 was the maximum
+// Blocks per position, each takes every 48th group: frequent tokens are neighbors.
+static constexpr int DFLASH2_SPREAD     = 48;
+// Rows that one block can complete, about 17 are expected, 54 was the maximum.
+static constexpr int DFLASH2_LIST       = 96;
 
 static __global__ void dflash2_threshold(const dflash2_best * maxima, float * threshold, const int n_groups, const int block) {
     constexpr int bins = DFLASH2_THREADS;
@@ -259,7 +261,8 @@ struct dflash2_shortlist {
     }
 };
 
-// product of w with the mean and the directions. This can run while a graph is captured, so it has a stream and memory of its own.
+// Product of w with the mean and the directions.
+// This can run while a graph is captured, so it has a stream and memory of its own.
 static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tensor * w, const std::vector<int> & rest, const ggml_dflash2_column * columns) {
     const int64_t n = w->ne[0], n_rows = w->ne[1];
     auto res = std::make_shared<dflash2_shortlist>();

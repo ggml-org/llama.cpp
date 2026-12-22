@@ -63,7 +63,9 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
-    int32_t      *  tree_parent; // [n_tokens], NULL if no entry has one, ubatch index of the parent (-1: root), see llama_batch_ext_set_tree_parent()
+    // [n_tokens], NULL if no entry has one, ubatch index of the parent (-1: root).
+    // See llama_batch_ext_set_tree_parent().
+    int32_t      *  tree_parent;
 
     struct data_t {
         std::vector<llama_token>    token;

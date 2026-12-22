@@ -342,8 +342,11 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
 
     // With a tensor-split target, output.weight is a MIRRORED meta buffer tensor (a full copy on each GPU).
-    // Using it directly in build_lora_mm puts the draft lm_head on the meta split, so result_output (full-vocab logits, 12.93MB per step) bounces through the host to CUDA0 (D2H + H2D every step).
-    // Take the rank0 simple tensor instead (full copy on the GPU0 CUDA buffer, same GPU as the draft) so mul_mat runs on CUDA0 with no bounce; non-meta (single-GPU) returns unchanged.
+    // Using it directly in build_lora_mm puts the draft lm_head on the meta split.
+    // result_output (full-vocab logits, 12.93MB per step) bounces through the host to CUDA0.
+    // The bounce is D2H + H2D every step.
+    // Take the rank0 simple tensor instead (full copy on the GPU0 CUDA buffer, same GPU as the draft).
+    // mul_mat then runs on CUDA0 with no bounce; non-meta (single-GPU) returns unchanged.
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model_other->output->buffer);
     if (buft != nullptr && ggml_backend_dev_type(ggml_backend_buft_get_device(buft)) == GGML_BACKEND_DEVICE_TYPE_META) {
         return ggml_backend_meta_get_rank_tensor(model_other->output, 0);

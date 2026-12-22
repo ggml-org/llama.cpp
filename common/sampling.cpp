@@ -153,7 +153,8 @@ struct common_sampler {
         const size_t cap = 4*(size_t) k + 64;
         cur.clear();
         cur.reserve(cap + 64);
-        float thold = -INFINITY; // everything at or below it is not in the top k (an equal logit with a higher id loses the tie)
+        // Everything at or below it is not in the top k (an equal logit with a higher id loses the tie).
+        float thold = -INFINITY;
         int i = 0;
         for (; i + 64 <= n_vocab; i += 64) {
             const float * x = logits + i;
@@ -683,7 +684,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     ggml_lprof_scope lp_a("smpl", "1_set_logits");
-    // the samplers in front of the chain need all candidates: a grammar that goes first, a reasoning budget that forces its end
+    // Samplers ahead of the chain need all candidates.
+    // A grammar goes first; a reasoning budget can force its end.
     const auto rb_state = rbudget ? common_reasoning_budget_get_state(rbudget) : REASONING_BUDGET_IDLE;
     const int  top_k    = grammar_first || rb_state == REASONING_BUDGET_FORCING || llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
         llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx) ? 0 : gsmpl->fast_top_k();

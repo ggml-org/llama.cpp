@@ -49,7 +49,8 @@ struct da_args {
     const char * k; int64_t k1, k2;
     const char * v; int64_t v1, v2;
     const char * mask; int64_t m1;
-    float4 * parts; // [32 threads, DA_D/8, n_parts, n_head]: the MMA fragments of the sums, so that each store of a warp is contiguous
+    // [32 threads, DA_D/8, n_parts, n_head]: MMA fragments of the sums, so each store of a warp is contiguous.
+    float4 * parts;
     float2 * meta;  // [n_parts, DA_T, n_head]: maximum and sum of the weights
     float   scale;
     int     n_tokens;

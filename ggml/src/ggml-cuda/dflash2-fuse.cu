@@ -1,4 +1,5 @@
-// The small operations between the matmuls of a DFlash2 drafter layer, fused with each other and with the conversion of the activations
+// Small ops between the matmuls of a DFlash2 drafter layer, fused with each other.
+// They are also fused with the conversion of the activations.
 
 #include "bf16.cuh"
 #include "common-launch.cuh"
@@ -31,7 +32,8 @@ static bool d2_conv_supported(const ggml_tensor * t) {
     return t->op == GGML_OP_DFLASH2_CONV && t->src[2]->ne[1] == 2 && t->ne[0] % 256 == 0 && 4*t->ne[0] % (4*t->src[1]->ne[0]) == 0;
 }
 
-// values i .. i + 3 of position t, with the rounding of dflash2_conv_f32. The loads come first and without branches, or each would wait for the one before
+// Values i .. i + 3 of position t, with the rounding of dflash2_conv_f32.
+// The loads come first and without branches, or each would wait for the one before.
 struct d2_conv_in {
     float  c[2];
     float4 b[2], x[2], r;
@@ -326,7 +328,8 @@ static int d2_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
     return im - i;
 }
 
-// [RMS_NORM, MUL, ROPE (Q),] RMS_NORM, MUL, ROPE, SET_ROWS (K), SET_ROWS (V), also for several layers without Q in a row (injection)
+// Op sequence: [RMS_NORM, MUL, ROPE (Q),] RMS_NORM, MUL, ROPE, SET_ROWS (K), SET_ROWS (V),
+// also for several layers without Q in a row (injection)
 static int d2_fuse_kv(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, const int i) {
     d2_kv_args a = {};
     const ggml_tensor * rope0 = nullptr, * k0 = nullptr, * v0 = nullptr;

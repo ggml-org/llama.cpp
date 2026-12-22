@@ -1279,7 +1279,8 @@ struct ggml_backend_sched {
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
 
     // end of the async host input copies of the last split, see ggml_backend_sched_compute_splits
-    ggml_backend_event_t host_read_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
+    // Created on first use, NULL if the backend has no events.
+    ggml_backend_event_t host_read_events[GGML_SCHED_MAX_BACKENDS];
     bool                 host_read_tried [GGML_SCHED_MAX_BACKENDS];
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps

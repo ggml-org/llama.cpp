@@ -492,8 +492,9 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // the batches of a speculative step alternate between a few shapes (tree sizes, feature injection of a DFlash draft context):
-    // each shape keeps its own scheduler and results, so that none is rebuilt every step. The compute buffers are shared
+    // The batches of a speculative step alternate between a few shapes (tree sizes, draft feature injection).
+    // Each shape keeps its own scheduler and results, so that none is rebuilt every step.
+    // The compute buffers are shared.
     struct sched_slot {
         uint32_t                            key;
         ggml_backend_sched_ptr              sched;
@@ -504,7 +505,8 @@ private:
     size_t sched_slot_get(uint32_t key);
     void   sched_slot_swap(size_t i); // swaps the main scheduler with the one of the slot, the second call restores it
 
-    // top-k of the output rows computed on the device, the whole rows stay there until somebody reads them (SMALLOPS_TOPK=0: off)
+    // Top-k of the output rows computed on the device; the whole rows stay there until somebody reads them.
+    // SMALLOPS_TOPK=0: off.
     struct topk_state {
         static constexpr int64_t max_rows = 32; // larger batches copy the logits as before
 

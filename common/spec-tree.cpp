@@ -269,7 +269,7 @@ void common_draft_tree_builder::fill_row(const lattice & lat, const options & op
     r.n      = K + extra;
     r.ids[K] = next;
 
-    // outputs: log scale of the scores, bonus of the suffix candidate in the lattice, logit of one outside, logit of the rest
+    // Outputs: score log scale, suffix bonus in the lattice, one outside logit, the rest
     for (const int net : { NET_P, NET_Q }) {
         float y[4];
         net_eval(model, net, x, y);

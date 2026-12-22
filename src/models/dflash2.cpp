@@ -122,8 +122,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     return res ? ggml_add(ctx0, result, res) : result;
 }
 
-// the selector only needs the top-k logits: the output matrix is read in 12 of the 26 units of 256 columns, the rest is estimated first and
-// then computed for the rows that can get there, see ggml_dflash2_lattice_set_partial. The margin is dflash2_min_groups in dflash2.cu
+// The selector only needs the top-k logits: the output matrix is read in 12 of the 26 units of 256 columns.
+// The rest is estimated first and then computed for the rows that can get there (see ggml_dflash2_lattice_set_partial).
+// The margin is dflash2_min_groups in dflash2.cu.
 #include "dflash2-shortlist.inc"
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
@@ -240,7 +241,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_build_forward_expand(g.gf, packed);
 }
 
-// a draft block is the anchor followed by mask tokens: the host looks up only these two embeddings and uploads them once
+// A draft block is the anchor followed by mask tokens.
+// The host looks up only these two embeddings and uploads them once.
 class llm_graph_input_block_rows : public llm_graph_input_i {
 public:
     static bool fits(const llama_ubatch & ubatch) {
@@ -289,10 +291,10 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     // only for the type and width this was measured with, one block, and if nobody else reads the logits
     const ggml_tensor * w = get_lm_head(*this, model);
-    // M3: the lm_head is shared with the target model; under tensor split it lives in a meta buffer
-    // whose tensor->data is a placeholder, not a real device pointer. The u4 partial kernel would read
-    // that placeholder and crash, so skip the partial path for meta-buffer weights (the full-logits
-    // path is semantically equivalent and was what ran before Q4_U was enabled under TP).
+    // The lm_head is shared with the target model; under tensor split it lives in a meta buffer.
+    // Its tensor->data is a placeholder, not a real device pointer.
+    // The u4 partial kernel would read that placeholder and crash, so skip the partial path for meta-buffer weights.
+    // The full-logits path is semantically equivalent and was what ran before Q4_U was enabled under TP.
     const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
         res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w &&
         w->buffer != nullptr &&

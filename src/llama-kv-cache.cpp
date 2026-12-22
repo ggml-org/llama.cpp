@@ -1852,7 +1852,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             const uint64_t idst = n_kv*i;
 
-            // a sliding window leaves nearly all cells to the per-token loop below: compare plain position arrays instead
+            // A sliding window leaves nearly all cells to the per-token loop below:
+            // compare plain position arrays instead.
             if (swa && !is_2d && !alibi && swa_type == LLAMA_SWA_TYPE_STANDARD && (ggml_draftopt() & 4)) {
                 auto & cols = seq_cols[seq_id];
                 if (cols.empty()) {
@@ -2009,7 +2010,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-// hide the entries of other branches: the positions alone let an entry see the siblings of its ancestors and its own siblings
+// Hide the entries of other branches.
+// The positions alone let an entry see the siblings of its ancestors and its own siblings.
 template<typename T>
 static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, const std::vector<std::pair<int32_t, uint32_t>> & last_cells, T * data) {
     const int32_t * parent   = args.ubatch->tree_parent;

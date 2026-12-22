@@ -1,6 +1,7 @@
-// statistical test of draft tree verification: text generated with trees has the distribution of plain sampling
-// uses the real tree builder, the real acceptance and the commit by cell on a tiny random muse-glimmer (vocab 128, top-k 5)
-// usage: test-tree-sampling [trials=100000] [N=8] [fitted=1] [break=0]   break=1: control with a wrong q, has to fail
+// Statistical test of draft tree verification: tree-generated text has the distribution of plain sampling.
+// Uses the real tree builder, the real acceptance and the commit by cell on a tiny random muse-glimmer.
+// The model has vocab 128, top-k 5.
+// usage: test-tree-sampling [trials=100000] [N=8] [fitted=1] [break=0]; break=1: control with a wrong q, has to fail.
 #define main archs_main
 #include "test-llama-archs.cpp"
 #undef main

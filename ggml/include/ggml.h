@@ -260,8 +260,12 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 133 bytes per 256 values, whole matrices of 16*n rows.
-                                // Layout: u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63}, then {f16 d, f16 dmin} [row/16][block][row%16], then u8 m [row/16][block][row%16]: w = d*q - dmin*m
+        GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 133 bytes per 256 values
+                                // Whole matrices of 16*n rows.
+                                // Layout: u4 q - 8 [row/16][block][values 64*j..][8 rows][4]
+                                //   {row, row + 8} (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63
+                                //   then {f16 d, f16 dmin} [row/16][block][row%16]
+                                //   then u8 m [row/16][block][row%16]: w = d*q - dmin*m
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -2537,9 +2541,12 @@ extern "C" {
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
 
-    // DFlash2 dynamic convolution over the positions of each block (the first tap - 1 positions are padded with zeros)
-    //   x [n_embd, n_tokens], dyn [2*kernel*n_groups, n_tokens], base [n_embd, kernel, 2], res: same shape as x or NULL
-    //   result[i, t] = sum_tap x[i, t - tap]*(dyn[i/group + n_groups*(tap + kernel*side), t] + base[i, tap, side]) (+ res[i, t])
+    // DFlash2 dynamic convolution over the positions of each block.
+    // The first tap - 1 positions are padded with zeros.
+    //   x [n_embd, n_tokens], dyn [2*kernel*n_groups, n_tokens]
+    //   base [n_embd, kernel, 2], res: same shape as x or NULL
+    //   result[i, t] = sum_tap x[i, t - tap]*(dyn[i/group + n_groups*(tap + kernel*side), t]
+    //     + base[i, tap, side]) (+ res[i, t])
     GGML_API struct ggml_tensor * ggml_dflash2_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
@@ -2549,10 +2556,14 @@ extern "C" {
             int                   block_size,
             int                   side);
 
-    // DFlash2 selector: the top k candidates c of each position and the scores of all (predecessor, candidate) pairs
-    //   logits [n_vocab, n_tokens], gate [rank, n_tokens], prev/next [rank, n_vocab], tokens [n_tokens] (read for the anchors)
-    //   score[j, i, t] = logits[c_j, t] + sum_r next[r, c_j]*prev[r, p_i]*gate[r, t], p: the candidates of t - 1, at t = 1 the anchor
-    //   result [n_out, n_tokens], the row of t is [c, score, 0 ...], all zero at the anchors; cap > 0: cap*tanh(score/cap)
+    // DFlash2 selector: the top k candidates c of each position.
+    // It also scores all (predecessor, candidate) pairs.
+    //   logits [n_vocab, n_tokens], gate [rank, n_tokens]
+    //   prev/next [rank, n_vocab], tokens [n_tokens] (read for the anchors)
+    //   score[j, i, t] = logits[c_j, t] + sum_r next[r, c_j]*prev[r, p_i]*gate[r, t]
+    //     p: the candidates of t - 1, at t = 1 the anchor
+    //   result [n_out, n_tokens], the row of t is [c, score, 0 ...], all zero at the anchors
+    //   cap > 0: cap*tanh(score/cap)
     GGML_API struct ggml_tensor * ggml_dflash2_lattice(
             struct ggml_context * ctx,
             struct ggml_tensor  * logits,
@@ -2565,8 +2576,9 @@ extern "C" {
             int                   n_out,
             float                 cap);
 
-    // logits is a matmul of a GGML_TYPE_Q4_U matrix with h. The lattice op computes it, for all rows only with the units of 256 columns in the bit mask.
-    // The rest of a row is estimated: h is close to mean + sum_i dir[i]*(dir[i]*(h - mean)) / |dir[i]|^2 in the other columns.
+    // logits is a matmul of a GGML_TYPE_Q4_U matrix with h.
+    // The lattice op computes it for all rows only with the units of 256 columns in the bit mask.
+    // The rest of a row is estimated: h ~ mean + sum_i dir[i]*(dir[i]*(h - mean)) / |dir[i]|^2
     // The rows that can reach the top k according to these logits get the exact product instead of the estimate.
     //   columns: static data, one entry for each column of the units that are not in the mask
     struct ggml_dflash2_column {
@@ -2579,9 +2591,12 @@ extern "C" {
             uint32_t                           units,
             const struct ggml_dflash2_column * columns);
 
-    // KQ mask of a batch of at most 64 tokens that form a tree (root first, at the lowest position), expanded on the device
-    //   a [n_kv + 4*n_tokens] I32: the position of every cell (-1: hidden), then position, cell, ancestor bits 0-31 and 32-63 of every token
-    //   result [n_kv, n_tokens] F16: 0 where the token sees the cell, -INF elsewhere; n_swa > 0: only the last n_swa positions
+    // KQ mask of a batch of at most 64 tokens that form a tree (root first, lowest position).
+    // The mask is expanded on the device.
+    //   a [n_kv + 4*n_tokens] I32: the position of every cell (-1: hidden), then position, cell,
+    //     ancestor bits 0-31 and 32-63 of every token
+    //   result [n_kv, n_tokens] F16: 0 where the token sees the cell, -INF elsewhere
+    //   n_swa > 0: only the last n_swa positions
     GGML_API struct ggml_tensor * ggml_tree_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

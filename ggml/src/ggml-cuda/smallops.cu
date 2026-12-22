@@ -288,7 +288,8 @@ static int so_next(const ggml_cgraph * cgraph, int j) {
     return j;
 }
 
-// Plan for the Q4_U matmuls after node last if they are all that reads x: then x itself is not written, only its quantized form.
+// Plan for the Q4_U matmuls after node last if they are all that reads x:
+// then x itself is not written, only its quantized form.
 static bool so_plan_weights(const ggml_cgraph * cgraph, const int last, const ggml_tensor * x, ggml_cuda_u4_plan & plan) {
     const int j = so_next(cgraph, last + 1);
     if (!so_u4_enabled() || j == cgraph->n_nodes || !ggml_cuda_u4_make_plan(cgraph, j, plan) || plan.ncol > 32 ||
@@ -461,7 +462,8 @@ static __global__ void smallops_tree_mask(const int * __restrict__ pos, half * _
     const int4 * tok = (const int4 *) (pos + n_kv); // position, cell, ancestor bits
     const int4 t = tok[i];
     bool keep = pos[c] >= 0 && pos[c] <= t.x && (n_swa <= 0 || t.x - pos[c] < n_swa);
-    for (int k = 0; keep && pos[c] >= tok[0].x && k < N; k++) { // the cells before the root belong to no token of the tree
+    // The cells before the root belong to no token of the tree.
+    for (int k = 0; keep && pos[c] >= tok[0].x && k < N; k++) {
         keep = tok[k].y != c || ((unsigned) (k < 32 ? t.z : t.w) >> (k & 31) & 1);
     }
     out[i*ld + c] = keep ? 0.0f : -INFINITY;

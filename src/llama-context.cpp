@@ -15,8 +15,9 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
-// Forward declarations for the meta backend exports (defined in ggml/src/ggml-backend-meta.cpp, declared in ggml-backend-impl.h).
-// src/ has no ggml/src include path, so declare them here with extern "C" to match the C linkage symbols.
+// Forward declarations for the meta backend exports (defined in ggml/src/ggml-backend-meta.cpp).
+// The declarations are in ggml-backend-impl.h; src/ has no ggml/src include path.
+// So declare them here with extern "C" to match the C linkage symbols.
 extern "C" bool ggml_backend_is_meta(ggml_backend_t backend);
 extern "C" ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
@@ -1409,8 +1410,11 @@ bool llama_context::topk_compute(ggml_backend_t backend, const ggml_tensor * t_l
         return false;
     }
     using top_k_t = void (*)(ggml_backend_t, const ggml_tensor *, int64_t, void *);
-    // With a tensor-split target, backend_res is a meta backend with no get_backend_reg and a null host buffer type, so the old code read the whole row (12.93MB per step).
-    // Unwrap to the rank0 CUDA sub-backend and use the rank0 simple tensor (t_logits is MIRRORED; its rank0 copy is the full logits) for the top-k entry and the pinned host buffer on the rank0 device.
+    // With a tensor-split target, backend_res is a meta backend.
+    // The meta device has no get_backend_reg and a null host buffer type.
+    // The old code therefore read the whole row (12.93MB per step).
+    // Unwrap to the rank0 CUDA sub-backend and use the rank0 simple tensor for the top-k entry.
+    // Allocate the pinned host buffer on the rank0 device as well.
     if (ggml_backend_is_meta(backend)) {
         backend = ggml_backend_meta_simple_backend(backend, 0);
         GGML_ASSERT(backend != nullptr && "meta backend has no rank0 simple backend");
@@ -1810,8 +1814,10 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
-// With a tensor-split (meta) target, layer_inp_dev is a MIRRORED meta buffer tensor (a full copy on each GPU).
-// Return the rank0 simple tensor, a regular tensor on the draft's own CUDA0 buffer that the draft graph reads with zero copy; non-meta buffers (single-GPU target) are returned unchanged.
+// With a tensor-split (meta) target, layer_inp_dev is a MIRRORED meta buffer tensor.
+// It is a full copy on each GPU.
+// Return the rank0 simple tensor: a regular tensor on the draft's own CUDA0 buffer.
+// The draft graph reads it with zero copy; non-meta buffers are returned unchanged.
 static ggml_tensor * llama_context_layer_inp_readable(const llama_context * ctx) {
     ggml_tensor * t = ctx->get_layer_inp_dev();
     if (t == nullptr) {
@@ -1830,7 +1836,9 @@ bool llama_context::supports_embd_row() const {
         return false;
     }
 
-    // With a meta (tensor-split) target we take the rank0 simple tensor, so buft becomes the default CUDA buft of the draft's own GPU and the model.devices check below passes (the D2H feature readback disappears).
+    // With a meta (tensor-split) target we take the rank0 simple tensor.
+    // buft becomes the default CUDA buft of the draft's own GPU.
+    // The model.devices check below then passes; the D2H feature readback disappears.
     // The single-GPU target behavior is unchanged.
     const ggml_tensor * src = cparams.ctx_other ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr;
     if (src == nullptr) {
@@ -1839,8 +1847,9 @@ bool llama_context::supports_embd_row() const {
 
     // one of our backends must be able to read the buffer, e.g. not a draft on another GPU than the target output
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
-    // Match upstream eb5ae105: decide by the model device list (devices added via ctx_other do not count) and fall back to the CPU backend when none supports the buffer,
-    // so the draft does not copy the whole layer_inp_dev on every verification (tensor-split target with a single-GPU draft).
+    // Match upstream eb5ae105: decide by the model device list (devices added via ctx_other do not count).
+    // Fall back to the CPU backend when none supports the buffer.
+    // This avoids copying the whole layer_inp_dev on every verification (tensor-split target, single-GPU draft).
     for (const auto & dev : model.devices) {
         if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
             return true;
@@ -2699,8 +2708,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     topk.active = false;
     embd_batch_idxs.clear();
 
-    // the injection of the few rows of a speculative step is queued right behind the target pass that computes them
-    // ev_layer_inp_written also covers the output copies, so the shared compute buffers are free when it starts
+    // The injection of the few rows of a speculative step is queued right behind the target pass that computes them.
+    // ev_layer_inp_written also covers the output copies, so the shared compute buffers are free when it starts.
     const bool inject_queued = has_embd_row && (ggml_draftopt() & 32) && n_tokens_all <= 64 &&
         cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
         strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
@@ -3588,7 +3597,8 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        // For a meta target, give the draft graph the rank0 simple tensor (plain CUDA buffer) so GET_ROWS runs on this GPU directly.
+        // For a meta target, give the draft graph the rank0 simple tensor (plain CUDA buffer).
+        // GET_ROWS then runs on this GPU directly.
         /*.layer_inp_src =*/ supports_embd_row() ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,

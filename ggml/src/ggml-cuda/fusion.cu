@@ -2844,7 +2844,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         const ggml_tensor * src0 = node->src[0];
         const ggml_tensor * src1 = node->src[1];
-        if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_Q4_U || !ggml_is_contiguous(src1)) { // Q4_U has its own activation format
+        // Q4_U has its own activation format.
+        if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_Q4_U || !ggml_is_contiguous(src1)) {
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));

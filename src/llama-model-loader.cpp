@@ -1216,7 +1216,8 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
-// Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it. Off with LLAMA_Q4U=0.
+// Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it.
+// Off with LLAMA_Q4U=0.
 static bool q4u_enabled() {
     const char * env = getenv("LLAMA_Q4U");
     return env == nullptr || atoi(env) != 0;
@@ -1462,9 +1463,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // buft can have changed above, and the host buffer type also belongs to the GPU
         buft_dev = ggml_backend_buft_get_device(buft);
-        // M3: the meta device (tensor-split TP) also supports the Q4_U matmul (its supports_op forwards to the
-        // simple devices), so allow the conversion for META bufts as well; the split-aware set path in load_all_data
-        // handles the Q4_U layout for split tensors.
+        // The meta device (tensor-split TP) also supports the Q4_U matmul (supports_op forwards to the simple devices).
+        // So allow the conversion for META bufts as well.
+        // load_all_data's split-aware set path handles the Q4_U layout for split tensors.
         const bool buft_is_dev_default = buft_dev && buft == ggml_backend_dev_buffer_type(buft_dev);
         if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
                 buft_dev && (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
@@ -1948,9 +1949,9 @@ bool llama_model_loader::load_all_data(
                 }));
             }
 
-            // M3: Q4_U weights under a meta (tensor-split) buffer keep using this loop: the sets use
-            // whole-stream coordinates and the meta backend translates them to per-rank shard offsets
-            // (see the Q4_U branch of ggml_backend_meta_buffer_set_tensor).
+            // Q4_U weights under a meta (tensor-split) buffer keep using this loop.
+            // The sets use whole-stream coordinates and the meta backend translates them to per-rank shard offsets.
+            // See the Q4_U branch of ggml_backend_meta_buffer_set_tensor.
             if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
                 const int64_t nu       = cur->ne[0]/256;
                 const int64_t n_groups = cur->ne[1]/16;
@@ -2121,7 +2122,7 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
-        // M3: single controlled summary of the Q4_U conversions
+        // Single controlled summary of the Q4_U conversions
         if (g_q4u_converted_count > 0) {
             LLAMA_LOG_INFO("%s: Q4_U: %lld tensors converted, %.1f MB of Q4_K source data\n", __func__,
                 (long long) g_q4u_converted_count.load(), (double) g_q4u_converted_bytes.load()/(1024.0*1024.0));

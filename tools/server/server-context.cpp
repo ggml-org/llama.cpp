@@ -4260,12 +4260,17 @@ private:
 
                         const bool spec_reject = slot.use_spec_rejection();
 
-                        // a tree has one batch entry per node and is committed by cell, which needs a KV cache for itself
+                        // A tree has one batch entry per node and is committed by cell (needs its own KV cache).
                         const int32_t n_tree = common_draft_tree_n();
 
-                        // Tree mode requires this slot to own the whole decode ubatch: the tree mask is per-ubatch (use_tree_mask needs tree_parent, n_tokens<=64, n_stream==1, swa STANDARD/NONE).
-                        // The tree slot cannot share the batch with other slots' decode/draft tokens or any prompt tokens, so allow it only when no other slot is processing (state != IDLE covers STARTED, PROCESSING_PROMPT, DONE_PROMPT, GENERATING, PREEMPTED, WAIT_OTHER).
-                        // The decision is made fresh each step with no state carried across steps; set GLIMMER_TREE_AUTO_SOLO=1 to enable (when unset the behavior is identical to slots.size()==1 only).
+                        // Tree mode requires this slot to own the whole decode ubatch.
+                        // The tree mask is per-ubatch (use_tree_mask needs tree_parent, n_tokens<=64, n_stream==1).
+                        // swa must be STANDARD or NONE.
+                        // The tree slot cannot share the batch with other slots' tokens or any prompt tokens.
+                        // Allow it only when no other slot is processing (state != IDLE).
+                        // That covers STARTED, PROCESSING_PROMPT, DONE_PROMPT, GENERATING, PREEMPTED, WAIT_OTHER.
+                        // The decision is made fresh each step; set GLIMMER_TREE_AUTO_SOLO=1 to enable.
+                        // When unset the behavior is identical to slots.size()==1 only.
                         static const bool tree_auto_solo =
                             std::getenv("GLIMMER_TREE_AUTO_SOLO") != nullptr &&
                             std::atoi(std::getenv("GLIMMER_TREE_AUTO_SOLO")) != 0;
@@ -4279,7 +4284,8 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                             common_speculative_get_synth_probs(spec.get()).empty();
 
-                        // Debug log (GGML_TP2_DBG_TREE=1, off by default): print use_tree and the solo decision each step.
+                        // Debug log (GGML_TP2_DBG_TREE=1, off by default).
+                        // Print use_tree and the solo decision each step.
                         if (getenv("GGML_TP2_DBG_TREE") != nullptr) {
                             fprintf(stderr, "[tp2-tree] slot=%d use_tree=%d solo_ok=%d n_slots=%zu remain=%lld\n",
                                 slot.id, (int) use_tree, (int) tree_solo_ok, slots.size(),
@@ -5237,7 +5243,8 @@ private:
             ggml_lprof_since("4_process");
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             lp.end();
-            // queue the draft injection of a speculative step before waiting for the target, the GPU runs it while the CPU samples
+            // Queue the draft injection of a speculative step before waiting for the target.
+            // The GPU runs it while the CPU samples.
             if (ret == 0 && has_output && spec && batch.view.size() <= 64 && (ggml_draftopt() & 32)) {
                 ggml_lprof_scope lp3("srv", "3_inject");
                 injected = true;
@@ -5506,12 +5513,14 @@ private:
             // verify and try to accept the draft
             {
                 ggml_lprof_scope lp_cl("srv", "4a_sampler_clone");
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                // Recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens.
+                // A longer draft uses its checkpoint.
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
-                // the saved sampler is only read when a checkpoint is restored, and a clone copies the candidates of the whole vocabulary
+                // The saved sampler is only read when a checkpoint is restored.
+                // A clone copies the candidates of the whole vocabulary.
                 common_sampler_ptr smpl_save(use_ckpt_tgt || !(ggml_loopopt() & 1) ? common_sampler_clone(slot.smpl.get()) : nullptr);
                 lp_cl.end();
                 ggml_lprof_scope lp_v("srv", "4b_sample_verify");

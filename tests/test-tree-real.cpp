@@ -1,5 +1,7 @@
-// tree verification against one-by-one decoding on a real target and DFlash2 drafter (GPU), see main() for the three contexts
-// usage: SPEC_TREE_N=16 test-tree-real -m .. --lora .. --model-draft .. --spec-type draft-dflash --spec-draft-n-max 15 -f prompt.txt -c 4096 ...
+// Tree verification against one-by-one decoding on a real target and DFlash2 drafter (GPU).
+// See main() for the three contexts.
+// usage: SPEC_TREE_N=16 test-tree-real -m .. --lora .. --model-draft .. --spec-type draft-dflash
+//   --spec-draft-n-max 15 -f prompt.txt -c 4096 ...
 #include "arg.h"
 #include "common.h"
 #include "log.h"
@@ -47,7 +49,8 @@ int main(int argc, char ** argv) {
     params.speculative.draft.ctx_paired = true;
     llama_backend_init();
 
-    // tre: trees, lin: the accepted path and a rejected tail in one batch (today's way), ref: token by token; each with a drafter
+    // tre: trees, lin: the accepted path and a rejected tail in one batch (today's way), ref: token by token.
+    // Each with a drafter.
     auto init = common_init_from_params(params);
     auto * model = init->model();
     llama_context_ptr lin_ctx(llama_init_from_model(model, common_context_params_to_llama(params)));

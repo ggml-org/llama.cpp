@@ -5,9 +5,10 @@
 // The copy stays in scratch memory for callers that need a whole row later, when the compute buffer has been reused.
 //
 // One block per part of a row finds the top K of its part, smallops_top_k_merge then joins the sorted lists of a row.
-// Each thread remembers the largest logit of each of its steps, so the second scan only loads the few steps that matter.
-// A bisection over the largest logits seen by the 1024 threads gives a value that at least K of them reach, the second scan keeps
-// everything from that value on and ranks it by counting.
+// Each thread remembers the largest logit of each of its steps.
+// The second scan only loads the few steps that matter.
+// A bisection over the largest logits seen by the 1024 threads gives a value that at least K reach.
+// The second scan keeps everything from that value on and ranks it by counting.
 // n is -1 if more than n_cand logits are left, then the caller reads the whole row.
 #define SO_PARTS 5
 #define SO_STEPS 16 // steps of 4 logits per thread, for up to SO_PARTS*64k logits
@@ -156,8 +157,10 @@ static __global__ void smallops_top_k_merge(const ggml_cuda_top_k_row * parts, g
 
 // host must be pinned and stay valid until the backend is synchronized
 void ggml_backend_cuda_top_k_async(ggml_backend_t backend, const ggml_tensor * logits, const int64_t n_rows, void * host) {
-    // The backend may be a meta wrapper (tensor-split target); the caller already replaced logits with the rank0 simple tensor.
-    // Unwrap to the rank0 CUDA sub-backend so the kernel runs on that sub-backend's stream, same as the subgraph that produced the logits.
+    // The backend may be a meta wrapper (tensor-split target).
+    // The caller already replaced logits with the rank0 simple tensor.
+    // Unwrap to the rank0 CUDA sub-backend, so the kernel runs on that sub-backend's stream.
+    // This is the same stream as the subgraph that produced the logits.
     if (ggml_backend_is_meta(backend)) {
         backend = ggml_backend_meta_simple_backend(backend, 0);
         GGML_ASSERT(backend != nullptr);
@@ -180,7 +183,8 @@ void ggml_backend_cuda_top_k_async(ggml_backend_t backend, const ggml_tensor * l
 }
 
 void ggml_backend_cuda_top_k_get_row(ggml_backend_t backend, const int64_t row, float * dst) {
-    // Symmetric to top_k_async: also allow a meta wrapper (topk.backend stores the rank0 sub-backend, so this path is not normally taken).
+    // Symmetric to top_k_async: also allow a meta wrapper.
+    // topk.backend stores the rank0 sub-backend, so this path is not normally taken.
     if (ggml_backend_is_meta(backend)) {
         backend = ggml_backend_meta_simple_backend(backend, 0);
         GGML_ASSERT(backend != nullptr);

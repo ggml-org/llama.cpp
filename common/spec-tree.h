@@ -9,9 +9,12 @@
 
 // Draft tree for one verification batch, built from a DFlash2 lattice.
 //
-// Verification at a node is lossless for any tree and any q as long as the decision to draw a child is made before its value is seen, and a drawn child is never dropped.
-// - the drawn child d is accepted with probability min(1, p(d)/q(d)), otherwise the token comes from norm(max(0, p - q))
-// - the token (the residual draw, or the target's own draw at a node without a drawn child) only continues the step when it equals one of the other children, which are fixed candidates
+// Verification is lossless for any tree and q when the child decision precedes its value.
+// A drawn child is never dropped.
+// - child d is accepted with probability min(1, p(d)/q(d))
+// - otherwise the token comes from norm(max(0, p - q))
+// - the token is the residual draw, or the target's own draw at a node without a drawn child
+// - it only continues the step when it equals one of the other children, which are fixed candidates
 struct common_draft_tree {
     struct node {
         llama_token id     = LLAMA_TOKEN_NULL;
@@ -30,7 +33,8 @@ struct common_draft_tree {
     int32_t find(int32_t v, llama_token id) const;
 };
 
-// env SPEC_TREE_N: rows verified per step, the last sampled token included (0: linear drafts), the largest size with SPEC_TREE_GROW
+// env SPEC_TREE_N: rows verified per step, the last sampled token included (0: linear drafts).
+// The largest size with SPEC_TREE_GROW.
 int32_t common_draft_tree_n();
 
 struct common_draft_tree_builder {
@@ -38,12 +42,15 @@ struct common_draft_tree_builder {
 
     struct options {
         int32_t n_nodes   = 16;
-        // env SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than this chance. The decision is made before that node is drawn, so it does not touch the losslessness.
+        // env SPEC_TREE_GROW=a,b,c sets the growth chances for a tree of 8, 16, 24 nodes.
+        // The tree grows by 8 more only when its next node is reached with more than this chance.
+        // The decision is made before that node is drawn, so it does not touch the losslessness.
         float   grow[3]   = { 0.0f, 0.0f, 0.0f };
         int32_t depth_max = 99;
         bool    draw      = true;  // false: fixed candidates only (greedy targets)
         bool    fitted    = true;  // env SPEC_TREE_FIT: fitted probabilities, false: lattice softmax and a small table
-        bool    suffix    = true;  // env SPEC_TREE_SFX: candidate from the longest earlier match of the path (fitted only)
+        // env SPEC_TREE_SFX: candidate from the longest earlier match of the path (fitted only).
+        bool    suffix    = true;
         float   temp      = 1.0f;
         float   entropy   = 0.3f;  // mean entropy of the target over the last 8 tokens
 
