@@ -2471,7 +2471,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo) {
     if (solo.depth) {
-        if (!llama_solo_layout::valid(solo.depth) || !memory ||
+        if (!memory ||
             llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
             !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
             !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
@@ -5657,7 +5657,7 @@ void llama_opt_epoch(
 }
 
 int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
-    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
+    if (!ctx || !batch || !llama_solospec_rows(depth, draft_only)) {
         return -1;
     }
     return ctx->decode(*batch, {depth, adapter, draft_only});

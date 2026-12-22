@@ -5,6 +5,9 @@
 
 struct common_speculative;
 
+llama_token common_solospec_mask(const llama_adapter_lora * adapter, llama_token mask, int32_t n_vocab);
+llama_token common_solospec_pick(const float * logits, int32_t n, llama_token mask);
+
 // Decode a server batch, optionally fusing speculative proposal generation.
 int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch);
 

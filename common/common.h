@@ -404,11 +404,7 @@ struct common_params_speculative_ngram_cache {
 struct common_params_speculative {
     bool solo_two_pass = false;
 
-    int32_t solo_rows() const {
-        const int32_t d = draft.n_max;
-        // The speculative acceptance callback counts tokens with uint16_t.
-        return d > 0 && d <= UINT16_MAX ? (solo_two_pass ? d+1 : 3*d+2) : 0;
-    }
+    int32_t solo_rows() const;
 
     bool use_solo() const {
         for (auto t : types) {

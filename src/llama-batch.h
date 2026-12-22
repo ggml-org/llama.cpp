@@ -3,7 +3,7 @@
 #include "llama.h"
 #include "ggml-cpp.h"
 
-#include "llama-arch.h"
+#include "llama-ext.h"
 #include "llama-cparams.h"
 
 #include <array>
@@ -21,8 +21,7 @@ struct llama_solo_layout {
 
     bool draft_only = false;
 
-    static bool valid(int32_t d) { return d >= 1 && d <= UINT16_MAX; }
-    int32_t rows() const { return draft_only ? depth+1 : 3*depth + 2; }
+    int32_t rows() const { return llama_solospec_rows(depth, draft_only); }
     int32_t logical(int32_t row) const { return !draft_only && row > depth ? row - depth : row; }
     bool visible(int32_t query, int32_t key, int32_t window) const {
         if (!draft_only && query <= depth && key > query) {

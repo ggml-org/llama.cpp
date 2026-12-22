@@ -10,10 +10,10 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
-#include "solospec.h"
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -220,6 +220,46 @@ struct common_speculative_impl {
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 };
 
+int32_t common_params_speculative::solo_rows() const {
+    return llama_solospec_rows(draft.n_max, solo_two_pass);
+}
+
+// Training can repurpose a token other than the tokenizer's default mask.
+llama_token common_solospec_mask(const llama_adapter_lora * adapter, llama_token mask, int32_t n_vocab) {
+    for (const char * key : {"adapter.solospec.mask_token_id", "solospec.mask_token_id"}) {
+        char buf[32];
+        const int n = llama_adapter_meta_val_str(adapter, key, buf, sizeof(buf));
+        if (n < 0) {
+            continue;
+        }
+        if (n >= int(sizeof(buf))) {
+            throw std::invalid_argument("SoloSpec mask token ID is too long");
+        }
+        const auto parsed = std::from_chars(buf, buf + n, mask);
+        if (parsed.ec != std::errc() || parsed.ptr != buf + n) {
+            throw std::invalid_argument("Invalid SoloSpec mask token ID");
+        }
+        break;
+    }
+    if (n_vocab < 2 || mask < 0 || mask >= n_vocab) {
+        throw std::invalid_argument("SoloSpec requires a valid mask token ID in the adapter or tokenizer");
+    }
+    return mask;
+}
+
+llama_token common_solospec_pick(const float * logits, int32_t n, llama_token mask) {
+    llama_token best = LLAMA_TOKEN_NULL;
+    for (int32_t i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return LLAMA_TOKEN_NULL;
+        }
+        if (i != mask && (best == LLAMA_TOKEN_NULL || logits[i] > logits[best])) {
+            best = i;
+        }
+    }
+    return best;
+}
+
 // One round verifies the previous proposals and produces the next block.
 // Keep the provisional tail out of server prompt accounting and cache snapshots.
 struct common_speculative_solo final : common_speculative_impl {
@@ -334,11 +374,12 @@ struct common_speculative_solo final : common_speculative_impl {
         const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
         for (int i = 0; i < n_max; ++i) {
             const float * logits = llama_get_logits_ith(ctx, first+i);
-            if (!logits || !std::all_of(logits, logits+n, [](float x) { return std::isfinite(x); })) {
+            const auto id = logits ? common_solospec_pick(logits, n, mask) : LLAMA_TOKEN_NULL;
+            if (id == LLAMA_TOKEN_NULL) {
                 result.clear();
                 return;
             }
-            result.push_back(common_solospec_pick(logits, n, mask));
+            result.push_back(id);
         }
     }
 };
