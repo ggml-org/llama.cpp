@@ -68,6 +68,8 @@ struct tiled_tile_src1 {
     // f32 (not f16): q8_k stores fp16, the unpack converts once
     float       d[TILED_TILE_ROWS];
 };
+static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
+              "block_q8_K layout changed, fix the src1 repack");
 
 // per-thread workspace: all tiled state lives here, allocated in wdata (one slot per thread)
 struct tiled_ws {
@@ -82,9 +84,6 @@ static_assert(sizeof(tiled_ws) <= TILED_WS_SLOT, "tiled workspace exceeds the 51
 static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the workspace");
 static_assert(offsetof(tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
 static_assert(offsetof(tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
-
-static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
-              "block_q8_K layout changed, fix the src1 repack");
 
 void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
