@@ -61,6 +61,8 @@ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
 struct ggml_cuda_device_info {
     int device_count;           // number of (possibly virtual) devices exposed to the rest of ggml
     int physical_device_count;  // number of physical CUDA devices actually present
+    int driver_version;         // can be older than CUDART_VERSION; 0 with HIP and MUSA
+    int runtime_version;        // 0 with HIP and MUSA
 
     struct cuda_device_info {
         int     cc;                             // compute capability

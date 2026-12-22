@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import pytest
 from utils import *
 
@@ -22,6 +23,16 @@ class LogReader:
             content = f.read()
             self.pos = f.tell()
         return content
+    def wait_for_tag(self, tag, count=1, timeout=10):
+        deadline = time.time() + timeout
+        content = ""
+        while True:
+            content += self.drain()
+            if content.count(tag) >= count:
+                return content
+            if time.time() >= deadline:
+                raise AssertionError(f"timed out waiting for {count} x {tag!r} in {self.path}")
+            time.sleep(0.01)
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +47,7 @@ def create_server():
     server.temperature = 0.0
     server.kv_unified = True
     server.debug = True
+    server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix='.log')
     os.close(fd)
     yield
@@ -83,7 +95,7 @@ def test_share_prompt():
     prompts = [make_prompt(3), make_prompt(5), make_prompt(7)]
     res = completions(prompts)
 
-    content = log.drain()
+    content = log.wait_for_tag(TAG_COPY, count=2)
     assert "prompt sharing between slots is enabled" in content
     assert content.count(TAG_WAIT) == 2
     assert content.count(TAG_COPY) == 2
@@ -103,7 +115,7 @@ def test_share_prompt():
     prompts = [prompt, prompt[:N_SAME + 10], prompt]
     res = completions(prompts)
 
-    content = log.drain()
+    content = log.wait_for_tag(TAG_COPY, count=2)
     assert content.count(TAG_COPY) == 2
     for i in range(3):
         assert res[i]["content"] == reference(prompts[i])
@@ -133,7 +145,7 @@ def test_share_checkpoint():
     finally:
         stream.close()
 
-    assert TAG_COPY in LogReader(server.log_path).drain()
+    LogReader(server.log_path).wait_for_tag(TAG_COPY)
     assert res["timings"]["cache_n"] == len(prompt) - server.n_ubatch - 4
     ref = completion(branch, id_slot=1, n_predict=8, return_tokens=True, cache_prompt=False)
     assert res["tokens"] == ref["tokens"]
@@ -152,6 +164,7 @@ def test_no_share():
     # the prompts are not cached
     completions([make_prompt(7), make_prompt(9)], cache_prompt=False)
 
+    server.stop()
     content = log.drain()
     assert TAG_WAIT not in content
     assert TAG_COPY not in content
@@ -165,12 +178,14 @@ def test_donor_released_before_copy():
     prompts = [make_prompt(3), make_prompt(5)]
     res = completions(prompts, n_predict=1, return_tokens=True)
 
-    content = log.drain()
-    assert TAG_WAIT in content
-    assert TAG_COPY not in content
     assert res[1]["timings"]["cache_n"] == 0
     ref = completion(prompts[1], n_predict=1, return_tokens=True, cache_prompt=False)
     assert res[1]["tokens"] == ref["tokens"]
+
+    server.stop()
+    content = log.drain()
+    assert TAG_WAIT in content
+    assert TAG_COPY not in content
 
 
 def test_cache_reuse_after_copy():
@@ -183,12 +198,12 @@ def test_cache_reuse_after_copy():
     # slot 0 has the first prompt, slot 1 copies the shared part
     prompts = [make_prompt(3), make_prompt(5)]
     res = completions(prompts)
-    assert TAG_COPY in log.drain()
+    log.wait_for_tag(TAG_COPY)
 
     # the same prompt without its first tokens: the cells could be shifted, but they belong to slot 0 too
     prompt_c = prompts[1][50:]
     res_c = completion(prompt_c, id_slot=1, n_cache_reuse=16)
-    assert "cache reuse is not supported for a prompt shared with another slot" in log.drain()
+    log.wait_for_tag("cache reuse is not supported for a prompt shared with another slot")
     assert res_c["content"] == reference(prompt_c)
 
     # slot 0 still has its prompt intact
@@ -215,9 +230,11 @@ def test_disabled(kv_unified: bool, ctx_shift: bool, env: dict, reason: str, mon
     prompts = [make_prompt(3), make_prompt(5)]
     res = completions(prompts)
 
+    assert res[1]["timings"]["cache_n"] == 0
+    assert res[1]["content"] == reference(prompts[1])
+
+    server.stop()
     content = log.drain()
     assert f"prompt sharing between slots is disabled: {reason}" in content
     assert TAG_WAIT not in content
     assert TAG_COPY not in content
-    assert res[1]["timings"]["cache_n"] == 0
-    assert res[1]["content"] == reference(prompts[1])

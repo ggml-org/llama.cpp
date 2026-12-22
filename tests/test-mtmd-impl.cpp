@@ -630,6 +630,32 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
     return out;
 }
 
+MAKE_TEST(test_video_frame_indices_muse_glimmer) {
+    // { source frames, fps, sample count, sample position, expected index from torch.linspace(...).long() }
+    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
+        {     1, 30.0f,   1,   0,     0 },
+        {   360, 60.0f,  12,   2,    65 },
+        {   456, 24.0f,  38,  18,   221 },
+        {  2000, 25.0f, 160,  80,  1005 },
+        {   706, 24.0f,  58,  19,   234 },
+        {   344, 30.0f,  22,  15,   245 },
+        { 25339, 30.0f, 600, 396, 16750 },
+    };
+
+    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
+        const mtmd_helper_video_stream_info src = { 64, 64, fps, n_frames, -1.0f, 0, 0 };
+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, nullptr, src.width, src.height, n_frames, fps);
+        test_video_source video(n_frames);
+        video.configure(cfg, src, 0.0f);
+        const std::string name = std::to_string(n_frames) + " frames";
+        if (t.assert_equal(name + " sample count", (size_t) n, video.frame_indices.size())) {
+            t.assert_equal(name + " first", 0, video.frame_indices.front());
+            t.assert_equal(name + " last", n_frames - 1, video.frame_indices.back());
+            t.assert_equal(name + " sample " + std::to_string(pos), expected, video.frame_indices[pos]);
+        }
+    }
+}
+
 MAKE_TEST(test_video_sequence_qwen3vl) {
     mtmd_hparams hparams;
     hparams.patch_size = 16;
