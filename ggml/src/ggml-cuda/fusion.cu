@@ -1449,6 +1449,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// ggml_cast: a CPY that is its own src[1]
+static bool ggml_cuda_is_cast(const ggml_tensor * t) {
+    return t->op == GGML_OP_CPY && t->src[1] == t;
+}
+
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1529,7 +1534,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         }
     }
 
-    ggml_cuda_ssm_conv_state args = {};
+    ggml_cuda_ssm_conv_state<float> args = {};
     args.state    = (const float *) hist->data;
     args.state_sc = 1;
     args.state_sj = hist->nb[1]/sizeof(float);
@@ -1551,22 +1556,25 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 
 // conv state of a recurrent layer without rollback (build_conv_state):
 // CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
+// if x is not F32, a cast of the state to the type of x comes first
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     };
     constexpr int n = sizeof(ops)/sizeof(ops[0]);
 
-    if (i + n > cgraph->n_nodes) {
+    const int n_cast = ggml_cuda_is_cast(cgraph->nodes[i]) ? 1 : 0;
+    const int j      = i + n_cast; // the CONCAT
+    if (j + n > cgraph->n_nodes) {
         return 0;
     }
     for (int k = 0; k < n; ++k) {
-        if (cgraph->nodes[i + k]->op != ops[k]) {
+        if (cgraph->nodes[j + k]->op != ops[k]) {
             return 0;
         }
     }
 
-    ggml_tensor ** nd = cgraph->nodes + i;
+    ggml_tensor ** nd = cgraph->nodes + j;
 
     const ggml_tensor * cat   = nd[0];
     const ggml_tensor * tail  = nd[1];
@@ -1574,13 +1582,14 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     const ggml_tensor * conv  = nd[4];
     ggml_tensor *       silu  = nd[5];
 
-    const ggml_tensor * state = cat->src[0];
-    const ggml_tensor * xt    = cat->src[1];
-    const ggml_tensor * w     = conv->src[1];
+    const ggml_tensor * state_x = cat->src[0]; // the state as the type of x
+    const ggml_tensor * state   = n_cast ? state_x->src[0] : state_x;
+    const ggml_tensor * xt      = cat->src[1];
+    const ggml_tensor * w       = conv->src[1];
 
-    if (ggml_get_op_params_i32(cat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE || tail->src[0] != cat || tail->view_src != cat ||
-        nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat || silu->src[0] != conv ||
-        ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+    if ((n_cast && state_x != cgraph->nodes[i]) || ggml_get_op_params_i32(cat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE ||
+        tail->src[0] != cat || tail->view_src != cat || nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat ||
+        silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
         return 0;
     }
 
@@ -1591,8 +1600,18 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     const int64_t S      = cat->ne[2];
     const int64_t n_t    = x->ne[1];
 
-    for (const ggml_tensor * t : { state, x, cat, tail, store, w, conv, (const ggml_tensor *) silu }) {
+    // the state and the store are F32, x and the conv F32 or BF16
+    const ggml_type type_x = x->type;
+    if (type_x != GGML_TYPE_F32 && type_x != GGML_TYPE_BF16) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { state, store, w }) {
         if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { state_x, x, cat, tail, conv, (const ggml_tensor *) silu }) {
+        if (t->type != type_x || t->nb[0] != ggml_type_size(type_x)) {
             return 0;
         }
     }
@@ -1604,15 +1623,24 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     }
     // the store keeps the last n_conv columns of each channel, one row of the state per seq
     if (tail->ne[0] != n_conv || tail->ne[1] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] || tail->nb[2] != cat->nb[2] ||
-        tail->view_offs != (size_t) n_t*sizeof(float) || store->ne[0] != n_conv*C || store->ne[1] != S || store->ne[2] != 1 || store->ne[3] != 1) {
+        tail->view_offs != (size_t) n_t*ggml_type_size(type_x) || store->ne[0] != n_conv*C || store->ne[1] != S || store->ne[2] != 1 || store->ne[3] != 1) {
         return 0;
     }
 
-    // the cell is a view of the state outside the group
-    const int     idxs[]    = { i, i + 1, i + 3, i + 4, i + 5 };
-    const ggml_op ops_ext[] = { ops[0], ops[1], ops[3], ops[4], ops[5] };
-    const int     outs[]    = { i + 3, i + 5 };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops_ext, outs, 2)) {
+    // the group: the cast if there is one, and the nodes above except the cell, a view of the state outside the group
+    int     idxs[n];
+    ggml_op ops_ext[n];
+    int     n_sub = 0;
+    if (n_cast) {
+        idxs[n_sub]      = i;
+        ops_ext[n_sub++] = GGML_OP_CPY;
+    }
+    for (const int k : { 0, 1, 3, 4, 5 }) {
+        idxs[n_sub]      = j + k;
+        ops_ext[n_sub++] = ops[k];
+    }
+    const int outs[] = { j + 3, j + 5 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops_ext, outs, 2)) {
         return 0;
     }
 
@@ -1626,22 +1654,29 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         }
     }
 
-    ggml_cuda_ssm_conv_state args = {};
-    args.state    = (const float *) state->data;
-    args.state_sc = n_conv;
-    args.state_sj = 1;
-    args.state_ss = state->nb[2]/sizeof(float);
-    args.x        = (const float *) x->data;
-    args.x_st     = x->nb[1]/sizeof(float);
-    args.x_ss     = x->nb[2]/sizeof(float);
-    args.store    = (float *) store->data;
-    args.store_sc = n_conv;
-    args.store_sj = 1;
-    args.store_ss = store->nb[1]/sizeof(float);
-    args.n_dst    = n_conv;
-
-    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
-    return n - 1;
+    const auto launch = [&](auto type_tag) {
+        using T = decltype(type_tag);
+        ggml_cuda_ssm_conv_state<T> args = {};
+        args.state    = (const float *) state->data;
+        args.state_sc = n_conv;
+        args.state_sj = 1;
+        args.state_ss = state->nb[2]/sizeof(float);
+        args.x        = (const T *) x->data;
+        args.x_st     = x->nb[1]/sizeof(T);
+        args.x_ss     = x->nb[2]/sizeof(T);
+        args.store    = (float *) store->data;
+        args.store_sc = n_conv;
+        args.store_sj = 1;
+        args.store_ss = store->nb[1]/sizeof(float);
+        args.n_dst    = n_conv;
+        ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    };
+    switch (type_x) {
+        case GGML_TYPE_F32:  launch(float{});       break;
+        case GGML_TYPE_BF16: launch(nv_bfloat16{}); break;
+        default: GGML_ABORT("unsupported type %s", ggml_type_name(type_x));
+    }
+    return n_cast + n - 1;
 }
 
 static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
@@ -1727,6 +1762,8 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     const bool          hist = end == silu_idx - 3;
     const ggml_tensor * win  = cat->src[0];
     const ggml_tensor * x    = hist ? cat->src[1] : cat->src[1]->src[0];
+    // without rollback, an x that is not F32 has a cast of the state in front of the concat
+    const ggml_tensor * cast = !hist && ggml_cuda_is_cast(win) ? win : nullptr;
     if (hist ? win->op != GGML_OP_GET_ROWS : cat->src[1]->op != GGML_OP_TRANSPOSE) {
         return;
     }
@@ -1749,8 +1786,17 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
         return;
     }
 
+    // the gather checks only the state against the nodes in between, so the cast must read the state
+    const ggml_tensor * state = ggml_cuda_view_root(cpy->src[1]);
+    if (cast && ggml_cuda_view_root(cast->src[0]) != state) {
+        return;
+    }
+
     // the nodes of the run in graph order, the view of the state has a RESHAPE in front with rollback
     std::vector<const ggml_tensor *> run = { cat, cpy->src[0], cpy->src[1], cpy };
+    if (cast) {
+        run.insert(run.begin(), cast);
+    }
     if (hist) {
         run.insert(run.begin(), win);
         run.insert(run.begin() + 3, cpy->src[1]->src[0]);
@@ -1764,7 +1810,7 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
         moved.push_back(idx);
     }
 
-    if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1]))) {
+    if (ggml_cuda_gather_nodes(cgraph, moved, end, state)) {
         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
     }
 }
@@ -1810,12 +1856,22 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
 
+    // q, k and their norms are F32 or BF16, the rest is F32
+    const ggml_type type_qk = q->type;
+    if (type_qk != GGML_TYPE_F32 && type_qk != GGML_TYPE_BF16) {
+        return 0;
+    }
     for (int j = 0; j < n; ++j) {
-        if (nd[j]->type != GGML_TYPE_F32) {
+        if (nd[j]->type != (j < 4 ? type_qk : GGML_TYPE_F32)) {
             return 0;
         }
     }
-    for (const ggml_tensor * t : { q, k, alpha, dt, a, beta }) {
+    for (const ggml_tensor * t : { q, k }) {
+        if (t->type != type_qk || t->nb[0] != ggml_type_size(type_qk)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { alpha, dt, a, beta }) {
         if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
             return 0;
         }
@@ -1886,11 +1942,8 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     }
 
     ggml_cuda_gated_delta_net_prologue pro = {};
-    pro.q        = (const float *) q->data;
-    pro.k        = (const float *) k->data;
-    pro.sq1      = q->nb[1]/sizeof(float);
-    pro.sq2      = q->nb[2]/sizeof(float);
-    pro.sq3      = q->nb[3]/sizeof(float);
+    pro.q        = q;
+    pro.k        = k;
     pro.eps      = ggml_get_op_params_f32(nd[0], 0);
     pro.qk_scale = ggml_get_op_params_f32(nd[1], 0);
     pro.beta     = (const float *) beta->data;
@@ -2022,7 +2075,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_CONCAT) {
+    if (node->op == GGML_OP_CONCAT || ggml_cuda_is_cast(node)) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
         }
