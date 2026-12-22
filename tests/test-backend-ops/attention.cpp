@@ -1811,7 +1811,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
-        for (int64_t nb : {1, 8}) {
+        for (int64_t nb : {1, 8, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
         }
     }

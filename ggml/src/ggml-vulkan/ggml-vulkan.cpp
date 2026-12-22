@@ -11484,10 +11484,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                              xe_fa_mask_ok && (mask == nullptr || mask->type == GGML_TYPE_F16) &&
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
-    // the xe prefill kernel reads row lists compacted into a dense scratch
-    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    vk_xe_fa_tuning_params xe_fa_params {};
+    vk_xe_fa_pipeline_state xe_fa_prefill_state {};
+    // the xe prefill kernel reads dense f16 K/V, so quantized K/V and row lists need the scratch copy
+    bool xe_fa_prefill = !xe_fa_decode && (xe_fa_candidate || (xe_fa_usage && k_quant && v_quant && neq1 >= 64));
+    if (xe_fa_prefill) {
+        xe_fa_prefill_state.HSK = (uint32_t)neq0;
+        xe_fa_prefill_state.HSV = (uint32_t)nev0;
+        xe_fa_prefill_state.qk_ratio = qk_ratio;
+        xe_fa_prefill_state.pv_ratio = pv_ratio;
+        xe_fa_prefill_state.bias_bins = bias_bins;
+        xe_fa_prefill_state.unaligned_seq_len = KV % 32 != 0;
+        xe_fa_prefill_state.unaligned_q = ((nbq1 | nbq2 | nbq3) / ggml_type_size(q->type)) % 8 != 0;
+        xe_fa_prefill_state.partial_row_mask = neq1 > nem1;
+        xe_fa_prefill_state.multi_head_mask = nem2 > 1;
+        xe_fa_prefill_state.mask_enable = mask != nullptr;
+        xe_fa_params = get_xe_fa_tuning_params(ctx->device, xe_fa_prefill_state, true);
+        xe_fa_prefill = xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize;
+    }
     // compact row lists in a pre-pass instead of gathering in the FA shader
-    const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
+    const bool rows_compact = kv_rows && (xe_fa_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
                                (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                 get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
@@ -11537,10 +11553,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 dequant_kv_sz <= kv_scratch_limit &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel / pack_div) && pack_fits(pack_v, v_nel / pack_div))) &&
-                                // Intel Xe1 regresses, see PR 25494. F8 has no int8 FA path to lose.
-                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-                                 kv_f8 ||
-                                 (ctx->device->coopmat_support && !ggml_vk_is_intel_xe1(ctx->device->architecture))) &&
+                                // f16 scalar FA is slower than int8 MMQ on Xe-HPG and Xe-LPG+
+                                (xe_fa_prefill || !ggml_vk_fa_scalar_uses_mmq(ctx->device, k->type, v->type) ||
+                                 (ctx->device->architecture != INTEL_XE_HPG && ctx->device->architecture != INTEL_XE_LPG_PLUS)) &&
                                 // the F8 copy beats the cm2 decode callback at any reuse
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8));
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
@@ -11780,9 +11795,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    // quantized K/V prefill reads the f16 copy written by the dequant pass
-    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (compact_kv || !xe_fa_rows_prefill);
+    bool xe_fa_opt = !use_sparse && fp8.mode == FA_FP8_NONE && (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill && (use_dequant_kv || (xe_fa_candidate && !kv_rows)));
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -11790,36 +11803,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     size_t size_p = 0;
     size_t size_group_max = 0;
     size_t size_decode_temp = 0;
-    vk_xe_fa_tuning_params xe_fa_params {};
 
     {
         std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
         if (xe_fa_opt) {
             if (!xe_fa_decode) {
-                uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
-                uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
-                vk_xe_fa_pipeline_state prefill_state {};
-                prefill_state.HSK = (uint32_t)neq0;
-                prefill_state.HSV = (uint32_t)nev0;
-                prefill_state.qk_ratio = qk_ratio;
-                prefill_state.pv_ratio = pv_ratio;
-                prefill_state.bias_bins = bias_bins;
-                prefill_state.unaligned_seq_len = KV % 32 != 0;
-                prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
-                prefill_state.partial_row_mask = neq1 > nem1;
-                prefill_state.multi_head_mask = nem2 > 1;
-                prefill_state.mask_enable = mask != nullptr;
-                xe_fa_params = get_xe_fa_tuning_params(ctx->device, prefill_state, true);
-                if (xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize) {
-                    auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
-                    auto it = xe_fa_pipelines.find(prefill_state);
-                    if (it != xe_fa_pipelines.end()) {
-                        xe_fa_pipeline = it->second;
-                    } else {
-                        xe_fa_pipelines[prefill_state] = xe_fa_pipeline = std::make_shared<vk_pipeline_struct>();
-                    }
+                auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
+                auto it = xe_fa_pipelines.find(xe_fa_prefill_state);
+                if (it != xe_fa_pipelines.end()) {
+                    xe_fa_pipeline = it->second;
                 } else {
-                    xe_fa_opt = false;
+                    xe_fa_pipelines[xe_fa_prefill_state] = xe_fa_pipeline = std::make_shared<vk_pipeline_struct>();
                 }
             } else {
                 vk_xe_fa_pipeline_state decode_state {};
