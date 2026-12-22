@@ -931,24 +931,30 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string old_str = args.get_pos(1)->as_string().str();
             std::string new_str = args.get_pos(2)->as_string().str();
             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
-            if (count > 0) {
-                throw not_implemented_exception("String replace with count argument not implemented");
+            if (count < 0) {
+                count = INT64_MAX; // replace all
             }
-            if (count != 0 && old_str != new_str) {
+            if (count > 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
                     new_res.reserve(str.length() + new_str.length() * (str.length() + 1));
-                    new_res += new_str;
                     for (const char c : str) {
+                        if (count > 0) {
+                            new_res += new_str;
+                            --count;
+                        }
                         new_res.push_back(c);
+                    }
+                    if (count > 0) {
                         new_res += new_str;
                     }
                     str = new_res;
                 } else {
-                    while ((pos = str.find(old_str, pos)) != std::string::npos) {
+                    while (count > 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
                         str.replace(pos, old_str.length(), new_str);
                         pos += new_str.length();
+                        --count;
                     }
                 }
             }

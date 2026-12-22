@@ -1086,6 +1086,36 @@ static void test_filters(testing & t) {
         "bXnXnX"
     );
 
+    test_template(t, "replace with count",
+        "{{ 'banana'|replace('a', 'X', 2) }}",
+        json::object(),
+        "bXnXna"
+    );
+
+    test_template(t, "replace count larger than matches",
+        "{{ 'banana'|replace('a', 'X', 10) }}",
+        json::object(),
+        "bXnXnX"
+    );
+
+    test_template(t, "replace with count does not rescan the replacement",
+        "{{ 'aaa'|replace('a', 'aa', 2) }}",
+        json::object(),
+        "aaaaa"
+    );
+
+    test_template(t, "replace with count and empty old",
+        "{{ 'abc'|replace('', '-', 2) }}",
+        json::object(),
+        "-a-bc"
+    );
+
+    test_template(t, "replace count larger than length with empty old",
+        "{{ 'abc'|replace('', '-', 10) }}",
+        json::object(),
+        "-a-b-c-"
+    );
+
     test_template(t, "length (count alias) list",
         "{{ items|count }}",
         {{"items", json::array({1, 2, 3})}},
