@@ -1,3 +1,7 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 

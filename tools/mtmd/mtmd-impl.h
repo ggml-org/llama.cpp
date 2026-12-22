@@ -567,6 +567,7 @@ enum projector_type {
     PROJECTOR_TYPE_LLAMA4,
     PROJECTOR_TYPE_QWEN2A,
     PROJECTOR_TYPE_QWEN3A,
+    PROJECTOR_TYPE_FISH_RT_A,
     PROJECTOR_TYPE_GLMA,
     PROJECTOR_TYPE_HIGGS_AUDIO,
     PROJECTOR_TYPE_VIBEVOICE_ASR,
@@ -638,6 +639,7 @@ enum projector_type {
     PROJECTOR_TYPE_FISH_S2_GEN,
     PROJECTOR_TYPE_FISH_S2_SPKENC,
     PROJECTOR_TYPE_MUSE_GLIMMER,
+    PROJECTOR_TYPE_MUSE_GLIMMER_1_5,
     PROJECTOR_TYPE_SENSENOVA_U1,
     PROJECTOR_TYPE_COHERE2V,
     PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
@@ -673,6 +675,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LLAMA4,            "llama4"},
     { PROJECTOR_TYPE_QWEN2A,            "qwen2a"},
     { PROJECTOR_TYPE_QWEN3A,            "qwen3a"},
+    { PROJECTOR_TYPE_FISH_RT_A,         "fish_rt_a"},
     { PROJECTOR_TYPE_GLMA,              "glma"},
     { PROJECTOR_TYPE_HIGGS_AUDIO,       "higgs_audio"},
     { PROJECTOR_TYPE_VIBEVOICE_ASR,     "vibevoice_asr"},
@@ -744,6 +747,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_FISH_S2_GEN,       "fish_s2_gen"},
     { PROJECTOR_TYPE_FISH_S2_SPKENC,    "fish_s2_spkenc"},
     { PROJECTOR_TYPE_MUSE_GLIMMER,      "muse-glimmer"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER_1_5,  "muse-glimmer-1.5"},
     { PROJECTOR_TYPE_SENSENOVA_U1,      "sensenova_u1"},
     { PROJECTOR_TYPE_COHERE2V,          "cohere2v"},
     { PROJECTOR_TYPE_MUSE_SPARK_AUDIO,  "muse-spark-audio"},
@@ -937,6 +941,8 @@ struct mtmd_image_f32 {
     void cpy_buf(const std::vector<float> & new_buf) {
         buf = new_buf;
     }
+
+    void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
 
     void from_u8(const mtmd_image_u8 & img) {
         auto size = img.get_size();

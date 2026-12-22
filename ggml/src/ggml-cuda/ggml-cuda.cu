@@ -3,7 +3,9 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-arch.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -166,6 +168,24 @@ static bool ggml_cuda_pinned_memory_disabled() {
     return disabled;
 }
 
+static void * ggml_cuda_host_malloc(size_t size) {
+    if (ggml_cuda_pinned_memory_disabled()) {
+        return nullptr;
+    }
+
+    void * ptr = nullptr;
+    cudaError_t err = cudaMallocHost((void **) &ptr, size);
+    if (err != cudaSuccess) {
+        // clear the error
+        (void)cudaGetLastError();
+        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
+                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    return ptr;
+}
+
 static bool ggml_cuda_register_host_enabled() {
 #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int def = 1;
@@ -313,6 +333,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("%s: emulating %d virtual device(s) on %d physical device(s) (GGML_CUDA_DEVICES)\n",
                       __func__, info.device_count, info.physical_device_count);
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    CUDA_CHECK(cudaDriverGetVersion(&info.driver_version));
+    CUDA_CHECK(cudaRuntimeGetVersion(&info.runtime_version));
+    GGML_LOG_INFO("%s: driver %d.%d, runtime %d.%d\n", __func__,
+                  info.driver_version / 1000, info.driver_version % 1000 / 10,
+                  info.runtime_version / 1000, info.runtime_version % 1000 / 10);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     total_vram = 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1030,12 +1057,124 @@ struct ggml_backend_cuda_buffer_context {
     void * dev_ptr = nullptr;
     std::string name;
 
+#ifdef GGML_USE_HIP
+    // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
+    // For mmap() models this can exceed the resident memory limit and hang (ggml-org/llama.cpp#19482).
+    // Stage large uploads through a 2x1 MiB pinned buffer on two streams.
+    // Stream ordering synchronizes each host memcpy with its H2D DMA.
+
+    static constexpr size_t staged_memcpy_min_bytes  = 128 * 1024 * 1024;
+    static constexpr size_t staged_memcpy_chunk_size =   1 * 1024 * 1024;
+
+    struct upload_chunk {
+        char       * dst;
+        const char * src;
+        size_t       row_size;
+        size_t       stride_src;
+        size_t       n_rows;
+    };
+
+    static void upload_memcpy(void * user_data) {
+        auto * c = (upload_chunk *) user_data;
+        if (c->stride_src == c->row_size || c->n_rows == 1) {
+            memcpy(c->dst, c->src, c->row_size * c->n_rows);
+        } else {
+            for (size_t r = 0; r < c->n_rows; r++) {
+                memcpy(c->dst + r*c->row_size, c->src + r*c->stride_src, c->row_size);
+            }
+        }
+    }
+
+    std::mutex   staged_mutex;
+    cudaStream_t staged_stream   = nullptr;
+    char *       staged_host_buf = nullptr;
+
+    bool memcpy_host_to_device_staged(
+            char * dst, size_t stride_dst,
+            const char * src, size_t stride_src,
+            size_t row_size, size_t n_rows, cudaStream_t stream) {
+        if (row_size == 0 || n_rows == 0) {
+            return true;
+        }
+
+        std::lock_guard<std::mutex> lock(staged_mutex);
+
+        if (staged_host_buf == nullptr) {
+            staged_host_buf = (char *) ggml_cuda_host_malloc(2 * staged_memcpy_chunk_size);
+            if (staged_host_buf == nullptr) {
+                return false;
+            }
+        }
+
+        if (staged_stream == nullptr) {
+            if (cudaStreamCreateWithFlags(&staged_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+
+        cudaStream_t strm[2] = { stream, staged_stream };
+        std::vector<upload_chunk> chunks;
+
+        if (row_size < staged_memcpy_chunk_size && n_rows > 1) {
+            const size_t rows_per_chunk = staged_memcpy_chunk_size / row_size;
+            const size_t n_chunks       = (n_rows + rows_per_chunk - 1) / rows_per_chunk;
+            chunks.reserve(n_chunks);
+
+            for (size_t r = 0, i = 0; r < n_rows; r += rows_per_chunk, i++) {
+                const size_t chunk_rows = std::min(rows_per_chunk, n_rows - r);
+                const int    s          = i % 2;
+                char *       h          = staged_host_buf + s*staged_memcpy_chunk_size;
+
+                chunks.push_back({ h, src + r*stride_src, row_size, stride_src, chunk_rows });
+                CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
+                if (stride_dst == row_size) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst + r*stride_dst, h, row_size*chunk_rows, cudaMemcpyHostToDevice, strm[s]));
+                } else {
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        dst + r*stride_dst, stride_dst, h, row_size, row_size, chunk_rows, cudaMemcpyHostToDevice, strm[s]));
+                }
+            }
+        } else {
+            const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
+            const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
+            chunks.reserve(n_rows * chunks_per_row);
+
+            for (size_t r = 0; r < n_rows; r++) {
+                for (size_t c = 0; c < chunks_per_row; c++) {
+                    const size_t nbytes = std::min(chunk_size, row_size - c*chunk_size);
+                    const int    s      = (r*chunks_per_row + c) % 2;
+                    char *       h      = staged_host_buf + s*staged_memcpy_chunk_size;
+
+                    chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes, nbytes, 1 });
+                    CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
+                    CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                }
+            }
+        }
+
+        CUDA_CHECK(cudaStreamSynchronize(strm[0]));
+        CUDA_CHECK(cudaStreamSynchronize(strm[1]));
+
+        return true;
+    }
+#endif // GGML_USE_HIP
+
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#ifdef GGML_USE_HIP
+        if (staged_host_buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(staged_host_buf));
+        }
+        if (staged_stream != nullptr) {
+            CUDA_CHECK(cudaStreamDestroy(staged_stream));
+        }
+#endif // GGML_USE_HIP
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1088,6 +1227,14 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_HIP
+    if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+            ctx->memcpy_host_to_device_staged(
+                (char *) tensor->data + offset, size,
+                (const char *) data, size, size, 1, cudaStreamPerThread)) {
+        return;
+    }
+#endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1105,6 +1252,14 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_HIP
+    if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+            ctx->memcpy_host_to_device_staged(
+                (char *) tensor->data + offset, stride_tensor,
+                (const char *) data, stride_data, size, n_copies, cudaStreamPerThread)) {
+        return;
+    }
+#endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1794,24 +1949,6 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
-static void * ggml_cuda_host_malloc(size_t size) {
-    if (ggml_cuda_pinned_memory_disabled()) {
-        return nullptr;
-    }
-
-    void * ptr = nullptr;
-    cudaError_t err = cudaMallocHost((void **) &ptr, size);
-    if (err != cudaSuccess) {
-        // clear the error
-        (void)cudaGetLastError();
-        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
-                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
-        return nullptr;
-    }
-
-    return ptr;
-}
-
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     void * ptr = ggml_cuda_host_malloc(size);
 
@@ -2352,6 +2489,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_internal_async_serve(*cuda_ctx);
+
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);
@@ -2452,13 +2591,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
 static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGraph_t cuda_graph, int device) {
     std::vector<ggml_cuda_graph_cluster> clusters;
-    static const bool runtime_affected = [] {
-        int version = 0;
-        CUDA_CHECK(cudaRuntimeGetVersion(&version));
-        // TODO: upper bound once fixed in the CUDA runtime
-        return version >= 11080;
-    }();
-    if (!runtime_affected || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_HOPPER) {
+    // TODO: upper bound once fixed in the CUDA runtime
+    if (ggml_cuda_info().runtime_version < 11080 || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_HOPPER) {
         return clusters;
     }
     size_t n_nodes = 0;
@@ -2549,6 +2683,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+
+    // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
+    ggml_cuda_internal_async_serve(*cuda_ctx);
 }
 #endif // USE_CUDA_GRAPH
 
@@ -2900,13 +3037,14 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// GGML_CUDA_GRAPH_OPT=1 turns on the concurrent stream interleave of graph_optimize
+static bool ggml_cuda_graph_opt_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_OPT", 0) == 1;
+    return enabled;
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
@@ -2914,7 +3052,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
-        if (!enable_graph_optimization) {
+        if (!ggml_cuda_graph_opt_enabled()) {
             ggml_cuda_convert_add_scratch(cgraph, params);
         }
     }
@@ -2928,7 +3066,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
-    if (!enable_graph_optimization) {
+    if (!ggml_cuda_graph_opt_enabled()) {
         return;
     }
 
@@ -3157,6 +3295,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 }
 
+// graph_optimize with the MMVQ group reorder, which GGML_CUDA_DISABLE_FUSION=1 turns off
+static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // without the interleave the reorder runs first, so the deps pass and the convert scratch lifetimes see the final order
+    if (!ggml_cuda_fusion_disabled() && !ggml_cuda_graph_opt_enabled()) {
+        ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph);
+    }
+    ggml_backend_cuda_graph_optimize(backend, cgraph, params);
+    // with GGML_CUDA_GRAPH_OPT=1 (no convert scratch) the reorder runs after the interleave, and only if it added no concurrent events
+    if (!ggml_cuda_fusion_disabled() && ggml_cuda_graph_opt_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph)) {
+        // the reorder can make other fusions adjacent, add their alloc deps for the new order (deps may repeat a tensor)
+        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+    }
+}
+
 static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .get_name                = */ ggml_backend_cuda_get_name,
     /* .free                    = */ ggml_backend_cuda_free,
@@ -3173,7 +3327,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
-    /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
+    /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize_mmvq_groups,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {
@@ -3569,6 +3723,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_TQ1_0:
+                    case GGML_TYPE_TQ2_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -3631,6 +3787,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
+                    case GGML_TYPE_TQ1_0:
+                    case GGML_TYPE_TQ2_0:
                         // 32-value sub-blocks, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on
                         return op->src[0]->ne[0] % QK_K == 0;
@@ -3730,7 +3888,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DUP:
                 return true;
         case GGML_OP_ARGMAX:
-            return op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
         case GGML_OP_COUNT_EQUAL:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_REPEAT:
@@ -3858,7 +4016,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
+                op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
             return true;
@@ -3883,7 +4042,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_IM2COL:
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && op->src[1]->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                   ggml_is_contiguous(op->src[1]);
         case GGML_OP_CONV_2D:
             return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) && op->src[1]->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);

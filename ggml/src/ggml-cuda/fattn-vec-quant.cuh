@@ -1,5 +1,9 @@
 #pragma once
 
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+
 #include "fattn-common.cuh"
 #include "vecdotq.cuh"
 

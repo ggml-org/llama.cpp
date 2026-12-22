@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -14,12 +14,14 @@ static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_t
 // returns whether the write (out) nodes overwrite the read nodes in operation
 // may_alias is a src that the fused kernel reads completely before it writes over it,
 // a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
+// check_inputs: also check inputs (sources without an op): an out node can reuse the memory of an input that only the fused nodes read
 bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const int           node_idx,
                                           const int           node_count,
                                           const int *         out_nodes,
                                           const int           out_count,
-                                          const ggml_tensor * may_alias = nullptr);
+                                          const ggml_tensor * may_alias    = nullptr,
+                                          const bool          check_inputs = false);
 
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
@@ -35,3 +37,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
+bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);

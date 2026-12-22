@@ -1,6 +1,7 @@
 #version 450
 
 #include "types.glsl"
+#include "utils.glsl"
 
 // Fused snake activation: y = x + sin(b * x)^2 * c
 //   data_a [ne0, ne1]   per element activation x    (A_TYPE)
@@ -12,12 +13,18 @@ layout (binding = 1) readonly  buffer B {float  data_b[];};
 layout (binding = 2) readonly  buffer C {float  data_c[];};
 layout (binding = 3) writeonly buffer D {D_TYPE data_d[];};
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 layout (push_constant) uniform parameter {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 } p;
+
+uint32_t get_idx() {
+    return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+}
 
 // Load A_TYPE to float
 float load_val(uint32_t idx) {
@@ -38,11 +45,10 @@ void store_val(uint32_t idx, float v) {
 }
 
 void main() {
-    const uint32_t i0 = gl_GlobalInvocationID.x;
-    const uint32_t i1 = gl_GlobalInvocationID.y;
-    if (i0 >= p.ne0 || i1 >= p.ne1) return;
+    const uint32_t idx = get_idx();
+    if (idx >= p.ne) return;
 
-    const uint32_t idx = i0 + i1 * p.ne0;
+    const uint32_t i1 = fastdiv(idx, p.ne0_mp, p.ne0_L);
     const float xi = load_val(idx);
     const float s  = sin(data_b[i1] * xi);
     store_val(idx, xi + s * s * data_c[i1]);
