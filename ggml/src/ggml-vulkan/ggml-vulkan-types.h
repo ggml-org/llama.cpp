@@ -912,6 +912,10 @@ struct vk_device_struct {
     bool coopmat2_bf16_support {};
     bool coopmat2_fp8_support {};
     uint32_t coopmat2_fp8_k {};
+    // e4m3 x e4m3 -> f32 granularities of the flash attention workgroup (128 invocations), 0 if unsupported
+    uint32_t coopmat2_fa_fp8_m {};
+    uint32_t coopmat2_fa_fp8_n {};
+    uint32_t coopmat2_fa_fp8_k {};
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
