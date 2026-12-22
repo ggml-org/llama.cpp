@@ -708,18 +708,20 @@ struct test_argmax : public test_case {
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
     const bool non_cont;
+    const bool all_nan;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
+        return VARS_TO_STR5(type, ne, neg_inf, non_cont, all_nan);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
             bool neg_inf = false,
-            bool non_cont = false)
-        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
+            bool non_cont = false,
+            bool all_nan = false)
+        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont), all_nan(all_nan) {}
 
-    bool run_whole_graph() override { return neg_inf; }
+    bool run_whole_graph() override { return neg_inf || all_nan; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = non_cont
@@ -745,8 +747,8 @@ struct test_argmax : public test_case {
             if (t->view_src != NULL || t->op != GGML_OP_NONE) {
                 continue;
             }
-            if (neg_inf && strcmp(t->name, "a") == 0) {
-                std::vector<float> data(ggml_nelements(t), -INFINITY);
+            if ((neg_inf || all_nan) && strcmp(t->name, "a") == 0) {
+                std::vector<float> data(ggml_nelements(t), all_nan ? NAN : -INFINITY);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_F32) {
                 // initialize with unique values to avoid ties
@@ -765,7 +767,7 @@ struct test_argmax : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
-        if (neg_inf) {
+        if (neg_inf || all_nan) {
             for (size_t i = 0; i < n; i++) {
                 if (a[i] < 0.0f || a[i] >= (float) ne[0] || b[i] < 0.0f || b[i] >= (float) ne[0]) {
                     return INFINITY;
@@ -4205,6 +4207,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
 
