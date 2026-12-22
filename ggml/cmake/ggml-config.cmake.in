@@ -122,7 +122,7 @@ endif()
 # Resolve FreeRKNPU after GGML_INCLUDE_DIR and GGML_LIB_DIR are set.
 # find_dependency() overwrites PACKAGE_PREFIX_DIR with the FreeRKNPU prefix.
 if (NOT GGML_SHARED_LIB AND GGML_FREERKNPU)
-    find_dependency(freerknpu 0.2.1 EXACT CONFIG)
+    find_dependency(freerknpu 0.3.0 CONFIG)
     set(GGML_FREERKNPU_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:freerknpu::freerknpu>)
 endif()
 

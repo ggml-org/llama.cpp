@@ -14,9 +14,9 @@ FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs thro
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`) |
 
-Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for FreeRKNPU revision a803275](https://github.com/allbilly/freerknpu/actions/runs/49779174358) passed the llama.cpp integration tests on both drivers with [adapter revision aaf2175cf](https://github.com/allbilly/llama.cpp/commit/aaf2175cf9dc4e7d7c4b9524d1d237378e980ece).
+Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for FreeRKNPU revision 73e634f](https://github.com/allbilly/freerknpu/actions/runs/51018490412) passed the llama.cpp integration tests on both drivers with [adapter revision 3688d7f62](https://github.com/allbilly/llama.cpp/commit/3688d7f62ea1a9aaa145dc78fa22491c15787018).
 
-If the runtime cannot open a supported NPU device, GGML registers no FreeRKNPU device.
+GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable or another process holds an exclusive lock.
 
 ## Supported Data Types and Operations
 
@@ -60,6 +60,8 @@ sudo apt-get update && sudo apt-get install -y libdrm-dev
 Build and install a matching [freerknpu](https://github.com/allbilly/freerknpu) checkout from its parent directory:
 
 ```sh
+git clone https://github.com/allbilly/freerknpu.git
+git -C freerknpu checkout --detach 73e634fcfb12da14c302e9c4f4125ce687735d55
 cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
@@ -112,4 +114,4 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 - Only F16 weights are offloaded (`Q8_0` and other quantized models fall back to the CPU).
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
 - If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy and compares it before reuse to detect host writes. Other buffer types and usages use `freerknpu_matmul` without caching.
-- `FREERKNPU_DRIVER=rknpu-exclusive` holds an exclusive lock on the vendor NPU device, preventing a second process from opening it concurrently.
+- `FREERKNPU_DRIVER=rknpu-exclusive` holds an advisory lock for the session. Other FreeRKNPU processes can open the device but must wait to submit work in shared mode. A competing exclusive lock request fails.
