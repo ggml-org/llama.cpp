@@ -1675,7 +1675,6 @@ static common_chat_dialect_spec common_chat_templates_apply_jinja(const struct c
         common_chat_dialect_spec spec;
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
-        spec.dialect                   = "Content-only";
         spec.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
         spec.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         spec.parser                    = std::make_shared<common_chat_peg_parser>(
@@ -1703,7 +1702,6 @@ static common_chat_dialect_spec common_chat_templates_apply_jinja(const struct c
         LOG_DBG("%s: using differential autoparser\n", __func__);
         const auto & autoparser = *tmpl.analysis;
         auto spec = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
-        spec.dialect = "Autoparser";
 
         common_chat_msg_delimiters delimiters;
         if (!autoparser.assistant_start.empty()) {
@@ -1985,7 +1983,6 @@ common_chat_session::common_chat_session(common_chat_dialect_spec           spec
     result.role = "assistant";
     if (!this->spec.parser) {
         this->spec.parser = default_chat_parser();
-        this->spec.dialect = "Content-only";
     }
 
     if (vocab) {

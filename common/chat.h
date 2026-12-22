@@ -362,8 +362,10 @@ class common_chat_parser {
 
 using common_chat_parser_ptr = std::shared_ptr<const common_chat_parser>;
 
+constexpr const char * COMMON_CHAT_DIALECT_CONTENT_ONLY = "Content-only";
+
 struct common_chat_dialect_spec {
-    std::string                         dialect = "Content-only";
+    std::string                         dialect = COMMON_CHAT_DIALECT_CONTENT_ONLY;
     common_chat_prompt                  prompt;
     std::string                         grammar;
     bool                                grammar_lazy         = false;

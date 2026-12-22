@@ -122,7 +122,7 @@ struct task_params {
     server_control_response control_response;
 
     // reported in generation_settings, parsing itself is owned by the chat session
-    std::string             chat_dialect     = "Content-only";
+    std::string             chat_dialect     = COMMON_CHAT_DIALECT_CONTENT_ONLY;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
 
     // message spans for checkpointing
