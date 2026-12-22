@@ -26,7 +26,7 @@ FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [.
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
 | `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N=1..UINT32_MAX`, `K=1..4096` |
 
-`libfreerknpu` handles tiling (`N > 4096`) and alignment padding. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
+The table shows the default runtime limits. The backend calls `freerknpu_supports_matmul` to check the installed library's limits. The library handles tiling and alignment padding. Activations outside the finite F16 range fail at execution time. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
 
 ## CMake Options
 
@@ -51,16 +51,15 @@ With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_A
 
 ## 1. Install FreeRKNPU Runtime
 
-The backend requires the `freerknpu` CMake package version `0.2.1` exactly. On Debian or Ubuntu, install the DRM headers first:
+The backend requires the `freerknpu` CMake package version `0.3.0` exactly. On Debian or Ubuntu, install the DRM headers first:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y libdrm-dev
 ```
 
-Build and install [freerknpu](https://github.com/allbilly/freerknpu):
+Build and install a matching [freerknpu](https://github.com/allbilly/freerknpu) checkout from its parent directory:
 
 ```sh
-git clone --branch v0.2.1 --depth 1 https://github.com/allbilly/freerknpu
 cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build

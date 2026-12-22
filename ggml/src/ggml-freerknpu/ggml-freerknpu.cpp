@@ -4,6 +4,7 @@
 
 #include <freerknpu.h>
 
+#include <cerrno>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -282,9 +283,8 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
         return false;
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
-    return m >= 1 && m <= 512 && n >= 1 && n <= UINT32_MAX && k >= 1 && k <= 4096 &&
-           static_cast<uint64_t>(n) <= SIZE_MAX / (static_cast<size_t>(k) * sizeof(ggml_fp16_t)) &&
-           static_cast<uint64_t>(n) <= SIZE_MAX / (static_cast<size_t>(m) * sizeof(float)) &&
+    return m >= 1 && m <= UINT32_MAX && n >= 1 && n <= UINT32_MAX && k >= 1 && k <= UINT32_MAX &&
+           freerknpu_supports_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) &&
            a->ne[0] == k && op->ne[0] == n && op->ne[1] == m &&
            ggml_is_matrix(w) && ggml_is_matrix(a) && ggml_is_matrix(op) &&
            ggml_is_contiguous(w) && ggml_is_contiguous(a) && ggml_is_contiguous(op);
@@ -492,8 +492,14 @@ static const char * ggml_backend_freerknpu_reg_get_name(ggml_backend_reg_t) {
 }
 
 static size_t ggml_backend_freerknpu_reg_get_device_count(ggml_backend_reg_t) {
-    static const size_t count = acquire_device() ? 1 : 0;
-    return count;
+    static const int status = [] {
+        const int rc = freerknpu_probe();
+        if (rc && rc != -ENODEV) {
+            GGML_LOG_ERROR("FreeRKNPU: device probe failed (%d)\n", rc);
+        }
+        return rc;
+    }();
+    return status == 0 ? 1 : 0;
 }
 
 static ggml_backend_dev_t ggml_backend_freerknpu_reg_get_device(ggml_backend_reg_t, size_t index);

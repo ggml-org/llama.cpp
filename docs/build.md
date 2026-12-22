@@ -915,7 +915,7 @@ Check [README.md](./backend/snapdragon/README.md) for target specific build and 
 
 ## FreeRKNPU
 
-FreeRKNPU offloads `MUL_MAT` with F16 weights to the Rockchip RK3588 and RK3588S NPUs through the external [FreeRKNPU v0.2.1 runtime](https://github.com/allbilly/freerknpu/tree/v0.2.1). Install the runtime and its CMake package, then configure:
+FreeRKNPU offloads `MUL_MAT` with F16 weights to the Rockchip RK3588 and RK3588S NPUs through the external [FreeRKNPU runtime](https://github.com/allbilly/freerknpu). Install version `0.3.0` and its CMake package, then configure:
 
 ```bash
 cmake -B build -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH=/path/to/freerknpu
