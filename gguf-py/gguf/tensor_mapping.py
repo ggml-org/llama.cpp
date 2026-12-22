@@ -2514,6 +2514,7 @@ class TensorNameMap:
             "model.vision_tower.vision_model.post_layernorm", # Granite4Vision
             "vision_tower.vision_model.post_layernorm",
             "model.vision_tower.post_layernorm", # minicpmv4_6
+            "vpm.post_layernorm", # minicpmo5_5
             "model.vision_model.post_layernorm", # SmolVLM
             "vision_model.layernorm_post", # llama4
             "visual.merger.ln_q", # qwen2vl
@@ -2549,6 +2550,7 @@ class TensorNameMap:
             "vision_tower.merger.ln_q", # dots.ocr
             "vision_encoder.adapter.ln_q", # dots3note
             "model.merger.mlp.0.pre_norm", # minicpmv4_6
+            "resampler.mlp.0.pre_norm", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_SOFT_EMB_NORM: (
@@ -2644,34 +2646,42 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_MERGER_LN1: (
             "model.vision_tower.vit_merger.layer_norm1", # minicpmv4_6
+            "vpm.vit_merger.layer_norm1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_Q: (
             "model.vision_tower.vit_merger.self_attn.q_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.q_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_K: (
             "model.vision_tower.vit_merger.self_attn.k_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.k_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_V: (
             "model.vision_tower.vit_merger.self_attn.v_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.v_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_O: (
             "model.vision_tower.vit_merger.self_attn.out_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.out_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_LN: (
             "model.vision_tower.vit_merger.pre_norm", # minicpmv4_6
+            "vpm.vit_merger.pre_norm", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_UP: (
             "model.vision_tower.vit_merger.linear_1", # minicpmv4_6
+            "vpm.vit_merger.linear_1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_DOWN: (
             "model.vision_tower.vit_merger.linear_2", # minicpmv4_6
+            "vpm.vit_merger.linear_2", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_SAM_POS_EMBD: (
@@ -2742,12 +2752,14 @@ class TensorNameMap:
             "model.vision.linear_proj.dense_h_to_4h", # cogvlm
             "visual.merger.up_proj", # glm4v
             "model.merger.mlp.0.linear_1", # minicpmv4_6
+            "resampler.mlp.0.linear_1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_DOWN: (
             "model.vision.linear_proj.dense_4h_to_h", # cogvlm
             "visual.merger.down_proj", # glm4v
             "model.merger.mlp.0.linear_2", # minicpmv4_6
+            "resampler.mlp.0.linear_2", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_GATE: (
