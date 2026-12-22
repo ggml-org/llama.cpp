@@ -1176,6 +1176,7 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
     galloc->alloc_gen = galloc->pool->gen;
 
+    ggml_gallocr_t cur_prev = ggml_gallocr_cur;
     ggml_gallocr_cur = galloc;
 
     // allocate the graph tensors from the previous assignments
@@ -1199,7 +1200,7 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
     }
 
-    ggml_gallocr_cur = NULL;
+    ggml_gallocr_cur = cur_prev;
 
     return true;
 }

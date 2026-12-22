@@ -1554,6 +1554,56 @@ static void test_meta_shared_buffers() {
     GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_b) == GGML_STATUS_SUCCESS);
 }
 
+// source tensor kept alive by graph_optimize, its views are mapped in the compute container of the source buffer
+static ggml_tensor * test_meta_source_tensor = nullptr;
+
+static void test_meta_graph_optimize_source_dep(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(graph->n_nodes > 0);
+    params->add_alloc_dep(params->user_data, test_meta_source_tensor, graph->nodes[graph->n_nodes - 1]);
+}
+
+static void test_meta_source_views() {
+    static int ud = 0;
+
+    dummy_backend sub = dummy_backend_init(SIZE_MAX);
+    sub.context->backend.iface.graph_optimize = test_meta_graph_optimize_source_dep;
+    dummy_meta    meta = dummy_meta_init(sub, &ud);
+    dummy_backend cpu  = dummy_backend_init(SIZE_MAX);
+
+    ggml_init_params params{};
+    params.mem_size = 8 * ggml_tensor_overhead();
+    params.no_alloc = true;
+
+    ggml_context *   ctx_w     = ggml_init(params);
+    ggml_context_ptr ctx_w_ptr(ctx_w);
+    test_meta_source_tensor = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 4);
+
+    ggml_tensor *            tensors[1] = { test_meta_source_tensor };
+    ggml_backend_buffer_ptr  weight_buf(ggml_backend_buft_alloc_buffer_n(meta.buft, tensors, 1));
+    GGML_ASSERT(weight_buf);
+
+    ggml_backend_ptr       backend(ggml_backend_dev_init(meta.dev, nullptr));
+    ggml_backend_sched_ptr sched = make_meta_sched(backend.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+    ggml_backend_sched_set_tensor_backend(sched.get(), test_meta_source_tensor, backend.get());
+
+    // more builds than the compute ctx of the source buffer holds views, the views of a graph must be freed when the next is computed
+    for (int i = 0; i < 512; i++) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+
+        ggml_tensor * in  = make_input_with_size(ctx, 16);
+        ggml_tensor * out = ggml_add(ctx, in, test_meta_source_tensor);
+        ggml_backend_sched_set_tensor_backend(sched.get(), in, backend.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, backend.get());
+        ggml_build_forward_expand(graph, out);
+
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+    }
+
+    test_meta_source_tensor = nullptr;
+}
+
 static void test_meta_buffer_reset() {
     static int ud[2] = { 0, 0 };
 
@@ -1611,6 +1661,7 @@ int main() {
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
     run("test_meta_shared_buffers", test_meta_shared_buffers);
     run("test_meta_buffer_reset", test_meta_buffer_reset);
+    run("test_meta_source_views", test_meta_source_views);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

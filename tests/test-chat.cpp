@@ -2257,21 +2257,40 @@ static void test_convert_transcriptions_to_chatcmpl() {
 
     assert_equals((size_t)1, out_files.size());
 
-    // a supplied language must not be appended back into the user turn
-    {
-        json input_lang = json::parse(R"({
-            "model": "qwen3-asr",
-            "prompt": "previous segment transcript",
-            "language": "ja"
-        })");
+    // a supplied language must not be appended back into the user turn, a known one starts the assistant turn
+    auto convert_lang = [&](const std::string & language, bool force_pure_content = false) {
+        json input_lang = {
+            { "model", "qwen3-asr" },
+            { "prompt", "previous segment transcript" },
+            { "language", language },
+            { "add_generation_prompt", "true" },
+            { "reasoning_format", "none" },
+        };
         std::vector<raw_buffer> out_files_lang;
-        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
-        const auto & messages_lang = result_lang.at("messages");
-        assert_equals((size_t)2, messages_lang.size());
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang, force_pure_content);
+        const json & messages_lang = result_lang.at("messages");
         assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
         const auto user_lang = content_text(messages_lang[1].at("content"));
         assert_not_contains(user_lang, "previous segment transcript");
         assert_not_contains(user_lang, "language");
+        return result_lang;
+    };
+    for (const auto & [language, name] : std::vector<std::pair<std::string, std::string>>{
+             { "ja", "Japanese" }, { "en-US", "English" }, { "Cantonese", "Cantonese" } }) {
+        const json result_lang = convert_lang(language);
+        const json & messages_lang = result_lang.at("messages");
+        assert_equals((size_t)3, messages_lang.size());
+        assert_equals(std::string("assistant"), messages_lang[2].at("role").get<std::string>());
+        assert_equals("language " + name + "<asr_text>", messages_lang[2].at("content").get<std::string>());
+        // the prefix is continued, whatever the client sends
+        assert_equals(true, result_lang.at("continue_final_message").get<bool>());
+        assert_equals(false, result_lang.at("add_generation_prompt").get<bool>());
+        assert_equals(std::string("auto"), result_lang.at("reasoning_format").get<std::string>());
+    }
+    // an unsupported language, or the pure content parser, is left to detection
+    for (const auto & result_lang : { convert_lang("xx"), convert_lang("en", true) }) {
+        assert_equals((size_t)2, result_lang.at("messages").size());
+        assert_equals(false, result_lang.contains("continue_final_message"));
     }
 
     // no prompt means no system message and an audio-only user turn
@@ -7693,6 +7712,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_NONE)
             .expect_content("language English<asr_text>Hello")
             .run();
+
+        // a forced language is a prefill of the assistant turn, as /v1/audio/transcriptions sends it
+        const common_chat_msg forced_language = simple_assist_msg("language English<asr_text>");
+        tst.test("Hello")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, forced_language })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect(simple_assist_msg("Hello", "language English"))
+            .run();
     }
 
     // Mistral Small 3.2 - FUNC_BRACKET_TAG format: [TOOL_CALLS]func_name[CALL_ID]id[ARGS]{...}
@@ -10031,8 +10060,12 @@ static void test_reasoning_effort_caps() {
 
     assert_supports_effort("models/templates/deepseek-ai-DeepSeek-V4.jinja", true);
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
+    assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
+    assert_supports_effort("models/templates/muse-spark.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
+    assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
+    assert_supports_effort("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", true);
     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
@@ -10043,17 +10076,18 @@ static void test_reasoning_effort_caps() {
         assert_equals(json(expected).dump(), common_chat_templates_get_caps(tmpls.get()).at("reasoning_effort_levels").dump());
     };
 
-    const std::vector<std::string> all_levels = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
-
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4.jinja", { "max" });
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", { "high", "max" });
     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
-    assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
+    assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
+    assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
-    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
+    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "none", "low", "medium", "high" });
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
@@ -10065,8 +10099,13 @@ static void test_reasoning_effort_caps() {
 
     assert_effort_rejected("models/templates/IFM-K2-Horizon.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
+    assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-spark.jinja", {});
+    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.jinja", {});
-    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", {});
     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
 }
 

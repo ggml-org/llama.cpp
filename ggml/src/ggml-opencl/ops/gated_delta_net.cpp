@@ -111,13 +111,15 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
         std::string opts = compile_opts;
         opts += " -DS_V=128 -DNCOL=" + std::to_string(backend_ctx->gdn_chunk_ncol);
         // Not fatal: a compiler that rejects these kernels only loses the chunked path.
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device,
+        // Two kernels in one program: not built where each program must hold one kernel.
+        cl_program prog = backend_ctx->split_kernel_programs ? nullptr :
+                          build_program_from_source_ex(backend_ctx->context, backend_ctx->device,
                                                        kernel_src.c_str(), opts, /*fatal=*/false, "gated_delta_net_chunk");
         if (prog != nullptr) {
             CL_CHECK((backend_ctx->gated_delta_net.kernel_gdn_chunk_prep = clCreateKernel(prog, "kernel_gdn_chunk_prep", &err), err));
             CL_CHECK((backend_ctx->gated_delta_net.kernel_gdn_chunk_scan = clCreateKernel(prog, "kernel_gdn_chunk_scan", &err), err));
             CL_CHECK(clReleaseProgram(prog));
-        } else {
+        } else if (!backend_ctx->split_kernel_programs) {
             GGML_LOG_WARN("ggml_opencl: gated_delta_net_chunk did not build; the chunked prefill path is off\n");
         }
         GGML_LOG_CONT(".");

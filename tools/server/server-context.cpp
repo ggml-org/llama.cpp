@@ -6560,7 +6560,8 @@ void server_routes::init_routes() {
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            meta->chat_params.force_pure_content);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

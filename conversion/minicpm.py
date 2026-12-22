@@ -78,7 +78,10 @@ class MiniCPM5MoEModel(TextModel):
         self.gguf_writer.add_rope_dimension_count(head_dim)
         self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
         self.gguf_writer.add_expert_shared_count(self.hparams["n_shared_experts"])
-        self.gguf_writer.add_leading_dense_block_count(self.hparams["first_k_dense_replace"])
+        n_dense_lead = self.hparams.get("first_k_dense_replace", 0)
+        if (mlp_layer_types := self.hparams.get("mlp_layer_types")) is not None:
+            n_dense_lead = next((i for i, t in enumerate(mlp_layer_types) if t != "dense"), len(mlp_layer_types))
+        self.gguf_writer.add_leading_dense_block_count(n_dense_lead)
         self.gguf_writer.add_expert_weights_norm(self.hparams.get("norm_topk_prob", True))
         self.gguf_writer.add_expert_weights_scale(self.hparams["routed_scaling_factor"])
 

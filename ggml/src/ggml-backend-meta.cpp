@@ -484,17 +484,22 @@ struct ggml_backend_meta_buffer_context {
         if (ic == compute_container.end()) {
             return nullptr;
         }
-        return &ic->second->simple_tensors.find(tensor)->second;
+        auto it_c = ic->second->simple_tensors.find(tensor);
+        GGML_ASSERT(it_c != ic->second->simple_tensors.end());
+        return &it_c->second;
     }
 
     // the containers that hold the mapping of a tensor, NULL if it has none
-    ggml_backend_meta_compute_containers * find_compute_containers(const ggml_tensor * tensor) {
+    ggml_backend_meta_compute_containers * find_compute_containers(const ggml_tensor * tensor, const void ** owner = nullptr) {
         auto ic = compute_container.find(tensor);
         if (ic == compute_container.end()) {
             return nullptr;
         }
         for (auto & entry : compute) {
             if (&entry.second.stc[0] == ic->second || &entry.second.stc[1] == ic->second) {
+                if (owner != nullptr) {
+                    *owner = entry.first;
+                }
                 return &entry.second;
             }
         }
@@ -1588,9 +1593,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
     containers.index = containers.index_next;
 
     ggml_backend_meta_simple_tensor_container & stc = containers.stc[containers.index];
-    ggml_backend_meta_buffer_init_tensor_impl(stc, tensor);
-    buf_ctx->compute_container[tensor] = &stc;
-    return GGML_STATUS_SUCCESS;
+    const enum ggml_status status = ggml_backend_meta_buffer_init_tensor_impl(stc, tensor);
+    if (status == GGML_STATUS_SUCCESS) {
+        buf_ctx->compute_container[tensor] = &stc;
+    }
+    return status;
 }
 
 static void ggml_backend_meta_buffer_memset_tensor(
@@ -2083,6 +2090,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         GGML_ASSERT(meta_buf_ctx->bufs[i]);
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }
+    // the reset of the sub-buffers is known only once they are allocated
     meta_buf->iface = ggml_backend_meta_buffer_get_iface(meta_buf_ctx);
     return meta_buf;
 }
@@ -2326,6 +2334,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     if (needs_rebuild) {
         std::set<ggml_backend_buffer_t> used_buffers;
         std::set<ggml_backend_meta_compute_containers *> rotated;
+        std::set<const void *> owners;
         auto rotate = [&](ggml_backend_meta_buffer_context * buf_ctx, ggml_backend_meta_compute_containers & containers) {
             if (rotated.insert(&containers).second) {
                 buf_ctx->rotate_compute_containers(containers);
@@ -2338,8 +2347,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             used_buffers.insert(tensor->buffer);
 
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
-            if (ggml_backend_meta_compute_containers * containers = buf_ctx->find_compute_containers(tensor)) {
+            const void * owner = nullptr;
+            if (ggml_backend_meta_compute_containers * containers = buf_ctx->find_compute_containers(tensor, &owner)) {
                 rotate(buf_ctx, *containers);
+                if (owner != nullptr) {
+                    owners.insert(owner);
+                }
             }
         };
         for (int i = 0; i < cgraph->n_leafs; i++) {
@@ -2347,10 +2360,24 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         for (int i = 0; i < cgraph->n_nodes; i++) {
             add_tensor(cgraph->nodes[i]);
+            // the scheduler can allocate views of the sources that are not nodes of this graph,
+            //     e.g. the alloc_dep nodes for the weights, which would otherwise never be freed
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const ggml_tensor * src = cgraph->nodes[i]->src[j];
+                if (src != nullptr && ggml_backend_buffer_is_meta(src->buffer)) {
+                    used_buffers.insert(src->buffer);
+                }
+            }
         }
         // free the previous graphs of the allocators that mapped this graph, and the views created outside an allocation
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+            for (const void * owner : owners) {
+                auto it = buf_ctx->compute.find(owner);
+                if (it != buf_ctx->compute.end()) {
+                    rotate(buf_ctx, it->second);
+                }
+            }
             auto it = buf_ctx->compute.find(nullptr);
             if (it != buf_ctx->compute.end()) {
                 rotate(buf_ctx, it->second);
