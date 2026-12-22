@@ -989,7 +989,6 @@ std::unique_ptr<common_chat_peg_mapper> common_chat_peg_parser::make_mapper(comm
 
 common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
                                               bool                      is_partial,
-                                              const std::string &       dialect,
                                               bool                      debug) const {
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
@@ -1017,10 +1016,9 @@ common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
             }
             return msg;
         }
-        const char * name = dialect.empty() ? "PEG" : dialect.c_str();
-        LOG_WRN("%s: unparsed %s output: %s\n", __func__, name, ctx.input.substr(parse_result.end).c_str());
-        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, name, ctx.input.c_str());
-        throw std::runtime_error(std::string("The model produced output that does not match the expected ") + name + " format");
+        LOG_WRN("%s: unparsed output: %s\n", __func__, ctx.input.substr(parse_result.end).c_str());
+        LOG_DBG("%s: full output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, ctx.input.c_str());
+        throw std::runtime_error("The model produced output that does not match the expected format");
     }
 
     common_chat_msg msg;

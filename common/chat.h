@@ -369,8 +369,7 @@ class common_chat_parser {
 
     virtual common_chat_msg parse(const common_chat_input & input,
                                   bool                      is_partial,
-                                  const std::string &       dialect = "",
-                                  bool                      debug   = false) const = 0;
+                                  bool                      debug = false) const = 0;
 };
 
 using common_chat_parser_ptr = std::shared_ptr<const common_chat_parser>;

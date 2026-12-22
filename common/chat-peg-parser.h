@@ -40,8 +40,7 @@ class common_chat_peg_parser : public common_chat_parser {
 
     common_chat_msg parse(const common_chat_input & input,
                           bool                      is_partial,
-                          const std::string &       dialect = "",
-                          bool                      debug   = false) const override;
+                          bool                      debug = false) const override;
 
   protected:
     virtual std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const;

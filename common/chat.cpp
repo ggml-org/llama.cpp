@@ -2040,7 +2040,7 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto parsed = opts.parser->parse(input, /* is_partial= */ true, opts.dialect, debug);
+    auto parsed = opts.parser->parse(input, /* is_partial= */ true, debug);
     if (!parsed.empty()) {
         result = std::move(parsed);
     }
@@ -2051,7 +2051,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto parsed = opts.parser->parse(input, /* is_partial= */ false, opts.dialect, debug);
+    auto parsed = opts.parser->parse(input, /* is_partial= */ false, debug);
     if (!parsed.empty()) {
         result = std::move(parsed);
     }
