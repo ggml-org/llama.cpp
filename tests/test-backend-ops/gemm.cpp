@@ -1621,6 +1621,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 1, 256));
     }
 
+    // Route 17 rows to every expert and cover all four MXFP4 block remainders.
+    for (int k : {160, 192, 224, 256}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 4, 4, false, 128, 17, k));
+    }
+
+    for (int n : {32, 33, 129}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 4, 4, true, 128, n, 224));
+    }
+
     // K-quant mat-vec with less superblocks per row than groups of threads, m = 70 leaves a partial last workgroup
     for (ggml_type type_a : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t k : {256, 512, 768}) {
@@ -2016,6 +2025,10 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
         }
     }
+
+    // Sparse MXFP4 prefill with 20 rows per expert on average.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 64, 10, true,  4096, 128,  768));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 64, 10, false,  768, 128, 4096));
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {

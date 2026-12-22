@@ -350,10 +350,11 @@ struct vk_matmul_pipeline_key {
     bool f16acc;
     bool stream_k = false;
     ggml_type type_d = GGML_TYPE_F32;
+    bool sparse = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d, sparse)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d, o.sparse);
     }
 };
 
