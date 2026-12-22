@@ -311,6 +311,20 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
                 if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
                     return BEST_FATTN_KERNEL_TILE;
                 }
+                // Xe-HPG (DG2): the GQA-optimised TILE path (ncols2=8, shares K/V over 8 query heads)
+                // is faster than VEC for quantized KV decode once the cache is long enough.
+                // Auto: TILE when n_kv >= min_kv (default 4096), VEC below.
+                // GGML_SYCL_FA_QUANT_DECODE_TILE=0/1 forces VEC/TILE.
+                const bool is_dg2 = arch == gpu_arch::intel_gpu_acm_g10 || arch == gpu_arch::intel_gpu_acm_g11 ||
+                                    arch == gpu_arch::intel_gpu_acm_g12;
+                if (is_dg2) {
+                    const int64_t min_kv = g_ggml_sycl_fa_quant_decode_tile_min_kv;
+                    const bool auto_tile = g_ggml_sycl_fa_quant_decode_tile < 0 && min_kv > 0 &&
+                                           K->ne[1] >= min_kv && gqa_opt_applies;
+                    if (g_ggml_sycl_fa_quant_decode_tile > 0 || auto_tile) {
+                        return BEST_FATTN_KERNEL_TILE;
+                    }
+                }
                 return BEST_FATTN_KERNEL_VEC;
             }
         }

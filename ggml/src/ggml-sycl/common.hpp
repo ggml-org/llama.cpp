@@ -166,6 +166,9 @@ extern int g_ggml_sycl_fa_onednn;
 extern int g_ggml_sycl_fa_onednn_max_kv;
 extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_dpas;
+// -1 = auto (Xe-HPG: TILE for quantized KV decode when n_kv >= g_ggml_sycl_fa_quant_decode_tile_min_kv), 0 = VEC, 1 = TILE
+extern int g_ggml_sycl_fa_quant_decode_tile;
+extern int g_ggml_sycl_fa_quant_decode_tile_min_kv;
 extern int g_ggml_sycl_lightning_indexer;
 enum ggml_sycl_lightning_indexer_xmx_type {
     GGML_SYCL_LIGHTNING_INDEXER_XMX_F32  = 1 << 0,
