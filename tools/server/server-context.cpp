@@ -4262,9 +4262,37 @@ private:
 
                         // a tree has one batch entry per node and is committed by cell, which needs a KV cache for itself
                         const int32_t n_tree = common_draft_tree_n();
-                        const bool use_tree = n_tree > 0 && slots.size() == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+
+                        // [glimmer-tree-auto-solo] 树模式要求本 slot 独占本轮 decode ubatch：
+                        // 树 mask 是 ubatch 级（llama_kv_cache::use_tree_mask 要求 ubatch.tree_parent、
+                        // n_tokens<=64、n_stream==1、swa STANDARD/NONE），启用树的 slot 不能与其它
+                        // slot 的 decode/draft token 或任何 prefill token 同批。
+                        // 判据（保守）：除本 slot 外没有任何处于 processing 的 slot（state != IDLE，
+                        // 覆盖 STARTED/PROCESSING_PROMPT/DONE_PROMPT/GENERATING/PREEMPTED/WAIT_OTHER）。
+                        // 本轮若有任何其它 slot 待处理 prompt（刚分配=STARTED、正在 prefill=PROCESSING_PROMPT、
+                        // 被打断待重算=PREEMPTED、等父/供体=WAIT_OTHER、prompt 完成待采样=DONE_PROMPT），
+                        // 或正在生成，则本 slot 本轮退回链模式。每步独立判定，无跨步残留。
+                        // env GLIMMER_TREE_AUTO_SOLO=1 开启；不设置时行为与原版逐位一致（仅 slots.size()==1）。
+                        static const bool tree_auto_solo =
+                            std::getenv("GLIMMER_TREE_AUTO_SOLO") != nullptr &&
+                            std::atoi(std::getenv("GLIMMER_TREE_AUTO_SOLO")) != 0;
+                        const bool tree_solo_ok = tree_auto_solo && std::none_of(slots.begin(), slots.end(),
+                            [&slot](const server_slot & other) {
+                                return &other != &slot && other.state != SLOT_STATE_IDLE;
+                            });
+                        const bool tree_slot_ok = slots.size() == 1 || tree_solo_ok;
+
+                        const bool use_tree = n_tree > 0 && tree_slot_ok && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                             common_speculative_get_synth_probs(spec.get()).empty();
+
+                        // [glimmer-tree-auto-solo] env 门控调试日志（GGML_TP2_DBG_TREE=1，默认关闭）：
+                        // 每步打印 use_tree 与 solo 判定，供验证脚本核对树/链切换
+                        if (getenv("GGML_TP2_DBG_TREE") != nullptr) {
+                            fprintf(stderr, "[tp2-tree] slot=%d use_tree=%d solo_ok=%d n_slots=%zu remain=%lld\n",
+                                slot.id, (int) use_tree, (int) tree_solo_ok, slots.size(),
+                                (long long) (slot.n_ctx - slot.prompt.n_tokens()));
+                        }
 
                         const auto & ent = slot.spec_entropy;
                         const size_t n_ent = std::min<size_t>(ent.size(), 8);
