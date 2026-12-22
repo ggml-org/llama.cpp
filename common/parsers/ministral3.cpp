@@ -72,6 +72,10 @@ common_chat_params ministral_3_dialect::init(
         "[ARGS]",
     };
 
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_USER, "[INST]" },
+    };
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 

@@ -9089,6 +9089,15 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "");
         check(tmpls, continuation_content(),   "[THINK]I'm thinking[/THINK]Hello, ");
         check(tmpls, continuation_reasoning(), "[THINK]I'm");
+
+        common_chat_templates_inputs delimiter_inputs;
+        delimiter_inputs.messages = { system_msg, message_user };
+        auto delimiter_params = common_chat_templates_apply(tmpls.get(), delimiter_inputs);
+        bool has_user_delimiter = false;
+        for (const auto & delimiter : delimiter_params.message_delimiters.delimiters) {
+            has_user_delimiter |= delimiter.role == COMMON_CHAT_ROLE_USER && delimiter.delimiter == "[INST]";
+        }
+        assert_equals(true, has_user_delimiter);
     }
 
     {
