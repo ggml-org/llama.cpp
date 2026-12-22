@@ -28,8 +28,8 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
             opts_r4 += " -DGGML_CL_ONLY=1";
         }
         cl_int err_r4 = CL_SUCCESS;
-        cl_program prog_r4 = build_program_from_source_ex(
-            backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts_r4,
+        cl_program prog_r4 = build_program_from_source(
+            backend_ctx, kernel_src.c_str(), opts_r4,
             /*fatal=*/false, "ssm_scan_r4");
         if (prog_r4) {
             cl_kernel k = clCreateKernel(prog_r4, "kernel_ssm_scan_f32_mamba2_d128_r4", &err_r4);

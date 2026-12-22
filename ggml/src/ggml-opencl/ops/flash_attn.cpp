@@ -727,10 +727,8 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_co
     const char * kernel_name = "flash_attn_f32_f16_q1_vec_mq_split_k_img";
     for (int nsg = 4; nsg >= 1; nsg /= 2) {
         const size_t wg = 64 * nsg;
-        cl_program prog = build_program_from_source_cached_ex(
-            backend_ctx, src.c_str(),
-            opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg),
-            /*fatal=*/false, "fa f32_f16 mq decode k_img", backend_ctx->queue);
+        const std::string opts_nsg = opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg);
+        cl_program prog = ggml_opencl_fa_build_optional(backend_ctx, src.c_str(), opts_nsg, "fa f32_f16 mq decode k_img");
         if (!prog) {
             continue;
         }
@@ -740,8 +738,10 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_co
         if (err != CL_SUCCESS) {
             continue;
         }
-        if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, kernel, wg, kernel_name, dk, dv)) {
-            clReleaseKernel(kernel);
+        ggml_opencl_fa_wg_keep keep;
+        kernel = ggml_opencl_fa_keep_if_fits(keep, backend_ctx, kernel, wg, kernel_name, dk, dv, src.c_str(), opts_nsg);
+        if (!kernel) {
+            ggml_opencl_fa_cache_unused_program(backend_ctx, src.c_str(), opts_nsg, keep.kept, keep.stable);
             continue;
         }
         fa.f32_f16_mq_decode_k_img[key] = kernel;
@@ -3826,8 +3826,8 @@ static void ggml_opencl_ensure_fa_sparse_kernels(ggml_backend_opencl_context * b
 #else
     const std::string kernel_src = read_file("flash_attn_sparse.cl");
 #endif
-    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                  compile_opts, /*fatal=*/false);
+    cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                compile_opts, /*fatal=*/false);
     if (prog != nullptr) {
         CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_compact = clCreateKernel(prog, "kernel_flash_attn_sparse_compact", &err), err));
         CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_gather = clCreateKernel(prog, "kernel_flash_attn_sparse_gather", &err), err));

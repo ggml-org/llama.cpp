@@ -24,7 +24,7 @@ std::string read_file(const std::string &path) {
 // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
 // for FA programs, do clFinish the queue to free up resources, then rebuild (up to 3x)
 // if retry_queue is provided
-cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
     cl_program p;
     char *program_log;
@@ -72,25 +72,31 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
     return NULL;
 }
 
-cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal) {
+static cl_program build_program_from_source_cached(ggml_backend_opencl_context * backend_ctx, const char * program_buffer, const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue, bool * cache_hit) {
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
-    cl_program p_cached = cl_program_cache_try_load(
+    cl_program p = cl_program_cache_try_load(
         backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
-    if (p_cached != nullptr) {
-        return p_cached;
+    const bool hit = p != nullptr;
+    if (!hit) {
+        p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal, tag, retry_queue);
+
+        // Best-effort save of the freshly-built binary (no-op if cache disabled).
+        if (p != nullptr) {
+            cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+        }
     }
-
-    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal);
-
-    // Best-effort save of the freshly-built binary (no-op if cache disabled).
-    if (p != nullptr) {
-        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+    if (cache_hit != nullptr) {
+        *cache_hit = hit;
     }
     return p;
+}
+
+cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+    return build_program_from_source_cached(backend_ctx, program_buffer, compile_opts, fatal, tag, retry_queue, nullptr);
 }
 
 cl_kernel cl_create_kernel_for(ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
@@ -111,21 +117,12 @@ cl_kernel cl_create_kernel_for(ggml_backend_opencl_context * backend_ctx, const 
 
 // Flash-attention programs are compiled lazily (first graph that needs a given DK/DV/variant), after
 // model load, so they used to bypass the on-disk program cache and recompile in every process.
-// Same cache and key as build_program_from_source(); keeps the clFinish+retry semantics of
-// build_program_from_source_ex() on a miss and never fails the build because of the cache.
-// With GGML_OPENCL_KERNEL_CACHE_DEBUG set it emits one "fa_cache HIT/MISS ms=.. tag=.." stderr line
-// per program so the host can report a gpu_fa_programs phase.
+// Same cache path and clFinish+retry semantics as build_program_from_source(), with optional
+// "fa_cache HIT/MISS ms=.. tag=.." stderr logging when GGML_OPENCL_KERNEL_CACHE_DEBUG is set.
 cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
     const auto t0 = std::chrono::steady_clock::now();
-    cl_program p = cl_program_cache_try_load(
-        backend_ctx->program_cache, backend_ctx->context, backend_ctx->device, program_buffer, compile_opts);
-    const bool hit = p != nullptr;
-    if (!hit) {
-        p = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, program_buffer, compile_opts, fatal, tag, retry_queue);
-        if (p != nullptr) {
-            cl_program_cache_try_save(backend_ctx->program_cache, p, backend_ctx->device, program_buffer, compile_opts);
-        }
-    }
+    bool hit = false;
+    cl_program p = build_program_from_source_cached(backend_ctx, program_buffer, compile_opts, fatal, tag, retry_queue, &hit);
     static const bool debug = [] { const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG"); return e && *e; }();
     if (debug) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
