@@ -2484,7 +2484,7 @@ static int test_quantizable_tool(const std::string & arch_filter, const int verb
                 continue;
             }
 
-            llama_model_quantize_params qparams = llama_model_quantize_default_params();
+            llama_model_quantize_params qparams = model_quantize_default_params();
             quantize_state_impl * qs_lib  = llama_quant_init(model.get(), &qparams);
             quantize_state_impl * qs_tool = quant_init(&attr, &qparams);
             for (const flags_t & f : flag_sets) {
