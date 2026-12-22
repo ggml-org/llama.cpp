@@ -596,6 +596,10 @@ static hash_exit_code_t gguf_hash(hash_params & hash_params) {
     ggml_free(ctx_data);
     gguf_free(ctx);
 
+    // no hash was generated, e.g. the xxh64 state could not be created
+    if (!hash_params.xxh64 && !hash_params.sha1 && !hash_params.sha256 && !hash_params.uuid) {
+        return HASH_EXIT_FAILURE;
+    }
 
     if (hash_params.manifest_is_usable) {
         // In hash verification mode
