@@ -1,6 +1,9 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 
 std::string read_file(const std::string &path) {
@@ -86,6 +89,32 @@ cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, 
     // Best-effort save of the freshly-built binary (no-op if cache disabled).
     if (p != nullptr) {
         cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+    }
+    return p;
+}
+
+// Flash-attention programs are compiled lazily (first graph that needs a given DK/DV/variant), after
+// model load, so they used to bypass the on-disk program cache and recompile in every process.
+// Same cache and key as build_program_from_source(); keeps the clFinish+retry semantics of
+// build_program_from_source_ex() on a miss and never fails the build because of the cache.
+// With GGML_OPENCL_KERNEL_CACHE_DEBUG set it emits one "fa_cache HIT/MISS ms=.. tag=.." stderr line
+// per program so the host can report a gpu_fa_programs phase.
+cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+    const auto t0 = std::chrono::steady_clock::now();
+    cl_program p = cl_program_cache_try_load(
+        backend_ctx->program_cache, backend_ctx->context, backend_ctx->device, program_buffer, compile_opts);
+    const bool hit = p != nullptr;
+    if (!hit) {
+        p = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, program_buffer, compile_opts, fatal, tag, retry_queue);
+        if (p != nullptr) {
+            cl_program_cache_try_save(backend_ctx->program_cache, p, backend_ctx->device, program_buffer, compile_opts);
+        }
+    }
+    static const bool debug = [] { const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG"); return e && *e; }();
+    if (debug) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "ggml_opencl: fa_cache %s ms=%.0f ok=%d tag=%s\n", hit ? "HIT" : "MISS", ms, p != nullptr ? 1 : 0, tag ? tag : "?");
+        fflush(stderr);
     }
     return p;
 }
