@@ -5,7 +5,7 @@
 #include <clocale>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>   /* abort() */
+#include <cstdlib>   /* exit() */
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -287,7 +287,7 @@ static void generate_uuidv5(const unsigned char sha1_digest[20], unsigned char u
     uuid[ 8] |= (0x8 << 4);
 }
 
-static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
+static hash_exit_code_t gguf_hash(hash_params & hash_params) {
     const std::string & fname = hash_params.input;
     struct ggml_context * ctx_data = NULL;
 
@@ -307,12 +307,13 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
     if (hash_params.xxh64) {
         xxh64_model_hash_state = XXH64_createState();
         if (xxh64_model_hash_state==NULL) {
-            abort();
+            fprintf(stderr, "%s: failed to create xxh64 state, skipping xxh64\n", __func__);
+            hash_params.xxh64 = false;
+        } else {
+            XXH64_hash_t const seed = 0;
+            // XXH64_reset never returns XXH_ERROR, despite the docs
+            XXH64_reset(xxh64_model_hash_state, seed);
         }
-
-        XXH64_hash_t const seed = 0;
-        // XXH64_reset never returns XXH_ERROR, despite the docs
-        XXH64_reset(xxh64_model_hash_state, seed);
     }
 
     // sha1 init
