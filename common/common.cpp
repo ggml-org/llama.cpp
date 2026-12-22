@@ -1319,11 +1319,14 @@ void common_moe_cache_fit(common_params & params) {
             if (n_ctx_auto) {
                 cparams.n_ctx = n_ctx_fit;
             }
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+            // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
+            common_fit_loaded loaded_main;
+            common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
             }
             m.dft_own.assign(m.devs.size(), 0);
 
@@ -1335,13 +1338,15 @@ void common_moe_cache_fit(common_params & params) {
                 if (spec_mtp) {
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
                 }
-                cparams_dft.n_rs_seq = 0;
-                cparams_dft.n_ctx    = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
+                cparams_dft.n_rs_seq  = 0;
+                cparams_dft.n_ctx     = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
+                // the context of some draft models (e.g. DFlash) cannot be created without it
+                cparams_dft.ctx_other = loaded_main.ctx.get();
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1429,22 +1434,24 @@ void common_moe_cache_fit(common_params & params) {
     const size_t size_user      = params.moe_cache_size;
 
     // the params as given, if no cache can be set up
-    const int32_t         n_ubatch_user  = params.n_ubatch;
-    const int32_t         n_batch_user   = params.n_batch;
-    const llama_load_mode load_mode_user = params.load_mode;
-    const float           cpu_share_user = params.moe_cache_cpu_share;
-    const int32_t         threads_user[] = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
+    const int32_t         n_ubatch_user     = params.n_ubatch;
+    const int32_t         n_batch_user      = params.n_batch;
+    const int32_t         n_ubatch_dft_user = params.speculative.draft.n_ubatch; // 0: the draft context has the ubatch of the main context
+    const llama_load_mode load_mode_user    = params.load_mode;
+    const float           cpu_share_user    = params.moe_cache_cpu_share;
+    const int32_t         threads_user[]    = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
     auto restore = [&]() {
         if (!placement_user && !tbo.empty()) {
             tbo[0] = { nullptr, nullptr };
         }
-        params.moe_cache_size            = size_user;
-        params.n_ubatch                  = n_ubatch_user;
-        params.n_batch                   = n_batch_user;
-        params.load_mode                 = load_mode_user;
-        params.moe_cache_cpu_share       = cpu_share_user;
-        params.cpuparams.n_threads       = threads_user[0];
-        params.cpuparams_batch.n_threads = threads_user[1];
+        params.moe_cache_size             = size_user;
+        params.n_ubatch                   = n_ubatch_user;
+        params.n_batch                    = n_batch_user;
+        params.speculative.draft.n_ubatch = n_ubatch_dft_user;
+        params.load_mode                  = load_mode_user;
+        params.moe_cache_cpu_share        = cpu_share_user;
+        params.cpuparams.n_threads        = threads_user[0];
+        params.cpuparams_batch.n_threads  = threads_user[1];
     };
 
     // without the cache first: what the model needs as it is
@@ -1500,6 +1507,8 @@ void common_moe_cache_fit(common_params & params) {
     // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
     // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
     // a draft context has compute buffers of its own when the cache keeps experts in those of the main context, which is taken as given for the larger ubatches
+    // its ubatch does not grow with the one of the main context, unless it is given: it has no MoE cache, so it uploads no experts per ubatch,
+    // and its larger compute buffers would take memory from the cache of the main context
     // a preset can set the ubatch and the batch size too
     static const int32_t n_ubatch_default = common_params().n_ubatch;
     static const int32_t n_batch_default  = common_params().n_batch;
@@ -1542,6 +1551,11 @@ void common_moe_cache_fit(common_params & params) {
     const int32_t b_base     = params.n_batch;
     if (ubatch_fit) {
         const int32_t ub_base   = params.n_ubatch;
+        // the draft context keeps this ubatch while the one of the main context is raised
+        // m is measured with it: a draft ubatch that is not given is the one of the main context
+        if ((has_draft || spec_mtp) && n_ubatch_dft_user == 0) {
+            params.speculative.draft.n_ubatch = ub_base;
+        }
         if (std::any_of(m.dft_own.begin(), m.dft_own.end(), [](int64_t v) { return v > 0; })) {
             lent = measure_lent(m);
         }
@@ -1578,6 +1592,10 @@ void common_moe_cache_fit(common_params & params) {
                 params.n_ubatch = ub_base;
                 params.n_batch  = b_base;
             }
+        }
+        if (params.n_ubatch == ub_base) {
+            // not raised: the draft ubatch stays as given
+            params.speculative.draft.n_ubatch = n_ubatch_dft_user;
         }
     }
     if (lent < 0) {
@@ -1695,6 +1713,7 @@ void common_moe_cache_fit(common_params & params) {
         }
     }
 
+    const bool  ub_dft_kept = params.speculative.draft.n_ubatch != n_ubatch_dft_user;
     std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
     if (ubatch_fit) {
         int64_t compute    = 0;
@@ -1705,8 +1724,9 @@ void common_moe_cache_fit(common_params & params) {
             experts   += (int64_t) m_cache.mem[i].moe_borrow;
             dft_shared = dft_shared || m_cache.dft_own[i] > 0;
         }
-        line_ubatch = string_format("%d%s (%" PRId64 " MiB of compute buffers on the devices%s%s)", params.n_ubatch,
-            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "", compute/MiB,
+        line_ubatch = string_format("%d%s%s (%" PRId64 " MiB of compute buffers on the devices%s%s)", params.n_ubatch,
+            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "",
+            ub_dft_kept ? string_format(", the draft context keeps %d", params.speculative.draft.n_ubatch).c_str() : "", compute/MiB,
             dft_shared ? ", shared with the draft context" : "",
             experts > 0 ? string_format(", the cache keeps %" PRId64 " MiB of experts in them during generation", experts/MiB).c_str() : "");
     }
@@ -1718,10 +1738,11 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_user ? "" : "-cmoe ",
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_user ? "" : "-cmoe ",
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
-        params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "");
+        params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "",
+        ub_dft_kept ? string_format(" --spec-draft-n-ubatch %d", params.speculative.draft.n_ubatch).c_str() : "");
     if (tune_hint) {
         const double part = host_experts > 0 ? (double) ((int64_t) params.moe_cache_size + std::max<int64_t>(lent, 0))/(double) host_experts : 1.0;
         LOG_INF("%s: the cache holds %.0f%% of the %s in the CPU: --moe-cache-cpu-share may be faster on this machine, "
