@@ -5107,10 +5107,8 @@ static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
     // registered once the driver is loaded, so that the device is destroyed before the driver cleans up at exit
-    static const int registered = std::atexit([] {
-        auto * reg_ctx = static_cast<ggml_backend_webgpu_reg_context *>(ggml_backend_webgpu_reg()->context);
-        reg_ctx->webgpu_global_ctx->device.Destroy();
-    });
+    static auto * const global_ctx = ctx->webgpu_global_ctx.get();
+    static const int    registered = std::atexit([] { global_ctx->device.Destroy(); });
     GGML_UNUSED(registered);
 #endif
 
