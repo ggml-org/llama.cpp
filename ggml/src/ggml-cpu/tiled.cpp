@@ -93,21 +93,21 @@ template void ggml_tiled_run_microtile_generic<16, false, 4, true>(const tiled_t
 template void ggml_tiled_run_microtile_generic<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
-void ggml_tiled_unpk_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
+void ggml_tiled_unpack_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
 template <int S>
-void ggml_tiled_unpk_2bit_generic(const uint8_t * src, uint8_t * dst) {
+void ggml_tiled_unpack_2bit_generic(const uint8_t * src, uint8_t * dst) {
     for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> S) & 3); }
 }
 template <int S, int D, int M>
-void ggml_tiled_unpk_or_generic(uint8_t * dst, const uint8_t * src) {
+void ggml_tiled_unpack_or_generic(uint8_t * dst, const uint8_t * src) {
     for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> S) & M) << D)); }
 }
 void ggml_tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
     for (int j = 0; j < 16; j++) { dst[j] = lut[src[j]]; }
 }
-void ggml_tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+void ggml_tiled_unpack_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
                               const uint8_t signs[4], uint8_t * dst32) {
     const uint64_t g[4] = { g0, g1, g2, g3 };
     for (int l = 0; l < 4; l++) {
@@ -118,37 +118,37 @@ void ggml_tiled_unpk_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint6
         }
     }
 }
-void ggml_tiled_unpk_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst) {
+void ggml_tiled_unpack_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst) {
     for (int j = 0; j < 8; j++) { dst[j] = (uint8_t) (128 + (int) delta + 8 * (int8_t) src[j]); }
 }
 
-template void ggml_tiled_unpk_2bit_generic<0>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpk_2bit_generic<2>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpk_2bit_generic<4>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpk_2bit_generic<6>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpack_2bit_generic<0>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpack_2bit_generic<2>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpack_2bit_generic<4>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_unpack_2bit_generic<6>(const uint8_t * src, uint8_t * dst);
 
-template void ggml_tiled_unpk_or_generic<0, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<1, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<2, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<3, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<4, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<5, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<6, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<7, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<0, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<1, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<2, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<3, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<4, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<5, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<6, 4, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<7, 4, 1>(uint8_t * dst, const uint8_t * src);
 
-template void ggml_tiled_unpk_or_generic<0, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<2, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<4, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<6, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<0, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<2, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<4, 4, 3>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<6, 4, 3>(uint8_t * dst, const uint8_t * src);
 
-template void ggml_tiled_unpk_or_generic<0, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<1, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<2, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<3, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<4, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<5, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<6, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpk_or_generic<7, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<0, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<1, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<2, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<3, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<4, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<5, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<6, 2, 1>(uint8_t * dst, const uint8_t * src);
+template void ggml_tiled_unpack_or_generic<7, 2, 1>(uint8_t * dst, const uint8_t * src);
 
 template <int SUBBLK>
 void ggml_tiled_repack_src0_generic(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
