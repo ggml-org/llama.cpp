@@ -1616,40 +1616,52 @@ static void test_set_sampler_reserve(const test_params & params) {
         return llama_sampler_ptr(chain);
     };
 
+    // seq 1 also has a sampler in the first reserve, like the slots of a server after its warm-up
     llama_sampler_ptr chain_a = make_chain(token_a, 0);
-    std::vector<llama_sampler_seq_config> backend_sampler_configs = {{ seq_id, chain_a.get() }};
-    test_context test_ctx(params, backend_sampler_configs);
+    llama_sampler_ptr chain_1 = make_chain(token_a, 0);
+    std::vector<llama_sampler_seq_config> backend_sampler_configs = {{ seq_id, chain_a.get() }, { 1, chain_1.get() }};
+    test_context test_ctx(params, backend_sampler_configs, 2, 0, 4);
     llama_context * ctx = test_ctx.ctx.get();
 
     llama_log_set(count_sched_reserve, nullptr);
-
-    GGML_ASSERT(test_ctx.decode({{seq_id, "Hello"}}));
-    GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_a);
-    GGML_ASSERT(test_ctx.decode_token(token_a, seq_id));
-    GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_a);
     const int n_reserve = n_sched_reserve;
 
-    // a new chain of the same shape does not need a new reserve
+    // without the sampler of seq 1 the graph changes, so the next decode reserves: its ubatches of 4 tokens have no output except the last
+    llama_set_sampler(ctx, 1, nullptr);
+    chain_1.reset();
+    GGML_ASSERT(test_ctx.decode({{seq_id, "Once upon a time there was a little girl"}}));
+    GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_a);
+    GGML_ASSERT(n_sched_reserve == n_reserve + 1);
+
+    // a new chain of the same layout does not need a new reserve
     llama_set_sampler(ctx, seq_id, nullptr);
     chain_a.reset();
     llama_sampler_ptr chain_b = make_chain(token_b, 0);
     llama_set_sampler(ctx, seq_id, chain_b.get());
     GGML_ASSERT(test_ctx.decode_token(token_a, seq_id));
     GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_b);
-    GGML_ASSERT(n_sched_reserve == n_reserve);
+    GGML_ASSERT(n_sched_reserve == n_reserve + 1);
 
-    // removing the sampler does not need a new reserve
+    // removing the sampler changes the graph, so the next decode reserves
     llama_set_sampler(ctx, seq_id, nullptr);
     GGML_ASSERT(test_ctx.decode_token(token_b, seq_id));
     GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == LLAMA_TOKEN_NULL);
-    GGML_ASSERT(n_sched_reserve == n_reserve);
+    GGML_ASSERT(n_sched_reserve == n_reserve + 2);
 
-    // a chain of another shape needs a new reserve
+    // top-k 5 and top-k 50 chains have the same samplers but other tensor sizes, so each one reserves
     llama_sampler_ptr chain_c = make_chain(token_a, 5);
     llama_set_sampler(ctx, seq_id, chain_c.get());
     GGML_ASSERT(test_ctx.decode_token(token_b, seq_id));
     GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_a);
-    GGML_ASSERT(n_sched_reserve == n_reserve + 1);
+    llama_set_sampler(ctx, seq_id, nullptr);
+    llama_sampler_ptr chain_d = make_chain(token_a, 50);
+    llama_set_sampler(ctx, seq_id, chain_d.get());
+    GGML_ASSERT(test_ctx.decode_token(token_a, seq_id));
+    GGML_ASSERT(llama_get_sampled_token_ith(ctx, test_ctx.idx_for_seq(seq_id)) == token_a);
+    GGML_ASSERT(n_sched_reserve == n_reserve + 4);
+
+    // every ubatch fit the plan of the last reserve
+    GGML_ASSERT(llama_perf_context(ctx).n_reallocs_same == 0);
 
     llama_log_set(nullptr, nullptr);
 
