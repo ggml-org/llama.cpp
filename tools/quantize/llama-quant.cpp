@@ -224,8 +224,6 @@ quant_model_attributes quant_attributes_from_model(const llama_model * model, co
     const llama_model_kv_override * o_expert = find_override(key_expert, LLAMA_KV_OVERRIDE_TYPE_INT);
     attr.n_expert = o_expert ? (uint32_t)o_expert->val_i64 : (uint32_t)std::strtoul(meta(key_expert).c_str(), nullptr, 10);
 
-    attr.model = model;
-
     return attr;
 }
 
@@ -372,9 +370,92 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     workers.clear();
 }
 
+// checks if a tensor can be quantized without raising an exception or triggering an assert (hard check)
+// if the tensor can be quantized but you're choosing to exclude it, consider adding it to
+// tensor_allows_quantization() instead
+bool quant_tensor_is_quantizable(const std::string & arch, const std::string & name) {
+    const auto ends_with = [&name](const std::string & suffix) {
+        return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+
+    bool quantizable = true;
+
+    // tensors without the suffix (ssm_a, ssm_d, biases) are elementwise operands or F32-only op inputs; graniteswitch's lora_a and lora_b are ggml_mul_mat_id src0
+    quantizable &= ends_with("weight") || (arch == "graniteswitch" && (ends_with(".lora_a") || ends_with(".lora_b")));
+
+    // ggml_mul operands
+    quantizable &= name.find("_norm.weight")       == std::string::npos;
+    quantizable &= name.find("engram_gate.weight") == std::string::npos;
+
+    // i32 token-id -> expert-id routing table (DeepSeek-V4)
+    quantizable &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
+
+    // a row of it is a ggml_add operand
+    quantizable &= name != "token_types.weight";
+
+    // ggml_ssm_conv takes F32 kernels
+    quantizable &= name.find("ssm_conv1d")            == std::string::npos;
+    quantizable &= name.find("shortconv.conv.weight") == std::string::npos;
+    quantizable &= name.find("conv_dw")               == std::string::npos;
+
+    // multimodal projector ggml_add operands
+    quantizable &= name.find(".position_embd") == std::string::npos;
+    quantizable &= name.find("sam.pos_embd")   == std::string::npos;
+
+    // multimodal projector conv kernels: ggml_mul_mat src1, CONV_2D and CONV_2D_DW take no block type
+    quantizable &= name.find("conv2d_spatial.weight") == std::string::npos;
+    quantizable &= name.rfind("a.conv1d.", 0)         != 0;
+    quantizable &= name.find("sam.neck.")             == std::string::npos;
+    quantizable &= name.find("sam.net_")              == std::string::npos;
+    quantizable &= name.find(".patch_embd")           == std::string::npos;
+    quantizable &= name.find(".patch_merger")         == std::string::npos;
+
+    // ggml_sqr and ggml_sum_rows take F32 only
+    quantizable &= name.find("a.rvq.codebook") == std::string::npos;
+
+    // RWKV: ggml_rwkv_wkv6 reads time_mix_first as F32; time_mix_lerp_fused is a ggml_add and ggml_mul operand
+    quantizable &= name.find("time_mix_first.weight")      == std::string::npos;
+    quantizable &= name.find("time_mix_lerp_fused.weight") == std::string::npos;
+
+    // ggml_add operands
+    if (arch == "hy_v4_flash") {
+        quantizable &= name.find("engram_kv_b.weight")            == std::string::npos;
+        quantizable &= name.find("engram_hc_scale.weight")        == std::string::npos;
+        quantizable &= name.find("indexer_compressor_ape.weight") == std::string::npos;
+    }
+
+    // ggml_ssm_conv kernels, ggml_mul scales, ggml_mul_mat src1 queries, and a bias that ggml_pad (F32 only) reads
+    if (arch == "inkling2" || arch == "inkling2_loop") {
+        quantizable &= name.find("_conv.weight")          == std::string::npos;
+        quantizable &= name.find("_clip.weight")          == std::string::npos;
+        quantizable &= name.find("_res_query.weight")     == std::string::npos;
+        quantizable &= name.find("loop_msg_query.weight") == std::string::npos;
+        quantizable &= name.find("attn_rel_bias.weight")  == std::string::npos;
+    }
+
+    // a ggml_add operand
+    if (arch == "quark") {
+        quantizable &= name.find("attn_value_res_lambda") == std::string::npos;
+    }
+
+    // ggml_mul and ggml_add operands
+    if (arch == "metis16") {
+        quantizable &= name != "depth_mem_stream_gate.weight";
+        quantizable &= name != "depth_mem_entry_bias.weight";
+        quantizable &= name.find("stream_embd") == std::string::npos;
+    }
+
+    // a ggml_add operand
+    if (arch == "glm5-next") {
+        quantizable &= name.find("indexer_compressor_ape") == std::string::npos;
+    }
+
+    return quantizable;
+}
+
 // checks if we allow this tensor to be quantized (soft check)
 // if quantizing the tensor would raise an exception or trigger an assert, consider adding to
-// llama_model_tensor_is_quantizable() in src/llama-model.cpp instead
+// quant_tensor_is_quantizable() instead
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, const quant_model_attributes & attr, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 
@@ -388,7 +469,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     bool quantize = name.rfind("weight") == name.size() - 6;
 
     // do not quantize tensors that break the model's graph
-    quantize &= llama_model_tensor_is_quantizable(attr.model, name.c_str());
+    quantize &= quant_tensor_is_quantizable(arch, name);
 
     quantize &= params->quantize_output_tensor || name != "output.weight";
 

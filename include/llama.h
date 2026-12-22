@@ -512,7 +512,9 @@ extern "C" {
     LLAMA_API struct llama_model_params          llama_model_default_params(void);
     LLAMA_API struct llama_context_params        llama_context_default_params(void);
     LLAMA_API struct llama_sampler_chain_params  llama_sampler_chain_default_params(void);
-    LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void); // [DEPRECATED] see llama_model_quantize
+
+    DEPRECATED(LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void),
+        "to be removed; the quantizer is now in llama-quantize (tools/quantize)");
 
     // Initialize the llama + ggml backend
     // Call once at the start of the program
@@ -700,15 +702,9 @@ extern "C" {
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
-    // Returns true if the tensor can be quantized without breaking the model's graph
-    LLAMA_API bool llama_model_tensor_is_quantizable(const struct llama_model * model, const char * name);
-
-    // [DEPRECATED] to be removed; the quantizer is now in llama-quantize (tools/quantize)
     // Returns 0 on success
-    LLAMA_API uint32_t llama_model_quantize(
-            const char * fname_inp,
-            const char * fname_out,
-            const llama_model_quantize_params * params);
+    DEPRECATED(LLAMA_API uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params),
+        "to be removed; the quantizer is now in llama-quantize (tools/quantize)");
 
     //
     // NextN / speculative draft model queries

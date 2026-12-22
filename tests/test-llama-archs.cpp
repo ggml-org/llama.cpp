@@ -200,8 +200,8 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
-    LOG("  --quantizable            Check llama_model_tensor_is_quantizable per rule and per load mode\n");
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
+    LOG("  --quantizable            Check llama-quantize's quant_tensor_is_quantizable per rule\n");
     LOG("  --quantizable-tool       Check that llama-quantize's quantizability equals libllama's\n");
 #endif
     LOG("  --quant-arch-names <dir> Check that the arch-name strings in the sources in <dir> name architectures\n");
@@ -2275,33 +2275,8 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
-static void record_tensor_name(struct ggml_tensor * tensor, void * userdata) {
-    ((std::vector<std::string> *) userdata)->push_back(tensor->name);
-}
-
-static int test_quantizable(const std::string & arch_filter, const int verbosity) {
-    struct user_data_t {
-        struct {
-            ggml_log_callback callback;
-            void * user_data;
-        } log_old;
-
-        int verbosity;
-
-        user_data_t(int verbosity) : verbosity(verbosity) {
-            llama_log_get(&log_old.callback, &log_old.user_data);
-        }
-    };
-    user_data_t ud(verbosity);
-
-    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        const user_data_t * ud = (const user_data_t *) user_data;
-        int verbosity = common_log_get_verbosity(level);
-        if (verbosity <= ud->verbosity) {
-            ud->log_old.callback(level, text, ud->log_old.user_data);
-        }
-    }, &ud);
-
+#ifdef LLAMA_TEST_QUANTIZE_TOOL
+static int test_quantizable() {
     struct quantizable_case {
         llm_arch     arch;
         const char * name;
@@ -2365,74 +2340,18 @@ static int test_quantizable(const std::string & arch_filter, const int verbosity
     size_t n_failed = 0;
 
     for (const quantizable_case & c : cases) {
-        llama_quant_model_desc desc = {};
-        desc.architecture = llama_arch_name(c.arch);
-        desc.n_layer      = 1;
-        llama_model_ptr model(llama_quant_model_from_metadata(&desc));
         n_tests++;
-        if (llama_model_tensor_is_quantizable(model.get(), c.name) != c.expected) {
+        if (quant_tensor_is_quantizable(llama_arch_name(c.arch), c.name) != c.expected) {
             n_failed++;
             LOG_ERR("%s: %s %s: expected quantizable = %d\n", __func__, llama_arch_name(c.arch), c.name, c.expected);
         }
     }
 
-    // the check reads only the arch, so the loads without tensors must give the same answers
-    for (const llm_arch & arch : llama_arch_all()) {
-        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
-            continue;
-        }
-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-            continue;
-        }
-        for (bool moe : {false, true}) {
-            if (moe && !moe_implemented(arch)) {
-                continue;
-            }
-            if (!moe && moe_mandatory(arch)) {
-                continue;
-            }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
-
-            std::vector<std::string> names;
-            for (const quantizable_case & c : cases) {
-                names.push_back(c.name);
-            }
-
-            ggml_backend_dev_t devs[] = { nullptr };
-            llama_model_params params = llama_model_default_params();
-            params.devices = devs;
-            llama_model_ptr full(llama_model_init_from_user(gguf_ctx.get(), record_tensor_name, &names, params));
-            params.hparams_only = true;
-            llama_model_ptr hparams_only(llama_model_init_from_user(gguf_ctx.get(), nullptr, nullptr, params));
-            params.hparams_only = false;
-            params.vocab_only   = true;
-            llama_model_ptr vocab_only(llama_model_init_from_user(gguf_ctx.get(), nullptr, nullptr, params));
-
-            if (!full || !hparams_only || !vocab_only) {
-                n_tests++;
-                n_failed++;
-                LOG_ERR("%s: %s (%s): a load failed\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
-                continue;
-            }
-            for (const std::string & name : names) {
-                n_tests++;
-                const bool quantizable = llama_model_tensor_is_quantizable(full.get(), name.c_str());
-                if (llama_model_tensor_is_quantizable(hparams_only.get(), name.c_str()) != quantizable ||
-                        llama_model_tensor_is_quantizable(vocab_only.get(), name.c_str()) != quantizable) {
-                    n_failed++;
-                    LOG_ERR("%s: %s (%s) %s: results differ between load types\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", name.c_str());
-                }
-            }
-        }
-    }
-
     LOG("%s: %zu/%zu tests passed\n", __func__, n_tests - n_failed, n_tests);
 
-    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return n_failed == 0 ? 0 : 1;
 }
 
-#ifdef LLAMA_TEST_QUANTIZE_TOOL
 static void record_tensor(struct ggml_tensor * tensor, void * userdata) {
     // only the name and the shape are read, not the data
     ((std::vector<ggml_tensor> *) userdata)->push_back(*tensor);
@@ -2764,8 +2683,8 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
-    bool quantizable = false;
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
+    bool quantizable = false;
     bool quantizable_tool = false;
 #endif
     std::string quant_arch_names_dir;
@@ -2848,9 +2767,9 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+#ifdef LLAMA_TEST_QUANTIZE_TOOL
         } else if (strcmp(argv[i], "--quantizable") == 0) {
             quantizable = true;
-#ifdef LLAMA_TEST_QUANTIZE_TOOL
         } else if (strcmp(argv[i], "--quantizable-tool") == 0) {
             quantizable_tool = true;
 #endif
@@ -2882,10 +2801,8 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        if (quantizable) {
-            return test_quantizable(arch_filter, verbosity);
-        }
 #ifdef LLAMA_TEST_QUANTIZE_TOOL
+        if (quantizable) { return test_quantizable(); }
         if (quantizable_tool) { return test_quantizable_tool(arch_filter, verbosity); }
 #endif
         if (!quant_arch_names_dir.empty()) {

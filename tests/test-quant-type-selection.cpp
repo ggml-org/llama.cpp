@@ -1,4 +1,3 @@
-#include "../src/llama-ext.h"
 #include "ggml-cpp.h"
 #include "gguf-model-data.h"
 #include "llama-quant.h"
@@ -234,28 +233,13 @@ static const remote_model_spec model_specs[] = {
 
 static const int n_model_specs = (int) (sizeof(model_specs) / sizeof(model_specs[0]));
 
-static llama_model * build_mock_model_from_remote(const gguf_remote_model & remote) {
-    llama_quant_model_desc desc = {};
-    desc.architecture           = remote.architecture.c_str();
-    desc.n_embd                 = remote.n_embd;
-    desc.n_ff                   = remote.n_ff;
-    desc.n_layer                = remote.n_layer;
-    desc.n_head                 = remote.n_head;
-    desc.n_head_kv              = remote.n_head_kv;
-    desc.n_expert               = remote.n_expert;
-    desc.n_embd_head_k          = remote.n_embd_head_k;
-    desc.n_embd_head_v          = remote.n_embd_head_v;
-    return llama_quant_model_from_metadata(&desc);
-}
-
-static quant_model_attributes attributes_from_remote(const gguf_remote_model & remote, const llama_model * model) {
+static quant_model_attributes attributes_from_remote(const gguf_remote_model & remote) {
     quant_model_attributes attr;
     attr.arch_name = remote.architecture;
     attr.n_layer   = remote.n_layer;
     attr.n_head    = remote.n_head;
     attr.n_head_kv = remote.n_head_kv;
     attr.n_expert  = remote.n_expert;
-    attr.model     = model;
     return attr;
 }
 
@@ -363,8 +347,7 @@ static int run_generate(const std::string & snapshot_dir) {
         }
 
         const auto &                remote  = result.value();
-        llama_model *               model   = build_mock_model_from_remote(remote);
-        quant_model_attributes      attr    = attributes_from_remote(remote, model);
+        quant_model_attributes      attr    = attributes_from_remote(remote);
         llama_model_quantize_params qparams = model_quantize_default_params();
         quantize_state_impl *       qs      = quant_init(&attr, &qparams);
         auto                        mt      = build_mock_tensors(qs, remote);
@@ -376,14 +359,12 @@ static int run_generate(const std::string & snapshot_dir) {
         if (!f.good()) {
             fprintf(stderr, "ERROR: could not write %s\n", path.c_str());
             quant_free(qs);
-            llama_model_free(model);
             return 1;
         }
         f << content;
         n_written++;
         fprintf(stderr, "  wrote %s\n", path.c_str());
         quant_free(qs);
-        llama_model_free(model);
     }
 
     fprintf(stderr, "%d files written\n", n_written);
@@ -456,8 +437,7 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
         }
 
         const auto &                remote  = result.value();
-        llama_model *               model   = build_mock_model_from_remote(remote);
-        quant_model_attributes      attr    = attributes_from_remote(remote, model);
+        quant_model_attributes      attr    = attributes_from_remote(remote);
         llama_model_quantize_params qparams = model_quantize_default_params();
         quantize_state_impl *       qs      = quant_init(&attr, &qparams);
         auto                        mt      = build_mock_tensors(qs, remote);
@@ -467,7 +447,6 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
         if (!parse_snapshot_file(snapshot_path, sections)) {
             printf("  SKIP  (could not read snapshot file: %s)\n\n", snapshot_path.c_str());
             quant_free(qs);
-            llama_model_free(model);
             total_skip++;
             continue;
         }
@@ -495,7 +474,6 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
         }
 
         quant_free(qs);
-        llama_model_free(model);
     }
 
     printf("%d/%d models passed", total_pass, total_pass + total_fail);

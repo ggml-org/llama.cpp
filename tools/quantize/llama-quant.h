@@ -19,8 +19,6 @@ struct quant_model_attributes {
     uint32_t    n_head        = 0; // of layer 0
     uint32_t    n_head_kv     = 0; // of layer 0
     uint32_t    n_expert      = 0;
-
-    const llama_model * model = nullptr; // for libllama calls that take a model; no attribute is read from it
 };
 
 quant_model_attributes quant_attributes_from_model(const llama_model * model, const llama_model_kv_override * kv_overrides);
@@ -41,6 +39,9 @@ quantize_state_impl * quant_init(
         const llama_model_quantize_params * params);
 
 void quant_free(const quantize_state_impl * qs);
+
+// returns true if the tensor can be quantized without breaking the model's graph
+bool quant_tensor_is_quantizable(const std::string & arch, const std::string & name);
 
 bool quant_tensor_allows_quantization(
         const quantize_state_impl * qs,
