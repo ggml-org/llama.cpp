@@ -822,6 +822,7 @@ if not rows_show:
     sys.exit(1)
 
 table = []
+workloads = {}
 primary_metric = "FLOPS"  # Default to FLOPS for test-backend-ops
 
 if tool == "llama-bench":
@@ -838,6 +839,8 @@ if tool == "llama-bench":
             test_name = f"pp{n_prompt}+tg{n_gen}"
         if n_depth != 0:
             test_name = f"{test_name}@d{n_depth}"
+        if known_args.plot:
+            workloads[test_name] = {"n_prompt": n_prompt, "n_gen": n_gen, "n_depth": n_depth}
         #           Regular columns    test name    avg t/s values              Speedup
         #            VVVVVVVVVVVVV     VVVVVVVVV    VVVVVVVVVVVVVV              VVVVVVV
         table.append(list(row[:-5]) + [test_name] + list(row[-2:]) + [float(row[-1]) / float(row[-2])])
@@ -932,7 +935,7 @@ else:
     assert False
 
 if known_args.plot:
-    def create_performance_plot(table_data: list[list[str]], headers: list[str], baseline_name: str, compare_name: str, output_file: str, plot_x_param: str, log_scale: bool = False, tool_type: str = "llama-bench", metric_name: str = "t/s"):
+    def create_performance_plot(table_data: list[list[str]], headers: list[str], baseline_name: str, compare_name: str, output_file: str, plot_x_param: str, workloads: dict, log_scale: bool = False, tool_type: str = "llama-bench", metric_name: str = "t/s"):
         try:
             import matplotlib
             import matplotlib.pyplot as plt
@@ -945,7 +948,8 @@ if known_args.plot:
         plot_x_index = None
         plot_x_label = plot_x_param
 
-        if plot_x_param not in ["n_prompt", "n_gen", "n_depth"]:
+        token_axis = plot_x_param in ("n_prompt", "n_gen", "n_depth")
+        if not token_axis:
             pretty_name = LLAMA_BENCH_PRETTY_NAMES.get(plot_x_param, plot_x_param)
             if pretty_name in data_headers:
                 plot_x_index = data_headers.index(pretty_name)
@@ -963,28 +967,24 @@ if known_args.plot:
             group_key_parts = []
             test_name = row[-4]
 
-            base_test = ""
             x_value = None
 
-            if plot_x_param in ["n_prompt", "n_gen", "n_depth"]:
+            if token_axis:
+                workload = workloads.get(test_name, {})
                 for j, val in enumerate(row[:-4]):
                     header_name = data_headers[j]
+                    if header_name in workload:
+                        continue
                     if val is not None and str(val).strip():
                         group_key_parts.append(f"{header_name}={val}")
 
-                if plot_x_param == "n_prompt" and "pp" in test_name:
-                    base_test = test_name.split("@")[0]
-                    x_value = base_test
-                elif plot_x_param == "n_gen" and "tg" in test_name:
-                    x_value = test_name.split("@")[0]
-                elif plot_x_param == "n_depth" and "@d" in test_name:
-                    base_test = test_name.split("@d")[0]
-                    x_value = int(test_name.split("@d")[1])
+                if tool_type == "llama-bench":
+                    x_value = workload[plot_x_param]
+                    for name, value in workload.items():
+                        if name != plot_x_param:
+                            group_key_parts.append(f"{name}={value}")
                 else:
-                    base_test = test_name
-
-                if base_test.strip():
-                    group_key_parts.append(f"Test={base_test}")
+                    group_key_parts.append(f"Test={test_name}")
             else:
                 for j, val in enumerate(row[:-4]):
                     if j != plot_x_index:
@@ -1052,7 +1052,11 @@ if known_args.plot:
                     label=f'{compare_name}', linewidth=2, markersize=6)
 
             if log_scale:
-                ax.set_xscale('log', base=2)
+                if tool_type == "llama-bench" and token_axis and 0 in x_values:
+                    logger.warning("Using a symmetric log scale to show zero on the %s axis", plot_x_param)
+                    ax.set_xscale('symlog', base=2, linthresh=1)
+                else:
+                    ax.set_xscale('log', base=2)
                 unique_x = sorted(set(x_values))
                 ax.set_xticks(unique_x)
                 ax.set_xticklabels([str(int(x)) for x in unique_x])
@@ -1092,7 +1096,7 @@ if known_args.plot:
         plt.savefig(output_file, dpi=300, bbox_inches='tight')
         plt.close()
 
-    create_performance_plot(table, headers, name_baseline, name_compare, known_args.plot, known_args.plot_x, known_args.plot_log_scale, tool, primary_metric)
+    create_performance_plot(table, headers, name_baseline, name_compare, known_args.plot, known_args.plot_x, workloads, known_args.plot_log_scale, tool, primary_metric)
 
 print(tabulate( # noqa: NP100
     table,
