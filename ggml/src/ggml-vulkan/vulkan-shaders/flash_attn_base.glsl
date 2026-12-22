@@ -172,7 +172,10 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
 
 #ifdef FA_KV_ROWS_SHMEM
 const uint32_t kv_rows_sh_size = !USE_KV_ROWS ? 4 : (Bc >= 128 ? Bc : 128);
-shared uint32_t kv_rows_sh[kv_rows_sh_size];
+#ifndef FA_KV_ROWS_SH_EXTRA
+#define FA_KV_ROWS_SH_EXTRA 0
+#endif
+shared uint32_t kv_rows_sh[kv_rows_sh_size + FA_KV_ROWS_SH_EXTRA];
 uint32_t kv_rows_sh_base = 0x80000000u;
 const uint32_t FA_KV_ROW_INVALID = 0xFFFFFFFFu;
 #endif

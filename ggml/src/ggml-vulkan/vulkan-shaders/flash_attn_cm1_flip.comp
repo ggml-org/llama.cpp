@@ -13,6 +13,9 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
+#if defined(FLIP_INTEL)
+#extension GL_KHR_shader_subgroup_quad : enable
+#endif
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
 
@@ -28,13 +31,17 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
-// Flipped coopmat1 FA: each subgroup owns 16 Q rows and the full head dim. K/V tiles are either
+// Flipped coopmat1 FA: each group of FL_SPLIT subgroups owns 16 Q rows. K/V tiles are either
 // staged once per workgroup in LDS or, with FLIP_DIRECT, loaded by each subgroup from global memory.
-// Requires gqa_ratio == 1, f16/bf16 K/V, HSK/HSV multiples of 8, Br == row_split * 16.
+// Requires gqa_ratio == 1, f16/bf16 K/V, HSK/HSV multiples of 8, Br * FL_SPLIT == row_split * 16.
 
-const uint32_t FL_LPR = SubGroupSize / 16;
+// FL_SPLIT subgroups share 16 Q rows, each holds 1/FL_SPLIT of HSK and HSV and does the softmax of 16/FL_SPLIT rows
+const uint32_t FL_SPLIT = (WorkGroupSize / SubGroupSize) / (Br / 16);
+const uint32_t FL_LPR = SubGroupSize * FL_SPLIT / 16;
 const uint32_t FL_CPL = Bc / FL_LPR;
-const uint32_t FL_OCPL = 16 / FL_LPR;
+const uint32_t FL_OCPL = 256 / SubGroupSize;
+// K/V of the next tile are not held in registers across the tile
+const bool FL_NOPF = (Flags & 2048) != 0;
 
 const uint32_t FL_KLD = CEIL_DIV(Bc * HSK_pad / 8, WorkGroupSize);
 const uint32_t FL_VLD = CEIL_DIV(Bc * HSV_pad / 8, WorkGroupSize);
@@ -77,6 +84,10 @@ const uint32_t fl_astride = Bc / 4 + 2;
 shared FLOAT_TYPEV4 pshf[row_split * 16 * fl_astride];
 #endif
 
+const uint32_t fl_pstride = Bc / 4 + 2;
+shared FLOAT_TYPEV4 fl_psh[FL_SPLIT > 1 ? Br * fl_pstride : 1];
+shared float fl_rowsh[FL_SPLIT > 1 ? Br : 1];
+
 // Store one vec4 (column group cfv) of the A slab.
 void fl_store_a(const uint32_t e_base, const uint32_t cfv, const FLOAT_TYPEV4 val) {
 #if FL_PACK == 2
@@ -107,6 +118,14 @@ const float FL_TAU = 8.0;
 
 uvec4 fl_kr[FL_KLD];
 uvec4 fl_vr[FL_VLD];
+
+#if defined(FLIP_INTEL)
+// K and V of a tile share one register array, the first FL_KN threads load K
+const uint32_t FL_KN = Bc * HSK_pad / 8;
+const uint32_t FL_VN = Bc * HSV_pad / 8;
+const uint32_t FL_KVLD = CEIL_DIV(FL_KN + FL_VN, WorkGroupSize);
+uvec4 fl_kvr[FL_KVLD];
+#endif
 
 uint32_t fl_mo_offset, fl_mo_idx, fl_mo_word;
 
@@ -195,16 +214,74 @@ void fl_sg_barrier() {
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 }
 
+void fl_load_tile(const uint32_t j, const uint32_t k_offset, const uint32_t v_offset) {
+#if defined(FLIP_INTEL)
+    if (!FL_VT) {
+        [[unroll]] for (uint32_t l = 0; l < FL_KVLD; ++l) {
+            const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
+            uint32_t row;
+            if (idx < FL_KN) {
+                const uint32_t c = idx / (HSK_pad / 8);
+                const uint32_t d = idx % (HSK_pad / 8);
+                fl_kvr[l] = (HSK == HSK_pad || d < HSK / 8) && fa_kv_index(j * Bc + c, row) ? data_ku[(k_offset + row * k_stride) / 8 + d] : uvec4(0);
+            } else if (idx < FL_KN + FL_VN) {
+                const uint32_t c = (idx - FL_KN) / (HSV_pad / 8);
+                const uint32_t d = (idx - FL_KN) % (HSV_pad / 8);
+                fl_kvr[l] = (HSV == HSV_pad || d < HSV / 8) && fa_kv_index(j * Bc + c, row) ? data_vu[(v_offset + row * v_stride) / 8 + d] : uvec4(0);
+            }
+        }
+        return;
+    }
+#endif
+    fl_load_k(j, k_offset);
+    fl_load_v(j, v_offset);
+}
+
+void fl_store_tile() {
+#if defined(FLIP_INTEL)
+    if (!FL_VT) {
+        [[unroll]] for (uint32_t l = 0; l < FL_KVLD; ++l) {
+            const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
+            if (idx < FL_KN) {
+                const uint32_t a = (idx / (HSK_pad / 8)) * fl_kstride + 2 * (idx % (HSK_pad / 8));
+                kvshf[a] = fl_kvr[l].xy;
+                kvshf[a + 1] = fl_kvr[l].zw;
+            } else if (idx < FL_KN + FL_VN) {
+                const uint32_t a = fl_kvbuf + ((idx - FL_KN) / (HSV_pad / 8)) * fl_kstride + 2 * ((idx - FL_KN) % (HSV_pad / 8));
+                kvshf[a] = fl_kvr[l].xy;
+                kvshf[a + 1] = fl_kvr[l].zw;
+            }
+        }
+        return;
+    }
+#endif
+    fl_store_k();
+    fl_store_v(fl_kvbuf);
+}
+
+float fl_xor(const float v, const uint32_t o) {
+#if defined(FLIP_INTEL)
+    // Intel lowers shuffleXor to an indexed shuffle, quad swaps are register swizzles
+    if (o == 1) {
+        return subgroupQuadSwapHorizontal(v);
+    }
+    if (o == 2) {
+        return subgroupQuadSwapVertical(v);
+    }
+#endif
+    return subgroupShuffleXor(v, o);
+}
+
 float fl_row_max(float v) {
     [[unroll]] for (uint32_t o = 1; o < FL_LPR; o *= 2) {
-        v = max(v, subgroupShuffleXor(v, o));
+        v = max(v, fl_xor(v, o));
     }
     return v;
 }
 
 float fl_row_sum(float v) {
     [[unroll]] for (uint32_t o = 1; o < FL_LPR; o *= 2) {
-        v += subgroupShuffleXor(v, o);
+        v += fl_xor(v, o);
     }
     return v;
 }
@@ -235,10 +312,22 @@ void main() {
 
     const uint32_t sg = gl_SubgroupID;
     const uint32_t lane = gl_SubgroupInvocationID;
-    const uint32_t lr = lane / FL_LPR;
+    const uint32_t rg = sg / FL_SPLIT;
+    const uint32_t dh = sg % FL_SPLIT;
+    const uint32_t lr = dh * (16 / FL_SPLIT) + lane / FL_LPR;
     const uint32_t lc = lane % FL_LPR;
-    const uint32_t row0 = i * Br + sg * 16;
+    const uint32_t olr = lane / (SubGroupSize / 16);
+    const uint32_t olc = lane % (SubGroupSize / 16);
+    const uint32_t row0 = i * Br + rg * 16;
     const uint32_t myrow = row0 + lr;
+    const uint32_t orow = row0 + olr;
+    const uint32_t sp_base = rg * FL_SPLIT * 16 * fl_sstride;
+    const uint32_t pp_base = rg * 16 * fl_pstride;
+    // the last subgroups of a row group can hold fewer head dim tiles
+    const uint32_t KT = CEIL_DIV(HSK_pad / 16, FL_SPLIT);
+    const uint32_t VT = CEIL_DIV(HSV_pad / 16, FL_SPLIT);
+    const bool k_even = KT * FL_SPLIT == HSK_pad / 16;
+    const bool v_even = VT * FL_SPLIT == HSV_pad / 16;
 
     const uint32_t ss_base = sg * 16 * fl_sstride;
     const uint32_t a_base = sg * 16 * fl_astride;
@@ -246,14 +335,14 @@ void main() {
     const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
 
     // Q (scaled) -> coopmat A registers, staged through this subgroup's A slab
-    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[HSK_pad / 16];
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[KT];
     const uint32_t qdt = fl_astride * FL_PACK / 4;
-    [[unroll]] for (uint32_t dbase = 0; dbase < HSK_pad / 16; dbase += qdt) {
+    [[unroll]] for (uint32_t dbase = 0; dbase < KT; dbase += qdt) {
         [[unroll]] for (uint32_t idx0 = 0; idx0 < 16 * qdt * 4; idx0 += SubGroupSize) {
             const uint32_t idx = idx0 + lane;
             const uint32_t r = idx / (qdt * 4);
             const uint32_t dv = idx % (qdt * 4);
-            const uint32_t d = dbase * 4 + dv;
+            const uint32_t d = (dh * KT + dbase) * 4 + dv;
             if (r < 16) {
                 FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                 if (d < HSK / 4 && row0 + r < N) {
@@ -264,15 +353,15 @@ void main() {
         }
         fl_sg_barrier();
         [[unroll]] for (uint32_t dd = 0; dd < qdt; ++dd) {
-            if (dbase + dd < HSK_pad / 16) {
+            if (dbase + dd < KT) {
                 fl_load_a(Qa[dbase + dd], a_base + dd * (4 / FL_PACK));
             }
         }
         fl_sg_barrier();
     }
 
-    coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Oacc[HSV_pad / 16];
-    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+    coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Oacc[VT];
+    [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
         Oacc[t] = coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     }
 
@@ -296,10 +385,10 @@ void main() {
         fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
-    uint32_t j = (FLIP_DIRECT && row0 >= N) ? end_j : fl_next_tile(start_j);
-    if (!FLIP_DIRECT && j < end_j) {
-        fl_load_k(j, k_offset);
-        fl_load_v(j, v_offset);
+    // with FL_SPLIT > 1 the loop has workgroup barriers, so all subgroups run it
+    uint32_t j = (FLIP_DIRECT && FL_SPLIT == 1 && row0 >= N) ? end_j : fl_next_tile(start_j);
+    if (!FLIP_DIRECT && !FL_NOPF && j < end_j) {
+        fl_load_tile(j, k_offset, v_offset);
     }
 
     [[dont_unroll]]
@@ -310,13 +399,14 @@ void main() {
         const uint32_t valid_cols = KV_bounds_check ? min(FL_CPL, KV - min(KV, col0)) : FL_CPL;
 
         if (!FLIP_DIRECT) {
+            if (FL_NOPF) {
+                fl_load_tile(j, k_offset, v_offset);
+            }
             barrier();
-            fl_store_k();
-            fl_store_v(fl_kvbuf);
+            fl_store_tile();
             barrier();
-            if (jn < end_j) {
-                fl_load_k(jn, k_offset);
-                fl_load_v(jn, v_offset);
+            if (!FL_NOPF && jn < end_j) {
+                fl_load_tile(jn, k_offset, v_offset);
             }
         }
 
@@ -326,7 +416,7 @@ void main() {
         }
         {
             uint32_t bq, bh;
-            if (USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh)) {
+            if (USE_BIAS && myrow < p.nem1 && fa_bias_row(rg * 16 + lr, bq, bh)) {
                 const uint32_t ioff = bq * p.KV + col0;
                 const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
                 uint32_t bin[FL_CPL];
@@ -343,7 +433,11 @@ void main() {
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             Sacc[c] = coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
         }
-        [[unroll]] for (uint32_t d = 0; d < HSK_pad / 16; ++d) {
+        [[unroll]] for (uint32_t dl = 0; dl < KT; ++dl) {
+            const uint32_t d = dh * KT + dl;
+            if (!k_even && d >= HSK_pad / 16) {
+                continue;
+            }
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Kb;
                 if (FLIP_DIRECT) {
@@ -351,7 +445,7 @@ void main() {
                 } else {
                     coopMatLoad(Kb, kvshf, c * 16 * fl_kstride + d * 4, fl_kstride, gl_CooperativeMatrixLayoutColumnMajor);
                 }
-                Sacc[c] = coopMatMulAdd(Qa[d], Kb, Sacc[c]);
+                Sacc[c] = coopMatMulAdd(Qa[dl], Kb, Sacc[c]);
             }
         }
 
@@ -359,12 +453,27 @@ void main() {
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             coopMatStore(Sacc[c], sshf, ss_base + c * 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
         }
-        fl_sg_barrier();
+        if (FL_SPLIT > 1) {
+            barrier();
+        } else {
+            fl_sg_barrier();
+        }
         float s[FL_CPL];
-        [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
-            const vec4 sv = vec4(sshf[ss_base + lr * fl_sstride + lc * (FL_CPL / 4) + v]);
-            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                s[v * 4 + k] = sv[k];
+        [[unroll]] for (uint32_t h = 0; h < FL_SPLIT; ++h) {
+            const uint32_t sb = sp_base + h * 16 * fl_sstride + lr * fl_sstride;
+            if (FL_CPL >= 4) {
+                [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
+                    const vec4 sv = vec4(sshf[sb + lc * (FL_CPL / 4) + v]);
+                    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                        s[v * 4 + k] = h == 0 ? sv[k] : s[v * 4 + k] + sv[k];
+                    }
+                }
+            } else {
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    const uint32_t e = lc * FL_CPL + k;
+                    const float sv = float(sshf[sb + e / 4][e % 4]);
+                    s[k] = h == 0 ? sv : s[k] + sv;
+                }
             }
         }
 
@@ -396,38 +505,85 @@ void main() {
         }
         mx = fl_row_max(mx) + FATTN_KQ_MAX_OFFSET;
 
-        if (subgroupAny(mx > M + FL_TAU)) {
-            const float Mn = max(M, mx);
-            const float alpha = exp(M - Mn);
-            const bool o_empty = subgroupAll(M == NEG_FLT_MAX_OVER_2);
-            M = Mn;
-            L *= alpha;
-            if (!o_empty) {
-                [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
-                    fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+        if (FL_SPLIT > 1) {
+            // all subgroups of a row group take alpha from LDS, an empty O row keeps 1
+            float alpha = 1.0;
+            if (subgroupAny(mx > M + FL_TAU)) {
+                const float Mn = max(M, mx);
+                alpha = M == NEG_FLT_MAX_OVER_2 ? 1.0 : exp(M - Mn);
+                L *= exp(M - Mn);
+                M = Mn;
+            }
+            [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
+                vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                    if (v * 4 + k >= valid_cols) {
+                        pv[k] = 0.0;
+                    }
+                }
+                L += pv.x + pv.y + pv.z + pv.w;
+                fl_psh[pp_base + lr * fl_pstride + lc * (FL_CPL / 4) + v] = FLOAT_TYPEV4(pv);
+            }
+            if (FL_CPL < 4) {
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    const uint32_t e = lc * FL_CPL + k;
+                    const float pk = k < valid_cols ? exp(s[k] - M) : 0.0;
+                    L += pk;
+                    fl_psh[pp_base + lr * fl_pstride + e / 4][e % 4] = FLOAT_TYPE(pk);
                 }
             }
-        }
+            if (lc == 0) {
+                fl_rowsh[rg * 16 + lr] = alpha;
+            }
+            barrier();
+            const float oalpha = fl_rowsh[rg * 16 + olr];
+            if (subgroupAny(oalpha != 1.0)) {
+                [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
+                    fl_rescale(Oacc[t], ss_base, olr, olc, oalpha);
+                }
+            }
+        } else {
+            if (subgroupAny(mx > M + FL_TAU)) {
+                const float Mn = max(M, mx);
+                const float alpha = exp(M - Mn);
+                const bool o_empty = subgroupAll(M == NEG_FLT_MAX_OVER_2);
+                M = Mn;
+                L *= alpha;
+                if (!o_empty) {
+                    [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
+                        fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+                    }
+                }
+            }
 
-        fl_sg_barrier();
-        [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
-            vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
-            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                if (v * 4 + k >= valid_cols) {
-                    pv[k] = 0.0;
+            fl_sg_barrier();
+            [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
+                vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                    if (v * 4 + k >= valid_cols) {
+                        pv[k] = 0.0;
+                    }
                 }
+                L += pv.x + pv.y + pv.z + pv.w;
+                fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
             }
-            L += pv.x + pv.y + pv.z + pv.w;
-            fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
+            fl_sg_barrier();
         }
-        fl_sg_barrier();
 
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Pa[Bc / 16];
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
-            fl_load_a(Pa[c], a_base + c * (4 / FL_PACK));
+            if (FL_SPLIT > 1) {
+                coopMatLoad(Pa[c], fl_psh, pp_base + c * 4, fl_pstride, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                fl_load_a(Pa[c], a_base + c * (4 / FL_PACK));
+            }
         }
 
-        [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+        [[unroll]] for (uint32_t tl = 0; tl < VT; ++tl) {
+            const uint32_t t = dh * VT + tl;
+            if (!v_even && t >= HSV_pad / 16) {
+                continue;
+            }
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
                 if (FLIP_DIRECT) {
@@ -437,7 +593,7 @@ void main() {
                 } else {
                     coopMatLoad(Vb, kvshf, fl_kvbuf + c * 16 * fl_kstride + t * 4, fl_kstride, gl_CooperativeMatrixLayoutRowMajor);
                 }
-                Oacc[t] = coopMatMulAdd(Pa[c], Vb, Oacc[t]);
+                Oacc[tl] = coopMatMulAdd(Pa[c], Vb, Oacc[tl]);
             }
         }
 
@@ -449,7 +605,7 @@ void main() {
     float oscale = 1.0;
     uint32_t o_row_offset;
     if (p.k_num > 1) {
-        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
+        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (orow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
         if (myrow < N && lc == 0) {
             const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));
             data_o[lm_offset + iq2] = D_TYPE(L);
@@ -469,17 +625,26 @@ void main() {
             oscale = ms;
         }
         oscale *= (L == 0.0) ? 0.0 : (1.0 / L);
-        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + myrow * p.ne1 * HSV) / 4;
+        if (FL_SPLIT > 1) {
+            barrier();
+            if (lc == 0) {
+                fl_rowsh[rg * 16 + lr] = oscale;
+            }
+            barrier();
+            oscale = fl_rowsh[rg * 16 + olr];
+        }
+        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + orow * p.ne1 * HSV) / 4;
     }
 
-    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+    [[unroll]] for (uint32_t tl = 0; tl < VT; ++tl) {
+        const uint32_t t = dh * VT + tl;
         fl_sg_barrier();
-        coopMatStore(Oacc[t], sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(Oacc[tl], sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
         fl_sg_barrier();
         [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
-            const uint32_t d4 = t * 4 + lc * (FL_OCPL / 4) + v;
-            const vec4 o = vec4(sshf[ss_base + lr * fl_sstride + lc * (FL_OCPL / 4) + v]) * oscale;
-            if (myrow < N && d4 < HSV / 4) {
+            const uint32_t d4 = t * 4 + olc * (FL_OCPL / 4) + v;
+            const vec4 o = vec4(sshf[ss_base + olr * fl_sstride + olc * (FL_OCPL / 4) + v]) * oscale;
+            if (orow < N && d4 < HSV / 4) {
                 data_ov4[o_row_offset + d4] = D_TYPEV4(o);
             }
         }
