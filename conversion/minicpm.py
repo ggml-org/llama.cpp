@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Callable, Iterable, TYPE_CHECKING
 
 import torch
@@ -341,3 +342,92 @@ class MiniCPMOCR1_0TextModel(MiniCPMV4_6TextModel):
 @ModelBase.example("openbmb/MiniCPM-OCR-1.0")
 class MiniCPMOCR1_0VisionModel(MiniCPMV4_6VisionModel):
     projector_type = gguf.VisionProjectorType.MINICPM_OCR_1_0
+
+
+# MiniCPM-o 5.5 shares the v4.7 stack: Qwen3.5 MoE under `llm.`, the same SigLIP + vit_merger + merger vision tower, and the 4.7 canvas layout.
+
+@ModelBase.register("MiniCPMO5_5ForConditionalGeneration")
+@ModelBase.example("openbmb/MiniCPM-o-5.5")
+class MiniCPMO5_5TextModel(Qwen3_5TextModel):
+    model_arch = gguf.MODEL_ARCH.QWEN35MOE
+    no_mtp = True  # the checkpoint has no MTP weights
+    tokenizer_trust_remote_code = True  # the checkpoint tokenizer is a remote-code class
+
+    def __init__(self, dir_model, *args, **kwargs):
+        hparams = kwargs.pop("hparams", None)
+        if hparams is None:
+            hparams = ModelBase.load_hparams(dir_model, self.is_mistral_format)
+        if hparams.get("text_model_type") == "qwen3_5_moe_text":
+            self.model_arch = gguf.MODEL_ARCH.QWEN35MOE
+        else:
+            self.model_arch = gguf.MODEL_ARCH.QWEN35
+        super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # mtmd puts the time of the image canvas in slot z, slot t stays the KV cache position
+        self.gguf_writer.add_rope_section_order(gguf.RopeSectionOrder.ZYXT)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+        if not name.startswith("llm."):
+            return None
+        return super().filter_tensors((name[len("llm."):], gen))
+
+
+@ModelBase.register("MiniCPMO5_5ForConditionalGeneration")
+@ModelBase.example("openbmb/MiniCPM-o-5.5")
+class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
+    projector_type = gguf.VisionProjectorType.MINICPMO5_5
+    default_scale_resolution = 448
+    # rows of v.tok_embd_sep, the order must match mtmd_suffix_rows() in tools/mtmd/mtmd-impl.h
+    tok_embd_sep = ["</image>", "<slice>", "</slice>", "\n"]
+    text_embed_name = "llm.model.embed_tokens.weight"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # MiniCPM-o 5.5 preprocessor_config.json uses norm_mean / norm_std
+        self.preprocessor_config.setdefault(
+            "image_mean", self.preprocessor_config.get("norm_mean", [0.5, 0.5, 0.5]))
+        self.preprocessor_config.setdefault(
+            "image_std", self.preprocessor_config.get("norm_std", [0.5, 0.5, 0.5]))
+
+    def get_downsample_mode(self) -> str:
+        return self.preprocessor_config.get(
+            "downsample_mode", self.global_config.get("downsample_mode", "16x"))
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+        # keep the text tok_embd, the separator rows are taken from it in modify_tensors
+        if name == cls.text_embed_name:
+            return item
+        # keep only the vision tower and the final merger
+        if not name.startswith(("vpm.", "resampler.")):
+            return None
+        return item
+
+    def _sep_token_ids(self) -> list[int]:
+        with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
+            tokenizer_json = json.load(f)
+        added_tokens = {token["content"]: token["id"] for token in tokenizer_json.get("added_tokens", [])}
+        vocab = tokenizer_json.get("model", {}).get("vocab", {})
+        ids = []
+        for text in self.tok_embd_sep:
+            # byte-level BPE spells "\n" as U+010A
+            candidates = [text, "\u010a"] if text == "\n" else [text]
+            tid = next((added_tokens[c] for c in candidates if c in added_tokens), None)
+            if tid is None:
+                tid = next((vocab[c] for c in candidates if c in vocab), None)
+            if tid is None:
+                raise ValueError(f"separator {text!r} not found in tokenizer.json")
+            ids.append(tid)
+        return ids
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == self.text_embed_name:
+            # the tile separators are text tokens; clip appends their embeddings so that one chunk holds the whole image
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.V_TOK_EMBD_SEP, suffix=""), data_torch[self._sep_token_ids()]
+            return
+        yield from super().modify_tensors(data_torch, name, bid)

@@ -2175,7 +2175,7 @@ class TextModel(ModelBase):
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
         try:
-            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=getattr(self, "tokenizer_trust_remote_code", False))
         except ValueError as exc:
             if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
                 raise
