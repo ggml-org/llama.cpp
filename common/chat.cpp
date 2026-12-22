@@ -1985,8 +1985,6 @@ common_chat_session::common_chat_session(common_chat_dialect_spec           spec
     result.role = "assistant";
     if (!this->spec.parser) {
         this->spec.parser = default_chat_parser();
-    }
-    if (this->spec.dialect.empty()) {
         this->spec.dialect = "Content-only";
     }
 

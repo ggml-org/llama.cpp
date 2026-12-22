@@ -20,30 +20,12 @@
 using chat_template_caps = jinja::caps;
 
 struct common_chat_templates;
+struct common_chat_dialect;
 
 namespace autoparser {
 struct generation_params;
 struct autoparser;
 }  // namespace autoparser
-
-class common_chat_parser;
-struct common_chat_dialect_spec;
-class common_chat_session;
-struct common_chat_template;
-
-// Base class for dedicated chat template dialects (see common/parsers).
-struct common_chat_dialect {
-    virtual ~common_chat_dialect() = default;
-
-    virtual const char * name() const = 0;
-
-    virtual common_chat_dialect_spec spec(
-            const common_chat_template & tmpl,
-            const autoparser::generation_params & inputs) const = 0;
-
-    // Adjusts inferred template capabilities when a template does not encode them directly.
-    virtual void adjust_caps(chat_template_caps & /* caps */) const {}
-};
 
 struct common_chat_tool_call {
     std::string name;
@@ -374,53 +356,6 @@ class common_chat_parser {
 
 using common_chat_parser_ptr = std::shared_ptr<const common_chat_parser>;
 
-// Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
-bool common_chat_verify_template(const std::string & tmpl, bool use_jinja);
-
-void common_chat_templates_free(struct common_chat_templates * tmpls);
-
-struct common_chat_templates_deleter {
-    void operator()(common_chat_templates * tmpls) { common_chat_templates_free(tmpls); }
-};
-
-typedef std::unique_ptr<struct common_chat_templates, common_chat_templates_deleter> common_chat_templates_ptr;
-
-common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
-                                                     const std::string &        chat_template_override,
-                                                     const std::string &        bos_token_override = "",
-                                                     const std::string &        eos_token_override = "");
-
-// override special tokens for testing
-void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
-
-bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
-std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
-
-common_chat_session common_chat_templates_apply(const struct common_chat_templates *        tmpls,
-                                                const struct common_chat_templates_inputs & inputs);
-
-// Format single message, while taking into account the position of that message in chat history
-std::string common_chat_format_single(const struct common_chat_templates * tmpls,
-                                      const std::vector<common_chat_msg> & past_msg,
-                                      const common_chat_msg &              new_msg,
-                                      bool                                 add_ass,
-                                      bool                                 use_jinja);
-
-// Returns an example of formatted chat
-std::string common_chat_format_example(const struct common_chat_templates *       tmpls,
-                                       bool                                       use_jinja,
-                                       const std::map<std::string, std::string> & chat_template_kwargs);
-
-struct common_chat_session_params {
-    bool echo  = false; // include the assistant prefill in the output when continuing a message
-    bool debug = false; // enable debug output for the PEG parser
-
-    std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
-
-    // tokenize the generation prompt when there is no vocab for testing
-    std::function<common_chat_input(const std::string &)> tokenize;
-};
-
 struct common_chat_dialect_spec {
     std::string                         dialect = "Content-only";
     common_chat_prompt                  prompt;
@@ -435,6 +370,30 @@ struct common_chat_dialect_spec {
     std::vector<std::string>            additional_stops;
     common_chat_msg_delimiters          message_delimiters;
     common_chat_parser_ptr              parser;
+};
+
+// Base class for dedicated chat template dialects (see common/parsers).
+struct common_chat_dialect {
+    virtual ~common_chat_dialect() = default;
+
+    virtual const char * name() const = 0;
+
+    virtual common_chat_dialect_spec spec(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const = 0;
+
+    // Adjusts inferred template capabilities when a template does not encode them directly.
+    virtual void adjust_caps(chat_template_caps & /* caps */) const {}
+};
+
+struct common_chat_session_params {
+    bool echo  = false; // include the assistant prefill in the output when continuing a message
+    bool debug = false; // enable debug output for the PEG parser
+
+    std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
+
+    // tokenize the generation prompt when there is no vocab for testing
+    std::function<common_chat_input(const std::string &)> tokenize;
 };
 
 class common_chat_session {
@@ -486,6 +445,43 @@ class common_chat_session {
     bool                     finished  = false;
     bool                     debug     = false;
 };
+
+// Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
+bool common_chat_verify_template(const std::string & tmpl, bool use_jinja);
+
+void common_chat_templates_free(struct common_chat_templates * tmpls);
+
+struct common_chat_templates_deleter {
+    void operator()(common_chat_templates * tmpls) { common_chat_templates_free(tmpls); }
+};
+
+typedef std::unique_ptr<struct common_chat_templates, common_chat_templates_deleter> common_chat_templates_ptr;
+
+common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
+                                                     const std::string &        chat_template_override,
+                                                     const std::string &        bos_token_override = "",
+                                                     const std::string &        eos_token_override = "");
+
+// override special tokens for testing
+void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
+
+bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
+std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
+
+common_chat_session common_chat_templates_apply(const struct common_chat_templates *        tmpls,
+                                                const struct common_chat_templates_inputs & inputs);
+
+// Format single message, while taking into account the position of that message in chat history
+std::string common_chat_format_single(const struct common_chat_templates * tmpls,
+                                      const std::vector<common_chat_msg> & past_msg,
+                                      const common_chat_msg &              new_msg,
+                                      bool                                 add_ass,
+                                      bool                                 use_jinja);
+
+// Returns an example of formatted chat
+std::string common_chat_format_example(const struct common_chat_templates *       tmpls,
+                                       bool                                       use_jinja,
+                                       const std::map<std::string, std::string> & chat_template_kwargs);
 
 // used by arg and server
 const char *            common_reasoning_format_name(common_reasoning_format format);
