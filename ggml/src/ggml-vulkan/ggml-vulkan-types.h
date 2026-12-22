@@ -373,7 +373,7 @@ struct vk_tile_config {
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
-    uint32_t m, uint32_t n, uint32_t k, uint32_t shader_core_count,
+    uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
