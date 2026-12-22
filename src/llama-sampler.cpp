@@ -3885,6 +3885,7 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
     const std::vector<llama_logit_bias> logit_bias;
 
     std::vector<llama_logit_bias> to_search;
+    std::vector<llama_logit_bias> logit_bias_backend;
 
     struct ggml_tensor * inp_logit_bias;
     struct ggml_tensor * inp_logit_idxs;
@@ -3913,19 +3914,18 @@ static void llama_sampler_logit_bias_apply(struct llama_sampler * smpl, llama_to
         }
     }
 
-    if (ctx->to_search.empty()) {
-        return;
-    }
-
-    // search for the remaining candidates that were not found in the previous step
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        for (const auto & lb : ctx->to_search) {
-            if (cur_p->data[i].id == lb.token) {
-                cur_p->data[i].logit += lb.bias;
-                break;
+    if (!ctx->to_search.empty()) {
+        // search for the remaining candidates that were not found in the previous step
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            for (const auto & lb : ctx->to_search) {
+                if (cur_p->data[i].id == lb.token) {
+                    cur_p->data[i].logit += lb.bias;
+                }
             }
         }
     }
+
+    cur_p->sorted = false;
 }
 
 static struct llama_sampler * llama_sampler_logit_bias_clone(const struct llama_sampler * smpl) {
@@ -3943,14 +3943,13 @@ static void llama_sampler_logit_bias_backend_apply(
         struct ggml_cgraph        * gf,
         struct llama_sampler_data * data) {
     GGML_UNUSED(gf);
-    GGML_UNUSED(ctx);
 
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
-    if (sctx->logit_bias.empty()) {
+    if (sctx->logit_bias_backend.empty()) {
         return;
     }
 
-    const size_t n = sctx->logit_bias.size();
+    const size_t n = sctx->logit_bias_backend.size();
 
     if (sctx->inp_logit_bias == nullptr) {
         GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
@@ -3964,30 +3963,48 @@ static void llama_sampler_logit_bias_backend_apply(
         ggml_set_input(sctx->inp_logit_idxs);
     }
 
-    ggml_tensor * cur = ggml_fill(ctx, data->logits, 0.0f);
+    ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    ggml_tensor * cur = nullptr;
 
-    cur = ggml_reshape_2d(ctx, cur, 1, ggml_nelements(cur));
-    cur = ggml_set_rows(ctx, cur, sctx->inp_logit_bias, sctx->inp_logit_idxs);
-    cur = ggml_reshape_1d(ctx, cur, ggml_nelements(cur));
+    if (data->candidates != nullptr) {
+        GGML_ASSERT(sctx->n_vocab > 0);
 
-    data->logits = ggml_add(ctx, data->logits, cur);
+        ggml_tensor * bias_rows = ggml_fill(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, sctx->n_vocab), 0.0f);
+        bias_rows = ggml_set_rows(ctx, bias_rows, sctx->inp_logit_bias, sctx->inp_logit_idxs);
+
+        ggml_tensor * candidates = ggml_reshape_1d(
+                ctx, data->candidates, ggml_nelements(data->candidates));
+        GGML_ASSERT(candidates->ne[0] == logits->ne[0]);
+
+        cur = ggml_get_rows(ctx, bias_rows, candidates);
+        cur = ggml_reshape_1d(ctx, cur, logits->ne[0]);
+    } else {
+        cur = ggml_fill(ctx, logits, 0.0f);
+
+        cur = ggml_reshape_2d(ctx, cur, 1, logits->ne[0]);
+        cur = ggml_set_rows(ctx, cur, sctx->inp_logit_bias, sctx->inp_logit_idxs);
+        cur = ggml_reshape_1d(ctx, cur, logits->ne[0]);
+    }
+
+    data->logits = ggml_add(ctx, logits, cur);
 }
 
 static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
-    if (sctx->logit_bias.empty()) {
+    if (sctx->logit_bias_backend.empty()) {
         return;
     }
 
     GGML_ASSERT(sctx->inp_logit_bias != nullptr);
     GGML_ASSERT(sctx->inp_logit_idxs != nullptr);
 
-    const size_t n = sctx->logit_bias.size();
+    const size_t n = sctx->logit_bias_backend.size();
 
     std::vector<float>   data_logit_bias(n, 0.0f);
     std::vector<int32_t> data_logit_idxs(n, 0);
     for (size_t i = 0; i < n; ++i) {
-        const auto & lb = sctx->logit_bias[i];
+        const auto & lb = sctx->logit_bias_backend[i];
         GGML_ASSERT(lb.token >= 0 && lb.token < (int32_t) sctx->n_vocab);
         data_logit_bias[i] = lb.bias;
         data_logit_idxs[i] = lb.token;
@@ -4007,18 +4024,40 @@ static bool llama_sampler_logit_bias_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
         uint32_t                     n_outputs_max_per_seq) {
-    GGML_UNUSED(buft);
     GGML_UNUSED(n_outputs_max_per_seq);
 
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
 
-    sctx->init(true);
-
-    if (sctx->logit_bias.empty()) {
-        return true;
+    if (sctx->n_vocab <= 0) {
+        sctx->init(false);
+        return false;
     }
 
-    return true;
+    // deduplicate and sum biases for identical token IDs so ggml_set_rows receives unique indices
+    std::unordered_map<llama_token, float> merged;
+    merged.reserve(sctx->logit_bias.size());
+    for (const auto & lb : sctx->logit_bias) {
+        if (lb.token < 0 || lb.token >= sctx->n_vocab) {
+            continue;
+        }
+        merged[lb.token] += lb.bias;
+    }
+
+    sctx->logit_bias_backend.clear();
+    sctx->logit_bias_backend.reserve(merged.size());
+    for (const auto & kv : merged) {
+        sctx->logit_bias_backend.push_back({ kv.first, kv.second });
+    }
+    std::sort(sctx->logit_bias_backend.begin(), sctx->logit_bias_backend.end(),
+            [](const llama_logit_bias & a, const llama_logit_bias & b) {
+                return a.token < b.token;
+            });
+
+    const bool res = llama_sampler_backend_support(smpl, buft);
+
+    sctx->init(res);
+
+    return res;
 }
 
 static struct llama_sampler_i llama_sampler_logit_bias_i = {
@@ -4050,11 +4089,12 @@ struct llama_sampler * llama_sampler_init_logit_bias(
         /* .iface = */ &llama_sampler_logit_bias_i,
         /* .ctx   = */ new llama_sampler_logit_bias {
             ("logit-bias"),
-            /* .n_vocab        = */ n_vocab,
-            /* .logit_bias     = */ std::vector<llama_logit_bias>(logit_bias, logit_bias + n_logit_bias),
-            /* .to_search      = */ {},
-            /* .inp_logit_bias = */ nullptr,
-            /* .inp_logit_idxs = */ nullptr,
+            /* .n_vocab            = */ n_vocab,
+            /* .logit_bias         = */ std::vector<llama_logit_bias>(logit_bias, logit_bias + n_logit_bias),
+            /* .to_search          = */ {},
+            /* .logit_bias_backend = */ {},
+            /* .inp_logit_bias     = */ nullptr,
+            /* .inp_logit_idxs     = */ nullptr,
         }
     );
 }
