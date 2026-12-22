@@ -1223,11 +1223,25 @@ bool ggml_backend_buft_get_repack_info(
     GGML_ASSERT(info->alloc_bytes >= ggml_nbytes(tensor) && "repacked alloc_bytes must be >= ggml_nbytes(tensor)");
     GGML_ASSERT(info->alloc_bytes == ggml_backend_buft_get_alloc_size(buft, tensor) && "repacked alloc_bytes must match buft->get_alloc_size");
     if ((info->caps & GGML_BACKEND_REPACK_CAP_SLICE_NE2) != 0) {
+        GGML_ASSERT(tensor->ne[3] == 1 && "SLICE_NE2 requires ne[3] == 1");
         GGML_ASSERT(info->slice_bytes > 0 && "SLICE_NE2 requires non-zero slice_bytes");
         GGML_ASSERT(info->alloc_bytes >= (size_t) tensor->ne[2] * info->slice_bytes && "alloc_bytes must fit all ne[2] slices");
     }
 
     return true;
+}
+
+static bool ggml_backend_repack_buf_accessible(ggml_backend_t backend, ggml_backend_buffer_t buf) {
+    if (ggml_backend_buffer_is_host(buf)) {
+        return true;
+    }
+    if (buf->buft->device == backend->device) {
+        return true;
+    }
+    if (backend->device != NULL && backend->device->iface.supports_buft != NULL) {
+        return backend->device->iface.supports_buft(backend->device, buf->buft);
+    }
+    return false;
 }
 
 static void ggml_backend_repack_validate_slices(
@@ -1237,8 +1251,10 @@ static void ggml_backend_repack_validate_slices(
         int64_t                    n_slices) {
     GGML_ASSERT(sliced != NULL);
     GGML_ASSERT(patch != NULL);
+    GGML_ASSERT(sliced != patch && "repack/unpack src and dst must not alias; use finalize_async for in-place repack");
     GGML_ASSERT(sliced->data != NULL && "tensor not allocated");
     GGML_ASSERT(patch->data != NULL && "tensor not allocated");
+    GGML_ASSERT(ggml_is_contiguous(patch) && "canonical repack/unpack tensor must be contiguous");
     GGML_ASSERT(sliced->type == patch->type && "repack/unpack requires matching tensor types");
     GGML_ASSERT(sliced->ne[0] == patch->ne[0] && sliced->ne[1] == patch->ne[1] && "repack/unpack requires matching 2D slice dimensions");
     GGML_ASSERT(slice_start >= 0 && "slice_start must be non-negative");
@@ -1268,25 +1284,59 @@ enum ggml_status ggml_backend_tensor_repack_slices_async(
     GGML_ASSERT(src_buf != NULL && "src tensor buffer not set");
     GGML_ASSERT(dst_buf != NULL && "dst tensor buffer not set");
 
-    const uint32_t dst_caps      = ggml_backend_buft_repack_caps(dst_buf->buft);
-    const bool     dst_is_repack = (dst_caps & GGML_BACKEND_REPACK_CAP_REPACK) != 0;
-
-    if (n_slices > 0 && dst_is_repack && (dst_caps & GGML_BACKEND_REPACK_CAP_SLICE_NE2) == 0) {
+    if (ggml_backend_buft_is_repack(src_buf->buft)) {
         return GGML_STATUS_FAILED;
     }
 
-    const struct ggml_backend_repack_i * iface = ggml_backend_repack_get_iface_for_dev(dst_buf->buft->device);
-    if (GGML_REPACK_HAS_FIELD(iface, repack_async) && backend->device == dst_buf->buft->device) {
-        return iface->repack_async(backend, src, dst, slice_start, n_slices);
+    const bool dst_is_repack = ggml_backend_buft_is_repack(dst_buf->buft);
+    if (dst_is_repack) {
+        GGML_ASSERT(dst->view_src == NULL && "repack destination tensor must not be a view");
+
+        struct ggml_backend_repack_info info;
+        if (!ggml_backend_buft_get_repack_info(dst_buf->buft, dst, &info)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (n_slices > 0 && (info.caps & GGML_BACKEND_REPACK_CAP_SLICE_NE2) == 0) {
+            return GGML_STATUS_FAILED;
+        }
+
+        const struct ggml_backend_repack_i * iface = ggml_backend_repack_get_iface_for_dev(dst_buf->buft->device);
+        if (GGML_REPACK_HAS_FIELD(iface, repack_async) &&
+                backend->device == dst_buf->buft->device &&
+                ggml_backend_repack_buf_accessible(backend, src_buf)) {
+            return iface->repack_async(backend, src, dst, slice_start, n_slices);
+        }
+
+        if (n_slices == 0 && ggml_are_same_layout(src, dst)) {
+            const bool needs_finalize = (info.caps & GGML_BACKEND_REPACK_CAP_DEFERRED_FINALIZE) != 0;
+            if (needs_finalize && backend->device != dst_buf->buft->device) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_copy(src, dst);
+            if (needs_finalize) {
+                return ggml_backend_tensor_repack_finalize_async(backend, dst);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
+        return GGML_STATUS_FAILED;
     }
 
     if (n_slices == 0 && ggml_are_same_layout(src, dst)) {
-        ggml_backend_synchronize(backend);
-        ggml_backend_tensor_copy(src, dst);
+        if (backend->device == src_buf->buft->device && backend->device == dst_buf->buft->device) {
+            ggml_backend_tensor_copy_async(backend, backend, src, dst);
+        } else {
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_copy(src, dst);
+        }
         return GGML_STATUS_SUCCESS;
     }
 
-    if (n_slices > 0 && !dst_is_repack && ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_backend_buffer_is_host(src_buf)) {
+    if (n_slices > 0 &&
+            ggml_is_contiguous(dst) &&
+            ggml_backend_buffer_is_host(src_buf) &&
+            backend->device == dst_buf->buft->device) {
         ggml_backend_tensor_set_async(backend, dst, src->data, (size_t) slice_start * dst->nb[2], (size_t) n_slices * dst->nb[2]);
         return GGML_STATUS_SUCCESS;
     }
@@ -1315,33 +1365,58 @@ enum ggml_status ggml_backend_tensor_unpack_slices_async(
     GGML_ASSERT(src_buf != NULL && "src tensor buffer not set");
     GGML_ASSERT(dst_buf != NULL && "dst tensor buffer not set");
 
-    const uint32_t src_caps      = ggml_backend_buft_repack_caps(src_buf->buft);
-    const bool     src_is_repack = (src_caps & GGML_BACKEND_REPACK_CAP_REPACK) != 0;
-
-    if (src_is_repack) {
-        if ((src_caps & GGML_BACKEND_REPACK_CAP_UNPACK) == 0) {
-            return GGML_STATUS_FAILED;
-        }
-        if (n_slices > 0 && (src_caps & GGML_BACKEND_REPACK_CAP_SLICE_NE2) == 0) {
-            return GGML_STATUS_FAILED;
-        }
+    if (ggml_backend_buft_is_repack(dst_buf->buft)) {
+        return GGML_STATUS_FAILED;
     }
 
-    const struct ggml_backend_repack_i * iface = ggml_backend_repack_get_iface_for_dev(src_buf->buft->device);
-    if (GGML_REPACK_HAS_FIELD(iface, unpack_async) && backend->device == src_buf->buft->device) {
-        return iface->unpack_async(backend, src, dst, slice_start, n_slices);
+    const bool src_is_repack = ggml_backend_buft_is_repack(src_buf->buft);
+    if (src_is_repack) {
+        GGML_ASSERT(src->view_src == NULL && "unpack source tensor must not be a view");
+
+        struct ggml_backend_repack_info info;
+        if (!ggml_backend_buft_get_repack_info(src_buf->buft, src, &info)) {
+            return GGML_STATUS_FAILED;
+        }
+        if ((info.caps & GGML_BACKEND_REPACK_CAP_UNPACK) == 0) {
+            return GGML_STATUS_FAILED;
+        }
+        if (n_slices > 0 && (info.caps & GGML_BACKEND_REPACK_CAP_SLICE_NE2) == 0) {
+            return GGML_STATUS_FAILED;
+        }
+
+        const struct ggml_backend_repack_i * iface = ggml_backend_repack_get_iface_for_dev(src_buf->buft->device);
+        if (GGML_REPACK_HAS_FIELD(iface, unpack_async) &&
+                backend->device == src_buf->buft->device &&
+                ggml_backend_repack_buf_accessible(backend, dst_buf)) {
+            return iface->unpack_async(backend, src, dst, slice_start, n_slices);
+        }
+
+        if (n_slices == 0 && ggml_are_same_layout(src, dst)) {
+            if (!ggml_backend_buffer_is_host(src_buf) && src_buf->iface.get_tensor == NULL) {
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_copy(src, dst);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        return GGML_STATUS_FAILED;
     }
 
     if (n_slices == 0 && ggml_are_same_layout(src, dst)) {
-        if (!ggml_backend_buffer_is_host(src_buf) && src_buf->iface.get_tensor == NULL) {
-            return GGML_STATUS_FAILED;
+        if (backend->device == src_buf->buft->device && backend->device == dst_buf->buft->device) {
+            ggml_backend_tensor_copy_async(backend, backend, src, dst);
+        } else {
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_copy(src, dst);
         }
-        ggml_backend_synchronize(backend);
-        ggml_backend_tensor_copy(src, dst);
         return GGML_STATUS_SUCCESS;
     }
 
-    if (n_slices > 0 && !src_is_repack && ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_backend_buffer_is_host(dst_buf)) {
+    if (n_slices > 0 &&
+            ggml_is_contiguous(src) &&
+            ggml_backend_buffer_is_host(dst_buf) &&
+            backend->device == src_buf->buft->device) {
         ggml_backend_tensor_get_async(backend, src, dst->data, (size_t) slice_start * src->nb[2], (size_t) n_slices * src->nb[2]);
         return GGML_STATUS_SUCCESS;
     }
@@ -1398,6 +1473,8 @@ enum ggml_status ggml_backend_tensor_repack_finalize_async(
     if (!ggml_backend_buft_is_repack(buf->buft)) {
         return GGML_STATUS_SUCCESS;
     }
+
+    GGML_ASSERT(tensor->view_src == NULL && "repack finalize tensor must not be a view");
 
     const struct ggml_backend_repack_i * iface = ggml_backend_repack_get_iface_for_dev(buf->buft->device);
     if (!GGML_REPACK_HAS_FIELD(iface, finalize_async)) {

@@ -648,12 +648,141 @@ static bool test_mock_gpu_repack_contract() {
         return false;
     }
 
+    // 6. Regression: canonical default_buft on the SAME device must NOT dispatch to iface->repack_async/unpack_async
+    ggml_context_ptr ctx_def(ggml_init(p));
+    ggml_tensor * def_2d   = ggml_new_tensor_2d(ctx_def.get(), GGML_TYPE_F32, 8, 4);
+    ggml_tensor * def_bank = ggml_new_tensor_3d(ctx_def.get(), GGML_TYPE_F32, 4, 3, 6);
+    ggml_backend_buffer_ptr def_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_def.get(), &default_buft));
+
+    const int repack_before = stats.repack_calls;
+    const int unpack_before = stats.unpack_calls;
+    if (ggml_backend_tensor_repack_async(&mock_backend, src_2d, def_2d) != GGML_STATUS_SUCCESS ||
+        memcmp(def_2d->data, ref_2d.data(), ref_2d.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: default_buft repack_async should perform canonical copy\n");
+        return false;
+    }
+    memset(out_2d->data, 0, ggml_nbytes(out_2d));
+    if (ggml_backend_tensor_unpack_async(&mock_backend, def_2d, out_2d) != GGML_STATUS_SUCCESS ||
+        memcmp(out_2d->data, ref_2d.data(), ref_2d.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: default_buft unpack_async should perform canonical copy\n");
+        return false;
+    }
+    ggml_backend_buffer_clear(def_buf.get(), 0);
+    if (ggml_backend_tensor_repack_slices_async(&mock_backend, patch_2s, def_bank, 1, 2) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL: default_buft repack_slices_async fallback failed\n");
+        return false;
+    }
+    memset(out_2s->data, 0, ggml_nbytes(out_2s));
+    if (ggml_backend_tensor_unpack_slices_async(&mock_backend, def_bank, out_2s, 1, 2) != GGML_STATUS_SUCCESS ||
+        memcmp(out_2s->data, ref_patch.data(), ref_patch.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: default_buft unpack_slices_async fallback mismatch\n");
+        return false;
+    }
+    if (stats.repack_calls != repack_before || stats.unpack_calls != unpack_before) {
+        fprintf(stderr, "FAIL: default_buft erroneously dispatched into repack/unpack hooks\n");
+        return false;
+    }
+
+    // 7. Regression: ineligible tensor in repack_buft and repack->repack copies must fail cleanly
+    ggml_context_ptr ctx_inelig(ggml_init(p));
+    ggml_tensor * rep_1d = ggml_new_tensor_1d(ctx_inelig.get(), GGML_TYPE_F32, 16);
+    ggml_backend_buffer_ptr inelig_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_inelig.get(), &repack_buft));
+    if (ggml_backend_tensor_repack_async(&mock_backend, t_1d, rep_1d) != GGML_STATUS_FAILED) {
+        fprintf(stderr, "FAIL: ineligible 1D tensor in repack_buft should fail repack_async\n");
+        return false;
+    }
+    if (ggml_backend_tensor_repack_async(&mock_backend, dst_2d, dst_chunk) != GGML_STATUS_FAILED ||
+        ggml_backend_tensor_unpack_async(&mock_backend, dst_2d, dst_chunk) != GGML_STATUS_FAILED) {
+        fprintf(stderr, "FAIL: repack->repack repack_async/unpack_async should fail\n");
+        return false;
+    }
+
     if (stats.repack_calls != 2 || stats.unpack_calls != 2 || stats.finalize_calls != 3) {
         fprintf(stderr, "FAIL: unexpected backend call counts (repack=%d unpack=%d finalize=%d)\n",
                 stats.repack_calls, stats.unpack_calls, stats.finalize_calls);
         return false;
     }
 
+    return true;
+}
+
+static const ggml_backend_repack_i mock_deferred_only_iface = {
+    /* .struct_size    = */ sizeof(ggml_backend_repack_i),
+    /* .buft_get_caps  = */ mock_repack_buft_get_caps,
+    /* .buft_get_info  = */ mock_repack_buft_get_info,
+    /* .repack_async   = */ nullptr,
+    /* .unpack_async   = */ nullptr,
+    /* .finalize_async = */ mock_finalize_async,
+};
+
+static const ggml_backend_repack_i * mock_get_deferred_only_iface(void) {
+    return &mock_deferred_only_iface;
+}
+
+static void * mock_deferred_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_repack_get_iface") == 0) {
+        return (void *) mock_get_deferred_only_iface;
+    }
+    return nullptr;
+}
+
+// Regression: repack_async fallback on a DEFERRED_FINALIZE-only backend must also finalize dst
+static bool test_deferred_only_fallback() {
+    ggml_backend_reg reg = {};
+    reg.api_version            = GGML_BACKEND_API_VERSION;
+    reg.iface.get_proc_address = mock_deferred_reg_get_proc_address;
+
+    ggml_backend_device dev = {};
+    dev.reg = &reg;
+
+    mock_backend_stats stats;
+    ggml_backend backend = {};
+    backend.device              = &dev;
+    backend.context             = &stats;
+    backend.iface.get_name      = mock_backend_get_name;
+    backend.iface.free          = mock_backend_free;
+    backend.iface.synchronize   = mock_backend_synchronize;
+    backend.iface.graph_compute = mock_backend_graph_compute;
+
+    mock_buft_ctx buft_ctx = {
+        "MOCK_DEFERRED_REPACK",
+        GGML_BACKEND_REPACK_CAP_REPACK | GGML_BACKEND_REPACK_CAP_UNPACK | GGML_BACKEND_REPACK_CAP_DEFERRED_FINALIZE,
+        true,
+    };
+    ggml_backend_buffer_type buft = { mock_buft_iface, &dev, &buft_ctx };
+
+    ggml_init_params p = { ggml_tensor_overhead() * 8 + 1024, nullptr, true };
+    ggml_context_ptr ctx_host(ggml_init(p));
+    ggml_context_ptr ctx_dst(ggml_init(p));
+
+    ggml_tensor * src = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, 8, 4);
+    ggml_tensor * out = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_F32, 8, 4);
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx_dst.get(),  GGML_TYPE_F32, 8, 4);
+
+    ggml_backend_buffer_ptr host_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_host.get(), ggml_backend_cpu_buffer_type()));
+    ggml_backend_buffer_ptr dst_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dst.get(), &buft));
+
+    std::vector<float> ref(32);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ref[i] = float(i + 1);
+    }
+    memcpy(src->data, ref.data(), ref.size() * sizeof(float));
+
+    if (ggml_backend_tensor_repack_async(&backend, src, dst) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL: deferred-only repack_async fallback failed\n");
+        return false;
+    }
+    if (stats.finalize_calls != 1 || memcmp(dst->data, ref.data(), ref.size() * sizeof(float)) == 0) {
+        fprintf(stderr, "FAIL: deferred-only repack_async fallback did not finalize dst\n");
+        return false;
+    }
+    memset(out->data, 0, ggml_nbytes(out));
+    if (ggml_backend_tensor_unpack_async(&backend, dst, out) != GGML_STATUS_SUCCESS ||
+        memcmp(out->data, ref.data(), ref.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: deferred-only unpack_async fallback mismatch\n");
+        return false;
+    }
     return true;
 }
 
@@ -664,6 +793,9 @@ int main() {
         return 1;
     }
     if (!test_mock_gpu_repack_contract()) {
+        return 1;
+    }
+    if (!test_deferred_only_fallback()) {
         return 1;
     }
     printf("test-backend-repack: all tests passed\n");
