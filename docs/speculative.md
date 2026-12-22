@@ -99,6 +99,16 @@ llama-server -m target.gguf -md DFlash2.gguf \
 
 `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
 
+By default, the draft forward block has `id_last` plus `--spec-draft-n-max` mask positions
+(`n_max + 1` rows). `--spec-draft-full-block` keeps the trained full block geometry
+(`dflash.block_size`) for the draft forward and selector lattice, then truncates only the returned
+draft prefix to the effective `--spec-draft-n-max` limit (or `--spec-draft-p-min`) before target
+verification. This keeps the draft predictions conditioned on the full trained block when requesting
+a shorter prefix, at the cost of running the full block forward each draft. Only DFlash2 draft models
+support it, whether selected with `draft-dflash` or `draft-dflash2`. `draft-lilicorr` already decodes
+the full block for its scorer; the remaining DFlash-family and non-block drafters keep their existing
+geometry and log a warning.
+
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
@@ -319,6 +329,8 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-full-block                 keep the trained full draft block geometry for DFlash2 draft models and truncate only the returned draft prefix to --spec-draft-n-max (default: false)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)
