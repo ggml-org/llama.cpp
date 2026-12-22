@@ -609,14 +609,53 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_f16_f32_mrow.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        // Four kernels follow one that calls sub_group_reduce_add: give each its own program where
+        // the compiler requires it (the index is the kernel's guard in the .cl file).
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow", &err), err));
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r2 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_r2", &err), err));
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r4 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_r4", &err), err));
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_h8", &err), err));
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8r2 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_h8r2", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_mul_mat_f16_f32_mrow", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r2 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 4, "kernel_mul_mat_f16_f32_mrow_r2", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r4 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 5, "kernel_mul_mat_f16_f32_mrow_r4", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_mul_mat_f16_f32_mrow_h8", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8r2 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_mul_mat_f16_f32_mrow_h8r2", &err), err));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
+
+        // These launch a fixed 64 x 16 workgroup; E031.38 (Adreno 642L) allows them only 640-896
+        // work-items, so drop any that cannot take it. Without the base kernel the dispatch uses
+        // the 1row kernel, and without a variant it uses the base kernel.
+        for (cl_kernel * k : { &backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow,    &backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r2,
+                               &backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r4, &backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8,
+                               &backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8r2 }) {
+            if (backend_ctx->get_kernel_workgroup_size(*k) < 64 * 16) {
+                CL_CHECK(clReleaseKernel(*k));
+                *k = nullptr;
+            }
+        }
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_f16_f32_pl (small-matrix f16 decode GEMV, gemma-4 per-layer shapes)
+    // X2E by default; GGML_OPENCL_F16_PL=0/1 turns it off/on
+    const char * f16_pl_env = getenv("GGML_OPENCL_F16_PL");
+    if (f16_pl_env && f16_pl_env[0] ? f16_pl_env[0] != '0' : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_f16_f32_pl.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_f16_f32_pl.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        const char * names[2][3] = {
+            { "kernel_mul_mv_f16_f32_pl_l64_rb1", "kernel_mul_mv_f16_f32_pl_l64_rb2", "kernel_mul_mv_f16_f32_pl_l64_rb4" },
+            { "kernel_mul_mv_f16_f32_pl_l32_rb2", "kernel_mul_mv_f16_f32_pl_l32_rb4", "kernel_mul_mv_f16_f32_pl_l32_rb8" } };
+        for (int l = 0; l < 2; ++l) {
+            for (int i = 0; i < 3; ++i) {
+                CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[l][i] = clCreateKernel(prog, names[l][i], &err), err));
+            }
+        }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -630,42 +669,43 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_f16_f32_l4.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4   = clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4", &err), err));
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr = clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_dr", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4   = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_mul_mat_f16_f32_l4", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_mul_mat_f16_f32_l4_dr", &err), err));
         if (backend_ctx->gpu_family == ADRENO) {
-            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_ls = clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_dr_ls", &err), err));
-            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_lq = clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_dr_lq", &err), err));
+            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_ls = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_mul_mat_f16_f32_l4_dr_ls", &err), err));
+            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_lq = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 4, "kernel_mul_mat_f16_f32_l4_dr_lq", &err), err));
         }
 
         cl_int err_x8 = CL_SUCCESS;
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8 =
-            clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8", &err_x8);
+            cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 5, "kernel_mul_mat_f16_f32_l4_x8", &err_x8);
         if (err_x8 != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8 = nullptr; }
 
         cl_int err_x8p = CL_SUCCESS;
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_pair =
-            clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8_pair", &err_x8p);
+            cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 7, "kernel_mul_mat_f16_f32_l4_x8_pair", &err_x8p);
         if (err_x8p != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_pair = nullptr; }
 
         cl_int err_x8g = CL_SUCCESS;
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4 =
-            clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_x8_gqa4", &err_x8g);
+            cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 8, "kernel_mul_mat_f16_f32_l4_x8_gqa4", &err_x8g);
         if (err_x8g != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4 = nullptr; }
 
         cl_int err_y8 = CL_SUCCESS;
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8 =
-            clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_y8", &err_y8);
+            cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 6, "kernel_mul_mat_f16_f32_l4_y8", &err_y8);
         if (err_y8 != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8 = nullptr; }
 
         cl_int err_y8g = CL_SUCCESS;
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8_gqa =
-            clCreateKernel(prog, "kernel_mul_mat_f16_f32_l4_y8_gqa", &err_y8g);
+            cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 9, "kernel_mul_mat_f16_f32_l4_y8_gqa", &err_y8g);
         if (err_y8g != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8_gqa = nullptr; }
 
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -695,12 +735,12 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_f32_f32.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        // kernel_mul_mv_f32_f32_r2 follows a kernel that calls sub_group_reduce_add
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f32_f32 = clCreateKernel(prog, "kernel_mul_mat_f32_f32", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f32_f32 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_mul_mat_f32_f32", &err), err));
         if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
-            cl_kernel kernel = clCreateKernel(prog, "kernel_mul_mv_f32_f32_r2", &err);
+            cl_kernel kernel = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_mul_mv_f32_f32_r2", &err);
             CL_CHECK(err);
             size_t max_workgroup;
             CL_CHECK(clGetKernelWorkGroupInfo(kernel, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_workgroup), &max_workgroup, nullptr));
@@ -710,7 +750,9 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
                 CL_CHECK(clReleaseKernel(kernel));
             }
         }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -775,8 +817,60 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         cl_program narrow_prog =
             build_program_from_source(backend_ctx, kernel_src.c_str(), narrow_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 = clCreateKernel(narrow_prog, "kernel_mul_mm_f16_f32_l4_lm_n8", &err), err));
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+        // skinny f16 GEMM for 2..10 columns (DSpark / MTP verify), src1 through an image
+        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+            for (int n = 2; n <= 10; ++n) {
+                const std::string kn = "kernel_mul_mm_f16_f32_skinny_n" + std::to_string(n) + "_direct_img";
+                cl_int kerr = CL_SUCCESS;
+                cl_kernel k = clCreateKernel(prog, kn.c_str(), &kerr);
+                size_t max_wg = 0;
+                if (kerr != CL_SUCCESS ||
+                    clGetKernelWorkGroupInfo(k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, nullptr) != CL_SUCCESS ||
+                    max_wg < 256) {
+                    if (k != nullptr) {
+                        CL_CHECK(clReleaseKernel(k));
+                    }
+                    k = nullptr;
+                }
+                backend_ctx->mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img[n] = k;
+            }
+        }
+#endif
+        cl_kernel reduce = clCreateKernel(prog, "kernel_mul_mm_f16_f32_l4_lm_splitk_reduce", &err);
+        backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = err == CL_SUCCESS ? reduce : nullptr;
         CL_CHECK(clReleaseProgram(prog));
         CL_CHECK(clReleaseProgram(narrow_prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mm_f16_f32_skinny
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mm_f16_f32_skinny.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mm_f16_f32_skinny.cl");
+#endif
+        auto & mm = backend_ctx->mul_mat;
+        std::string skinny_opts = compile_opts +
+            " -DTR=" + std::to_string(mm.mm_skinny_tr) +
+            " -DTC=" + std::to_string(mm.mm_skinny_tc) +
+            " -DKL=" + std::to_string(mm.mm_skinny_kl) +
+            " -DCR=" + std::to_string(mm.mm_skinny_cr) +
+            " -DBN_MAX=" + std::to_string(mm.mm_skinny_bn_max);
+        // the compiler does not predefine the shuffle extension macro
+        if (backend_ctx->has_subgroup_shuffle) {
+            skinny_opts += backend_ctx->has_qcom_subgroup_shuffle
+                ? " -D cl_qcom_subgroup_shuffle=1"
+                : " -D cl_khr_subgroup_shuffle=1";
+        }
+        cl_program skinny_prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), skinny_opts);
+        cl_kernel skinny = clCreateKernel(skinny_prog, "kernel_mul_mm_f16_f32_skinny", &err);
+        mm.kernel_mul_mm_f16_f32_skinny = err == CL_SUCCESS ? skinny : nullptr;
+        CL_CHECK(clReleaseProgram(skinny_prog));
         GGML_LOG_CONT(".");
     }
 
@@ -1075,6 +1169,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq2_xxs_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_xxs_f32", &err), err));
+        // MUL_MAT_ID over AoS iq2_xxs experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_xxs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_xxs_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1090,6 +1188,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq2_xs_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_xs_f32", &err), err));
+        // MUL_MAT_ID over AoS iq2_xs experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_xs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1105,6 +1207,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq2_s_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_s_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_s_f32", &err), err));
+        // MUL_MAT_ID over AoS iq2_s experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_s_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_s_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1227,6 +1333,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq1_m_f32 = clCreateKernel(prog, "kernel_mul_mv_iq1_m_f32", &err), err));
+        // MUL_MAT_ID over AoS iq1_m experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq1_m_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq1_m_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1280,6 +1390,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq3_s_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_s_f32 = clCreateKernel(prog, "kernel_mul_mv_iq3_s_f32", &err), err));
+        // MUL_MAT_ID over AoS iq3_s experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq3_s_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq3_s_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1333,6 +1447,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #endif
         cl_program prog = build_program_from_source(backend_ctx, (iq3_xxs_grid_src + kernel_src).c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq3_xxs_f32", &err), err));
+        // MUL_MAT_ID over AoS iq3_xxs experts (the prefill GEMM is optional)
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq3_xxs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -1589,7 +1707,11 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
 
             cl_mem buf_td = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size_d, NULL, &err);
             CL_CHECK(err);
-            transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            if (use_q4_0_bin_kernels(backend_ctx, parent)) {
+                transpose_2d_as_32b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 8);
+            } else {
+                transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            }
             transpose_2d_as_16b(backend_ctx, extra->d, buf_td, size_d, p_ne01, p_ne00 / 32);
 
             cl_uchar mask_0F = 0x0F;
@@ -1758,6 +1880,8 @@ static bool ggml_cl_mm_f32_f32(ggml_backend_t backend, const ggml_tensor * src0,
     // under-occupied WG at ~2.3% tile utilization. Route to a per-output
     // (m,n) GEMV (64-thread WG, K-split + __local reduce) instead.
     // 2D contiguous, small N + skinny M only. Default on for X2E, GGML_OPENCL_F32_MC=0/1 forces it.
+    // On the X2E the row-shared GEMV also beats the tiled GEMM on wide weights
+    // (gemma-4 per-layer projections, M = 2560).
     static const int f32_mc_env = [] {
         const char * env = getenv("GGML_OPENCL_F32_MC");
         return env ? atoi(env) : -1;
@@ -1773,7 +1897,8 @@ static bool ggml_cl_mm_f32_f32(ggml_backend_t backend, const ggml_tensor * src0,
     const bool f32_mcr_allowed = f32_mc_env >= 0 ? f32_mc_env != 0 : !adreno_e17_compiler_quirks(backend_ctx);
 
     if (f32_mcr && f32_mcr_allowed && backend_ctx->mul_mat.kernel_gemv_f32_f32_mcr != nullptr &&
-        ne11 >= 2 && ne11 <= 8 && ne00 > 0 && ne00 <= INT_MAX && ne01 > 0 && ne01 <= 512 &&
+        ne11 >= 2 && ne11 <= 8 && ne00 > 0 && ne00 <= INT_MAX && ne01 > 0 &&
+        (ne01 <= 512 || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E) &&
         (size_t) ne01 <= SIZE_MAX / 64 && (ne00 % 4 == 0) &&
         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
         dst->ne[2] == 1 && dst->ne[3] == 1 &&
@@ -1935,14 +2060,94 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
     int r2 = ne12/ne02;
     int r3 = ne13/ne03;
 
-    static const char * mm_narrow_n_env = getenv("GGML_OPENCL_MM_NARROW_N");
-    const bool use_narrow_n = (mm_narrow_n_env == nullptr || mm_narrow_n_env[0] != '0') && ne11 >= 2 && ne11 <= 8;
-    cl_kernel kernel = use_narrow_n ? backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 : backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm;
-    const int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+    // skinny f16 GEMM for 2..10 columns; GGML_OPENCL_F16_SKINNY=0 turns it off
+    static const char * f16_skinny_env = getenv("GGML_OPENCL_F16_SKINNY");
+    cl_kernel skinny = (f16_skinny_env && f16_skinny_env[0] == '0') || ne11 < 2 || ne11 > 10 ? nullptr :
+        backend_ctx->mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img[ne11];
+    const size_t src1_bytes = ggml_nbytes(src1);
+    if (skinny != nullptr && dst->type == GGML_TYPE_F32 &&
+        ne00 >= 256 && ne01 >= 64 && ne00 % 128 == 0 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        offset0 % sizeof(cl_half4) == 0 && offset1 % backend_ctx->alignment == 0 && offsetd % sizeof(cl_float) == 0 &&
+        src1_bytes > 0 && src1_bytes % sizeof(cl_float4) == 0 &&
+        src1_bytes / sizeof(cl_float4) <= backend_ctx->image_max_buffer_size) {
+        cl_int ierr = CL_SUCCESS;
+        cl_buffer_region region = { (size_t) offset1, src1_bytes };
+        cl_mem src1_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &ierr);
+        cl_mem src1_img = nullptr;
+        if (ierr == CL_SUCCESS) {
+            cl_image_format format = { CL_RGBA, CL_FLOAT };
+            cl_image_desc desc = {};
+            desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            desc.image_width = src1_bytes / sizeof(cl_float4);
+            desc.buffer = src1_sub;
+            src1_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &format, &desc, nullptr, &ierr);
+        }
+        if (ierr == CL_SUCCESS) {
+            const cl_ulong image_offset = 0;
+            const int stride_a = ne00;
+            const int stride_b = ne00;
+            const int stride_d = ne01;
+            CL_CHECK(clSetKernelArg(skinny,  0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(skinny,  1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(skinny,  2, sizeof(cl_mem),   &src1_img));
+            CL_CHECK(clSetKernelArg(skinny,  3, sizeof(cl_ulong), &image_offset));
+            CL_CHECK(clSetKernelArg(skinny,  4, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(skinny,  5, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(skinny,  6, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(skinny,  7, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(skinny,  8, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(skinny,  9, sizeof(int),      &stride_a));
+            CL_CHECK(clSetKernelArg(skinny, 10, sizeof(int),      &stride_b));
+            CL_CHECK(clSetKernelArg(skinny, 11, sizeof(int),      &stride_d));
+            size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, 16) * 256, 1, 1 };
+            size_t local_work_size[]  = { 256, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(skinny, 3, global_work_size, local_work_size, dst);
+            CL_CHECK(clReleaseMemObject(src1_img));
+            CL_CHECK(clReleaseMemObject(src1_sub));
+            return true;
+        }
+        if (src1_img != nullptr) { CL_CHECK(clReleaseMemObject(src1_img)); }
+        if (src1_sub != nullptr) { CL_CHECK(clReleaseMemObject(src1_sub)); }
+    }
 
-    int batch_stride_a = ne00*ne01;
-    int batch_stride_b = ne10*ne11;
-    int batch_stride_d = ne0*ne1;
+    // Verify-batch KQ / KQV (ne11 <= 8 per head; prefill unchanged). Default on for X2E and A8X,
+    // GGML_OPENCL_MM_VERIFY=0/1 forces it:
+    //  - GQA fold: the r2 query heads sharing a K/V head have adjacent src1 and
+    //    dst columns, so dispatch ne02 batches of ne11*r2 columns and read src0 once.
+    //  - read a permuted K or transposed V cache view in place instead of copying it.
+    //  - a skinny-N kernel for the folded widths (8 < N <= 64).
+    //  - split K when the grid is small and K is long.
+    static const int mm_verify_env = [] {
+        const char * env = getenv("GGML_OPENCL_MM_VERIFY");
+        return env && *env ? atoi(env) : -1;
+    }();
+    const bool mm_verify = ne11 <= 8 && (mm_verify_env >= 0 ? mm_verify_env != 0 :
+        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X));
+
+    const bool gqa_fold = mm_verify && r2 > 1 && r3 == 1 && ne11 >= 2 && ggml_is_contiguous(dst);
+    const int ne11_mm = gqa_fold ? ne11 * r2 : ne11;
+    const int ne12_mm = gqa_fold ? ne02      : ne12;
+    const int r2_mm   = gqa_fold ? 1         : r2;
+
+    static const char * mm_narrow_n_env = getenv("GGML_OPENCL_MM_NARROW_N");
+    const bool use_narrow_n = (mm_narrow_n_env == nullptr || mm_narrow_n_env[0] != '0') && ne11_mm >= 2 && ne11_mm <= 8;
+    cl_kernel kernel = use_narrow_n ? backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 : backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm;
+    int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+
+    // The kernels step src0 batches by (i03*ne02 + i02)*batch_stride_a; the stride of
+    // a size-1 dim is arbitrary, so with ne02 == 1 take it from ne03.
+    const cl_ulong nb02_a = (ne02 == 1 && ne03 > 1) ? nb03 : nb02;
+    const bool src0_in_place = ggml_is_contiguous(src0) ||
+        (mm_verify && nb00 == sizeof(ggml_fp16_t) && nb01 % 8 == 0 && nb02_a % 8 == 0 &&
+         (ne03 == 1 || nb03 == nb02_a*(cl_ulong)ne02) &&
+         nb02_a/2*(cl_ulong)ne02*(cl_ulong)ne03 + nb01/2*(cl_ulong)ne01 < (cl_ulong)INT_MAX);
+
+    int stride_a       = src0_in_place ? (int)(nb01/2)   : ne00;
+    int batch_stride_a = src0_in_place ? (int)(nb02_a/2) : ne00*ne01;
+    int batch_stride_b = ne10*ne11_mm;
+    int batch_stride_d = ne0*ne11_mm;
 
     cl_mem mem_src0 = extra0->data_device;
     cl_mem mem_src1 = extra1->data_device;
@@ -1960,7 +2165,7 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
     cl_ulong offset0_cont = offset0;
     cl_ulong offset1_cont = offset1;
 
-    if (!ggml_is_contiguous(src0)) {
+    if (!src0_in_place) {
         backend_ctx->prealloc_src0.allocate(backend_ctx->context, ggml_nbytes(src0));
         ggml_cl_copy_to_contiguous(backend, src0, backend_ctx->prealloc_src0.buffer,
             nb00_cont, nb01_cont, nb02_cont, nb03_cont);
@@ -1976,32 +2181,91 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         offset1_cont = 0;
     }
 
+    const auto & mm = backend_ctx->mul_mat;
+    const bool use_skinny = mm_verify && !use_narrow_n &&
+        ne11_mm > 8 && ne11_mm <= mm.mm_skinny_bn_max &&
+        mm.kernel_mul_mm_f16_f32_skinny != nullptr &&
+        ne00 % 8 == 0 && ne10 % 4 == 0 && offset1_cont % 16 == 0;
+    if (use_skinny) {
+        kernel = mm.kernel_mul_mm_f16_f32_skinny;
+        nth0   = mm.mm_skinny_kl * mm.mm_skinny_cr * CEIL_DIV(ne11_mm, mm.mm_skinny_tc);
+    }
+
+    // BN=8/TN=1 keeps 128 threads for small batches, including attention KQ/KQV.
+    const int bn = use_narrow_n ? 8 : 64;
+    const int bm = use_skinny ? mm.mm_skinny_cr * mm.mm_skinny_tr : 64;
+    const int n_col_tiles = use_skinny ? 1 : CEIL_DIV(ne11_mm, bn);
+    const size_t n_wg = (size_t)CEIL_DIV(ne01, bm) * (size_t)n_col_tiles * (size_t)ne12_mm*ne13;
+
+    // Split K into slices dispatched as extra batches when the grid is small,
+    // then fold the partial sums. The slice length is a multiple of the K step.
+    const int splitk_wgs = 64;
+    int nsplit = 1;
+    int kslice = ne00;
+    const int k_step      = use_skinny ? 8 * mm.mm_skinny_kl : 16;
+    const int k_min       = use_skinny ? 256 : 512;
+    const int k_slice_min = use_skinny ? 128 : 256;
+    if (mm_verify && n_wg < (size_t)splitk_wgs && ne00 >= k_min &&
+        ggml_is_contiguous(dst) && ggml_nelements(dst) % 4 == 0 && offsetd % 16 == 0 &&
+        mm.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce != nullptr) {
+        int want = (int)CEIL_DIV((size_t)splitk_wgs, n_wg);
+        if (want > ne00 / k_slice_min) {
+            want = ne00 / k_slice_min;
+        }
+        if (want > 1) {
+            kslice = CEIL_DIV(CEIL_DIV(ne00, want), k_step) * k_step;
+            nsplit = CEIL_DIV(ne00, kslice);
+        }
+    }
+    const bool use_splitk = nsplit > 1;
+
+    cl_mem   mem_dst    = extrad->data_device;
+    cl_ulong offsetd_mm = offsetd;
+    if (use_splitk) {
+        backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)nsplit * ggml_nbytes(dst));
+        mem_dst    = backend_ctx->prealloc_splitk_partial.buffer;
+        offsetd_mm = 0;
+    }
+
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &mem_src0));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0_cont));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &mem_src1));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1_cont));
-    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extrad->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &mem_dst));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd_mm));
     CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &ne00));
     CL_CHECK(clSetKernelArg(kernel,  7, sizeof(int),      &ne01));
     CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne02));
-    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne11));
-    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne12));
-    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne10)); // stride_a
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne11_mm));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne12_mm));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &stride_a));
     CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne10)); // stride_b
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne01)); // stride_d
     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &batch_stride_a));
     CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &batch_stride_b));
     CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &batch_stride_d));
-    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2_mm));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &nsplit));
+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &kslice));
 
-    // BN=8/TN=1 keeps 128 threads for small batches, including attention KQ/KQV.
-    const int bn = use_narrow_n ? 8 : 64;
-    size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, bn)), (size_t)ne12*ne13};
+    size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, bm)*nth0), (size_t)n_col_tiles, (size_t)ne12_mm*ne13*nsplit};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+    if (use_splitk) {
+        cl_kernel rk = mm.kernel_mul_mm_f16_f32_l4_lm_splitk_reduce;
+        const int tot4 = (int)(ggml_nelements(dst) / 4);
+        CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+        CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(rk, 3, sizeof(int),      &tot4));
+        CL_CHECK(clSetKernelArg(rk, 4, sizeof(int),      &nsplit));
+        size_t r_global[] = {(size_t)CEIL_DIV(tot4, 64) * 64};
+        size_t r_local[]  = {64};
+        backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
+    }
     return true;
 }
 
@@ -6094,6 +6358,168 @@ static void ggml_cl_fwht(ggml_backend_t backend, const ggml_tensor * src, ggml_t
     backend_ctx->enqueue_ndrange_kernel(kernel, 2, global, local, dst);
 }
 
+// MUL_MAT over an IQ expert stack kept as ggml blocks (ggml_cl_iq_moe_aos): the dense AoS GEMV of
+// the type, one column per work row. Only batched shapes reach it; model weights are 2-D.
+static void ggml_cl_mv_iq_aos_f32(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+
+    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
+
+    cl_ulong offset0 = extra0->offset + src0->view_offs;
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    GGML_TENSOR_LOCALS(int,      ne0, src0, ne);
+    GGML_TENSOR_LOCALS(cl_ulong, nb0, src0, nb);
+    GGML_TENSOR_LOCALS(int,      ne1, src1, ne);
+    GGML_TENSOR_LOCALS(cl_ulong, nb1, src1, nb);
+    GGML_TENSOR_LOCALS(int,      ne,  dst,  ne);
+
+    int r2 = ne12/ne02;
+    int r3 = ne13/ne03;
+
+    int nth0 = 32;
+    int nth1 = 1;
+    int ndst = 4;
+    if (backend_ctx->gpu_family == INTEL) {
+        nth0 = 16;
+    } else if (backend_ctx->gpu_family == ADRENO) {
+        nth0 = 64;
+    } else {
+        GGML_ASSERT(false && "TODO: Unknown GPU");
+    }
+
+    cl_kernel kernel = nullptr;
+    switch (src0->type) {
+        case GGML_TYPE_IQ4_XS:  kernel = backend_ctx->mul_mat.kernel_mul_mv_iq4_xs_f32;  break;
+        case GGML_TYPE_IQ2_XXS: kernel = backend_ctx->mul_mat.kernel_mul_mv_iq2_xxs_f32; break;
+        case GGML_TYPE_IQ2_XS:  kernel = backend_ctx->mul_mat.kernel_mul_mv_iq2_xs_f32;  break;
+        case GGML_TYPE_IQ2_S:   kernel = backend_ctx->mul_mat.kernel_mul_mv_iq2_s_f32;   break;
+        case GGML_TYPE_IQ1_M:   kernel = backend_ctx->mul_mat.kernel_mul_mv_iq1_m_f32;   break;
+        case GGML_TYPE_IQ3_XXS: kernel = backend_ctx->mul_mat.kernel_mul_mv_iq3_xxs_f32; break;
+        case GGML_TYPE_IQ3_S:   kernel = backend_ctx->mul_mat.kernel_mul_mv_iq3_s_f32;   break;
+        default: GGML_ABORT("not an IQ expert type");
+    }
+
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(int),      &ne01));
+    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne12));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb13));
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne0));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne1));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
+    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+
+    size_t global_work_size[] = {(size_t)(ne01 + ndst-1)/ndst*nth0, (size_t)ne11*nth1, (size_t)ne12*ne13};
+    size_t local_work_size[] = {(size_t)nth0, (size_t)nth1, 1};
+
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+}
+
+// An f32 weight with an f16 copy (see set_tensor) seen as an f16 tensor over that copy.
+// Returns src0 itself when it has no copy. tmp/tmp_extra must outlive the use.
+const ggml_tensor * ggml_cl_f16_shadow_view(const ggml_tensor * src0, ggml_tensor * tmp, ggml_tensor_extra_cl * tmp_extra) {
+    if (src0->type != GGML_TYPE_F32 || src0->view_src != nullptr || src0->extra == nullptr ||
+        ((const ggml_tensor_extra_cl *) src0->extra)->f16_shadow == nullptr) {
+        return src0;
+    }
+    *tmp       = *src0;
+    *tmp_extra = {};
+    tmp_extra->data_device = ((const ggml_tensor_extra_cl *) src0->extra)->f16_shadow;
+    tmp_extra->offset      = 0;
+    tmp->type      = GGML_TYPE_F16;
+    tmp->extra     = tmp_extra;
+    tmp->view_offs = 0;
+    tmp->nb[0] = sizeof(ggml_fp16_t);
+    tmp->nb[1] = tmp->nb[0] * src0->ne[0];
+    tmp->nb[2] = tmp->nb[1] * src0->ne[1];
+    tmp->nb[3] = tmp->nb[2] * src0->ne[2];
+    return tmp;
+}
+
+// Single-token f16 GEMV for small matrices (kernel_mul_mv_f16_f32_pl): one row split over
+// 64 or 32 lanes, so short rows (K = 256) still fill a subgroup's 16-byte loads. For the
+// gemma-4 per-layer-embedding shapes, which reach it through the f16 copy of their f32
+// weights. gate != nullptr applies GELU * gate[r]. Returns false (nothing enqueued) when the
+// shape is not one it serves.
+bool ggml_cl_mul_mv_f16_pl(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
+                           ggml_tensor * dst, const ggml_tensor * gate) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    static const int env = [] { const char * e = getenv("GGML_OPENCL_F16_PL"); return (e && e[0]) ? atoi(e) : -1; }();
+    if (env == 0 || backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[0][0] == nullptr) { return false; }
+    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) { return false; }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) { return false; }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) { return false; }
+    const int K = (int) src0->ne[0];
+    const int M = (int) src0->ne[1];
+    if (K % 8 != 0) { return false; }
+    int lpr_log2;
+    if (K % 512 == 0) {
+        lpr_log2 = 6;
+    } else if (K == 256) {
+        lpr_log2 = 5;
+    } else {
+        return false;
+    }
+    // the measured shapes: short rows, or few rows
+    if (env < 0 && !((K <= 512 && M <= 4096) || (M <= 512 && K <= 4096))) { return false; }
+
+    static const int rb_env = [] { const char * e = getenv("GGML_OPENCL_F16_PL_RB"); return (e && e[0]) ? atoi(e) : 0; }();
+    // RB index 0/1/2 = 1/2/4 rows (LPR 64) or 2/4/8 row pairs (LPR 32)
+    const int ki = rb_env ? std::min(std::max(rb_env - 1, 0), 2) : 0;
+    const int rb = lpr_log2 == 6 ? (1 << ki) : (2 << ki);
+    cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[lpr_log2 == 6 ? 0 : 1][ki];
+
+    ggml_tensor_extra_cl * ex0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * ex1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * exd = (ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong off0 = ex0->offset + src0->view_offs;
+    const cl_ulong off1 = ex1->offset + src1->view_offs;
+    const cl_ulong offd = exd->offset + dst->view_offs;
+    cl_mem   gmem = ex1->data_device;
+    cl_ulong offg = off1;
+    cl_int   mode = 0;
+    if (gate) {
+        ggml_tensor_extra_cl * exg = (ggml_tensor_extra_cl *) gate->extra;
+        gmem = exg->data_device;
+        offg = exg->offset + gate->view_offs;
+        mode = 1;
+    }
+
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ex0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ex1->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &gmem));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offg));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &exd->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &K));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &M));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &mode));
+
+    const int rows_per_sg = rb * (64 >> lpr_log2);
+    const int nsg         = 4;
+    size_t lws[1] = { (size_t) 64 * nsg };
+    size_t gws[1] = { (size_t) CEIL_DIV(M, rows_per_sg * nsg) * 64 * nsg };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
+    return true;
+}
+
 void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -6113,10 +6539,31 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
+    if (ggml_cl_iq_moe_aos(src0)) {
+        ggml_cl_mv_iq_aos_f32(backend, src0, src1, dst);
+        return;
+    }
+
+    // single-token GEMV over an f32 weight that has an f16 copy (see set_tensor)
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 &&
+        src1->ne[2] == 1 && src1->ne[3] == 1) {
+        ggml_tensor          f16_src0;
+        ggml_tensor_extra_cl f16_extra;
+        const ggml_tensor *  w = ggml_cl_f16_shadow_view(src0, &f16_src0, &f16_extra);
+        if (w != src0) {
+            ggml_cl_mul_mat(backend, w, src1, dst);
+            return;
+        }
+    }
+
+    if (ggml_cl_mul_mv_f16_pl(backend, src0, src1, dst, nullptr)) {
+        return;
+    }
+
     // quant kv without FA
     // used for non-contiguous src0 (the usual head-major permuted K view when n_head_kv>1)
     // AND for the contiguous case that occurs when n_head_kv==1 (e.g. Gemma-4 E2B)
-    // Q4_0 bin kernels use a special weight layout, which the restore below does not support.
+    // keep contiguous non-view Q4_0 bin-kernel weights on the native broadcast path
     bool q4_0_bin_layout = false;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     q4_0_bin_layout = src0t == GGML_TYPE_Q4_0 && src0->view_src == nullptr &&
@@ -6126,8 +6573,9 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                       !use_adreno_moe_kernels(backend_ctx, src0) &&
                       use_q4_0_bin_kernels(backend_ctx, src0);
 #endif
+    // Route views through dequant-to-f16 so layout checks and view_offs use the parent tensor.
     if ((src0t == GGML_TYPE_Q4_0 || src0t == GGML_TYPE_Q8_0) && !q4_0_bin_layout &&
-        (!ggml_is_contiguous(src0) || src1->ne[2] > src0->ne[2])) {
+        (!ggml_is_contiguous(src0) || src0->view_src != nullptr || src1->ne[2] > src0->ne[2])) {
         cl_mem f16_buf = ggml_cl_mul_mat_dequant_quant_to_f16(backend_ctx, src0, nullptr);
 
         ggml_tensor         fake_src0 = *src0;
@@ -6144,6 +6592,32 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         fake_src0.nb[3] = fake_src0.nb[2] * src0->ne[2];
 
         ggml_cl_mul_mat(backend, &fake_src0, src1, dst);
+        return;
+    }
+
+    // The kernels below read src1 as contiguous; a permuted src1 (the MLA absorbed
+    // q and FA output) is copied first.
+    if (src1t == GGML_TYPE_F32 && !ggml_is_contiguous(src1) &&
+        (src0t == GGML_TYPE_Q4_1 || src0t == GGML_TYPE_Q5_0 || src0t == GGML_TYPE_Q5_1 ||
+         src0t == GGML_TYPE_MXFP4 || src0t == GGML_TYPE_IQ4_NL || src0t == GGML_TYPE_Q4_K ||
+         src0t == GGML_TYPE_Q5_K || src0t == GGML_TYPE_Q6_K)) {
+        ggml_tensor          fake_src1 = *src1;
+        ggml_tensor_extra_cl fake_extra = {};
+        cl_ulong nb[4];
+        backend_ctx->prealloc_src1_cont.allocate(backend_ctx->context, ggml_nbytes(src1));
+        ggml_cl_copy_to_contiguous(backend, src1, backend_ctx->prealloc_src1_cont.buffer,
+            nb[0], nb[1], nb[2], nb[3]);
+        fake_extra.data_device = backend_ctx->prealloc_src1_cont.buffer;
+        fake_extra.offset      = 0;
+        fake_src1.extra     = &fake_extra;
+        fake_src1.view_src  = nullptr;
+        fake_src1.view_offs = 0;
+        for (int i = 0; i < 4; i++) {
+            fake_src1.nb[i] = nb[i];
+        }
+        ggml_tensor d = *dst;
+        d.src[1] = &fake_src1;
+        ggml_cl_mul_mat(backend, src0, &fake_src1, &d);
         return;
     }
 
@@ -6509,10 +6983,18 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
+    // mul_mv_q4_0_f32_1d_{8x,16x}_flat do not build on Adreno compilers older than E031.38.11
+    // and are skipped at load; fall through to the general path.
+    const bool have_q4_0_flat_gemm =
+        src0t != GGML_TYPE_Q4_0 ||
+        (backend_ctx->gpu_family == ADRENO ? backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_1d_8x_flat  != nullptr :
+         backend_ctx->gpu_family == INTEL  ? backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_1d_16x_flat != nullptr : true);
+
     if (!ggml_is_transposed(src0) &&
         !ggml_is_transposed(src1) &&
         src1t == GGML_TYPE_F32 &&
         ne00%32 == 0 &&
+        have_q4_0_flat_gemm &&
         ne11 > 2) {
 #ifdef GGML_OPENCL_SOA_Q
         // Set up kernel.

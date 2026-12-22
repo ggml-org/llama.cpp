@@ -1,11 +1,352 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <charconv>
 #include <climits>
+#include <fstream>
+#include <mutex>
 
+#ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
+#ifdef _WIN32
+#define KERNEL_LIB_NAME "adreno-opencl-kernels.dll"
+#else
+#define KERNEL_LIB_NAME "libadreno-opencl-kernels.so"
+#endif // _WIN32
+
+// directory of the module this code is in: the ggml-opencl library, or the executable in a static build
+static fs::path ggml_opencl_module_dir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR) &ggml_opencl_module_dir, &module)) {
+        wchar_t path[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return fs::path(path).parent_path();
+        }
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *) &ggml_opencl_module_dir, &info) && info.dli_fname && strchr(info.dli_fname, '/')) {
+        return fs::path(info.dli_fname).parent_path();
+    }
+#endif // _WIN32
+    return {};
+}
+#endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
+
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+extern struct ggml_backend_device_i ggml_backend_opencl_device_i;
 static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev);
 static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
+static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor);
 
+// Parses a version string of form "XX.YY ". On an error returns ggml_cl_version with all zeroes.
+static ggml_cl_version parse_cl_version(std::string_view str) {
+    size_t major_str_begin = 0;
+    size_t major_str_end   = str.find(".", major_str_begin);
+    if (major_str_end == std::string::npos) {
+        return {};
+    }
+
+    size_t minor_str_begin = major_str_end + 1;
+    size_t minor_str_end   = str.find(" ", minor_str_begin);
+    if (minor_str_end == std::string::npos) {
+        return {};
+    }
+
+    cl_uint version_major;
+    if (std::from_chars(str.data() + major_str_begin, str.data() + major_str_end, version_major).ec != std::errc{}) {
+        return {};
+    }
+
+    cl_uint version_minor;
+    if (std::from_chars(str.data() + minor_str_begin, str.data() + minor_str_end, version_minor).ec != std::errc{}) {
+        return {};
+    }
+    return { version_major, version_minor };
+}
+
+// Returns OpenCL platform's version. On an error returns ggml_cl_version with all zeroes.
+static ggml_cl_version get_opencl_platform_version(cl_platform_id platform) {
+    size_t param_size;
+    CL_CHECK(clGetPlatformInfo(platform, CL_PLATFORM_VERSION, 0, nullptr, &param_size));
+    std::unique_ptr<char[]> param_storage(new char[param_size]);
+    CL_CHECK(clGetPlatformInfo(platform, CL_PLATFORM_VERSION, param_size, param_storage.get(), nullptr));
+
+    auto              param_value    = std::string_view(param_storage.get(), param_size);
+    const std::string version_prefix = "OpenCL ";  // Suffix: "XX.YY <platform-specific-info>"
+    if (param_value.find(version_prefix) != 0) {
+        return {};
+    }
+    param_value.remove_prefix(version_prefix.length());
+    return parse_cl_version(param_value);
+}
+
+// Return a version to use in OpenCL C compilation. On an error returns ggml_cl_version with all zeroes.
+static ggml_cl_version get_opencl_device_version(cl_device_id device) {
+    size_t param_size;
+    if (clGetDeviceInfo(device, CL_DEVICE_VERSION, 0, nullptr, &param_size) != CL_SUCCESS || !param_size) {
+        return {};
+    }
+    std::unique_ptr<char[]> param_storage(new char[param_size]);
+    if (clGetDeviceInfo(device, CL_DEVICE_VERSION, param_size, param_storage.get(), nullptr) != CL_SUCCESS) {
+        return {};
+    }
+
+    auto param_value = std::string_view(param_storage.get(), param_size);
+    const std::string version_prefix = "OpenCL ";  // "OpenCL <major>.<minor> <device-specific-info>"
+    if (param_value.find(version_prefix) != 0) {
+        return {};
+    }
+    param_value.remove_prefix(version_prefix.length());
+    return parse_cl_version(param_value);
+}
+
+static ggml_cl_version get_opencl_c_version(ggml_cl_version platform_version, cl_device_id device) {
+    size_t param_size;
+
+#if CL_TARGET_OPENCL_VERSION >= 300
+    // CL_DEVICE_OPENCL_C_ALL_VERSIONS is an OpenCL 3.0 *device* query, so gating it on the
+    // *platform* version is not enough: a 3.0 platform can expose 2.0 devices, where the
+    // query returns CL_INVALID_VALUE and the old CL_CHECK aborted during backend init.
+    // Gate on the device version, and treat a failure as "fall back to the legacy query"
+    // rather than fatal -- a device may advertise 3.0 and still refuse the property.
+    const ggml_cl_version device_version = get_opencl_device_version(device);
+    if (platform_version.major >= 3 && device_version.major >= 3) {
+        cl_int err = clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, 0, nullptr, &param_size);
+        if (err == CL_SUCCESS && param_size) {
+            std::unique_ptr<cl_name_version[]> versions(new cl_name_version[param_size]);
+            err = clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_ALL_VERSIONS, param_size, versions.get(), nullptr);
+            if (err == CL_SUCCESS) {
+                unsigned versions_count = param_size / sizeof(cl_name_version);
+
+                cl_version version_max = 0;
+                for (unsigned i = 0; i < versions_count; i++) {
+                    version_max = std::max<cl_version>(versions[i].version, version_max);
+                }
+
+                return { CL_VERSION_MAJOR(version_max), CL_VERSION_MINOR(version_max) };
+            }
+        }
+        // fall through to CL_DEVICE_OPENCL_C_VERSION below
+    }
+#else
+    GGML_UNUSED(platform_version);
+#endif  // CL_TARGET_OPENCL_VERSION >= 300
+
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, 0, nullptr, &param_size) != CL_SUCCESS || !param_size) {
+        return {};
+    }
+
+    std::unique_ptr<char[]> param_storage(new char[param_size]);
+    if (clGetDeviceInfo(device, CL_DEVICE_OPENCL_C_VERSION, param_size, param_storage.get(), nullptr) != CL_SUCCESS) {
+        return {};
+    }
+    auto param_value = std::string_view(param_storage.get(), param_size);
+
+    const std::string version_prefix = "OpenCL C ";  // Suffix: "XX.YY <platform-specific-info>"
+    if (param_value.find(version_prefix) != 0) {
+        return {};
+    }
+    param_value.remove_prefix(version_prefix.length());
+
+    return parse_cl_version(param_value);
+}
+
+static ADRENO_GPU_GEN get_adreno_gpu_gen(const char *device_name) {
+    if (strstr(device_name, "610") || strstr(device_name, "612") ||
+        strstr(device_name, "613") || strstr(device_name, "615") ||
+        strstr(device_name, "616") || strstr(device_name, "618") ||
+        strstr(device_name, "619") || strstr(device_name, "620") ||
+        strstr(device_name, "623") || strstr(device_name, "630") ||
+        strstr(device_name, "640") ||
+        strstr(device_name, "642") || strstr(device_name, "643") ||
+        strstr(device_name, "644") || strstr(device_name, "650") ||
+        strstr(device_name, "660") || strstr(device_name, "663") ||
+        strstr(device_name, "680") || strstr(device_name, "685") ||
+        strstr(device_name, "690")) {
+        return ADRENO_GPU_GEN::A6X;
+    }
+
+    if (strstr(device_name, "730") ||
+        strstr(device_name, "740") ||
+        strstr(device_name, "750")) {
+        return ADRENO_GPU_GEN::A7X;
+    }
+
+    if (strstr(device_name, "810") ||
+        strstr(device_name, "830") ||
+        strstr(device_name, "840") ||
+        strstr(device_name, "850")) {
+        return ADRENO_GPU_GEN::A8X;
+    }
+
+    if (strstr(device_name, "X1")) {
+        return ADRENO_GPU_GEN::X1E;
+    }
+
+    if (strstr(device_name, "X2")) {
+        return ADRENO_GPU_GEN::X2E;
+    }
+
+    return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+}
+
+static ggml_cl_compiler_version get_adreno_cl_compiler_version(const char *driver_version) {
+    std::string driver_ver_str(driver_version);
+    ADRENO_CL_COMPILER_TYPE type = ADRENO_CL_COMPILER_TYPE::E031;
+    size_t compiler_ver_pos = driver_ver_str.find("E031");
+    size_t compiler_ver_len = 13;
+    size_t compiler_major_offset = 5;
+    size_t compiler_minor_offset = 8;
+    size_t compiler_patch_offset = 11;
+
+    if (compiler_ver_pos == std::string::npos) {
+        compiler_ver_pos = driver_ver_str.find("E17");
+        if (compiler_ver_pos != std::string::npos) {
+            type = ADRENO_CL_COMPILER_TYPE::E17;
+            compiler_ver_len = 12;
+            compiler_major_offset = 4;
+            compiler_minor_offset = 7;
+            compiler_patch_offset = 10;
+        }
+    }
+
+    if (compiler_ver_pos == std::string::npos) {
+        compiler_ver_pos = driver_ver_str.find("DX");
+        if (compiler_ver_pos == std::string::npos) {
+            return {};
+        }
+        type = ADRENO_CL_COMPILER_TYPE::DX;
+        compiler_ver_len = 11;
+        compiler_major_offset = 3;
+        compiler_minor_offset = 6;
+        compiler_patch_offset = 9;
+    }
+
+    std::string compiler_ver_str = driver_ver_str.substr(compiler_ver_pos, compiler_ver_len);
+    int major = std::atoi(compiler_ver_str.substr(compiler_major_offset, 2).c_str());
+    int minor = std::atoi(compiler_ver_str.substr(compiler_minor_offset, 2).c_str());
+    int patch = std::atoi(compiler_ver_str.substr(compiler_patch_offset, 2).c_str());
+    return { type, major, minor, patch };
+}
+
+#ifdef __linux__
+// keep the queue's producer and consumer off a big.LITTLE CPU's little cores.
+static bool ggml_cl_fast_cores(cpu_set_t * set) {
+    struct fast_cores {
+        cpu_set_t set;
+        bool      ok;
+    };
+
+    static const fast_cores cached = [] {
+        fast_cores res;
+        CPU_ZERO(&res.set);
+
+        long cap[CPU_SETSIZE] = {};
+        int  n       = 0;
+        long biggest = 0;
+
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+
+            std::ifstream f(path);
+            long v = 0;
+            if (!f || !(f >> v) || v <= 0) {
+                break;
+            }
+
+            cap[n++] = v;
+            biggest  = std::max(biggest, v);
+        }
+
+        for (int i = 0; i < n; i++) {
+            // an empirical ratio
+            if (3*cap[i] >= 2*biggest) {
+                CPU_SET(i, &res.set);
+            }
+        }
+
+        // Nothing to gain unless some core was actually left out.
+        res.ok = CPU_COUNT(&res.set) > 0 && CPU_COUNT(&res.set) < n;
+        return res;
+    }();
+
+    if (!cached.ok) {
+        return false;
+    }
+
+    *set = cached.set;
+    return true;
+}
+
+static bool ggml_cl_pin_cores_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_OPENCL_PIN_DRIVER_CORES");
+        return !env || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cl_pin_current(cpu_set_t * prev_out) {
+    cpu_set_t fast;
+    cpu_set_t prev;
+    if (!ggml_cl_pin_cores_enabled() || !ggml_cl_fast_cores(&fast) ||
+        sched_getaffinity(0, sizeof(prev), &prev) != 0) {
+        return false;
+    }
+
+    cpu_set_t target;
+    CPU_ZERO(&target);
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+        if (CPU_ISSET(i, &fast) && CPU_ISSET(i, &prev)) {
+            CPU_SET(i, &target);
+        }
+    }
+
+    // Nothing left to run on, or the thread is already confined to exactly these cores.
+    if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&target, &prev)) {
+        return false;
+    }
+
+    if (sched_setaffinity(0, sizeof(target), &target) != 0) {
+        return false;
+    }
+
+    *prev_out = prev;
+    return true;
+}
+
+// Restore the caller's affinity before other backends run.
+struct ggml_cl_pin_self {
+    cpu_set_t prev;
+    bool      pinned = false;
+
+    ggml_cl_pin_self() { pinned = ggml_cl_pin_current(&prev); }
+
+    ~ggml_cl_pin_self() {
+        if (pinned) {
+            sched_setaffinity(0, sizeof(prev), &prev);
+        }
+    }
+};
+
+#else
+
+// Non-trivial constructor, so the scoped local is not flagged by -Wunused-variable (an error under
+// GGML_FATAL_WARNINGS).
+struct ggml_cl_pin_self {
+    ggml_cl_pin_self() {}
+};
+
+#endif // __linux__
+
+// Look for available and suitable devices.
 static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_reg * reg) {
     std::vector<ggml_backend_device> found_devices;
 
@@ -184,22 +525,34 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
     cl_context            shared_context;
     cl_context_properties properties[] = { (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id, 0 };
 
-    CL_CHECK(
-        (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    {
+        // Driver threads created here inherit the caller's affinity.
+        ggml_cl_pin_self pin;
+        CL_CHECK(
+            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    }
 
     for (auto dev = candidate_devices, dev_end = candidate_devices + n_candidate_devices; dev != dev_end; dev++) {
         GGML_LOG_INFO("\nggml_opencl: device: '%s (%s)'\n", dev->name, dev->version);
 
+        std::string description = dev->name;
+        // Older devices don't include the version number, so let's append it ourselves if it's not there.
+        if (description == "QUALCOMM Adreno(TM)") {
+            description += ", ";
+            description += dev->version;
+        }
+
         auto dev_ctx = std::unique_ptr<ggml_backend_opencl_device_context>(new ggml_backend_opencl_device_context{
-            /*.platform         =*/dev->platform->id,
-            /*.platform_nane    =*/dev->platform->name,
-            /*.device           =*/dev->id,
-            /*.device_name      =*/dev->name,
-            /*.device_type      =*/dev->type,
-            /*.device_version   =*/dev->version,
-            /*.backend_ctx      =*/nullptr,
-            /*.buffer_type      =*/{},
-            /*.context          =*/shared_context,
+            /*.platform           =*/dev->platform->id,
+            /*.platform_name      =*/dev->platform->name,
+            /*.device             =*/dev->id,
+            /*.device_name        =*/dev->name,
+            /*.device_type        =*/dev->type,
+            /*.device_version     =*/dev->version,
+            /*.device_description =*/description,
+            /*.backend_ctx        =*/nullptr,
+            /*.buffer_type        =*/{},
+            /*.context            =*/shared_context,
         });
 
         found_devices.push_back(ggml_backend_device{
@@ -249,12 +602,14 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
         backend_ctx->fp16_support ? "true" : "false");
     GGML_LOG_INFO("ggml_opencl: khr dot product support: %s\n",
         backend_ctx->has_integer_dot ? "true" : "false");
-    GGML_LOG_INFO("ggml_opencl: mem base addr align: %u\n",
+    GGML_LOG_INFO("ggml_opencl: mem base addr align: %zu\n",
         backend_ctx->alignment);
     GGML_LOG_INFO("ggml_opencl: global mem size: %zu MB\n",
         backend_ctx->global_mem_size/1024/1024);
     GGML_LOG_INFO("ggml_opencl: max mem alloc size: %zu MB\n",
         backend_ctx->max_alloc_size/1024/1024);
+    GGML_LOG_INFO("ggml_opencl: on-chip global mem size: %zu KB\n",
+        backend_ctx->gmem_size/1024);
     GGML_LOG_INFO("ggml_opencl: device max image buffer size (pixels): %zu\n",
         backend_ctx->image_max_buffer_size);
     GGML_LOG_INFO("ggml_opencl: device max image2d size: %zu x %zu\n",
@@ -372,6 +727,24 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
 
     clGetDeviceInfo(dev_ctx->device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(size_t), &dev_ctx->global_mem_size, NULL);
 
+    cl_uint base_align_in_bits = 0;
+    cl_int err = clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL);
+    if (err != CL_SUCCESS || base_align_in_bits == 0 || base_align_in_bits % 8u != 0) {
+        GGML_LOG_WARN("ggml_opencl: invalid device memory base address alignment (err=%d, bits=%u)\n",
+            err, base_align_in_bits);
+        return false;
+    }
+    dev_ctx->alignment = base_align_in_bits / 8u;
+
+    cl_ulong max_alloc_size = 0;
+    err = clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(cl_ulong), &max_alloc_size, NULL);
+    if (err != CL_SUCCESS || max_alloc_size == 0) {
+        GGML_LOG_WARN("ggml_opencl: invalid device max mem alloc size (err=%d, size=%llu)\n",
+            err, (unsigned long long) max_alloc_size);
+        return false;
+    }
+    dev_ctx->max_alloc_size = (size_t) std::min<cl_ulong>(max_alloc_size, std::numeric_limits<size_t>::max());
+
     const char * str_opfilter = getenv("GGML_OPENCL_OPFILTER");
     if (str_opfilter) {
         dev_ctx->opfilter_str = str_opfilter;
@@ -434,6 +807,34 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->driver_version = driver_version.data();
 
     backend_ctx->adreno_cl_compiler_version = get_adreno_cl_compiler_version(driver_version.data());
+    // Newer Adreno 850 drivers report the compiler as a changelist ("build: 900.0
+    // Compiler 7327125/3") rather than "E17.51.xx", which leaves the version unparsed and
+    // every E17 workaround off. It is the same compiler family, so treat an unparsed 850
+    // as E17.
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->adreno_cl_compiler_version.major < 0 &&
+        strstr(backend_ctx->device_name.c_str(), "850")) {
+        backend_ctx->adreno_cl_compiler_version = { ADRENO_CL_COMPILER_TYPE::E17, -1, -1, -1 };
+    }
+
+    // The Adreno 642L compiler (E031.38.01) fails (CL_OUT_OF_HOST_MEMORY or a segfault) on a program
+    // where any kernel follows one that calls a subgroup builtin, so build one program per kernel.
+    // Same version boundary as the mul_mv_q4_0_f32_1d_8x_flat skip in ops/mul_mat.cpp.
+    backend_ctx->split_kernel_programs =
+        backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_cl_compiler_version.type == E031 &&
+        !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0);
+
+    // Forces the per-kernel program split on any device, so a wrong GGML_CL_ONLY index (which
+    // surfaces as -46 at clCreateKernel) can be caught without the hardware that needs the split.
+    // No effect on a normal run.
+    if (const char * e = getenv("GGML_OPENCL_SPLIT_PROGRAMS")) {
+        if (e[0] != '\0') {
+            backend_ctx->split_kernel_programs = (atoi(e) != 0);
+            GGML_LOG_INFO("ggml_opencl: split_kernel_programs forced %s by "
+                          "GGML_OPENCL_SPLIT_PROGRAMS\n",
+                          backend_ctx->split_kernel_programs ? "on" : "off");
+        }
+    }
     backend_ctx->has_vector_subgroup_broadcast =
         (backend_ctx->adreno_cl_compiler_version.type == E031 && backend_ctx->adreno_cl_compiler_version.major >= 47) ||
         (backend_ctx->adreno_cl_compiler_version.type == DX   && backend_ctx->adreno_cl_compiler_version.major >= 17) ||
@@ -466,6 +867,22 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // check Adreno large buffer support
     backend_ctx->adreno_has_large_buffer = strstr(ext_buffer.data(), "cl_qcom_large_buffer") != NULL;
 
+    // cooperative matrix (Adreno 850): decides FLASH_ATTN_EXT support before the kernels are built
+    {
+        const char * e = getenv("GGML_OPENCL_FA_COOPMAT");
+        backend_ctx->fa_coopmat_possible =
+            strstr(ext_buffer.data(), "cl_qcom_kernel_cooperative_matrix") != NULL &&
+            strstr(backend_ctx->device_name.c_str(), "850") != NULL && !(e && e[0] == '0');
+        GGML_LOG_INFO("ggml_opencl: cl_qcom_kernel_cooperative_matrix %s, coopmat FA %s\n",
+            strstr(ext_buffer.data(), "cl_qcom_kernel_cooperative_matrix") ? "present" : "absent",
+            backend_ctx->fa_coopmat_possible ? "on" : "off");
+    }
+
+    // on-chip global memory
+    if (strstr(ext_buffer.data(), "cl_qcom_onchip_global_memory") != NULL) {
+        CL_CHECK(clGetDeviceInfo(device, 0x41A4 /* CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM */, sizeof(size_t), &backend_ctx->gmem_size, NULL));
+    }
+
     // subgroup shuffle support (N_SPLIT>1 FA kernel)
     backend_ctx->has_qcom_subgroup_shuffle = strstr(ext_buffer.data(), "cl_qcom_subgroup_shuffle") != NULL;
     backend_ctx->has_khr_subgroup_shuffle = strstr(ext_buffer.data(), "cl_khr_subgroup_shuffle") != NULL;
@@ -477,14 +894,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
 
-    cl_uint base_align_in_bits;
-    CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL));
-    GGML_ASSERT(base_align_in_bits % 8u == 0);
-    backend_ctx->alignment = base_align_in_bits / 8u;
-
+    backend_ctx->alignment       = dev_ctx->alignment;
     backend_ctx->global_mem_size = dev_ctx->global_mem_size;
-
-    CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(size_t), &backend_ctx->max_alloc_size, NULL));
+    backend_ctx->max_alloc_size  = dev_ctx->max_alloc_size;
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_IMAGE_MAX_BUFFER_SIZE, sizeof(size_t), &backend_ctx->image_max_buffer_size, NULL));
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_IMAGE2D_MAX_WIDTH, sizeof(size_t), &backend_ctx->image2d_max_width, NULL));
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT, sizeof(size_t), &backend_ctx->image2d_max_height, NULL));
@@ -554,7 +966,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // try loading adreno binary kernels if enabled
     // if fails to load, builtin kernels will be used
     {
-        dl_handle * kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        dl_handle * kernel_lib_handle = nullptr;
+        // a bare name is not searched for next to the backend (dlopen: not at all; LoadLibrary: only
+        // next to the executable), so try that directory first
+        const fs::path module_dir = ggml_opencl_module_dir();
+        if (!module_dir.empty()) {
+            kernel_lib_handle = dl_load_library(module_dir / KERNEL_LIB_NAME);
+        }
+        if (!kernel_lib_handle) {
+            kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        }
         backend_ctx->adreno_use_bin_kernels = false;
 
         if (kernel_lib_handle) {
@@ -590,30 +1011,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // load_cl_kernels(backend_ctx.get());
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    // Allocate intermediate buffers and images
-    size_t required_A_q_d_bytes = 311164928;
-    size_t required_A_s_d_bytes = 38895616;
+    // Allocate the intermediate buffer for transposed activations
     size_t required_B_d_bytes = 45088768;
 
-    // Ensure buffer sizes do not exceed the maximum allocation size
-    size_t max_A_q_d_bytes = MIN(required_A_q_d_bytes, backend_ctx->max_alloc_size);
-    size_t max_A_s_d_bytes = MIN(required_A_s_d_bytes, backend_ctx->max_alloc_size);
-    size_t max_B_d_bytes   = MIN(required_B_d_bytes, backend_ctx->max_alloc_size);
-    if (required_A_q_d_bytes > backend_ctx->max_alloc_size) {
-        GGML_LOG_WARN("ggml_opencl: A_q_d buffer size reduced from %zu to %zu due to device limitations.\n",
-                      required_A_q_d_bytes, max_A_q_d_bytes);
-    }
-    if (required_A_s_d_bytes > backend_ctx->max_alloc_size) {
-        GGML_LOG_WARN("ggml_opencl: A_s_d buffer size reduced from %zu to %zu due to device limitations.\n",
-                      required_A_s_d_bytes, max_A_s_d_bytes);
-    }
+    // Ensure the buffer size does not exceed the maximum allocation size
+    size_t max_B_d_bytes = MIN(required_B_d_bytes, backend_ctx->max_alloc_size);
     if (required_B_d_bytes > backend_ctx->max_alloc_size) {
         GGML_LOG_WARN("ggml_opencl: B_d buffer size reduced from %zu to %zu due to device limitations.\n",
                       required_B_d_bytes, max_B_d_bytes);
     }
 
-    backend_ctx->prealloc_quant_trans.allocate(context, max_A_q_d_bytes);
-    backend_ctx->prealloc_scales_trans.allocate(context, max_A_s_d_bytes);
     backend_ctx->prealloc_act_trans.allocate(context, max_B_d_bytes);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
@@ -623,6 +1030,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     }
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
+        backend_ctx->fuse_gdn_cache = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_STATE")) {
+        backend_ctx->fuse_gdn_state = atoi(env) != 0;
     }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
@@ -690,16 +1103,29 @@ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
     CL_CHECK(clReleaseEvent(evt));
 }
 
-// Synchronizes the 'backend_ctx's device with others so that commands
-// enqueued to it won't start until commands in the other devices have
-// completed.
-static bool ggml_cl_tensors_overlap(const ggml_tensor * x, const ggml_tensor * y) {
-    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *)x->extra;
-    ggml_tensor_extra_cl * ey = (ggml_tensor_extra_cl *)y->extra;
-    if (!ex || !ey || ex->data_device != ey->data_device) { return false; }
-    const cl_ulong xo = ex->offset + x->view_offs, xe = xo + ggml_nbytes(x);
-    const cl_ulong yo = ey->offset + y->view_offs, ye = yo + ggml_nbytes(y);
-    return xo < ye && yo < xe;
+// True if two tensors share a device buffer with overlapping byte ranges. The pool
+// allocator may place a fused op's output over a sequentially-dead input (safe for the
+// original separate kernels, but a read/write race inside one fused kernel).
+// Also true when it cannot check: a missing tensor, extra or device buffer, or a quantized type (its extra is another struct).
+static bool ggml_cl_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->extra || !b->extra ||
+        ggml_is_quantized(a->type) || ggml_is_quantized(b->type)) {
+        return true;
+    }
+
+    const ggml_tensor_extra_cl * ea = (const ggml_tensor_extra_cl *) a->extra;
+    const ggml_tensor_extra_cl * eb = (const ggml_tensor_extra_cl *) b->extra;
+
+    if (!ea->data_device || !eb->data_device) {
+        return true;
+    }
+
+    if (ea->data_device != eb->data_device) {
+        return false;
+    }
+    const cl_ulong a0 = ea->offset + a->view_offs;
+    const cl_ulong b0 = eb->offset + b->view_offs;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
 // Detect the MoE combine epilogue: router-weight MUL ([n_embd,k,nt] * [1,k,nt]) followed
@@ -757,7 +1183,7 @@ static bool ggml_opencl_can_fuse_moe_combine(const struct ggml_cgraph * cgraph, 
 // Detect the gpt-oss MoE bias+activation epilogue on the PREFILL path:
 // {MUL_MAT_ID(gate), ADD_ID(gate_bias), MUL_MAT_ID(up), ADD_ID(up_bias), GLU(swiglu_oai)}.
 // The two matmuls still run as their own dispatches (the prefill GEMM is the vendor's);
-// what collapses is the epilogue — both add_id passes are in-place read-modify-writes of a
+// what collapses is the epilogue - both add_id passes are in-place read-modify-writes of a
 // tensor the GLU immediately reads again, so they are three full passes over the same
 // [n_ff, n_expert_used, n_tokens] f32 tensor where one suffices.
 //
@@ -783,7 +1209,7 @@ static bool ggml_opencl_can_fuse_moe_bias_glu(const struct ggml_cgraph * cgraph,
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_OAI) {
         return false;
     }
-    // Prefill only — at one token the mxfp4 arm above folds the matmul as well.
+    // Prefill only - at one token the mxfp4 arm above folds the matmul as well.
     if (gmm->src[1]->ne[2] == 1) {
         return false;
     }
@@ -935,8 +1361,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (ggml_get_op_params_i32(glu, 1) /* swapped */) {
             return false;
         }
-        // SWIGLU_OAI carries extra alpha/limit params -> not handled by the fused kernel
-        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI) {
+        // SWIGLU only: with GEGLU (gemma-4 E4B Q4_K_M) the fused kernel's single-token perplexity is
+        // 442 vs 99 unfused on the Adreno 850, growing with the K split, while the op test passes
+        if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
             return false;
         }
         // the fused kernel reads the standard noshuffle image layout; the tiled
@@ -957,6 +1384,13 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             !use_adreno_kernels(backend_ctx, up->src[0])) {
             return false;
         }
+        // In the unfused graph only the gate/up GEMVs read the activation, so the
+        // allocator may place the GLU output over it. The fused kernel reads the
+        // activation while it writes that output, so workgroups that finish early
+        // overwrite input that others still read -> keep the per-op path then.
+        if (ggml_cl_tensors_overlap(gate->src[1], glu)) {
+            return false;
+        }
         return true;
     }
 
@@ -967,12 +1401,11 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
         const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
-
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
 
         // rms_norm only supports f32
-        if (mul->src[0]->type != GGML_TYPE_F32 ||
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            mul->src[0]->type != GGML_TYPE_F32 ||
             mul->src[1]->type != GGML_TYPE_F32 ||
             mul->type != GGML_TYPE_F32) {
             return false;
@@ -981,6 +1414,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         // if rms_norm is the B operand, then we don't handle broadcast
         if (rms_norm == mul->src[1] &&
             !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
 
@@ -1007,6 +1444,11 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous(norm->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
             return false;
         }
+        // the kernel writes the norm's shape and reads full w and b rows (rows may broadcast)
+        if (!ggml_are_same_shape(add, norm) ||
+            w->ne[0] != norm->ne[0] || b->ne[0] != norm->ne[0]) {
+            return false;
+        }
     } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD) {
         // rms_norm(x) * w + b, fused (residual). Mirrors the RMS_NORM+MUL gate
         // plus the residual-add operand's constraints.
@@ -1016,14 +1458,16 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
         const ggml_tensor *b        = add->src[0] == mul      ? add->src[1] : add->src[0];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
-
-        if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
             return false;
         }
         if (rms_norm->src[0]->ne[0] % 4 != 0) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
         // if rms_norm is the B operand of mul, broadcast is not handled
@@ -1053,13 +1497,100 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous(gn->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
             return false;
         }
+        // The kernel reads w and b at the same index as the input.
+        if (!ggml_are_same_shape(w, gn) || !ggml_are_same_shape(b, gn)) {
+            return false;
+        }
+        // A shifted output can overwrite input or weight values that another group still needs.
+        if ((gn->src[0]->data != add->data && ggml_cl_tensors_overlap(gn->src[0], add)) ||
+            (w->data != add->data && ggml_cl_tensors_overlap(w, add))) {
+            return false;
+        }
     }
 
     return true;
 }
 
+static bool ggml_opencl_node_is_noop(const ggml_tensor * node) {
+    return ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE ||
+           node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE;
+}
+
+// gemma-4 per-layer block: MUL_MAT(inp_gate) -> GELU -> MUL(inp_this_layer) as one small
+// f16 GEMV with a GELU*gate epilogue (ggml_cl_mul_mv_f16_pl). No-op view nodes between the
+// ops are skipped. In the layers after the output rows are selected, a GET_ROWS that makes
+// the gate sits between the GELU and the MUL; it does not depend on the GEMV, so it is run
+// first. Returns the index of the MUL (the last node handled), or -1.
+static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    static const bool off = [] { const char * e = getenv("GGML_OPENCL_FUSE_PL_GELU"); return e && e[0] == '0'; }();
+    if (off) {
+        return -1;
+    }
+    int idx[4];
+    int got = 0;
+    for (int j = i; j < cgraph->n_nodes && got < 4; ++j) {
+        if (j > i && ggml_opencl_node_is_noop(cgraph->nodes[j])) { continue; }
+        idx[got++] = j;
+    }
+    if (got < 3) {
+        return -1;
+    }
+    ggml_tensor * pre = nullptr; // the GET_ROWS that makes the gate, if any
+    if (got == 4 && cgraph->nodes[idx[2]]->op == GGML_OP_GET_ROWS) {
+        pre    = cgraph->nodes[idx[2]];
+        idx[2] = idx[3];
+    }
+    const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_ext(cgraph, idx, ops, 3)) {
+        return -1;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[idx[0]];
+    const ggml_tensor * un  = cgraph->nodes[idx[1]];
+    ggml_tensor       * mul = cgraph->nodes[idx[2]];
+    if (ggml_get_unary_op(un) != GGML_UNARY_OP_GELU || un->src[0] != mm || mul->src[0] != un) {
+        return -1;
+    }
+    const ggml_tensor * x    = mm->src[1];
+    const ggml_tensor * gate = mul->src[1];
+    if (gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || !ggml_are_same_shape(gate, mul)) {
+        return -1;
+    }
+    // every work-group reads all of x, and gate[r] is read where dst[r] is written:
+    // the output may not overlap either (the pool allocator can reuse a dead buffer)
+    if (ggml_cl_tensors_overlap(mul, x) || ggml_cl_tensors_overlap(mul, gate)) {
+        return -1;
+    }
+    ggml_tensor          tmp;
+    ggml_tensor_extra_cl tmp_extra;
+    const ggml_tensor * w = ggml_cl_f16_shadow_view(mm->src[0], &tmp, &tmp_extra);
+    if (w->type != GGML_TYPE_F16) {
+        return -1;
+    }
+    if (pre != nullptr) {
+        // run ahead of the GEMV: it must make the gate, read neither GEMV result, and
+        // not land on x (x may be dead by the GET_ROWS, so its buffer can be reused)
+        if (pre != gate || pre->src[0] == mm || pre->src[0] == un || pre->src[1] == mm || pre->src[1] == un ||
+            ggml_cl_tensors_overlap(pre, x) || !ggml_cl_compute_forward(backend, pre)) {
+            return -1;
+        }
+    }
+    // on a decline the caller runs the nodes one by one; an early GET_ROWS is simply redone
+    return ggml_cl_mul_mv_f16_pl(backend, w, x, mul, gate) ? idx[2] : -1;
+}
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    // a routing tensor of an earlier graph may share an address with one of this graph
+    backend_ctx->moe_reorder_ids = nullptr;
+
+    ggml_cl_pin_self pin;
+
+    // nodes folded into a later node's dispatch: the get_rows that gathers a
+    // gated_delta_net input state runs before the gdn, so it is marked up front
+    std::vector<char> skip_node(cgraph->n_nodes, 0);
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_state) {
+        ggml_opencl_mark_gdn_state_fusions(backend_ctx, cgraph, skip_node);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -1075,6 +1606,19 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        if (skip_node[i]) {
+            continue;
+        }
+
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT &&
+            backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[0][0] != nullptr) {
+            const int last = ggml_opencl_try_pl_gelu_mul(backend, cgraph, i);
+            if (last > 0) {
+                i = last;
+                continue;
+            }
         }
 
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
@@ -1123,6 +1667,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             }
         }
 
+        // add + rms_norm + mul(weight): the residual add before every pre-norm. Opt out with
+        // GGML_OPENCL_FUSE_ADD_RMS=0.
+        static const bool fuse_add_rms = []{
+            const char * e = std::getenv("GGML_OPENCL_FUSE_ADD_RMS");
+            return !(e && e[0] == '0');
+        }();
+        if (fuse_add_rms && !backend_ctx->disable_fusion && ggml_opencl_can_fuse_add_rms_norm(backend_ctx, cgraph, i)) {
+            ggml_opencl_op_add_rms_norm_mul_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
+        }
+
         // Fuse rms_norm + mul(weight) + add(residual). Checked before the
         // rms_norm+mul fuse so the 3-op pattern wins over its 2-op prefix.
         // Default on, opt-out GGML_OPENCL_FUSE_RMS_ADD=0.
@@ -1152,6 +1708,29 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             continue;
         }
 #endif
+        // gated_delta_net + the cpy that scatters its state snapshots into the recurrent cache:
+        // the kernel writes them there itself and the cpy is skipped. Input side: the kernel
+        // reads the state from the cache and the get_rows marked above is skipped.
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_GATED_DELTA_NET &&
+            (backend_ctx->fuse_gdn_cache || backend_ctx->fuse_gdn_state)) {
+            ggml_opencl_gdn_fused fused;
+            const int skip = backend_ctx->fuse_gdn_cache ? ggml_opencl_try_gdn_cache_fusion(backend_ctx, cgraph, i, fused) : 0;
+            bool state_fused = false;
+            if (backend_ctx->fuse_gdn_state) {
+                const int gr_idx = ggml_opencl_try_gdn_state_fusion(backend_ctx, cgraph, i, fused);
+                state_fused = gr_idx >= 0 && skip_node[gr_idx];
+            }
+            if (!state_fused) {
+                fused.state_rows       = nullptr;
+                fused.state_ids        = nullptr;
+                fused.state_row_stride = 0;
+            }
+            if (skip > 0 || state_fused) {
+                ggml_cl_gated_delta_net_recurrent(backend, node, &fused, 0, nullptr, 0);
+                i += skip;
+                continue;
+            }
+        }
 
         bool ok = ggml_cl_compute_forward(backend, node);
         if (!ok) {
@@ -1270,6 +1849,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LOG:
             return op->src[0]->type == op->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+        case GGML_OP_LEAKY_RELU:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
@@ -1378,6 +1960,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                    op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
                    op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
                    (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+        case GGML_OP_CONV_3D:
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_SSM_CONV:
             return (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32);
         case GGML_OP_SSM_SCAN: {
@@ -1411,10 +1996,19 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_GROUP_NORM:
-            return ggml_is_contiguous(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && op->op_params[0] > 0 &&
+                   op->ne[3] > 0 && ggml_nelements(op) / op->ne[3] <= INT_MAX;
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
+            }
+            // an IQ expert stack stays AoS for MUL_MAT_ID; MUL_MAT runs the dense AoS GEMV on it
+            if (ggml_cl_iq_moe_aos(op->src[0])) {
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[1]);
             }
             if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, op)) {
                 return true;
@@ -1516,7 +2110,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     op->src[0]->ne[1] >= 32768) {   // vocab-scale weight; no FFN/attn weight is this tall
                     return false;
                 }
-                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                // a permuted src1 is copied to a contiguous buffer
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
             } else if (op->src[0]->type == GGML_TYPE_Q8_0) {
                 // ggml_cl_mul_mat_q8_0_f32_adreno now honors src1/dst view_offs (the
                 // activation sub-buffer starts at offset1 and the kernels take offsetd),
@@ -1527,6 +2122,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             return false;
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             if (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) {
                 return op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
                        op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && op->src[1]->nb[0] == sizeof(float) &&
@@ -1541,10 +2139,28 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
 #endif
             if (op->src[0]->type == GGML_TYPE_Q4_0 ||
                 op->src[0]->type == GGML_TYPE_Q8_0 ||
-                op->src[0]->type == GGML_TYPE_MXFP4) {
+                op->src[0]->type == GGML_TYPE_MXFP4 ||
+                op->src[0]->type == GGML_TYPE_F16 ||
+                op->src[0]->type == GGML_TYPE_BF16) {
                 if (op->src[1]->type == GGML_TYPE_F32) {
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
+            }
+            // IQ experts: per-slot GEMV (and a tiled prefill GEMM on Adreno) over AoS expert blocks
+            if (op->src[0]->type == GGML_TYPE_IQ4_XS  || op->src[0]->type == GGML_TYPE_IQ2_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ2_XS  || op->src[0]->type == GGML_TYPE_IQ2_S   ||
+                op->src[0]->type == GGML_TYPE_IQ1_M   || op->src[0]->type == GGML_TYPE_IQ3_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ3_S) {
+#ifndef GGML_OPENCL_USE_ADRENO_KERNELS
+                // the 2-3 bit GEMVs read the codebook through the grid images the Adreno IQ
+                // GEMV loaders build
+                if (op->src[0]->type != GGML_TYPE_IQ4_XS && op->src[0]->type != GGML_TYPE_IQ1_M) {
+                    return false;
+                }
+#endif
+                return ggml_cl_iq_moe_aos(op->src[0]) &&
+                       op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
             }
             // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
             // the quantizations here currently do not - they are only supported by Adreno with certain shapes
@@ -1576,6 +2192,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (!ggml_rope_get_truncate(op)) {
                 return false;
             }
+            // the kernels take src2 == src0 to mean no frequency factors
+            if (op->src[2] != nullptr && op->src[2] == op->src[0]) {
+                return false;
+            }
             const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
             const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
             if (is_mrope && !is_vision) {
@@ -1597,9 +2217,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_IM2COL:
-            return true;
         case GGML_OP_IM2COL_3D:
-            return true;
+            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_ARGMAX:
             ggml_cl_load_kernels_argmax(backend_ctx);
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
@@ -1635,8 +2254,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_CUMSUM: {
+            if (op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
+                return false;
+            }
+            // the two-pass scan covers at most nth*nth elements per row, nth being the largest
+            // power of two within the kernel's work-group limit (512 on the Adreno 642L); before
+            // the kernels are built, fall back to the device limit
+            const int max_wg = backend_ctx->cumsum.kernel_cumsum_blk != nullptr
+                ? (int) backend_ctx->get_kernel_workgroup_size(backend_ctx->cumsum.kernel_cumsum_blk)
+                : (int) backend_ctx->max_workgroup_size;
+            int nth = 1;
+            while (2*nth <= max_wg) {
+                nth *= 2;
+            }
+            return op->src[0]->ne[0] <= (int64_t) nth*nth;
+        }
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             for (int i = 0; i < (op->op == GGML_OP_DSV4_HC_PRE ? 2 : 4); ++i) {
@@ -1657,8 +2291,19 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return true;
             }
 #endif
+            // the coopmat FA kernel builds on E17 (850), unlike the generic FA programs below
+            if (ggml_cl_fa_coopmat_can_use(backend_ctx, op)) {
+                return true;
+            }
             // Some E17 compilers crash while building FA kernels.
             if (adreno_e17_compiler_quirks(backend_ctx)) {
+                return false;
+            }
+
+            // The flash_attn programs hold many kernels each and are not split the way the
+            // single-purpose programs are. Decline the op where a program may hold only one
+            // kernel; attention falls back to the unfused path, which is correct.
+            if (backend_ctx->split_kernel_programs) {
                 return false;
             }
             const ggml_tensor * q = op->src[0];
@@ -1700,21 +2345,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                      v->type == GGML_TYPE_Q4_0 && op->type == GGML_TYPE_F32 &&
                                      dk % 32 == 0 && dv % 32 == 0;
 
-            // A7X (Adreno 740, compiler E031.41) SIGSEGVs inside clBuildProgram
-            // building the flash_attn programs whose KV path is mixed-type or
-            // dequantized - f32_f16, q8_0, q4_0 (reproduced at DK=40 and DK=64; it
-            // is DK-independent). It is a driver crash, not codegen-wrong-output, so
-            // it cannot be caught in-process (fatal=false only handles clean compile
-            // errors). The uniform f16_f16 / f32_f32 programs compile fine on this
-            // compiler, so decline only the KV-convert variants; ggml then runs
-            // those (f16-KV / quant-KV) attention layers on the CPU backend.
-            // Negative compiler carve-out, same idiom as the Intel DK=512 decline
-            // below and the X1E driver-quirk guards.
-            if (backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
-                return false;
-            }
-
             // Asymmetric KV: host-dequants both sides to F32, uses f32 kernel.
             auto is_kv_type_ok = [](ggml_type t) {
                 return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
@@ -1730,14 +2360,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 
-            // Some compilers for A7x (Adreno 740, compiler E031.41) crashes when
-            // building FA kernels with mixed or quant types (f32_f16, f32_q8_0, f32_q4_0)
-            // Here we skip all A7x for these kernels to avoid crash
-            if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
-                (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
-                return false;
-            }
-
             if (dk == 512) {
                 if (backend_ctx->gpu_family == INTEL) {
                     return false;
@@ -1748,9 +2370,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (q->ne[1] == 1) {
                     const char * decode_env = getenv("GGML_OPENCL_FA_DK512_DECODE");
                     const int64_t gqa = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
-                    // GQA 2 and 16 decode on the X2E MQ kernels (see mq_decode_x2e in ggml_cl_flash_attn)
+                    // GQA 2 and 16 decode on the X2E/A8X MQ kernels (see mq_decode_x2e in ggml_cl_flash_attn)
                     const bool gqa_ok = gqa == 4 || gqa == 8 ||
-                                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && (gqa == 2 || gqa == 16));
+                                        ((backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                          backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) && (gqa == 2 || gqa == 16));
                     if ((decode_env && decode_env[0] == '0') ||
                         backend_ctx->gpu_family != ADRENO || k->ne[2] <= 0 ||
                         !gqa_ok || q->ne[2] % k->ne[2] != 0 ||
@@ -1758,10 +2381,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         return false;
                     }
                 } else {
-                    // prefill, BM-tile in its own FA_PREFILL_ONLY program
-                    if (!ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false)) {
-                        return false;
-                    }
+                    return ggml_opencl_supports_fa_prefill_512(backend_ctx, op);
                 }
             }
             return true;
@@ -1828,7 +2448,7 @@ static void ggml_backend_opencl_buffer_free_buffer(ggml_backend_buffer_t buffer)
 
 static void * ggml_backend_opencl_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
-    return (void *) (uintptr_t) dev_ctx->backend_ctx->alignment;
+    return (void *) (uintptr_t) dev_ctx->alignment;
 }
 
 static enum ggml_status ggml_backend_opencl_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
@@ -1980,16 +2600,12 @@ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_b
 
 static size_t ggml_backend_opencl_buffer_type_get_alignment(ggml_backend_buffer_type_t buffer_type) {
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer_type->device->context;
-    return dev_ctx->backend_ctx->alignment;
+    return dev_ctx->alignment;
 }
 
 static size_t ggml_backend_opencl_buffer_type_get_max_size(ggml_backend_buffer_type_t buffer_type) {
-    static size_t max_size = -1;
-    if (max_size == (size_t)-1) {
-        ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer_type->device->context;
-        max_size = dev_ctx->backend_ctx->max_alloc_size;
-    }
-    return max_size;
+    ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer_type->device->context;
+    return dev_ctx->max_alloc_size;
 }
 
 static bool ggml_backend_opencl_buffer_type_supports_backend(ggml_backend_buffer_type_t buft, ggml_backend_t backend) {
@@ -2010,7 +2626,7 @@ static size_t ggml_backend_opencl_buffer_type_get_alloc_size(ggml_backend_buffer
     // carve slack: at most 5 components (q5_K), i.e. 4 aligned gaps.
     if (ggml_is_quantized(tensor->type)) {
         ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buft->device->context;
-        size += 4 * dev_ctx->backend_ctx->alignment;
+        size += 4 * dev_ctx->alignment;
     }
 #endif // GGML_OPENCL_SOA_Q
     return size;
@@ -2039,7 +2655,7 @@ static const char * ggml_backend_opencl_device_get_name(ggml_backend_dev_t dev) 
 
 static const char * ggml_backend_opencl_device_get_description(ggml_backend_dev_t dev) {
     ggml_backend_opencl_device_context *dev_ctx = (ggml_backend_opencl_device_context *) dev->context;
-    return dev_ctx->device_name.c_str();
+    return dev_ctx->device_description.c_str();
 }
 
 static void ggml_backend_opencl_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
@@ -2378,7 +2994,14 @@ static bool ggml_cl_can_mul_mat(const struct ggml_tensor * src0, const struct gg
 
 typedef void (*ggml_cl_func_t)(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor) {
+static void ggml_cl_nop(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_UNUSED(backend);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+}
+
+static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor) {
     ggml_cl_func_t func = nullptr;
 
     ggml_tensor * src0 = tensor->src[0];
@@ -2473,6 +3096,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_mean;
+            break;
+        case GGML_OP_LEAKY_RELU:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_relu;
             break;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(tensor)) {
@@ -2674,6 +3303,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_conv2_dw;
+            break;
+        case GGML_OP_CONV_3D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_conv_3d;
             break;
         case GGML_OP_SSM_CONV:
             if (!any_on_device) {

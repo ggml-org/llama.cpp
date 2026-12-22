@@ -38,12 +38,6 @@ export { default as SettingsGroup } from './SettingsGroup.svelte';
 export { default as SettingsInfoTooltip } from './SettingsInfoTooltip.svelte';
 
 /**
- * The Hugging Face account the app is signed in with, and its Sign out. Shows nothing until
- * a share has signed the app in.
- */
-export { default as SettingsHuggingFaceAccount } from './SettingsHuggingFaceAccount.svelte';
-
-/**
  * Sticky footer with the save button for settings panel, shown only when
  * there are unsaved changes. Save commits form state to config store.
  */
@@ -56,7 +50,7 @@ export { default as SettingsFooter } from './SettingsFooter.svelte';
 export { default as SettingsResetButton } from './SettingsResetButton.svelte';
 
 /**
- * Settings Import/Export panel.
+ * Settings Data panel.
  * Provides UI for importing and exporting chat conversations.
  */
 export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsChatImportExportTab.svelte';
@@ -64,8 +58,8 @@ export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsC
 /**
  * **SettingsChatMcpServersTab** - MCP section of the settings
  *
- * Lists the MCP servers, with an empty state until a server is added. While
- * Enable MCP (General) is off it says so instead.
+ * Shows the pages extensions add to Settings, such as the MCP servers: an empty state until a server is added.
+ * The host's `footer`, the Enable MCP switch, goes under each page's list, and alone while MCP is off.
  */
 export { default as SettingsChatMcpServersTab } from './SettingsChat/SettingsChatMcpServersTab.svelte';
 
@@ -83,12 +77,6 @@ export { default as SettingsChatVoiceTab } from './SettingsChat/SettingsChatVoic
  * icon button, and optional summary of recent actions.
  */
 export { default as SettingsChatImportExportSection } from './SettingsChat/SettingsChatImportExportSection.svelte';
-
-/**
- * MCP Servers configuration panel.
- * Provides UI for managing Model Context Protocol (MCP) server connections.
- */
-export { default as SettingsMcpServers } from './SettingsMcpServers.svelte';
 
 /**
  * The few settings most people change, as rows with a toggle group, a switch or a text.
@@ -109,8 +97,8 @@ export { default as SettingsChatFields } from './SettingsChat/SettingsChatFields
 export { default as SettingsChatFieldsInset } from './SettingsChat/SettingsChatFieldsInset.svelte';
 
 /**
- * Phone settings: a full-height sheet whose rows push each section, its advanced settings and the
- * tools onto a stack of pages. Changes apply as they are made.
+ * Phone settings: a full-height sheet whose rows push each section and its advanced
+ * settings onto a stack of pages. Changes apply as they are made.
  */
 export { default as SettingsSheet } from './SettingsSheet/SettingsSheet.svelte';
 

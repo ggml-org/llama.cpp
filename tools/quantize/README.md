@@ -71,8 +71,40 @@ Advanced options:
 * `--target-size` automatically choose quant types to meet a file size target
 * `--state-file` file name to store or load the bpw/size scores. If left unspecified it defaults to `<model name>-<hash>.bpw_state`; progress is automatically preserved upon interruptions (SIGTERM or Ctrl-C) allowing execution of the same command to resume the process
 * `--target-exclude` comma-separated list of quant types (names or ordinals) that automatic quant type selection must ignore; for use with `--target-bpw`/`--target-size`. May be specified multiple times. A state checkpoint is not written while this option is active
+* `--target-scoring` how automatic quant type selection scores each tensor: `auto` (default), `estimated` or `measured`; requires `--target-bpw` or `--target-size`. `estimated` scores tensors using weights and the imatrix statistics. `measured` scores using a degrade-one delta-KL (Kullback-Leibler divergence) metric that `llama-imatrix --dkl-probe` stores in the imatrix. `auto` uses `measured` if the imatrix has probe rows and `estimated` otherwise
 
 When using `--target-bpw` or `--target-size`, any tensors specified by `--tensor-type`, `--token-embedding-type`, or `--output-tensor-type` retain their defined types, with their total size counted toward the overall target. Quantization will fail if the budget allocated to these tensors leaves insufficient capacity for the remainder of the model.
+
+## Group-128 ternary weights (PTQ1_0)
+
+`PTQ1_0` uses the same base-3 digit encoding as `TQ1_0`, with one fp16 scale per 128 weights instead of per 256 weights.
+It adds a separate format; it does not replace or reinterpret existing `TQ1_0` files.
+
+| Format | Weights per block | Bytes per block | Bits per weight |
+| --- | --- | --- | --- |
+| `TQ1_0` | 256 | 54 | 1.6875 |
+| `PTQ1_0` | 128 | 28 | 1.75 |
+
+A PTQ1_0 block stores 24 bytes at five trits per byte, two tail bytes at four trits per byte, then an fp16 scale.
+The scale multiplies decoded values from {-1, 0, 1}.
+Weights that are already exactly ternary with an fp16-representable scale per group of 128 round-trip losslessly.
+Combining two groups with different scales into one TQ1_0 block can introduce error.
+Quantizing arbitrary high-precision weights to ternary generally loses accuracy; measure model quality before deployment.
+
+To create a `PTQ1_0` GGUF, run the following command.
+
+```bash
+./build/bin/llama-quantize --pure input-model-f16.gguf output-model-PTQ1_0.gguf PTQ1_0 8
+```
+
+`--pure` requests the same quantization type for quantizable tensors; it does not quantize every tensor in a model.
+Without `--pure`, the usual tensor-selection policy can retain other formats, including higher-precision embeddings or output tensors.
+A tensor row must contain a multiple of 128 values to use PTQ1_0.
+The quantizer falls back to Q4_0 when a row does not fit PTQ1_0 but is divisible by 32, or F16 when it is not divisible by 32, and reports the fallback.
+Check the per-tensor types and warnings instead of assuming every tensor in the output uses PTQ1_0.
+
+The existing `TQ1_0` CLI option and tensor ID 34 retain their original meaning.
+Support for the tensor encoding alone does not add any model-specific graph operations or transforms required by a checkpoint.
 
 ## (Optional) Convert the multimodal components
 
@@ -158,6 +190,11 @@ python convert_hf_to_gguf.py --mmproj --outfile mmproj-gemma-4-E2B-it-Q8_0.gguf 
 ```bash
 # quantize model targeting a specific file size and save the target computations to a custom file.
 ./llama-quantize --target-size 1.5g --state-file my-state-file.dat --imatrix imatrix.gguf input-model-f32.gguf output-model.gguf
+```
+
+```bash
+# quantize model targeting a specific bpw average with estimated scores
+./llama-quantize --target-bpw 4.5678 --target-scoring estimated --imatrix imatrix-probed.gguf input-model-f32.gguf output-model.gguf
 ```
 
 ## Memory/Disk Requirements

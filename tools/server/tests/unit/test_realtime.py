@@ -7,6 +7,8 @@ from websockets.sync.client import connect, ClientConnection
 from websockets.sync.connection import Connection
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 
@@ -214,13 +216,13 @@ def test_conversation_text():
         events = recv_until(ws, "response.done")
 
     types = [ev["type"] for ev in events]
-    n_deltas = types.count("response.output_text.delta")
-    assert n_deltas == 8
+    deltas = [ev["delta"] for ev in events if ev["type"] == "response.output_text.delta"]
+    assert deltas and all(delta and "\ufffd" not in delta for delta in deltas)
     assert types == [
         "response.created",
         "response.output_item.added",
         "response.content_part.added",
-        *["response.output_text.delta"] * n_deltas,
+        *["response.output_text.delta"] * len(deltas),
         "response.output_text.done",
         "response.content_part.done",
         "response.output_item.done",
@@ -230,7 +232,8 @@ def test_conversation_text():
     assert response["status"] == "completed"
     assert response["id"] == events[0]["response"]["id"]
     assert response["usage"]["output_tokens"] == 8
-    text = "".join(ev["delta"] for ev in events if ev["type"] == "response.output_text.delta")
+    text = "".join(deltas)
+    assert events[types.index("response.output_text.done")]["text"] == text
     assert response["output"][0]["role"] == "assistant"
     assert response["output"][0]["content"] == [{"type": "output_text", "text": text}]
 
@@ -364,6 +367,7 @@ def test_transcription_session():
 #
 
 @pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?intent=transcription"])
+@pytest.mark.fresh_server
 def test_realtime_disconnect_frees_slot(path: str):
     server.n_slots = 1
     server.start()
@@ -381,6 +385,7 @@ def test_realtime_disconnect_frees_slot(path: str):
     assert res.status_code == 200
 
 
+@pytest.mark.fresh_server
 def test_realtime_router():
     global server
     model = server.model_hf_repo
@@ -394,6 +399,7 @@ def test_realtime_router():
         assert recv_until(ws, "response.done")[-1]["response"]["status"] == "completed"
 
 
+@pytest.mark.fresh_server
 def test_realtime_sleep():
     server.sleep_idle_seconds = 1
     server.start()

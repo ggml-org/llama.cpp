@@ -26,9 +26,12 @@ ggml_tensor * mtmd_graph_pockettts_gen::time_embed(const mtmd_flow_net::time_emb
     cur = build_mm(te.down_w, cur);
     cur = ggml_add(ctx0, cur, te.down_b);
 
-    // this "RMSNorm" divides by the unbiased variance, not the mean square
-    // it also rescales the input, not the centered value, see _rms_norm() in mlp.py
-    {
+    if (hparams.flow_time_rms_norm) {
+        cur = ggml_rms_norm(ctx0, cur, 1e-5f);
+        cur = ggml_mul(ctx0, cur, te.norm);
+    } else {
+        // this "RMSNorm" divides by the unbiased variance, not the mean square
+        // it also rescales the input, not the centered value, see _rms_norm() in mlp.py
         const int64_t n = cur->ne[0];
         ggml_tensor * mean = ggml_mean(ctx0, cur);
         ggml_tensor * dev  = ggml_sub(ctx0, cur, mean);
@@ -171,6 +174,9 @@ ggml_cgraph * mtmd_graph_pockettts_gen::build() {
 
         // the same latent, projected into the backbone's input space for the next step
         ggml_tensor * embd = build_mm(model.gen_input_lin_w, cur);
+        if (model.gen_input_lin_b) {
+            embd = ggml_add(ctx0, embd, model.gen_input_lin_b);
+        }
         cb(embd, "gen_embd", -1);
         ggml_build_forward_expand(gf, embd);
 

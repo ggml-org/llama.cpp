@@ -16,7 +16,8 @@
 		CHAT_FORM_PANEL_GAP_PX,
 		MODEL_ICON,
 		MODEL_TRIGGER_CLEAR_CLASS,
-		MODEL_TRIGGER_CONTENT_CLASS
+		MODEL_TRIGGER_CONTENT_CLASS,
+		MODEL_TRIGGER_PADDING_CLASS
 	} from '#lib/constants/index.ts';
 	import { KeyboardKey, ServerModelStatus } from '#lib/enums/index.ts';
 	import type { UseModelsSelectorReturn } from '#lib/hooks/use-models-selector.svelte.ts';
@@ -42,7 +43,7 @@
 		/** Bind the menu's open state, so the owner sees the close too. */
 		open?: boolean;
 		showOrgName?: boolean;
-		/** Quant and draft badges on the trigger's model; the list keeps them regardless. */
+		/** Draft badges on the trigger's model; the list keeps them regardless. */
 		showTriggerBadges?: boolean;
 		onHighlight?: (id: string | null) => void;
 		onManageModels?: () => void;
@@ -75,6 +76,7 @@
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
+				MODEL_TRIGGER_PADDING_CLASS,
 				triggerVariant === 'ghost' ? MODEL_TRIGGER_CLEAR_CLASS : undefined
 			],
 			size: 'xs',
@@ -143,9 +145,10 @@
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
-				hideQuantization={showTriggerBadges ? undefined : true}
+				hideQuantization={!showTriggerBadges}
 				hideTags
 				modelId={selectedOption.model}
+				showDraftQuant
 			/>
 
 			<!-- in the model's column -->

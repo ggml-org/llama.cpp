@@ -63,12 +63,6 @@ export const VOICE_CLIP_ID_LENGTH = 8;
 export const VOICE_ELAPSED_TICK_MS = 200;
 
 /**
- * A mouse starts recording on press, so the click that ends that press comes within this
- * long and is not another tap.
- */
-export const VOICE_PRESS_CLICK_MS = 1000;
-
-/**
  * How long the pointer or the focus rests on the microphone button before the microphone
  * opens ahead of a press, so a pointer only passing over it opens nothing (and the browser
  * shows no recording indicator for it).
@@ -104,6 +98,36 @@ export const VOICE_SETTINGS_LABEL = {
 	microphone: (index: number) => `Microphone ${index}`,
 	speechToText: 'Speech to text',
 	systemDefault: 'System default'
+} as const;
+
+/** The languages the menu beside the microphone offers to transcribe, as ISO 639-1 codes. */
+export const VOICE_LANGUAGE_CODES = [
+	'ar',
+	'de',
+	'en',
+	'es',
+	'fr',
+	'hi',
+	'it',
+	'ja',
+	'ko',
+	'nl',
+	'pl',
+	'pt',
+	'ru',
+	'sv',
+	'tr',
+	'uk',
+	'zh'
+] as const;
+
+/** What the menu beside the chat form's microphone says. */
+export const VOICE_MENU_TEXT = {
+	ALWAYS_DICTATE: 'Always dictate',
+	AUTO_LANGUAGE: 'Auto',
+	LANGUAGE: 'Language',
+	MICROPHONE: 'Microphone',
+	TRIGGER: 'Voice options'
 } as const;
 
 /** What a voice message attachment is called, in place of its file name. */
@@ -165,6 +189,9 @@ export const VOICE_MODEL_ROLE_DESCRIPTION = {
 	voice:
 		'Hears audio: as the chat model it gets your voice messages, and it can also transcribe dictation.'
 } as const;
+
+/** The quiet after speech that ends a voice message's turn and sends it. */
+export const VOICE_AUTO_SEND_PAUSE_MS = 1500;
 
 /** What the recording bar shows for each state of the chat form's recording. */
 export const VOICE_RECORDING_BAR_STATUS: Record<ChatFormVoiceState, VoiceRecordingBarStatus> = {

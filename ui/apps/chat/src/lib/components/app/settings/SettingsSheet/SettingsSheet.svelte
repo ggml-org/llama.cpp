@@ -1,13 +1,11 @@
 <!--
 	A phone's settings: a full-height sheet, laid out as the settings dialog is. Its first page has
-	the theme, the few settings most people change, the feature switches with a row for the MCP
-	servers under Enable MCP, and a row for the data. The other settings sit behind an Advanced
-	settings row, which pushes a page with a row per topic; the Tools row pushes the tools' own
-	pages. A search on the first page shows the settings it finds in place of it. A change applies
-	as it is made, the native way, so there is nothing to save.
+	the theme and the few settings most people change. The other settings, MCP and the data's
+	included, sit behind an Advanced settings row, which pushes a page with a row per topic. A
+	search on the first page shows the settings it finds in place of it. A change applies as it is
+	made, the native way, so there is nothing to save.
 -->
 <script lang="ts">
-	import SettingsSheetTools, { type SettingsToolsView } from './SettingsSheetTools.svelte';
 	import {
 		InsetList,
 		InsetListRow,
@@ -19,47 +17,36 @@
 	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { RefreshCw, RotateCcw, SlidersHorizontal } from '@lucide/svelte';
-	import { SearchInput } from '#lib/components/app/index.ts';
+	import { DialogConfirmMcpOff, SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
-		SettingsChatVoiceTab,
-		SettingsHuggingFaceAccount
+		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
-		AGENTIC_ENABLED,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
-		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		SETTINGS_SHEET_TEXT,
 		SETTINGS_SHEET_THEMES,
 		settingsAdvancedSections,
-		settingsChatSections,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
 	import { SettingsSheetPage } from '#lib/enums/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { ColorMode } from '#lib/enums/ui.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
-	import { useToolsPanel } from '#lib/hooks/use-tools-panel.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
-	import {
-		deviceStore,
-		mcpStore,
-		modelsStore,
-		serverStore,
-		settingsStore,
-		toolsStore
-	} from '#lib/stores/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
+	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsTarget } from '#lib/types/index.ts';
-	import { getToolDisplay, isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
+	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
 	import { tick, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -75,16 +62,13 @@
 	type Page =
 		| { id: SettingsSheetPage.ROOT }
 		| { id: SettingsSheetPage.ADVANCED }
-		| { id: SettingsSheetPage.SECTION; slug: string }
-		| SettingsToolsView;
+		| { id: SettingsSheetPage.SECTION; slug: string };
 
 	/** The smallest value a positive whole number setting takes when its field names none. */
 	const POSITIVE_INTEGER_MIN = 1;
 
 	const pages = useSheetPages<Page>({ id: SettingsSheetPage.ROOT });
 	const page = $derived(pages.page);
-
-	const toolsPanel = useToolsPanel();
 
 	// the first page's own settings: the essential ones, but for the theme, which has the tiles
 	const essentialFields = $derived(
@@ -100,25 +84,11 @@
 		essentialFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
 
-	// the sections with a page of their own on the first level, as in the settings dialog: the
-	// MCP servers, on a server that runs agents while Enable MCP is on, beside that switch, and
-	// the data in a group of its own
-	const mcpSections = $derived(
-		settingsChatSections(agenticMode.enabled, mcpStore.isFeatureEnabled, false).filter(
-			(entry) => entry.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS
-		)
-	);
-	const dataSections = SETTINGS_CHAT_SECTIONS.filter(
-		(entry) => entry.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT
-	);
-	const mainSections = $derived([...mcpSections, ...dataSections]);
+	const form = useSettingsForm();
 
-	const form = useSettingsForm(() => mcpSections.length > 0);
-
-	// every other setting, in sections by topic: the agent's only on a server that runs agents, the
-	// tools' in a plain chat too; a setting for another kind of device is left out
+	// every other setting, in sections by topic; a setting for another kind of device is left out
 	const advancedSections = $derived(
-		settingsAdvancedSections(agenticMode.enabled, toolsStore.isAvailable)
+		settingsAdvancedSections(agentMode.fromServer)
 			.map((entry) => ({
 				...entry,
 				groups: entry.groups.map(form.shownOnThisDevice).filter((group) => group.fields.length > 0)
@@ -132,8 +102,7 @@
 	let showResetDialog = $state(false);
 
 	let slug = $derived(page.id === SettingsSheetPage.SECTION ? page.slug : undefined);
-	let advancedSection = $derived(advancedSections.find((entry) => entry.slug === slug));
-	let section = $derived(advancedSection ?? mainSections.find((entry) => entry.slug === slug));
+	let section = $derived(advancedSections.find((entry) => entry.slug === slug));
 
 	const title = $derived.by(() => {
 		switch (page.id) {
@@ -141,20 +110,6 @@
 				return SETTINGS_SHEET_TEXT.ADVANCED;
 			case SettingsSheetPage.SECTION:
 				return section?.title ?? SETTINGS_SHEET_TEXT.TITLE;
-			case SettingsSheetPage.TOOLS:
-				return SETTINGS_SHEET_TEXT.TOOLS;
-			case SettingsSheetPage.TOOL_GROUP:
-				return (
-					toolsStore.toolGroups.find((group) => group.key === page.groupKey)?.label ??
-					SETTINGS_SHEET_TEXT.TOOLS
-				);
-			case SettingsSheetPage.TOOL: {
-				const entry = toolsStore.toolGroups
-					.flatMap((group) => group.tools)
-					.find((tool) => tool.key === page.toolKey);
-
-				return entry ? getToolDisplay(entry).label : SETTINGS_SHEET_TEXT.TOOL;
-			}
 			default:
 				return SETTINGS_SHEET_TEXT.TITLE;
 		}
@@ -164,7 +119,7 @@
 	let fetchInitiated = false;
 
 	$effect(() => {
-		if (open && serverStore.isRouterMode && advancedSection && !fetchInitiated) {
+		if (open && serverStore.isRouterMode && section && !fetchInitiated) {
 			fetchInitiated = true;
 
 			void modelsStore
@@ -198,13 +153,8 @@
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
 
-		if (slug === SETTINGS_SECTION_SLUGS.TOOLS) {
+		if (advancedSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.ADVANCED });
-			openPage({ id: SettingsSheetPage.TOOLS });
-		} else if (advancedSections.some((entry) => entry.slug === slug)) {
-			openPage({ id: SettingsSheetPage.ADVANCED });
-			openPage({ id: SettingsSheetPage.SECTION, slug });
-		} else if (mainSections.some((entry) => entry.slug === slug)) {
 			openPage({ id: SettingsSheetPage.SECTION, slug });
 		}
 
@@ -217,8 +167,6 @@
 
 	// a pushed page starts at its top, and back returns to where the page below was left
 	function openPage(next: Page) {
-		if (next.id === SettingsSheetPage.TOOLS) toolsPanel.handleOpen();
-
 		scrollStack.push(scrollEl?.scrollTop ?? 0);
 		pages.push(next);
 		scrollTo(0);
@@ -229,8 +177,21 @@
 		scrollTo(scrollStack.pop() ?? 0);
 	}
 
-	/** Saves one change as it is made, checked and coupled as the desktop's Save does it. */
+	let confirmingMcpOff = $state(false);
+
+	// turning MCP off takes every tool away from chats, so it waits for a yes
 	function commit(key: string, value: string | boolean) {
+		if (key === SETTINGS_KEYS.ENABLE_MCP && value === false) {
+			confirmingMcpOff = true;
+
+			return;
+		}
+
+		save(key, value);
+	}
+
+	/** Saves one change as it is made, checked and coupled as the desktop's Save does it. */
+	function save(key: string, value: string | boolean) {
 		const updates: Record<string, string | number | boolean> = { [key]: value };
 
 		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
@@ -263,7 +224,15 @@
 			}
 		}
 
+		const previous = settingsStore.config[key];
+
+		// a value that lands where it was is no change to save, nor to offer back
+		if (String(previous ?? '') === String(updates[key])) return;
+
 		settingsStore.updateMultipleConfig(updates);
+
+		// a switch is undone by flipping it back
+		if (typeof updates[key] !== 'boolean') settingsReverts.record(key, previous);
 	}
 
 	function setTheme(theme: string) {
@@ -298,8 +267,6 @@
 				{@render rootPage()}
 			{:else if page.id === SettingsSheetPage.ADVANCED}
 				{@render sectionRows(advancedSections)}
-			{:else if page.id !== SettingsSheetPage.SECTION}
-				<SettingsSheetTools onOpen={openPage} view={page} />
 			{:else if section}
 				{@render sectionPage(section.slug)}
 			{/if}
@@ -324,6 +291,15 @@
 		</AlertDialog.Footer>
 	</AlertDialog.Content>
 </AlertDialog.Root>
+
+<DialogConfirmMcpOff
+	bind:open={confirmingMcpOff}
+	onCancel={() => (confirmingMcpOff = false)}
+	onConfirm={() => {
+		confirmingMcpOff = false;
+		save(SETTINGS_KEYS.ENABLE_MCP, false);
+	}}
+/>
 
 {#snippet themeTile(theme: ColorMode)}
 	{@const isDark = theme === ColorMode.DARK}
@@ -447,23 +423,6 @@
 		/>
 	{/if}
 
-	{#if AGENTIC_ENABLED}
-		<SettingsChatFieldsInset
-			fields={SETTINGS_FEATURE_FIELDS}
-			localConfig={config}
-			onConfigChange={commit}
-			title={SETTINGS_SHEET_TEXT.MCP}
-		>
-			{#each mcpSections as entry (entry.slug)}
-				{@render sectionRow(entry, SETTINGS_SHEET_TEXT.MANAGE_MCP_SERVERS)}
-			{/each}
-		</SettingsChatFieldsInset>
-	{/if}
-
-	<SettingsHuggingFaceAccount inset />
-
-	{@render sectionRows(dataSections)}
-
 	<InsetList caption={SETTINGS_SHEET_TEXT.SAVED_NOTE}>
 		<InsetListRow
 			chevron
@@ -479,12 +438,7 @@
 	<InsetListRow
 		chevron
 		icon={entry.icon}
-		onclick={() =>
-			openPage(
-				entry.slug === SETTINGS_SECTION_SLUGS.TOOLS
-					? { id: SettingsSheetPage.TOOLS }
-					: { id: SettingsSheetPage.SECTION, slug: entry.slug }
-			)}
+		onclick={() => openPage({ id: SettingsSheetPage.SECTION, slug: entry.slug })}
 	>
 		<span class="flex-1">{label}</span>
 	</InsetListRow>
@@ -498,29 +452,39 @@
 	</InsetList>
 {/snippet}
 
+<!-- a group named as its page needs no title, the sheet's header already says it -->
+{#snippet sectionGroups()}
+	{#each section?.groups ?? [] as group (group.title)}
+		<SettingsChatFieldsInset
+			fields={group.fields}
+			localConfig={config}
+			onConfigChange={commit}
+			title={group.title === section?.title ? undefined : group.title}
+		/>
+	{/each}
+{/snippet}
+
 {#snippet sectionPage(slug: string)}
-	{#if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
-		<!-- the list comes from the extension registry, not from settings fields; its cards are the
-		     sheet's groups themselves, so no group surface wraps them -->
-		<SettingsChatMcpServersTab />
-	{:else if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
+	{#if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 		<SettingsChatImportExportTab inset />
 	{:else if slug === SETTINGS_SECTION_SLUGS.VOICE}
 		<SettingsChatVoiceTab
-			fields={advancedSection?.fields ?? []}
+			fields={section?.fields ?? []}
 			inset
 			localConfig={config}
 			onConfigChange={commit}
+			withPicker
 		/>
+	{:else if slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+		<!-- the list comes from the extension registry; its cards are the sheet's groups, so no group surface wraps them -->
+		<!-- the switch closes the list, and steps aside in a server's details or the add form -->
+		<SettingsChatMcpServersTab>
+			{#snippet footer()}
+				{@render sectionGroups()}
+			{/snippet}
+		</SettingsChatMcpServersTab>
 	{:else}
-		{#each advancedSection?.groups ?? [] as group (group.title)}
-			<SettingsChatFieldsInset
-				fields={group.fields}
-				localConfig={config}
-				onConfigChange={commit}
-				title={group.title}
-			/>
-		{/each}
+		{@render sectionGroups()}
 
 		{#if slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
 			<InsetList title={SETTINGS_SHEET_TEXT.APP}>

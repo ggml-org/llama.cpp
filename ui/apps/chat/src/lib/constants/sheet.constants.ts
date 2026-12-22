@@ -54,9 +54,6 @@ export const SETTINGS_SHEET_TEXT = {
 	CANCEL: 'Cancel',
 	CUSTOM_JSON_INVALID: 'Custom JSON is not valid JSON, so it was not saved',
 	DESCRIPTION: 'How the app looks, chats and talks to the server.',
-	MANAGE_MCP_SERVERS: 'Manage MCP servers',
-	MCP: 'MCP',
-	MCP_SERVERS: 'MCP servers',
 	NEEDS_NUMBER: (label: string) => `${label} needs a number`,
 	RELOAD_APP: 'Reload app',
 	RESET: 'Reset settings to default',
@@ -69,9 +66,7 @@ export const SETTINGS_SHEET_TEXT = {
 	SAVED_NOTE: 'Settings are saved in this browser.',
 	SHOW_SYSTEM_MESSAGE: 'Show in conversations',
 	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER,
-	TITLE: 'Settings',
-	TOOL: 'Tool',
-	TOOLS: 'Tools'
+	TITLE: 'Settings'
 } as const;
 
 /** The first page's theme tiles, in the order they are shown. */

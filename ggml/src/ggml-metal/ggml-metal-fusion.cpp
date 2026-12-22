@@ -116,7 +116,8 @@ static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor *
 // ---- pattern checks ------------------------------------------------------
 
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
-// width, be contiguous rows, and the fused outputs must stay F32
+// width and be contiguous rows; the fused nodes stay F32 or, for RMS_NORM, BF16 with an F32
+// mul weight and an F32 or BF16 add operand
 static bool ggml_metal_fusion_check_norm(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -125,11 +126,17 @@ static bool ggml_metal_fusion_check_norm(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(mode);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
 
     GGML_ASSERT(fusion->ops.size() >= 2);
+
+    // the fused kernel stores only the last node; each elided intermediate must be consumed
+    // exactly once, else a second use (e.g. mul(a, a)) reads a buffer that is never written
+    const int n_ops = (int) fusion->ops.size();
+    for (int j = 0; j < n_ops - 1; j++) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (fusion->id == GGML_METAL_FUSION_NORM_SCALE) {
         GGML_ASSERT(fusion->ops.size() == 2);
@@ -143,7 +150,7 @@ static bool ggml_metal_fusion_check_norm(
         return true;
     }
 
-    for (int j = 1; j < (int) fusion->ops.size(); j++) {
+    for (int j = 1; j < n_ops; j++) {
         // MUL/ADD are commutative, the previous node can be either operand
         const ggml_tensor * src = nodes[j]->src[0] == nodes[j - 1] ? nodes[j]->src[1] : nodes[j]->src[0];
 
@@ -156,7 +163,22 @@ static bool ggml_metal_fusion_check_norm(
             return false;
         }
 
-        if (nodes[j]->type != GGML_TYPE_F32) {
+        // the mul operand is a norm weight, which model files store as F32;
+        // the add operand is an F32 bias or a residual with the type of x
+        const ggml_type type = nodes[0]->type;
+        if (type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) {
+            return false;
+        }
+
+        if (nodes[j]->op == GGML_OP_MUL) {
+            if (src->type != GGML_TYPE_F32) {
+                return false;
+            }
+        } else if (src->type != GGML_TYPE_F32 && src->type != type) {
+            return false;
+        }
+
+        if (nodes[j]->type != type) {
             return false;
         }
     }

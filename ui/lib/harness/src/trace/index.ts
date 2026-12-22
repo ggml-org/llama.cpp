@@ -1,4 +1,15 @@
 export {
+  emptyToolActivity,
+  formatToolActivity,
+  isToolActivityEmpty,
+  mergeToolActivity,
+  TOOL_ACTIVITY_MAX_COMMAND_CHARS,
+  TOOL_ACTIVITY_MAX_COMMANDS,
+  TOOL_ACTIVITY_MAX_LISTED,
+  TOOL_ACTIVITY_TEXT,
+  type ToolActivity,
+} from "./activity.js";
+export {
   extractToolArgString,
   fileNameFromPath,
   memoizeBounded,
@@ -23,6 +34,7 @@ export {
   TOOL_CALL_TARGET_MAX_CHARS,
   TOOL_CALL_THINKING_LABEL,
   toolCallPath,
+  type ToolCallArgs,
   type TracePhraser,
   type TracePhraserOptions,
 } from "./phrasing.js";

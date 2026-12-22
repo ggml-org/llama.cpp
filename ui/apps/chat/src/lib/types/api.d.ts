@@ -73,6 +73,8 @@ export interface ApiModelStatus {
 	value: ServerModelStatus;
 	/** Command line arguments used when loading (only for loaded models) */
 	args?: string[];
+	/** INI preset the router resolves for the model, its own arguments applied on top */
+	preset?: string;
 }
 
 /**
@@ -106,7 +108,7 @@ export interface ApiModelDataEntry {
 	tags?: string[];
 	/** Modality capabilities, reported by the router for every model regardless of load state */
 	architecture?: ApiModelArchitecture;
-	/** Trained context of the model, read from its GGUF metadata at registration */
+	/** Context a request can use, computed by the router from the configuration until the model is loaded */
 	context_length?: number;
 	/** Sidecar kinds a cached model or an unfinished download has on disk, as -hf resolves them */
 	sidecars?: ModelSidecar[];
@@ -305,8 +307,6 @@ export interface ApiLlamaCppServerProps {
 	webui_settings?: Record<string, string | number | boolean>;
 	ui_settings?: Record<string, string | number | boolean>;
 	cors_proxy_enabled?: boolean;
-	/** llama-server was started with `--ui-agent`: agent mode with no server tools and no proxy */
-	ui_agent?: boolean;
 }
 
 export interface ApiChatCompletionRequest {
