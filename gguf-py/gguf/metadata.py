@@ -456,7 +456,7 @@ class Metadata:
 
                             # Check if Hugging Face ID is present in URL
                             if "huggingface.co" in model_id:
-                                match = re.match(r"https?://huggingface.co/([^/]+/[^/]+)$", model_id)
+                                match = re.match(r"https?://huggingface\.co/([^/]+/[^/]+)/?$", model_id)
                                 if match:
                                     model_id_component = match.group(1)
                                     model_full_name_component, org_component, basename, finetune, version, size_label = Metadata.get_model_id_components(model_id_component, total_params)
