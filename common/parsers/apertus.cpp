@@ -60,12 +60,12 @@ namespace {
 struct apertus_1_5_dialect final : common_chat_dialect {
     const char * name() const override { return "Apertus 1.5"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options apertus_1_5_dialect::init(
+common_chat_dialect_spec apertus_1_5_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
     static const std::string ASSISTANT_START = "<|assistant_start|>";
@@ -74,7 +74,7 @@ common_chat_session_options apertus_1_5_dialect::init(
     static const std::string TOOLS_START     = "<|tools_prefix|>";
     static const std::string TOOLS_END       = "<|tools_suffix|>";
 
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     auto adjusted_messages = apertus_1_5_adjust_messages(inputs.messages);
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);

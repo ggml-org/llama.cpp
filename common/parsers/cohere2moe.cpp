@@ -21,15 +21,15 @@ namespace {
 struct cohere2moe_dialect final : common_chat_dialect {
     const char * name() const override { return "Cohere2 MoE"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options cohere2moe_dialect::init(
+common_chat_dialect_spec cohere2moe_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";
     const std::string TURN_END      = "<|END_OF_TURN_TOKEN|>";

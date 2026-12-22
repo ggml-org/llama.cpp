@@ -5,15 +5,15 @@ namespace {
 struct ministral_3_dialect final : common_chat_dialect {
     const char * name() const override { return "Ministral/Magistral Large 3"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options ministral_3_dialect::init(
+common_chat_dialect_spec ministral_3_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     // Build up messages to follow the format: https://huggingface.co/mistralai/Ministral-3-14B-Reasoning-2512/blob/main/chat_template.jinja
     auto adjusted_messages = json::array();

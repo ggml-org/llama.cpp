@@ -13,15 +13,15 @@ namespace {
 struct ling3_dialect final : common_chat_dialect {
     const char * name() const override { return "Ling 3.0 (Bailing V3)"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options ling3_dialect::init(
+common_chat_dialect_spec ling3_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);

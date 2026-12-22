@@ -27,7 +27,7 @@ struct autoparser;
 }  // namespace autoparser
 
 class common_chat_parser;
-struct common_chat_session_options;
+struct common_chat_dialect_spec;
 class common_chat_session;
 struct common_chat_template;
 
@@ -37,7 +37,7 @@ struct common_chat_dialect {
 
     virtual const char * name() const = 0;
 
-    virtual common_chat_session_options init(
+    virtual common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const = 0;
 
@@ -421,7 +421,7 @@ struct common_chat_session_params {
     std::function<common_chat_input(const std::string &)> tokenize;
 };
 
-struct common_chat_session_options {
+struct common_chat_dialect_spec {
     std::string                         dialect = "Content-only";
     common_chat_prompt                  prompt;
     std::string                         grammar;
@@ -441,7 +441,7 @@ class common_chat_session {
   public:
     common_chat_session();
 
-    explicit common_chat_session(common_chat_session_options        options,
+    explicit common_chat_session(common_chat_dialect_spec           spec,
                                  const llama_vocab *                vocab  = nullptr,
                                  const common_chat_session_params & params = {});
 
@@ -450,23 +450,23 @@ class common_chat_session {
                         const common_chat_templates_inputs & inputs,
                         const common_chat_session_params &   params = {});
 
-    const common_chat_prompt & prompt()       const { return opts.prompt; }
-    const std::string &        dialect()      const { return opts.dialect; }
+    const common_chat_prompt & prompt()       const { return spec.prompt; }
+    const std::string &        dialect()      const { return spec.dialect; }
     const common_chat_msg &    msg()          const { return result; }
-    const common_chat_parser & parser()       const { return *opts.parser; }
+    const common_chat_parser & parser()       const { return *spec.parser; }
     const std::string &        media_marker() const { return media_marker_text; }
 
-    const std::string &                         grammar()            const { return opts.grammar; }
-    bool                                        grammar_lazy()       const { return opts.grammar_lazy; }
-    const std::vector<common_grammar_trigger> & grammar_triggers()   const { return opts.grammar_triggers; }
-    const std::vector<std::string> &            preserved_tokens()   const { return opts.preserved_tokens; }
-    const std::string &                         generation_prompt()  const { return opts.generation_prompt; }
-    bool                                        supports_thinking()  const { return opts.supports_thinking; }
-    const std::string &                         thinking_start_tag() const { return opts.thinking_start_tag; }
-    const std::vector<std::string> &            thinking_end_tags()  const { return opts.thinking_end_tags; }
-    const std::vector<std::string> &            additional_stops()   const { return opts.additional_stops; }
+    const std::string &                         grammar()            const { return spec.grammar; }
+    bool                                        grammar_lazy()       const { return spec.grammar_lazy; }
+    const std::vector<common_grammar_trigger> & grammar_triggers()   const { return spec.grammar_triggers; }
+    const std::vector<std::string> &            preserved_tokens()   const { return spec.preserved_tokens; }
+    const std::string &                         generation_prompt()  const { return spec.generation_prompt; }
+    bool                                        supports_thinking()  const { return spec.supports_thinking; }
+    const std::string &                         thinking_start_tag() const { return spec.thinking_start_tag; }
+    const std::vector<std::string> &            thinking_end_tags()  const { return spec.thinking_end_tags; }
+    const std::vector<std::string> &            additional_stops()   const { return spec.additional_stops; }
 
-    const common_chat_msg_delimiters & message_delimiters() const { return opts.message_delimiters; }
+    const common_chat_msg_delimiters & message_delimiters() const { return spec.message_delimiters; }
 
     void apply_sampling(common_params_sampling & sampling) const;
 
@@ -477,14 +477,14 @@ class common_chat_session {
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
   private:
-    common_chat_session_options opts;
-    std::set<llama_token>       preserved_token_ids;
-    std::string                 media_marker_text;
-    common_chat_input           input;
-    common_chat_msg             result;
-    bool                        templated = false;
-    bool                        finished  = false;
-    bool                        debug     = false;
+    common_chat_dialect_spec spec;
+    std::set<llama_token>    preserved_token_ids;
+    std::string              media_marker_text;
+    common_chat_input        input;
+    common_chat_msg          result;
+    bool                     templated = false;
+    bool                     finished  = false;
+    bool                     debug     = false;
 };
 
 // used by arg and server

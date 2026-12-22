@@ -18,7 +18,7 @@ struct muse_dialect final : common_chat_dialect {
         }
     }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
@@ -29,10 +29,10 @@ struct muse_dialect final : common_chat_dialect {
 //   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
 //   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
 //   <|start|>assistant to=user<|message|>CONTENT<|eom|>
-common_chat_session_options muse_dialect::init(
+common_chat_dialect_spec muse_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = "<|start|>assistant";

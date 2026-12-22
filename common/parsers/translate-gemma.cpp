@@ -7,16 +7,16 @@ namespace {
 struct translate_gemma_dialect final : common_chat_dialect {
     const char * name() const override { return "TranslateGemma"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options translate_gemma_dialect::init(
+common_chat_dialect_spec translate_gemma_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
 
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     // default to chat_template_kwargs, or en-GB if not specified
     std::string src_lang = inputs.extra_context.value("source_lang_code", "en-GB");

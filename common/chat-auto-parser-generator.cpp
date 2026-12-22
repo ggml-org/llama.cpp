@@ -20,44 +20,44 @@ parser_build_context::parser_build_context(common_chat_peg_builder & p, const ge
     inputs(inputs),
     reasoning_parser(p.eps()) {}
 
-common_chat_session_options peg_generator::generate_parser(const common_chat_template &     tmpl,
-                                                           const struct generation_params & inputs) {
+common_chat_dialect_spec peg_generator::generate_parser(const common_chat_template &     tmpl,
+                                                        const struct generation_params & inputs) {
     // Run differential analysis to extract template structure
     struct autoparser autoparser;
     autoparser.analyze_template(tmpl);
     return generate_parser(tmpl, inputs, autoparser);
 }
 
-common_chat_session_options peg_generator::generate_parser(const common_chat_template &     tmpl,
-                                                           const struct generation_params & inputs,
-                                                           const autoparser &               autoparser) {
-    common_chat_session_options opts;
-    opts.dialect           = "Autoparser";
-    opts.prompt            = common_chat_template_direct_apply(tmpl, inputs);
-    opts.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
-    opts.preserved_tokens  = autoparser.preserved_tokens;
-    opts.additional_stops.insert(opts.additional_stops.end(),
+common_chat_dialect_spec peg_generator::generate_parser(const common_chat_template &     tmpl,
+                                                        const struct generation_params & inputs,
+                                                        const autoparser &               autoparser) {
+    common_chat_dialect_spec spec;
+    spec.dialect           = "Autoparser";
+    spec.prompt            = common_chat_template_direct_apply(tmpl, inputs);
+    spec.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    spec.preserved_tokens  = autoparser.preserved_tokens;
+    spec.additional_stops.insert(spec.additional_stops.end(),
         autoparser.additional_stops.begin(), autoparser.additional_stops.end());
 
-    std::string parser_generation_prompt = opts.generation_prompt;
+    std::string parser_generation_prompt = spec.generation_prompt;
 
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.continue_msg.empty()) {
         // Build up generation prompt manually
         const auto & msg = inputs.continue_msg;
 
         if (!autoparser.reasoning.start.empty()) {
-            opts.generation_prompt = opts.generation_prompt.substr(0, opts.generation_prompt.find(autoparser.reasoning.start));
-            opts.generation_prompt += autoparser.reasoning.start + msg.reasoning_content;
+            spec.generation_prompt = spec.generation_prompt.substr(0, spec.generation_prompt.find(autoparser.reasoning.start));
+            spec.generation_prompt += autoparser.reasoning.start + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                opts.generation_prompt += autoparser.reasoning.end;
+                spec.generation_prompt += autoparser.reasoning.end;
             }
         }
 
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            opts.generation_prompt += msg.render_content();
+            spec.generation_prompt += msg.render_content();
         }
 
-        opts.prompt.append(opts.generation_prompt);
+        spec.prompt.append(spec.generation_prompt);
     }
 
     auto arena = autoparser.build_parser(inputs, parser_generation_prompt);
@@ -86,28 +86,28 @@ common_chat_session_options peg_generator::generate_parser(const common_chat_tem
               inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
 
     if (include_grammar) {
-        opts.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
-        opts.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, opts.grammar_lazy);
+        spec.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        spec.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+            arena.build_grammar(builder, spec.grammar_lazy);
         });
 
         // Set grammar triggers based on tool section markers (fall back to per-call markers)
-        if (opts.grammar_lazy) {
+        if (spec.grammar_lazy) {
             if (!trigger_marker.empty()) {
-                opts.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, trigger_marker } };
+                spec.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, trigger_marker } };
             } else {
-                opts.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, trigger_pattern } };
+                spec.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, trigger_pattern } };
             }
             if (autoparser.tools.format.openai_wrapper_trigger) {
                 // model emits the OpenAI function wrapper, trigger on it
-                opts.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "{\"type\": \"function\"," });
+                spec.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "{\"type\": \"function\"," });
             }
         }
     }
 
-    opts.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
+    spec.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
-    return opts;
+    return spec;
 }
 
 common_peg_arena autoparser::build_parser(const generation_params & inputs, const std::string & generation_prompt) const {

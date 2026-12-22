@@ -16,7 +16,7 @@ struct lfm2_dialect final : common_chat_dialect {
 
     const char * name() const override { return tool_list_tokens ? "LFM2" : "LFM2.5"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
@@ -25,10 +25,10 @@ struct lfm2_dialect final : common_chat_dialect {
 // (except dotted names and JSON literals true/false/null).
 // Always wrapped in <|tool_call_start|>[name(args)]<|tool_call_end|> with optional <think> reasoning.
 // tool_list_tokens preserves LFM2 system tool-list markers.
-common_chat_session_options lfm2_dialect::init(
+common_chat_dialect_spec lfm2_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     const std::string TOOL_CALL_START = "<|tool_call_start|>";
     const std::string TOOL_CALL_END   = "<|tool_call_end|>";

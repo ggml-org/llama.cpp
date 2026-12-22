@@ -84,15 +84,15 @@ struct deepseek_dialect final : common_chat_dialect {
 
     const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options deepseek_dialect::init(
+common_chat_dialect_spec deepseek_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     std::optional<json> adjusted_messages;
     if (is_v4) {

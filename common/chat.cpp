@@ -1576,8 +1576,8 @@ common_chat_template::~common_chat_template() = default;
 common_chat_template::common_chat_template(common_chat_template &&) = default;
 common_chat_template & common_chat_template::operator=(common_chat_template &&) = default;
 
-static common_chat_session_options common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
-                                                                     const struct common_chat_templates_inputs & inputs) {
+static common_chat_dialect_spec common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
+                                                                  const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
     const auto & tmpl =
@@ -1672,17 +1672,17 @@ static common_chat_session_options common_chat_templates_apply_jinja(const struc
 
     if (inputs.force_pure_content) {
         LOG_WRN("Forcing pure content template, will not render reasoning or tools separately.");
-        common_chat_session_options opts;
+        common_chat_dialect_spec spec;
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
-        opts.dialect                   = "Content-only";
-        opts.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
-        opts.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
-        opts.parser                    = std::make_shared<common_chat_peg_parser>(
-            build_chat_peg_parser([&opts](common_chat_peg_builder & p) {
-                return p.literal(opts.generation_prompt) << p.content(p.rest());
+        spec.dialect                   = "Content-only";
+        spec.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
+        spec.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
+        spec.parser                    = std::make_shared<common_chat_peg_parser>(
+            build_chat_peg_parser([&spec](common_chat_peg_builder & p) {
+                return p.literal(spec.generation_prompt) << p.content(p.rest());
             }));
-        return opts;
+        return spec;
     }
 
     if (params.add_generation_prompt && inputs.prompt_hints && params.tools.is_array() && !params.tools.empty()) {
@@ -1690,9 +1690,9 @@ static common_chat_session_options common_chat_templates_apply_jinja(const struc
     }
 
     if (tmpl.dialect) {
-        auto opts = tmpl.dialect->init(tmpl, params);
-        opts.dialect = tmpl.dialect->name();
-        return opts;
+        auto spec = tmpl.dialect->spec(tmpl, params);
+        spec.dialect = tmpl.dialect->name();
+        return spec;
     }
 
     if (!tmpl.analysis) {
@@ -1702,8 +1702,8 @@ static common_chat_session_options common_chat_templates_apply_jinja(const struc
     try {
         LOG_DBG("%s: using differential autoparser\n", __func__);
         const auto & autoparser = *tmpl.analysis;
-        auto opts = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
-        opts.dialect = "Autoparser";
+        auto spec = autoparser::peg_generator::generate_parser(tmpl, params, autoparser);
+        spec.dialect = "Autoparser";
 
         common_chat_msg_delimiters delimiters;
         if (!autoparser.assistant_start.empty()) {
@@ -1713,28 +1713,28 @@ static common_chat_session_options common_chat_templates_apply_jinja(const struc
             delimiters.add(COMMON_CHAT_ROLE_USER, autoparser.user_start);
         }
 
-        opts.message_delimiters = std::move(delimiters);
+        spec.message_delimiters = std::move(delimiters);
 
-        opts.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
-        if (opts.supports_thinking) {
-            opts.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
+        spec.supports_thinking = autoparser.reasoning.mode != autoparser::reasoning_mode::NONE;
+        if (spec.supports_thinking) {
+            spec.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
             auto end_tag = trim_whitespace(autoparser.reasoning.end);
             if (!end_tag.empty()) {
-                opts.thinking_end_tags = {std::move(end_tag)};
+                spec.thinking_end_tags = {std::move(end_tag)};
             }
         }
-        if (const auto * arena = opts.parser ? opts.parser->peg_arena() : nullptr) {
-            LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena->dump(arena->root()).c_str(), opts.generation_prompt.c_str());
+        if (const auto * arena = spec.parser ? spec.parser->peg_arena() : nullptr) {
+            LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena->dump(arena->root()).c_str(), spec.generation_prompt.c_str());
         }
-        return opts;
+        return spec;
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());
     }
 }
 
 // Legacy template route (adhoc C++ implementation of known templates), forward to llama_chat_apply_template.
-static common_chat_session_options common_chat_templates_apply_legacy(const struct common_chat_templates *        tmpls,
-                                                                      const struct common_chat_templates_inputs & inputs) {
+static common_chat_dialect_spec common_chat_templates_apply_legacy(const struct common_chat_templates *        tmpls,
+                                                                   const struct common_chat_templates_inputs & inputs) {
     size_t                          alloc_size = 0;
     std::vector<llama_chat_message> chat;
     std::vector<std::string>        contents;
@@ -1790,20 +1790,20 @@ static common_chat_session_options common_chat_templates_apply_legacy(const stru
         throw std::runtime_error("failed to apply chat template, try using --jinja");
     }
 
-    common_chat_session_options opts;
+    common_chat_dialect_spec spec;
     if (media_markers.empty()) {
-        opts.prompt = common_chat_prompt(std::string(buf.data(), res));
+        spec.prompt = common_chat_prompt(std::string(buf.data(), res));
     } else {
         chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string text, uint32_t mark) {
-            opts.prompt.parts.push_back({ std::move(text), mark });
+            spec.prompt.parts.push_back({ std::move(text), mark });
         });
     }
     if (!inputs.json_schema.empty()) {
-        opts.grammar = json_schema_to_grammar(json::parse(inputs.json_schema));
+        spec.grammar = json_schema_to_grammar(json::parse(inputs.json_schema));
     } else {
-        opts.grammar = inputs.grammar;
+        spec.grammar = inputs.grammar;
     }
-    return opts;
+    return spec;
 }
 
 // the parsers append the continued message to the prompt as part of generation_prompt, with mark 0
@@ -1851,16 +1851,16 @@ static void chat_mark_continuation(common_chat_prompt & prompt, const std::strin
     prompt.append(generation_prompt.substr(start));
 }
 
-static common_chat_session_options common_chat_templates_apply_impl(const struct common_chat_templates *        tmpls,
-                                                                    const struct common_chat_templates_inputs & inputs) {
+static common_chat_dialect_spec common_chat_templates_apply_impl(const struct common_chat_templates *        tmpls,
+                                                                 const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    auto opts = inputs.use_jinja
+    auto spec = inputs.use_jinja
         ? common_chat_templates_apply_jinja(tmpls, inputs)
         : common_chat_templates_apply_legacy(tmpls, inputs);
     if (inputs.use_jinja && inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.messages.empty()) {
-        chat_mark_continuation(opts.prompt, opts.generation_prompt, inputs.messages.back());
+        chat_mark_continuation(spec.prompt, spec.generation_prompt, inputs.messages.back());
     }
-    return opts;
+    return spec;
 }
 
 common_chat_session common_chat_templates_apply(const struct common_chat_templates *        tmpls,
@@ -1971,42 +1971,42 @@ static common_chat_parser_ptr default_chat_parser() {
 }
 
 common_chat_session::common_chat_session() {
-    opts.parser = default_chat_parser();
+    spec.parser = default_chat_parser();
     result.role = "assistant";
 }
 
-common_chat_session::common_chat_session(common_chat_session_options        options,
+common_chat_session::common_chat_session(common_chat_dialect_spec           spec,
                                          const llama_vocab *                vocab,
                                          const common_chat_session_params & params) :
-    opts(std::move(options)),
+    spec(std::move(spec)),
     media_marker_text(params.media_marker),
     templated(true),
     debug(params.debug) {
     result.role = "assistant";
-    if (!opts.parser) {
-        opts.parser = default_chat_parser();
+    if (!this->spec.parser) {
+        this->spec.parser = default_chat_parser();
     }
-    if (opts.dialect.empty()) {
-        opts.dialect = "Content-only";
+    if (this->spec.dialect.empty()) {
+        this->spec.dialect = "Content-only";
     }
 
     if (vocab) {
-        input = common_chat_input_tokenize(vocab, opts.generation_prompt);
+        input = common_chat_input_tokenize(vocab, this->spec.generation_prompt);
     } else if (params.tokenize) {
-        input = params.tokenize(opts.generation_prompt);
-    } else if (!opts.generation_prompt.empty()) {
-        input = common_chat_input(opts.generation_prompt);
+        input = params.tokenize(this->spec.generation_prompt);
+    } else if (!this->spec.generation_prompt.empty()) {
+        input = common_chat_input(this->spec.generation_prompt);
     }
 
     if (vocab) {
         common_params_sampling resolved;
-        resolved.grammar_lazy = opts.grammar_lazy;
-        common_sampling_add_preserved_tokens(resolved, vocab, opts.preserved_tokens);
-        common_sampling_add_grammar_triggers(resolved, vocab, std::move(opts.grammar_triggers));
-        preserved_token_ids   = std::move(resolved.preserved_tokens);
-        opts.grammar_triggers = std::move(resolved.grammar_triggers);
+        resolved.grammar_lazy = this->spec.grammar_lazy;
+        common_sampling_add_preserved_tokens(resolved, vocab, this->spec.preserved_tokens);
+        common_sampling_add_grammar_triggers(resolved, vocab, std::move(this->spec.grammar_triggers));
+        preserved_token_ids        = std::move(resolved.preserved_tokens);
+        this->spec.grammar_triggers = std::move(resolved.grammar_triggers);
 
-        opts.message_delimiters.tokenize(vocab);
+        this->spec.message_delimiters.tokenize(vocab);
     }
 }
 
@@ -2025,22 +2025,22 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     if (!templated) {
         return;
     }
-    if (!opts.grammar.empty()) {
-        sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, opts.grammar};
+    if (!spec.grammar.empty()) {
+        sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, spec.grammar};
     } else if (sampling.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT) {
         // drop the schema grammar when the template does not use it, since it would reject the generation prompt
         sampling.grammar = {};
     }
-    sampling.grammar_lazy      = opts.grammar_lazy;
-    sampling.generation_prompt = opts.generation_prompt;
+    sampling.grammar_lazy      = spec.grammar_lazy;
+    sampling.generation_prompt = spec.generation_prompt;
     sampling.preserved_tokens.insert(preserved_token_ids.begin(), preserved_token_ids.end());
-    sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), opts.grammar_triggers.begin(), opts.grammar_triggers.end());
+    sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), spec.grammar_triggers.begin(), spec.grammar_triggers.end());
 }
 
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto parsed = opts.parser->parse(input, /* is_partial= */ true, debug);
+    auto parsed = spec.parser->parse(input, /* is_partial= */ true, debug);
     if (!parsed.empty()) {
         result = std::move(parsed);
     }
@@ -2051,7 +2051,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto parsed = opts.parser->parse(input, /* is_partial= */ false, debug);
+    auto parsed = spec.parser->parse(input, /* is_partial= */ false, debug);
     if (!parsed.empty()) {
         result = std::move(parsed);
     }

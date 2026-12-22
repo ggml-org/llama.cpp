@@ -12,15 +12,15 @@ struct llm_jp_harmony_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
     }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options llm_jp_harmony_dialect::init(
+common_chat_dialect_spec llm_jp_harmony_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     // Copy reasoning to the "thinking" field as expected by the template
     auto adjusted_messages = json::array();

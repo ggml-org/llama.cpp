@@ -5,15 +5,15 @@ namespace {
 struct qwen3_coder_dialect final : common_chat_dialect {
     const char * name() const override { return "Qwen3-Coder"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options qwen3_coder_dialect::init(
+common_chat_dialect_spec qwen3_coder_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
 

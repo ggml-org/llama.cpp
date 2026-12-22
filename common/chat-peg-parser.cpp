@@ -78,10 +78,6 @@ std::string common_chat_escape_json_string_inner(const std::string & s) {
     return escaped;
 }
 
-static std::string escape_json_string_inner(const std::string & s) {
-    return common_chat_escape_json_string_inner(s);
-}
-
 // Convert Python-style single-quoted strings to JSON double-quoted strings
 // Only converts outer string delimiters, properly handling escape sequences:
 // - {'key': 'value'} -> {"key": "value"}
@@ -139,7 +135,7 @@ static std::string normalize_quotes_to_json(const std::string & input) {
 
         // Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
         if ((in_single_quoted || in_double_quoted) && static_cast<unsigned char>(c) < 0x20) {
-            result += escape_json_string_inner(std::string(1, c));
+            result += common_chat_escape_json_string_inner(std::string(1, c));
             continue;
         }
 
@@ -427,7 +423,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
                 value_to_add          = "\"";
                 closing_quote_pending = true;
             }
-            value_to_add += escape_json_string_inner(value_content);
+            value_to_add += common_chat_escape_json_string_inner(value_content);
         } else if (!value_content.empty()) {
             // Pythonic scalars/containers -> JSON.
             value_to_add += normalize_container_value(value_content);

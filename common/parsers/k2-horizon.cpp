@@ -10,15 +10,15 @@ namespace {
 struct k2_horizon_dialect final : common_chat_dialect {
     const char * name() const override { return "K2 Horizon"; }
 
-    common_chat_session_options init(
+    common_chat_dialect_spec spec(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_session_options k2_horizon_dialect::init(
+common_chat_dialect_spec k2_horizon_dialect::spec(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_session_options data;
+    common_chat_dialect_spec data;
 
     // The template requires a thinking field on every assistant message
     auto messages = inputs.messages;
