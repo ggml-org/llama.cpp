@@ -93,6 +93,22 @@ cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, 
     return p;
 }
 
+cl_kernel cl_create_kernel_for(ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+                               const std::string & compile_opts, cl_program & shared, int idx,
+                               const char * name, cl_int * err) {
+    if (!backend_ctx->split_kernel_programs) {
+        if (!shared) {
+            shared = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        }
+        return clCreateKernel(shared, name, err);
+    }
+    cl_program p = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                             compile_opts + " -DGGML_CL_ONLY=" + std::to_string(idx));
+    cl_kernel k = clCreateKernel(p, name, err);
+    CL_CHECK(clReleaseProgram(p));
+    return k;
+}
+
 // Flash-attention programs are compiled lazily (first graph that needs a given DK/DV/variant), after
 // model load, so they used to bypass the on-disk program cache and recompile in every process.
 // Same cache and key as build_program_from_source(); keeps the clFinish+retry semantics of
