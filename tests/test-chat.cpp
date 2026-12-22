@@ -6197,6 +6197,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Basic content only
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
 
+        const std::string schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+        const std::string answer = R"({"n":42})";
+
+        tst.test("<think>Count.</think>\n" + answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .expect_reasoning("Count.")
+            .expect_content(answer)
+            .run();
+        tst.test(answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(schema)
+            .expect_content(answer)
+            .run();
+
         // Single tool call
         tst.test(
                "<|tool_calls_section_begin|><|tool_call_begin|>functions.special_function:0<|tool_call_argument_begin|>"
