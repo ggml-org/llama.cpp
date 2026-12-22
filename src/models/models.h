@@ -3818,8 +3818,9 @@ struct llama_model_clpncm : public llama_model_base {
     uint32_t n_max_loops   = 8;
     uint32_t n_dec_layers = 6;
     uint32_t n_dec_heads  = 24;
-    uint32_t n_dec_ff     = 4096;
-    float    tau_low      = 0.873f;
+    uint32_t n_dec_ff       = 4096;
+    uint32_t n_coarse_codes = 16384;
+    float    tau_low        = 0.873f;
     float    tau_high     = 0.85f;
 
     struct tower_layer {
@@ -3861,10 +3862,13 @@ struct llama_model_clpncm : public llama_model_base {
         ggml_tensor * ffn_down     = nullptr;
     };
 
-    // Tower 1 (Encoder) + Isometric Bridge
+    // Tower 1 (Encoder) + VQ Concept Bottleneck + Isometric Bridge
     std::vector<tower_layer> enc_layers;
-    ggml_tensor * enc_out_norm = nullptr;
-    ggml_tensor * vq_to_core   = nullptr;
+    ggml_tensor * enc_out_norm     = nullptr;
+    ggml_tensor * vq_codebook      = nullptr;
+    ggml_tensor * vq_to_core       = nullptr;
+    ggml_tensor * core_codebook    = nullptr;
+    ggml_tensor * core_policy_head = nullptr;
 
     // Tower 3 (Weight-Tied Equilibrium Refiner)
     ggml_tensor * ref_concept_proj = nullptr;

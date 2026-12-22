@@ -18,9 +18,10 @@ void llama_model_clpncm::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_CLPNCM_DEC_LAYERS,   n_dec_layers,  false);
     ml.get_key(LLM_KV_CLPNCM_DEC_HEADS,    n_dec_heads,   false);
     ml.get_key(LLM_KV_CLPNCM_DEC_FF,       n_dec_ff,      false);
-    ml.get_key(LLM_KV_CLPNCM_MAX_LOOPS,    n_max_loops,   false);
-    ml.get_key(LLM_KV_CLPNCM_TAU_LOW,      tau_low,       false);
-    ml.get_key(LLM_KV_CLPNCM_TAU_HIGH,     tau_high,      false);
+    ml.get_key(LLM_KV_CLPNCM_MAX_LOOPS,      n_max_loops,    false);
+    ml.get_key(LLM_KV_CLPNCM_TAU_LOW,        tau_low,        false);
+    ml.get_key(LLM_KV_CLPNCM_TAU_HIGH,       tau_high,       false);
+    ml.get_key(LLM_KV_CLPNCM_N_COARSE_CODES, n_coarse_codes, false);
 
     switch (hparams.n_layer()) {
         case 20: type = LLM_TYPE_3B; break;
@@ -54,8 +55,11 @@ void llama_model_clpncm::load_arch_tensors(llama_model_loader &) {
         l.ffn_up    = create_tensor(tn(LLM_TENSOR_CLPNCM_ENC_FFN_UP,      "weight", i), {d_enc, n_enc_ff}, 0);
         l.ffn_down  = create_tensor(tn(LLM_TENSOR_CLPNCM_ENC_FFN_DOWN,    "weight", i), {n_enc_ff, d_enc}, 0);
     }
-    enc_out_norm = create_tensor(tn(LLM_TENSOR_CLPNCM_ENC_OUT_NORM, "weight"), {d_enc}, 0);
-    vq_to_core   = create_tensor(tn(LLM_TENSOR_CLPNCM_VQ_TO_CORE,   "weight"), {d_enc, n_embd}, 0);
+    enc_out_norm     = create_tensor(tn(LLM_TENSOR_CLPNCM_ENC_OUT_NORM,     "weight"), {d_enc}, 0);
+    vq_codebook      = create_tensor(tn(LLM_TENSOR_CLPNCM_ENC_VQ_CODEBOOK),            {d_enc,  n_coarse_codes}, TENSOR_NOT_REQUIRED);
+    vq_to_core       = create_tensor(tn(LLM_TENSOR_CLPNCM_VQ_TO_CORE,       "weight"), {d_enc,  n_embd}, 0);
+    core_codebook    = create_tensor(tn(LLM_TENSOR_CLPNCM_CORE_CODEBOOK,    "weight"), {n_embd, n_coarse_codes}, TENSOR_NOT_REQUIRED);
+    core_policy_head = create_tensor(tn(LLM_TENSOR_CLPNCM_CORE_POLICY_HEAD, "weight"), {n_embd, n_coarse_codes}, TENSOR_NOT_REQUIRED);
 
     // Tower 2: Calibrated Latent Core (KV-cached GQA backbone)
     for (int i = 0; i < n_layer; ++i) {
@@ -256,8 +260,18 @@ llama_model_clpncm::graph::graph(const llm_graph_params & params) : llm_graph_co
     }
     x_enc = ggml_mul(ctx0, ggml_rms_norm(ctx0, x_enc, eps), m.enc_out_norm);
 
-    // Bridge d_enc (1536) -> d_core (3072)
-    ggml_tensor * inpL = ggml_mul_mat(ctx0, m.vq_to_core, x_enc);
+    // VQ Concept Quantization + Isometric Bridge d_enc (1536) -> d_core (3072)
+    ggml_tensor * inpL = nullptr;
+    if (m.vq_codebook && m.core_codebook) {
+        ggml_tensor * x_norm = ggml_l2_norm(ctx0, x_enc, 1e-6f);
+        ggml_tensor * sim    = ggml_mul_mat(ctx0, m.vq_codebook, x_norm);    // [n_codes, n_tokens]
+        ggml_tensor * z1_in  = ggml_argmax(ctx0, sim);                       // [n_tokens] (I32)
+        ggml_tensor * vq_in  = ggml_get_rows(ctx0, m.vq_codebook, z1_in);    // [d_enc, n_tokens]
+        ggml_tensor * c_emb  = ggml_get_rows(ctx0, m.core_codebook, z1_in);  // [d_core, n_tokens]
+        inpL = ggml_add(ctx0, c_emb, ggml_mul_mat(ctx0, m.vq_to_core, vq_in));
+    } else {
+        inpL = ggml_mul_mat(ctx0, m.vq_to_core, x_enc);
+    }
 
     // =========================================================================
     // Tower 2: 20-Layer Calibrated Latent Core (KV-Cached GQA + ABF/YaRN RoPE)
@@ -316,7 +330,14 @@ llama_model_clpncm::graph::graph(const llm_graph_params & params) : llm_graph_co
     // =========================================================================
     // Tower 3: Weight-Tied Adaptive Equilibrium Refiner (4 layers x loops)
     // =========================================================================
-    ggml_tensor * u0 = ggml_mul_mat(ctx0, m.ref_concept_proj, h_core); // [d_dec, n_outputs]
+    ggml_tensor * z1_for_ref = h_core;
+    if (m.core_policy_head && m.vq_codebook) {
+        ggml_tensor * z1_logits = ggml_mul_mat(ctx0, m.core_policy_head, h_core); // [n_codes, n_outputs]
+        ggml_tensor * z1_next   = ggml_argmax(ctx0, z1_logits);                   // [n_outputs] (I32)
+        ggml_tensor * vq_next   = ggml_get_rows(ctx0, m.vq_codebook, z1_next);    // [d_enc, n_outputs]
+        z1_for_ref = ggml_mul_mat(ctx0, m.vq_to_core, vq_next);                   // [d_core, n_outputs]
+    }
+    ggml_tensor * u0 = ggml_mul_mat(ctx0, m.ref_concept_proj, z1_for_ref); // [d_dec, n_outputs]
     if (m.ref_pos_queries) {
         ggml_tensor * pq0 = ggml_view_1d(ctx0, m.ref_pos_queries, m.d_dec, 0);
         if (pq0->type != GGML_TYPE_F32) {

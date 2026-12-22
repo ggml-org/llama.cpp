@@ -569,6 +569,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_CLPNCM_MAX_LOOPS,    "%s.max_loops"    },
     { LLM_KV_CLPNCM_TAU_LOW,      "%s.tau_low"      },
     { LLM_KV_CLPNCM_TAU_HIGH,     "%s.tau_high"     },
+    { LLM_KV_CLPNCM_N_COARSE_CODES, "%s.n_coarse_codes" },
 };
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -1018,7 +1019,10 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_CLPNCM_ENC_FFN_UP,                      "clpncm_enc.blk.%d.ffn_up" },
     { LLM_TENSOR_CLPNCM_ENC_FFN_DOWN,                    "clpncm_enc.blk.%d.ffn_down" },
     { LLM_TENSOR_CLPNCM_ENC_OUT_NORM,                    "clpncm_enc.output_norm" },
+    { LLM_TENSOR_CLPNCM_ENC_VQ_CODEBOOK,                 "clpncm_enc.vq_codebook" },
     { LLM_TENSOR_CLPNCM_VQ_TO_CORE,                      "clpncm_vq_to_core" },
+    { LLM_TENSOR_CLPNCM_CORE_CODEBOOK,                   "clpncm_core.codebook" },
+    { LLM_TENSOR_CLPNCM_CORE_POLICY_HEAD,                "clpncm_core.policy_head" },
 
     { LLM_TENSOR_CLPNCM_REF_CONCEPT_PROJ,                "clpncm_ref.concept_proj" },
     { LLM_TENSOR_CLPNCM_REF_ANCHOR_INJ,                  "clpncm_ref.anchor_inj" },
@@ -1523,7 +1527,10 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_CLPNCM_ENC_FFN_UP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CLPNCM_ENC_FFN_DOWN,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CLPNCM_ENC_OUT_NORM,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_ENC_VQ_CODEBOOK,     {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_CLPNCM_VQ_TO_CORE,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_CORE_CODEBOOK,       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_CLPNCM_CORE_POLICY_HEAD,    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 
     {LLM_TENSOR_CLPNCM_REF_CONCEPT_PROJ,    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CLPNCM_REF_ANCHOR_INJ,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
