@@ -9,7 +9,8 @@
  * Where llama-server keeps them, the settings also live in ~/.config/llama/ui.json, so every
  * browser that opens it starts with the same ones: the file is read when the app starts and
  * whenever its window gets focus, and written shortly after a setting changes. It holds the
- * settings that differ from their defaults, never the API key or the MCP servers.
+ * settings that differ from their defaults, never the API key, the MCP servers or a setting
+ * whose default depends on the browser.
  */
 
 import {
@@ -42,10 +43,18 @@ interface SettingsFile {
 	writable: boolean;
 }
 
-/** The settings ui.json holds: the API key and the MCP servers' headers are secrets */
-const FILE_KEYS = Object.keys(SETTING_CONFIG_DEFAULT).filter(
-	(key) => key !== SETTINGS_KEYS.API_KEY && key !== SETTINGS_KEYS.MCP_SERVERS
-);
+/**
+ * The settings that stay in each browser: the API key and the MCP servers' headers are secrets,
+ * and loadConfig() picks the default of the other two for the browser it runs in
+ */
+const BROWSER_KEYS: readonly string[] = [
+	SETTINGS_KEYS.API_KEY,
+	SETTINGS_KEYS.ENABLE_MCP,
+	SETTINGS_KEYS.MCP_SERVERS,
+	SETTINGS_KEYS.SEND_ON_ENTER
+];
+/** The settings ui.json holds */
+const FILE_KEYS = Object.keys(SETTING_CONFIG_DEFAULT).filter((key) => !BROWSER_KEYS.includes(key));
 
 class SettingsStore {
 	config = $state<SettingsConfigType>({ ...SETTING_CONFIG_DEFAULT });
@@ -279,14 +288,15 @@ class SettingsStore {
 
 	/**
 	 * Read llama-server's ui.json, where it keeps one, and keep the settings in step with it from
-	 * then on. The first time, the file starts with this browser's settings.
+	 * then on. The first time, the file starts with this browser's settings. Call it again once an
+	 * API key is accepted: without one, llama-server doesn't answer.
 	 */
 	async syncWithFile(): Promise<void> {
 		if (!browser || this.filePath !== null) return;
 
 		const file = await this.fetchFile();
 
-		if (!file?.writable || !file.path) return;
+		if (!file?.writable || !file.path || this.filePath !== null) return;
 
 		this.filePath = file.path;
 		window.addEventListener('focus', () => void this.pullFile());
@@ -441,6 +451,8 @@ class SettingsStore {
 	/** The file's settings in place of this browser's: a key the file doesn't hold is at its default */
 	private applyFileSettings(settings: Record<string, unknown>) {
 		this.fileSettings = settings;
+		// the admin's defaults are for a browser with no settings of its own
+		this.isFirstVisit = false;
 
 		for (const key of FILE_KEYS) {
 			const inFile = key in settings;
