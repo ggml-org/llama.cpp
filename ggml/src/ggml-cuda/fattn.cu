@@ -1154,7 +1154,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+    // D512 WMMA needs enough work across query tokens and KV heads
+    // to outperform the tile kernel on gfx1200.
+    const bool wmma_head_512 = cc == GGML_CUDA_CC_RDNA4 &&
+            Q->ne[0] == 512 && Q->ne[1] >= 64 &&
+            Q->ne[1] * K->ne[2] >= 256 &&
+            gqa_ratio == 8 && ncols2 == 8 && !kv_rows &&
+            K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+
+    if ((amd_wmma_available(cc) && gqa_opt_applies && (Q->ne[0] <= 256 || wmma_head_512)) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
