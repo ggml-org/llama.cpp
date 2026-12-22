@@ -406,6 +406,9 @@ struct common_params_speculative {
 
     int32_t solo_rows() const;
 
+    bool requires_logits() const { return use_solo(); }
+    bool required() const { return has_synth() || use_solo(); }
+
     bool use_solo() const {
         for (auto t : types) {
             if (t == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {

@@ -53,10 +53,10 @@ inline int32_t llama_solospec_rows(int32_t depth, bool draft_only) {
     return depth > 0 && depth <= UINT16_MAX ? (draft_only ? depth + 1 : 3*depth + 2) : 0;
 }
 
-// Verify depth+1 causal rows followed by 2*depth+1 draft rows, or draft alone.
-// The caller must discard provisional KV entries before the next decode.
-LLAMA_API int32_t llama_decode_solospec(
-        llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only);
+// Draft-only batches apply the adapter to every row. Packed batches leave the
+// first depth+1 rows causal and unadapted. Clearing the batch resets the layout.
+LLAMA_API bool llama_batch_ext_set_solospec(
+        llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only);
 
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).

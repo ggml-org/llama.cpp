@@ -939,9 +939,7 @@ struct llm_graph_params {
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
-            ubatch.solo.draft_only == other.ubatch.solo.draft_only &&
-            ubatch.solo.depth   == other.ubatch.solo.depth &&
-            ubatch.solo.adapter == other.ubatch.solo.adapter &&
+            ubatch.solo == other.ubatch.solo &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&

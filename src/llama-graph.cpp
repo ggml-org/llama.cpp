@@ -1939,18 +1939,18 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     if (auto * adapter = ubatch.solo.adapter) {
         if (auto * lw = adapter->get_weight(w)) {
-            if (ubatch.solo.draft_only) {
-                auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur));
-                return ggml_add(ctx0, res, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
-            }
-            const int v = ubatch.solo.depth + 1;
+            const int v = ubatch.solo.adapter_start();
             const int d = ubatch.solo.rows() - v;
-            GGML_ASSERT(cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res));
-            auto * tail = ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], v*cur->nb[1]);
+            GGML_ASSERT(!v || (cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res)));
+            auto * tail = v ? ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], v*cur->nb[1]) : cur;
             auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, tail));
+            delta = ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f));
+            if (!v) {
+                return ggml_add(ctx0, res, delta);
+            }
             auto * verify = ggml_view_2d(ctx0, res, res->ne[0], v, res->nb[1], 0);
             auto * draft  = ggml_view_2d(ctx0, res, res->ne[0], d, res->nb[1], v*res->nb[1]);
-            draft = ggml_add(ctx0, draft, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            draft = ggml_add(ctx0, draft, delta);
             return ggml_concat(ctx0, verify, draft, 1);
         }
     }

@@ -301,6 +301,14 @@ struct common_speculative_solo final : common_speculative_impl {
 
     bool process(const common_batch &) override { return true; }
 
+    int decode_batch(common_batch & batch) {
+        auto * input = batch.get();
+        if (!llama_batch_ext_set_solospec(input, adapter.get(), n_max, two_pass)) {
+            return -1;
+        }
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, input);
+    }
+
     void draft(common_speculative_draft_params_vec & ps) override {
         auto & p = ps[0];
         pending = -1;
@@ -318,7 +326,7 @@ struct common_speculative_solo final : common_speculative_impl {
             for (int i = 1; i <= n_max; ++i) {
                 batch.add(mask, p.pos0+i, 0, true);
             }
-            const int ret = llama_decode_solospec(ctx, batch.get(), adapter.get(), n_max, true);
+            const int ret = decode_batch(batch);
             llama_synchronize(ctx);
             if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, p.pos0, -1)) {
                 throw std::runtime_error("SoloSpec draft rollback failed");
@@ -354,7 +362,7 @@ struct common_speculative_solo final : common_speculative_impl {
         for (int i = 0; i < 2*n_max+1; ++i) {
             packed.add(mask, base+n_max+1+i, 0, true);
         }
-        const int ret = llama_decode_solospec(ctx, packed.get(), adapter.get(), n_max, false);
+        const int ret = decode_batch(packed);
         if (ret != 0) {
             return ret == 1 ? -2 : ret;
         }
@@ -3543,6 +3551,31 @@ common_speculative_output_limits common_speculative_get_output_limits(
         /* .total   = */ (int32_t) std::min<int64_t>(n_batch, total),
         /* .per_seq = */ (int32_t) std::min<int64_t>(n_batch, per_seq),
     };
+}
+
+common_speculative_output_limits common_speculative_get_output_limits(const common_params & params) {
+    if (params.speculative.use_solo()) {
+        const int rows = params.speculative.solo_rows();
+        if (!rows || rows > params.n_batch || rows > params.n_ubatch) {
+            throw std::invalid_argument("SoloSpec needs a positive draft depth fitting one microbatch");
+        }
+        return {rows, rows};
+    }
+    auto result = common_speculative_get_output_limits(
+            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    result.total   = std::max<int32_t>(1, result.total);
+    result.per_seq = std::max<int32_t>(1, result.per_seq);
+    return result;
+}
+
+common_speculative * common_speculative_init(common_params & params, common_context_seq_rm_type removal) {
+    if (params.speculative.use_solo() && (removal != COMMON_CONTEXT_SEQ_RM_TYPE_PART || !params.lora_adapters.empty())) {
+        throw std::invalid_argument("SoloSpec requires partial KV removal and no target adapters");
+    }
+    if (removal == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+        return nullptr;
+    }
+    return common_speculative_init(params.speculative, params.n_parallel);
 }
 
 // initialization of the speculative decoding system

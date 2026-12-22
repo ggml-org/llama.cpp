@@ -22,6 +22,12 @@ struct llama_solo_layout {
     bool draft_only = false;
 
     int32_t rows() const { return llama_solospec_rows(depth, draft_only); }
+    int32_t adapter_start() const { return draft_only ? 0 : depth + 1; }
+
+    bool operator==(const llama_solo_layout & other) const {
+        return depth == other.depth && adapter == other.adapter && draft_only == other.draft_only;
+    }
+
     int32_t logical(int32_t row) const { return !draft_only && row > depth ? row - depth : row; }
     bool visible(int32_t query, int32_t key, int32_t window) const {
         if (!draft_only && query <= depth && key > query) {
@@ -178,6 +184,8 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
+
+    llama_solo_layout solo = {};
 
     llama_batch_ext(llama_context * ctx);
 

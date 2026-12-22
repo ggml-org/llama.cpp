@@ -14,6 +14,13 @@ static void check(bool result) {
 
 int main() {
     llama_adapter_lora adapter(nullptr);
+    const llama_solo_layout packed{5, &adapter};
+    const llama_solo_layout draft_only{5, &adapter, true};
+    check(packed.adapter_start() == 6 && draft_only.adapter_start() == 0);
+    check(!(packed == draft_only));
+    check(!(packed == llama_solo_layout{4, &adapter}));
+    check(!(packed == llama_solo_layout{5, nullptr}));
+
     check(common_solospec_mask(&adapter, 1, 3) == 1);
     adapter.gguf_kv["solospec.mask_token_id"] = "0";
     check(common_solospec_mask(&adapter, 1, 3) == 0);
@@ -59,13 +66,26 @@ int main() {
             }
         }
     }
-    common_params_speculative p;
+    common_params params;
+    auto & p = params.speculative;
+    check(!p.required() && !p.requires_logits());
     p.draft.mparams.path = "draft.gguf";
     check(p.has_dft());
     p.types = common_speculative_types_from_names({"solospec"});
     check(!p.has_dft());
     p.draft.n_max = 12;
-    check(p.solo_rows() == 38);
+    check(p.required() && p.requires_logits());
+    params.n_batch = params.n_ubatch = 38;
+    const auto limits = common_speculative_get_output_limits(params);
+    check(limits.total == 38 && limits.per_seq == 38);
+    params.n_ubatch = 37;
+    bool rejected = false;
+    try {
+        common_speculative_get_output_limits(params);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    check(rejected);
     p.solo_two_pass = true;
     check(p.solo_rows() == 13);
     p.draft.n_max = INT_MAX;

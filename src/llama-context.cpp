@@ -2469,7 +2469,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_solo_layout solo) {
+int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const auto & solo = batch_inp.solo;
     if (solo.depth) {
         if (!memory ||
             llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
@@ -5654,13 +5655,6 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
-}
-
-int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
-    if (!ctx || !batch || !llama_solospec_rows(depth, draft_only)) {
-        return -1;
-    }
-    return ctx->decode(*batch, {depth, adapter, draft_only});
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

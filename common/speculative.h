@@ -55,7 +55,10 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // return true if the target and draft models have compatible vocabs
 bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
 
+common_speculative_output_limits common_speculative_get_output_limits(const common_params & params);
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
+common_speculative * common_speculative_init(common_params & params, common_context_seq_rm_type removal);
 
 void common_speculative_free(common_speculative * spec);
 
