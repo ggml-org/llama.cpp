@@ -12,12 +12,12 @@ static __global__ void argmax_f32(
     const int64_t row = blockIdx.x;
 
     float maxval = -INFINITY;
-    int   argmax = -1;
+    int   argmax = 0;
     const float * rowx = x + row * s01;
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
         const float val = rowx[col * s00];
-        if (val > maxval || (argmax < 0 && val == maxval)) {
+        if (val > maxval) {
             maxval = val;
             argmax = col;
         }
