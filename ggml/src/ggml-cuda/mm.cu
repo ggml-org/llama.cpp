@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "volta-q4-f.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -470,6 +471,19 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    if (ggml_cuda_should_use_volta_q4_f_mma(dst, cc)) {
+        ggml_cuda_mul_mat_volta_q4_f(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // For Q4_F, DP4A MMQ up to M = 128 is faster than dequantize + cuBLAS when K >= 512.
+    if (src0->type == GGML_TYPE_Q4_F && dst->type == GGML_TYPE_F32 &&
+            ne11 >= 64 && ne11 <= 128 && ne00 >= 512 && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            ggml_cuda_should_use_mmq(src0->type, cc, 0, 0)) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, nullptr);
+        return false;
+    }
+
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
@@ -534,6 +548,10 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    if (ggml_cuda_should_use_volta_q4_f_mma(dst, cc)) {
+        return false;
+    }
+
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return true;
     }
@@ -576,6 +594,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    if (ggml_cuda_should_use_volta_q4_f_mma(dst, cc)) {
+        ggml_cuda_mul_mat_volta_q4_f(ctx, src0, src1, dst);
+        return false;
+    }
 
     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
