@@ -2,13 +2,11 @@
 
 #include "chat-auto-parser.h"
 #include "ggml.h"
-#include "log.h"
 #include "peg-parser.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <functional>
-#include <stdexcept>
 
 using ordered_json = common_json;
 
@@ -983,9 +981,9 @@ std::unique_ptr<common_chat_peg_mapper> common_chat_peg_parser::make_mapper(comm
     return std::make_unique<common_chat_peg_mapper>(msg);
 }
 
-common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
-                                              bool                      is_partial,
-                                              bool                      debug) const {
+common_chat_parse_result common_chat_peg_parser::parse(const common_chat_input & input,
+                                                       bool                      is_partial,
+                                                       bool                      debug) const {
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
@@ -1010,11 +1008,9 @@ common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
                 fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
                 fflush(stderr);
             }
-            return msg;
+            return { std::move(msg), true, 0 };
         }
-        LOG_WRN("%s: unparsed output: %s\n", __func__, ctx.input.substr(parse_result.end).c_str());
-        LOG_DBG("%s: full output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, ctx.input.c_str());
-        throw std::runtime_error("The model produced output that does not match the expected format");
+        return { {}, false, parse_result.end };
     }
 
     common_chat_msg msg;
@@ -1028,8 +1024,5 @@ common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
         fflush(stderr);
     }
 
-    if (!is_partial) {
-        LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
-    }
-    return msg;
+    return { std::move(msg), true, 0 };
 }

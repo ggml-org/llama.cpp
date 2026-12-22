@@ -38,9 +38,9 @@ class common_chat_peg_parser : public common_chat_parser {
 
     const common_peg_arena * peg_arena() const override { return &arena_; }
 
-    common_chat_msg parse(const common_chat_input & input,
-                          bool                      is_partial,
-                          bool                      debug = false) const override;
+    common_chat_parse_result parse(const common_chat_input & input,
+                                   bool                      is_partial,
+                                   bool                      debug = false) const override;
 
   protected:
     virtual std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const;

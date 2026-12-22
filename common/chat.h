@@ -342,6 +342,12 @@ struct common_chat_input {
 
 common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text);
 
+struct common_chat_parse_result {
+    common_chat_msg msg;
+    bool            ok        = true;
+    size_t          error_pos = 0;
+};
+
 class common_chat_parser {
   public:
     virtual ~common_chat_parser() = default;
@@ -349,9 +355,9 @@ class common_chat_parser {
     // Underlying PEG arena when backed by a PEG grammar, or nullptr.
     virtual const common_peg_arena * peg_arena() const { return nullptr; }
 
-    virtual common_chat_msg parse(const common_chat_input & input,
-                                  bool                      is_partial,
-                                  bool                      debug = false) const = 0;
+    virtual common_chat_parse_result parse(const common_chat_input & input,
+                                           bool                      is_partial,
+                                           bool                      debug = false) const = 0;
 };
 
 using common_chat_parser_ptr = std::shared_ptr<const common_chat_parser>;
@@ -436,6 +442,8 @@ class common_chat_session {
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
   private:
+    const common_chat_msg & parse_input(bool is_partial);
+
     common_chat_dialect_spec spec;
     std::set<llama_token>    preserved_token_ids;
     std::string              media_marker_text;

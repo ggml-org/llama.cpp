@@ -2035,25 +2035,35 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), spec.grammar_triggers.begin(), spec.grammar_triggers.end());
 }
 
+const common_chat_msg & common_chat_session::parse_input(bool is_partial) {
+    auto parsed = spec.parser->parse(input, is_partial, debug);
+    if (!parsed.ok) {
+        const char * name = spec.dialect.empty() ? "PEG" : spec.dialect.c_str();
+        const size_t offset = std::min(parsed.error_pos, input.text.size());
+        LOG_WRN("%s: unparsed %s output: %s\n", __func__, name, input.text.substr(offset).c_str());
+        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, name, input.text.c_str());
+        throw std::runtime_error(std::string("The model produced output that does not match the expected ") + name + " format");
+    }
+    if (!is_partial) {
+        LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ parsed.msg }).at(0).dump().c_str());
+    }
+    if (!parsed.msg.empty()) {
+        result = std::move(parsed.msg);
+    }
+    return result;
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto parsed = spec.parser->parse(input, /* is_partial= */ true, debug);
-    if (!parsed.empty()) {
-        result = std::move(parsed);
-    }
-    return result;
+    return parse_input(/* is_partial= */ true);
 }
 
 const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto parsed = spec.parser->parse(input, /* is_partial= */ false, debug);
-    if (!parsed.empty()) {
-        result = std::move(parsed);
-    }
-    return result;
+    return parse_input(/* is_partial= */ false);
 }
 
 common_json common_chat_templates_get_caps(const common_chat_templates * chat_templates) {
