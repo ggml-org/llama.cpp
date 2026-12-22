@@ -119,12 +119,17 @@ const uint KS_STRIDE_B = XE2 ? BN * (BK / 4) : BK / 4;
 
 #include "mul_weight_scale.glsl"
 
-shared uint32_t buf_a_qs[BM * QSIZE];
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#define HAS_MIN
+#endif
+
+shared uint32_t buf_a_qs[BM * QSIZE];
+#ifdef HAS_MIN
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 #define A_HEADER
-// Xe2 decodes the scales of all 8 blocks of a superblock at once
-shared float buf_a_ds[XE2 ? BM * 8 : 1];
+// Xe2 decodes the scales of all blocks of a superblock at once
+const uint SUPERBLOCK_STEP = 8;
+shared float buf_a_ds[XE2 ? BM * SUPERBLOCK_STEP : 1];
 shared vec2 buf_a_dm[XE2 ? 1 : BM * BK_STEP];   // .x = d, .y = m
 #else
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
@@ -139,7 +144,7 @@ shared uvec4 buf_b_qs[BN * QSIZE / 4];
 const uint B_SCALE_STEP = XE2 ? 4 : BK_STEP;
 shared float buf_b_d[BN * B_SCALE_STEP];
 
-#if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#ifdef HAS_MIN
 shared float buf_b_s[XE2 ? 1 : BN * BK_STEP];
 
 // Xe2 collects the min * b_sum terms of MIN_K blocks and adds them with one float coopmat multiply
@@ -328,7 +333,7 @@ void main() {
     const bool active_col_tile = ic * BN + b_col0 < p.N;
 #endif
 
-#ifdef MIN_K
+#ifdef HAS_MIN
     // k slots past the end are multiplied by zero, they must not hold NaN or Inf
     for (uint i = gl_LocalInvocationIndex; XE2 && i < BM * MIN_K; i += BLOCK_SIZE) {
         buf_a_min[i] = float16_t(0.0);
@@ -338,7 +343,7 @@ void main() {
     barrier();
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
-#ifdef MIN_K
+#ifdef HAS_MIN
         min_slot = ((block - start_k) / BK) % MIN_K;
         min_clear = min_slot == 0 && block + MIN_K * BK > end_k;
 #endif
@@ -411,12 +416,12 @@ void main() {
             }
 
             float scale_b[cms_per_col];
-#ifdef MIN_K
+#ifdef HAS_MIN
             float bs[cms_per_col];
 #endif
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 scale_b[c] = buf_b_d[b_scale_base + c * TN + elem_col0];
-#ifdef MIN_K
+#ifdef HAS_MIN
                 bs[c] = XE2 ? 0.0 : float(buf_b_s[ks * BN + b_col0 + c * TN + elem_col0]);
 #endif
             }
@@ -428,17 +433,17 @@ void main() {
 
                 float scale_a[CM_ELEMS];
                 float nbias_a[CM_ELEMS];
-#ifdef MIN_K
+#ifdef HAS_MIN
                 float ma[CM_ELEMS];
 #endif
                 [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
                     const uint row = a_row0 + r * TM + cm_elem_row(e);
 #if defined(A_HEADER)
-                    const vec2 dm = XE2 ? vec2(buf_a_ds[((block / BK) % 8 + ks) * BM + row], 0.0) : buf_a_dm[ks * BM + row];
-#elif defined(MIN_K)
+                    const vec2 dm = XE2 ? vec2(buf_a_ds[((block / BK) % SUPERBLOCK_STEP + ks) * BM + row], 0.0) : buf_a_dm[ks * BM + row];
+#elif defined(HAS_MIN)
                     const vec2 dm = buf_a_dm[ks * BM + row];
 #endif
-#ifdef MIN_K
+#ifdef HAS_MIN
                     scale_a[e] = dm.x;
                     ma[e] = dm.y;
 #else
@@ -460,7 +465,7 @@ void main() {
 
                     const uint tile_idx = r * cms_per_col + c;
                     [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-#ifdef MIN_K
+#ifdef HAS_MIN
                         const float min_term = XE2 ? -0.0 : ma[e] * bs[c];
 #else
                         const float min_term = -0.0;
@@ -474,7 +479,7 @@ void main() {
 #endif // KSCALES
         }
 
-#ifdef MIN_K
+#ifdef HAS_MIN
         if (XE2 && (min_slot + BK_STEP == MIN_K || next_block >= end_k)) {
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 coopmat<float16_t, gl_ScopeSubgroup, MIN_K, TN, gl_MatrixUseB> min_b;
