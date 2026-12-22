@@ -454,13 +454,6 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             break;
     }
 
-    // SM80 (A100) hybrid dispatch:
-    // - ne11 < 256 (decode + DFlash verify): keep MMVQ / MMQ
-    // - ne11 >= 256 (prompt prefill): fall through to cuBLAS FP16 Tensor Cores
-    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0 && ne11 >= 256) {
-        return false;
-    }
-
     if (!mmq_supported) {
         return false;
     }
@@ -471,6 +464,32 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
         if (smpbo < 48 * 1024) {
             return false;
+        }
+    }
+
+    // sm_80: MMQ saturates earlier than cuBLAS.
+    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0) {
+        switch (type) {
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_TQ1_0:
+                return ne11 < 192;
+            case GGML_TYPE_Q1_0:
+                return ne11 < 512;
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_TQ2_0:
+                return ne11 < 384;
+            default:
+                return ne11 < 256;
         }
     }
 
