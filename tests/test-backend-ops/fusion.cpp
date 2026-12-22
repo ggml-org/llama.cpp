@@ -4788,6 +4788,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
     }
+    // Small-K matmul with contiguous and strided, broadcast inputs.
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"add", "silu", "mul"}));
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 8, {"add", "permute_cont"}, GGML_TYPE_F32, true, 0,
+                                                          4, 2, {0, 2, 1, 3}));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"scale"}, GGML_TYPE_F32, false, 2));
+    }
+
     // fusable ops after an outer product
     for (bool query : {false, true}) {
         for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {

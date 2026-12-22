@@ -9380,20 +9380,23 @@ static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
 }
 
 // With K this small, the mat-vec and matmul shaders leave most lanes idle.
-static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+bool ggml_vk_can_use_mul_mat_small_k(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    return ctx->num_additional_fused_ops == 0 &&
-        src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(ctx->device) &&
-        // shapes that mul_mat_vec can take on any device keep their path, and their fused epilogues
+    return src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(device) &&
+        // Keep the mat-vec path for narrow B.
         src1->ne[1] > mul_mat_vec_max_cols &&
-        ctx->device->pipeline_mul_mat_small_k[src0->type] != nullptr &&
+        device->pipeline_mul_mat_small_k[src0->type] != nullptr &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(dst) && ggml_nelements(dst) <= INT32_MAX;
 }
 
 static void ggml_vk_mul_mat_small_k(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     vk_pipeline pipeline = ctx->device->pipeline_mul_mat_small_k[src0->type];
+    if (ctx->epilogue) {
+        GGML_ASSERT(ctx->epilogue->anchor_pipeline == pipeline.get());
+        pipeline = ctx->epilogue->pipeline;
+    }
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const uint32_t ts0 = ggml_type_size(src0->type);
@@ -9773,7 +9776,7 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
         return VK_MUL_MAT_VEC_NC;
     }
     // ahead of VEC_TRANSPOSED, which it beats for K this small
-    if (ggml_vk_can_use_mul_mat_small_k(ctx, dst)) {
+    if ((ctx->num_additional_fused_ops == 0 || ctx->epilogue) && ggml_vk_can_use_mul_mat_small_k(ctx->device, dst)) {
         return VK_MUL_MAT_SMALL_K;
     }
     // With one output row, B^T*A has the same flat output as A^T*B.
