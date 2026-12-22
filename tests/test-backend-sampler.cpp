@@ -1668,6 +1668,69 @@ static void test_set_sampler_reserve(const test_params & params) {
     printf("backend set sampler reserve test PASSED\n");
 }
 
+static bool shared_compute_buffers = false;
+
+static void detect_shared_compute_buffers(ggml_log_level /*level*/, const char * text, void * /*user_data*/) {
+    if (strstr(text, "sharing the compute buffers of the parent context") != nullptr) {
+        shared_compute_buffers = true;
+    }
+    fputs(text, stderr);
+}
+
+static void test_shared_compute_buffers(const test_params & params) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(params.model.get()));
+
+    // a greedy chain samples the argmax of the pre-sampling logits, so an overwritten row shows up
+    auto logits_match = [&](llama_context * ctx, int32_t idx) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        const llama_token token = llama_get_sampled_token_ith(ctx, idx);
+        return logits != nullptr && token >= 0 && logits[token] == *std::max_element(logits, logits + n_vocab);
+    };
+    auto make_greedy = []() {
+        llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+        return chain;
+    };
+
+    llama_sampler_ptr chain_parent = make_greedy();
+    std::vector<llama_sampler_seq_config> configs = {{ 0, chain_parent.get() }};
+    test_context parent(params, configs);
+    GGML_ASSERT(parent.decode({{0, "Once upon a time"}}));
+
+    // the child (llama_context_params::ctx_other) allocates its graphs in the compute buffers of the parent
+    llama_sampler_ptr chain_child = make_greedy();
+    llama_sampler_seq_config config_child = { 0, chain_child.get() };
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx      = 512;
+    cparams.n_seq_max  = 1;
+    cparams.samplers   = &config_child;
+    cparams.n_samplers = 1;
+    cparams.ctx_other  = parent.ctx.get();
+    llama_log_set(detect_shared_compute_buffers, nullptr);
+    llama_context_ptr child(llama_init_from_model(params.model.get(), cparams));
+    llama_log_set(nullptr, nullptr);
+    GGML_ASSERT(child);
+
+    // the rows the parent decoded before the child was created, and the rows it decodes while the child runs before it samples
+    GGML_ASSERT(logits_match(parent.ctx.get(), parent.idx_for_seq(0)));
+    const llama_token token = llama_get_sampled_token_ith(parent.ctx.get(), parent.idx_for_seq(0));
+    GGML_ASSERT(parent.decode_token(token, 0));
+    common_batch batch(child.get());
+    batch.add(token, 0, 0, true);
+    GGML_ASSERT(llama_process(child.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(logits_match(parent.ctx.get(), parent.idx_for_seq(0)));
+    GGML_ASSERT(logits_match(child.get(), 0));
+
+    // the child keeps its rows on the device, so a row not read before the parent runs is gone: NULL, no stale logits
+    batch.clear();
+    batch.add(token, 1, 0, true);
+    GGML_ASSERT(llama_process(child.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(parent.decode_token(token, 0));
+    GGML_ASSERT(!shared_compute_buffers || llama_get_logits(child.get()) == nullptr);
+
+    printf("backend shared compute buffers test PASSED (shared = %d)\n", shared_compute_buffers);
+}
+
 static void test_cpu_mixed(const test_params & params) {
     // Sequence 0 uses backend sampling
     struct llama_sampler_chain_params chain_params_0 = llama_sampler_chain_default_params();
@@ -2297,6 +2360,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_cpu_mixed",              test_cpu_mixed,              true },
     { "test_set_sampler",            test_set_sampler,            true },
     { "test_set_sampler_reserve",    test_set_sampler_reserve,    true },
+    { "test_shared_compute_buffers", test_shared_compute_buffers, true },
     // multiple outputs per sequence
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },

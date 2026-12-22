@@ -377,6 +377,9 @@ private:
     // per logits row: its row in the logits of the last ubatch while it is still on the device, -1 when the host row is current
     std::vector<int32_t> logits_deferred;
 
+    // the sched_epoch of the family root when the rows were deferred, a later use of the shared compute buffers overwrites them
+    uint64_t logits_deferred_epoch = 0;
+
     // false if a deferred row can no longer be fetched
     bool logits_fetch_deferred(int64_t row);
 
@@ -449,6 +452,9 @@ private:
 
     // the contexts whose scheduler is a child of the scheduler of this context
     std::vector<llama_context *> ctx_children;
+
+    // on the root of a family: counts the uses of the shared compute buffers, see sched_sync_family()
+    uint64_t sched_epoch = 0;
 
     sched_params sched_params_cur;
 

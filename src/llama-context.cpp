@@ -888,6 +888,12 @@ void llama_context::sched_new(const sched_params & params) {
 
         LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
 
+        // the graphs of this context overwrite the logits rows that the parent has not copied yet
+        parent->synchronize();
+        for (size_t row = 0; row < parent->logits_deferred.size(); ++row) {
+            parent->logits_fetch_deferred(row);
+        }
+
         // the first reservation can grow the shared compute buffers
         sched_sync_family();
     }
@@ -992,6 +998,10 @@ llama_context * llama_context::sched_shared_parent() const {
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
+
+    // the deferred logits rows of the other contexts of the family can be overwritten from now on
+    root->sched_epoch++;
+
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
@@ -1399,9 +1409,10 @@ bool llama_context::logits_fetch_deferred(int64_t row) {
 
     // The deferred rows are in the latest decode's logits tensor. If the graph
     // has been reset or re-reserved, or a new sampler has been set, since that
-    // decode (gf_res_prev_active is null), the row cannot be fetched.
+    // decode (gf_res_prev_active is null), or another context has used the
+    // shared compute buffers since then, the row cannot be fetched.
     ggml_tensor * t_logits = gf_res_prev_active ? gf_res_prev_active->get_logits() : nullptr;
-    if (t_logits == nullptr) {
+    if (t_logits == nullptr || logits_deferred_epoch != (sched_child ? ctx_parent : this)->sched_epoch) {
         return false;
     }
 
@@ -2836,9 +2847,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits; backend-sampled rows of the last ubatch stay on the device until first access
+        // extract logits; backend-sampled rows of the last ubatch stay on the device until first access, a parent with children copies them since its children run before it samples
         if (logits.data && t_logits && n_outputs > 0) {
-            if (n_tokens_prev + ubatch.n_tokens == n_tokens_all && !needs_raw_logits(ubatch, sampling.samplers)) {
+            if (n_tokens_prev + ubatch.n_tokens == n_tokens_all && !needs_raw_logits(ubatch, sampling.samplers) && ctx_children.empty()) {
+                logits_deferred_epoch = (sched_child ? ctx_parent : this)->sched_epoch;
                 for (int32_t i = 0; i < (int32_t) n_outputs; ++i) {
                     logits_deferred[n_outputs_prev + i] = i;
                 }
