@@ -68,8 +68,7 @@ struct ggml_tiled_tile_src1 {
     // f32 (not f16): q8_k stores fp16, the unpack converts once
     float       d[TILED_TILE_ROWS];
 };
-static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
-              "block_q8_K layout changed, fix the src1 repack");
+static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4, "block_q8_K layout changed, fix the src1 repack");
 
 // per-thread workspace: all tiled state lives here, allocated in wdata (one slot per thread)
 struct ggml_tiled_ws {
@@ -92,8 +91,7 @@ template <int S, int D, int M>
 void ggml_tiled_unpack_or(uint8_t * dst, const uint8_t * src);
 
 void ggml_tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
-void ggml_tiled_unpack_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
-                       const uint8_t signs[4], uint8_t * dst32);
+void ggml_tiled_unpack_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, const uint8_t signs[4], uint8_t * dst32);
 void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst);
 
 // Accumulate one 16x16 microtile (src0 rows [i0, i0+16), src1 cols [j0, j0+16))
