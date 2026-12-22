@@ -345,7 +345,7 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
         append(value.size());
         key.append(value);
     };
-    graph_key graph_id(graph, true, params.is_dynamic_vision);
+    graph_key graph_id(graph, decoder.is_static(), true, params.is_dynamic_vision);
     append(graph_id.n_nodes);
     append(graph_id.n_leaves);
     append_string(graph_id.first_node_name);
@@ -1758,7 +1758,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     // we know the graph is not splitted (only not-splitted graphs get inserted there).
     const int64_t cache_key_start_time = ggml_time_us();
     const bool dynamic_vision = GgmlOvDecoder::is_dynamic_vision_graph(cgraph);
-    graph_key key(cgraph, false, dynamic_vision);
+    graph_key key(cgraph, is_static, false, dynamic_vision);
     const int64_t cache_key_compute_time = ggml_time_us() - cache_key_start_time;
     int64_t cache_lookup_time = 0;
     bool key_seen = false;
@@ -3303,7 +3303,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     if (m_params.n_heads_kv == -1) {
         prefill_chunk_size = static_cast<int>(input_tokens);
     }
-    graph_key key(cgraph);
+    graph_key key(cgraph, is_static);
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");
     bool cache_hit = false;
 

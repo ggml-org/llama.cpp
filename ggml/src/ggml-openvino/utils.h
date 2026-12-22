@@ -46,7 +46,7 @@ struct graph_key {
     // ggml names an unnamed node by its graph index (node_<n>), so these names can differ between graphs with the same ends.
     size_t names_hash = 0;
 
-    graph_key(const ggml_cgraph * cgraph, bool include_inputs = false, bool dynamic_vision = false) :
+    graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
         if (n_nodes > 0) {
             first_node_name = cgraph->nodes[0]->name;
@@ -58,6 +58,8 @@ struct graph_key {
 
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
         std::unordered_set<const ggml_tensor *> recorded_inp_raw;
+        std::unordered_set<const ggml_tensor *> dynamic_activation_inputs;
+        std::vector<std::pair<size_t, const ggml_tensor *>> external_inputs;
         auto add_name = [this](const char * name) {
             names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
         };
@@ -95,17 +97,15 @@ struct graph_key {
                         weight_buffer_ids.push_back(id);
                     }
                 }
-                // An input that another graph of the split model computes, such as the output of MoE experts on
-                // the CPU, or the scheduler copies ("<backend>#<name>#<n>"), keeps its static shape in the graph,
-                // so the shape is part of the key.
                 if ((src->op != GGML_OP_NONE || strchr(src->name, '#') != nullptr) &&
                     !std::binary_search(graph_nodes.begin(), graph_nodes.end(), src) &&
                     !(buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
-                    std::string shape = std::string("split_input_") + src->name;
-                    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
-                        shape += ":" + std::to_string(src->ne[dim]);
+                    external_inputs.emplace_back(input_srcs.size(), src);
+                    input_srcs.emplace_back();
+                    if (!is_static &&
+                        (GgmlOvDecoder::is_inp_emb(src, node) || GgmlOvDecoder::is_activation_input(src, node))) {
+                        dynamic_activation_inputs.insert(src);
                     }
-                    input_srcs.push_back(std::move(shape));
                 }
             }
             if (GgmlOvDecoder::is_sampling_view(node)) {
@@ -134,6 +134,16 @@ struct graph_key {
                     input_srcs.push_back(std::move(shape));
                 }
             }
+        }
+
+        // The decoder marks the token axis of external embedding inputs dynamic for all their consumers.
+        for (const auto & [index, src] : external_inputs) {
+            const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
+            std::string shape = std::string("split_input_") + src->name;
+            for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                shape += ":" + std::to_string(dim == 1 && dynamic_tokens ? -1 : src->ne[dim]);
+            }
+            input_srcs[index] = std::move(shape);
         }
 
         static const bool full_key = ggml_openvino_getenv_int("GGML_OPENVINO_FULL_GRAPH_KEY") != 0;
