@@ -330,8 +330,8 @@ build_chat_peg_parser([&](common_chat_peg_parser & p) {
 ```
 
 Use `common_chat_peg_mapper` to extract the content. Note that this is already
-done for you in `common_chat_peg_parser` when
-`chat_format == COMMON_CHAT_FORMAT_PEG_SIMPLE`.
+done for you by `common_chat_peg_parser::parse()` (subclasses can override
+`make_mapper()` to customize AST mapping).
 
 ```cpp
 auto result = parser.parse(ctx);

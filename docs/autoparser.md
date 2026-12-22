@@ -50,7 +50,7 @@ All structs are defined in [common/chat-auto-parser.h](common/chat-auto-parser.h
 | `TAG_BASED`     | Tag-based: `<think>...</think>` (start can be empty for delimiter-style formats)  |
 | `TOOLS_ONLY`    | Reasoning only appears in tool call responses, not plain content                  |
 
-**Generation Prompt & Reasoning Prefill**: Computed in `common_chat_templates_apply_jinja` before invoking either the specialized handlers or the auto-parser, by rendering the template twice — once with `add_generation_prompt=false` and once with `add_generation_prompt=true` — and storing the diff suffix as `generation_params::generation_prompt`. This string is propagated into `common_chat_params::generation_prompt` and `common_chat_parser_params::generation_prompt`.
+**Generation Prompt & Reasoning Prefill**: Computed by `common_chat_template_generation_prompt()` — rendering the template twice, once with `add_generation_prompt=false` and once with `add_generation_prompt=true`, and taking the diff suffix — and stored in `common_chat_dialect_spec::generation_prompt`. `common_chat_session` exposes it via `generation_prompt()`, prepends it to the parser input, and propagates it to `common_params_sampling::generation_prompt` via `apply_sampling()`.
 
 The generation prompt is prepended to model output before PEG parsing via `wrap_for_generation_prompt()`. The portion *before* the reasoning start marker (if any) is prepended as a literal to ensure any boilerplate added by the template is consumed. The full string is also fed to the grammar sampler via `llama_sampler_accept` (stored in `common_params_sampling::grammar_prefill`), advancing the grammar past tokens already in the prompt. It is used to determine the reasoning budget sampler's initial state — COUNTING if the prefill tokens begin with the reasoning start sequence (but don't also contain the end sequence), IDLE otherwise.
 
@@ -236,7 +236,7 @@ autoparser::peg_generator::generate_parser(tmpl, inputs, analysis)
     '-- Set grammar_triggers from section_start or per_call_start
     |
     v
-common_chat_params (prompt, parser, grammar, triggers, preserved_tokens)
+common_chat_dialect_spec (prompt, parser, grammar, triggers, preserved_tokens)
 ```
 
 ## Entry Point
