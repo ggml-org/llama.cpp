@@ -2729,7 +2729,8 @@ For systemd or launchd, use `llama service run` to keep the router in the foregr
   - New arguments replace the entire previous set. Include any authentication options you want to keep.
 - **Start models with `llama serve`, not `llama service start`.**
   - Specify a model with `-m`, `-hf`, `-mu` or `-dr`. The command fails if a model with the same name is already running.
-  - Without a model, or when `-hf` points to a preset repo, `llama serve` runs a separate foreground router.
+  - Without a model, or when `-hf` points to a preset repo, `llama serve` runs the service in the foreground, like `llama service run`. Ctrl+C stops it and all its models.
+  - Only one service can run at a time, even on another port. Use `llama-server` for an independent router.
   - `llama-server` never connects to the background service.
 - **An idle model can be evicted.**
   - The router can unload a model to stay within `--models-max` or `--models-memory-margin`.

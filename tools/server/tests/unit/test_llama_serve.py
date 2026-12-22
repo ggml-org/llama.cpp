@@ -121,3 +121,40 @@ def test_llama_service_restart_and_options(router):
 
     _service("stop")
     assert _service("status", check=False).returncode == 1
+
+
+def test_llama_serve_without_model_runs_the_service(router, tmp_path):
+    preset = tmp_path / "models.ini"
+    preset.write_text("[my-preset]\nhf-repo = " + MODEL + "\n")
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    proc = subprocess.Popen([LLAMA, "serve", "--models-preset", str(preset), "--offline"], creationflags=flags)
+    model = None
+    try:
+        deadline = time.monotonic() + 60
+        while _service("status", check=False).returncode != 0:
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.2)
+        assert f"pid {proc.pid}" in _service("status").stdout
+
+        models = router.make_request("GET", "/models", timeout=10).body["data"]
+        assert "my-preset" in [m["id"] for m in models]
+
+        second = subprocess.run([LLAMA, "serve", "--port", str(router.server_port + 1)],
+                                capture_output=True, text=True, timeout=30)
+        assert second.returncode == 1
+
+        model = subprocess.Popen([LLAMA, "serve", "-hf", MODEL, "-c", "256", "--offline"], creationflags=flags)
+        deadline = time.monotonic() + 60
+        while MODEL not in _service("status").stdout:
+            assert model.poll() is None and time.monotonic() < deadline
+            time.sleep(0.2)
+
+        proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        assert proc.wait(timeout=30) == 0
+        assert _service("status", check=False).returncode == 1
+        model.wait(timeout=30)
+    finally:
+        for p in (proc, model):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
