@@ -166,8 +166,7 @@ static int service_run(std::vector<std::string> args, bool detached) {
 #if !defined(_WIN32)
         setsid(); // the terminal that started the service must not reach it
 #endif
-        std::error_code ec;
-        common_create_directories(server_service_dir(), ec);
+        server_service_create_dir();
         const std::string log = server_service_log_path().string();
         // the pipes of the process that started the service go away with it
         if (freopen(log.c_str(), "a", stdout) == nullptr || freopen(log.c_str(), "a", stderr) == nullptr) {
@@ -347,9 +346,23 @@ int llama_service(int argc, char ** argv) {
         return service_stop();
     }
     if (cmd == "restart") {
+        const auto prev_dir = server_service_dir();
         auto lock = server_service_lock::read();
         if (args.empty() && lock.has_value()) {
             args = lock->args;
+            // drop the old default --service-sock so a migrated service binds in the new data directory
+            if (prev_dir != fs_get_data_directory()) {
+                const std::string legacy_sock = (prev_dir / "service.sock").string();
+                for (size_t i = 0; i < args.size();) {
+                    if (args[i] == "--service-sock" && i + 1 < args.size() && args[i + 1] == legacy_sock) {
+                        args.erase(args.begin() + i, args.begin() + i + 2);
+                    } else if (args[i] == "--service-sock=" + legacy_sock) {
+                        args.erase(args.begin() + i);
+                    } else {
+                        i++;
+                    }
+                }
+            }
         }
         service_stop();
         return service_start(args);

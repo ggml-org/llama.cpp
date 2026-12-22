@@ -241,12 +241,12 @@ uint8_t get_scale(uint ib, uint iqs) {
 
 struct a_tile {
     i32vec4 qs;
-    int32_t scale;
+    uint8_t scale;
     vec2 dm;
 };
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    return a_tile(repack4(ib_a, iqs * 4), int32_t(get_scale(ib_a, iqs * 4)), vec2(get_dm(ib_a)));
+    return a_tile(repack4(ib_a, iqs * 4), get_scale(ib_a, iqs * 4), vec2(get_dm(ib_a)));
 }
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
@@ -681,7 +681,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
-// Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
+// Non-hoisted path (legacy 4/8-bit types and Q2_K): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     return dot_a_tile(load_a_tile(ib_a, iqs));

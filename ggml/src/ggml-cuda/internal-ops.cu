@@ -8,7 +8,7 @@
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
+#include <emmintrin.h>
 #elif defined(_M_ARM64)
 #include <intrin.h>
 #endif
@@ -882,11 +882,14 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
 
 #if CUDART_VERSION >= 13040
-    // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
-    CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
-#else
-    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+    // cudaLaunchHostFunc_v2 needs a CUDA 13.1 driver (cuLaunchHostFunc_v13010), and the driver can be older than the toolkit
+    if (ggml_cuda_info().driver_version >= 13010) {
+        // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
+        CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+        return;
+    }
 #endif // CUDART_VERSION >= 13040
+    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
 }
 
 // grid: [rows, chunks of a row]

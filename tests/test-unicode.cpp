@@ -1,10 +1,11 @@
 #include "../src/unicode.h"
+#include "../src/llama-vocab-regex.h"
 #include "../src/llama-vocab.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -107,7 +108,7 @@ static bool test_pre_tokenizers(const std::filesystem::path & dir, bool list_onl
                 }
                 std::string actual;
                 try {
-                    for (const auto & piece : unicode_regex_split(texts[i], pre.regex_exprs, false)) {
+                    for (const auto & piece : llama_vocab_regex_split(texts[i], pre.regexes, false)) {
                         actual += (actual.empty() ? "" : " ") + std::to_string(unicode_cpts_from_utf8(piece).size());
                     }
                 } catch (const std::exception & e) {
@@ -199,68 +200,120 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const std::vector<std::string> regex_exprs = {
-        "[~][A-Za-z]+| ?[\\p{S}]+|\\s+",
-    };
-    const std::vector<std::string> expected = { " ~", "foo" };
-    const auto actual = unicode_regex_split(" ~foo", regex_exprs, false);
+    using namespace llama_vocab_regex_dsl;
 
-    if (actual != expected) {
-        fprintf(stderr, "unexpected split:");
-        for (const auto & piece : actual) {
-            fprintf(stderr, " [%s]", piece.c_str());
+    auto check = [&](const char * name, const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode, const std::vector<std::string> & expected) {
+        const auto actual = llama_vocab_regex_split(text, regexes, byte_encode);
+        if (actual != expected) {
+            fprintf(stderr, "%s: unexpected split:", name);
+            for (const auto & piece : actual) {
+                fprintf(stderr, " [");
+                for (const unsigned char byte : piece) {
+                    fprintf(stderr, "%02x", byte);
+                }
+                fprintf(stderr, "]");
+            }
+            fprintf(stderr, "\n");
+            success = false;
         }
-        fprintf(stderr, "\n");
-        success = false;
-    }
+    };
+
+    // [~][A-Za-z]+| ?[\p{S}]+|\s+
+    check("symbols", " ~foo", { ('~' + plus(range("A", "Z") | range("a", "z"))) | (opt(' ') + plus(S)) | plus(space) }, false, { " ~", "foo" });
 
     // \p{Lu} and \p{Ll} must split on case, expected output from HF tokenizers
-    const std::vector<std::string> regex_exprs_case = {
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-    };
-    const std::vector<std::string> expected_case = {
-        "get", "User", "By", "ID", " HTTPServer", " \xc3\x80" "bc", "D\xc3\x89" "f", " stra\xc3\x9f" "e", "\xc3\x96" "l",
-    };
-    const auto actual_case = unicode_regex_split("getUserByID HTTPServer \xc3\x80" "bcD\xc3\x89" "f stra\xc3\x9f" "e\xc3\x96" "l", regex_exprs_case, false);
-
-    if (actual_case != expected_case) {
-        fprintf(stderr, "unexpected case split:");
-        for (const auto & piece : actual_case) {
-            fprintf(stderr, " [%s]", piece.c_str());
-        }
-        fprintf(stderr, "\n");
-        success = false;
+    {
+        const cset upper = any_of({Lu, Lt, Lm, Lo, M});
+        const cset lower = any_of({Ll, Lm, Lo, M});
+        const expr prefix = opt(none_of({'\r', '\n', L, N}));
+        check("case", "getUserByID HTTPServer \xc3\x80" "bcD\xc3\x89" "f stra\xc3\x9f" "e\xc3\x96" "l",
+            { (prefix + star(upper) + plus(lower)) | (prefix + plus(upper) + star(lower)) | plus(space) }, false,
+            { "get", "User", "By", "ID", " HTTPServer", " \xc3\x80" "bc", "D\xc3\x89" "f", " stra\xc3\x9f" "e", "\xc3\x96" "l" });
     }
 
-    const std::vector<std::string> regex_exprs_bytes    = { "\\p{L}+", "\\p{N}+", "\\s+" };
-    const std::string              byte_encode_text     = "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80";
-    const auto                     actual_byte_encode   = unicode_regex_split(byte_encode_text, regex_exprs_bytes, true);
-    // GPT-2 byte-level encoding of byte_encode_text, independent of unicode_byte_to_utf8().
-    const std::vector<std::string> expected_byte_encode = {
+    // GPT-2 byte-level encoding of byte_encode_text, independent of unicode_byte_to_utf8()
+    check("byte encode", "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80", { plus(L), plus(N), plus(space) }, true, {
         "\xc3\x84\xc4\xa2\xc3\x84\xc2\xb1\xc3\xa0\xc2\xa4\xc4\xb7",
         "\xc3\xb0\xc5\x81\xc4\xba\xc4\xa2",
-    };
+    });
 
-    if (actual_byte_encode != expected_byte_encode) {
-        fprintf(stderr, "unexpected byte-encoded split:");
-        for (const auto & piece : actual_byte_encode) {
-            fprintf(stderr, " [");
-            for (const unsigned char byte : piece) {
-                fprintf(stderr, "%02x", byte);
-            }
-            fprintf(stderr, "]");
-        }
-        fprintf(stderr, "\n");
-        success = false;
+    // (?i:...) uses Unicode simple case folding: long s (U+017F) matches s, Kelvin sign (U+212A) matches k, not the Turkic i (U+0130, U+0131); expected output from HF tokenizers
+    check("icase", "it'S it'\xc5\xbf kK\xe2\x84\xaa i\xc4\xb0\xc4\xb1", { icase(lit("'s")) | icase(plus('k')) | icase(plus('i')) | plus(L) | plus(space) }, false,
+        { "i", "t", "'S", " ", "i", "t", "'\xc5\xbf", " ", "kK\xe2\x84\xaa", " ", "i", "\xc4\xb0\xc4\xb1" });
+
+    // lookahead and empty matches: digits grouped by 3 from the right
+    check("lookahead", "1234567 12", { ahead(plus(rep(digit, 3, 3)) + not_ahead(digit)) }, false, { "1", "234", "567 12" });
+
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_AFMOE);
+        check("afmoe scripts", "x\uD55C\u4E2D\u0E01\u0E31", pre.regexes, false, { "x", "\uD55C", "\u4E2D", "\u0E01\u0E31" });
+        check("afmoe cjk", "a\uE000b\uF900c", pre.regexes, false, { "a", "\uE000b", "\uF900", "c" });
+        check("afmoe digits", "12\u00B234567", pre.regexes, false, { "12", "\u00B2", "34", "567" });
     }
 
-    // flint pre-tokenizer: the std::regex fallback recurses per whitespace char and overflows the stack
-    const std::vector<std::string> flint_exprs = {
-        "\\p{N}{1,3}",
-        "[一-龥぀-ゟ゠-ヿ]+",
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-    };
-    // the 1M-newline case only overflows on musl-sized stacks; on glibc it passes with the std::regex fallback too
+    // text made of many scripts, to compare the hand-written splitters with the regex engine
+    std::vector<std::vector<uint32_t>> texts;
+    {
+        const std::vector<std::string> pool = {
+            "a", "b", "z", "A", "B", "Z", "0", "1", "9", " ", " ", " ", "\t", "\n", "\r\n", "\n\n", "  ", ".", ",", "!", "?", "'", "\"", "-", "_", "/", "(", ")", "$", "+", "<", "|", "~",
+            "'s", "'T", "'re", "'LL", "'ve", "'D", "'m", "\xc3\x80", "\xc3\xa9", "\xc3\x9f", "\xc5\xbf", "\xe2\x84\xaa", "'\xc5\xbf", "\xc4\xb1", "\xca\xb0", "\xf0\x9d\x90\x80",
+            "\xce\x91", "\xce\xb1", "\xd0\x96", "\xd0\xb6", "\xe4\xb8\xad", "\xe6\x96\x87", "\xe3\x81\xb2", "\xe3\x82\xab", "\xed\x95\x9c", "\xe3\x84\xb1",
+            "\xef\xbc\x81", "\xe3\x80\x82", "\xe2\x80\xa6", "\xd8\xb9", "\xe0\xa4\xb9", "\xe0\xa4\xbf", "\xe0\xb8\x97", "\xe0\xb8\xb1", "\xcc\x81",
+            "\xe2\x80\x8c", "\xe2\x80\x8d", "\xc2\xa0", "\xe3\x80\x80", "\xc2\x85", "\xf0\x9f\x98\x80", "\xef\xbc\x91", "\xd9\xa3", "\xc2\xb2",
+        };
+        uint32_t seed = 42;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (int i = 0; i < 300; ++i) {
+            std::string t;
+            const uint32_t len = 1 + rnd() % 60;
+            for (uint32_t j = 0; j < len; ++j) {
+                t += pool[rnd() % pool.size()];
+            }
+            texts.push_back(unicode_cpts_from_utf8(t));
+        }
+    }
+
+    for (int type = 0; type <= LLAMA_VOCAB_PRE_TYPE_BILGE; ++type) {
+        llama_vocab_bpe_pre pre;
+        try {
+            pre = llama_vocab_get_bpe_pre((llama_vocab_pre_type) type);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "pre-tokenizer type %d: %s\n", type, e.what());
+            success = false;
+            continue;
+        }
+        for (size_t r = 0; r < pre.regexes.size(); ++r) {
+            if (!pre.regexes[r].has_fast()) {
+                continue;
+            }
+            for (const auto & cpts : texts) {
+                const std::vector<size_t> offsets = { cpts.size() };
+                if (pre.regexes[r].split(cpts, offsets) != pre.regexes[r].split_slow(cpts, offsets)) {
+                    fprintf(stderr, "pre-tokenizer type %d, regex %zu: fast path is not the same as the regex\n", type, r);
+                    success = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    // long runs must not overflow the stack
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_GPT4O);
+        const std::string long_run(200000, 'x');
+        check("long run", long_run, pre.regexes, false, { long_run });
+    }
+
+    // the engine skips the part of the run that it already scanned for a newline
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_JAIS2);
+        auto spaces = [](size_t n) { return std::string(n, ' '); };
+        check("jais2 spaces", spaces(2000), pre.regexes, false, { spaces(512), spaces(512), spaces(512), spaces(256), spaces(128), spaces(64), spaces(16) });
+        check("jais2 spaces and newline", spaces(2000) + "\n" + spaces(600), pre.regexes, false, { spaces(2000) + "\n", spaces(512), spaces(64), spaces(16), spaces(8) });
+    }
+
+    // flint pre-tokenizer, long runs must not overflow a small thread stack
+    const auto flint_regexes = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_FLINT).regexes;
     const struct {
         std::string text;
         std::vector<std::string> expected;
@@ -270,7 +323,7 @@ int main(int argc, char ** argv) {
         { "ABCdef's tail",     { "ABCdef's", " tail" } },
         { "1234567",           { "123", "456", "7" } },
         { "你好world",          { "你好", "world" } },
-        { "it'ſ",              { "it", "'ſ" } },
+        { "it'ſ",              { "it'ſ" } },
         { "123don't",          { "123", "don't" } },
         { "123don'",           { "123", "don", "'" } },
         { "hi .\n",            { "hi", " .\n" } },
@@ -284,11 +337,11 @@ int main(int argc, char ** argv) {
         { "\u0301" "B",        { "\u0301", "B" } },
         { "getUserByID HTTPServer ÀbcDÉf", { "get", "User", "By", "ID", " HTTPServer", " Àbc", "DÉf" } },
     };
-    // run on a worker thread: musl gives pthreads a small stack, where the std::regex fallback overflows
+    // run on a worker thread: musl gives pthreads a small stack
     bool flint_success = true;
     std::thread flint_thread([&] {
         for (const auto & test : flint_tests) {
-            const auto actual = unicode_regex_split(test.text, flint_exprs, false);
+            const auto actual = llama_vocab_regex_split(test.text, flint_regexes, false);
             if (actual != test.expected) {
                 fprintf(stderr, "unexpected flint split:");
                 for (const auto & piece : actual) {
@@ -304,10 +357,10 @@ int main(int argc, char ** argv) {
 
     const auto check_splits = [&success] (
             const char * name,
-            const std::vector<std::string> & exprs,
+            const std::vector<llama_vocab_regex> & regexes,
             const std::vector<std::pair<std::string, std::vector<std::string>>> & tests) {
         for (const auto & test : tests) {
-            const auto actual = unicode_regex_split(test.first, exprs, false);
+            const auto actual = llama_vocab_regex_split(test.first, regexes, false);
             if (actual != test.second) {
                 fprintf(stderr, "unexpected %s split:", name);
                 for (const auto & piece : actual) {
@@ -320,29 +373,21 @@ int main(int argc, char ** argv) {
     };
 
     // \p{N}: each digit is its own chunk
-    const std::vector<std::string> digit_exprs = {
-        "\\p{N}",
-    };
+    const std::vector<llama_vocab_regex> digit_exprs = { llama_vocab_regex(N, unicode_split_digit) };
     check_splits("digit", digit_exprs, {
         { "a1b22",   { "a", "1", "b", "2", "2" } },
         { "a١٢٣b",   { "a", "١", "٢", "٣", "b" } },
     });
 
     // \p{N}+: whole digit runs
-    const std::vector<std::string> digit_run_exprs = {
-        "\\p{N}+",
-    };
+    const std::vector<llama_vocab_regex> digit_run_exprs = { llama_vocab_regex(plus(N), unicode_split_digit_run) };
     check_splits("digit_run", digit_run_exprs, {
         { "a1b22",   { "a", "1", "b", "22" } },
         { "a١٢٣b",   { "a", "١٢٣", "b" } },
     });
 
     // youtu first pattern: one run per character class
-    const std::vector<std::string> youtu_exprs = {
-        "[가-힣ㄱ-ㆎ]+|[！…“”‘’—：；，、-〿︰-﹏]+|[ㄅ-ㄯ]+|[一-龥぀-ゟ゠-ヿ]+",
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-        "\\p{N}",
-    };
+    const auto youtu_exprs = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_YOUTU).regexes;
     check_splits("youtu", youtu_exprs, {
         { "가나！",   { "가나", "！" } },    // adjacent runs of two classes
         { "a가나",    { "a", "가나" } },     // gap before a run
@@ -350,12 +395,8 @@ int main(int argc, char ** argv) {
         { "、　、",   { "、", "　", "、" } },  // U+3000 is whitespace, not punctuation
     });
 
-    // minicpm5: a modified list end to end, both digit alternatives are standalone entries
-    const std::vector<std::string> minicpm5_exprs = {
-        "\\p{N}{1,3}",
-        "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-        "\\p{N}+",
-    };
+    // minicpm5 end to end
+    const auto minicpm5_exprs = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_MINICPM5).regexes;
     check_splits("minicpm5", minicpm5_exprs, {
         { "1234567",  { "123", "456", "7" } },
         { "a1b22",    { "a", "1", "b", "22" } },
