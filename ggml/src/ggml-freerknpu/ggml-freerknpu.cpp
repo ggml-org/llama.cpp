@@ -284,7 +284,7 @@ static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
     }
     const int64_t m = a->ne[1], n = w->ne[1], k = w->ne[0];
     return m >= 1 && m <= UINT32_MAX && n >= 1 && n <= UINT32_MAX && k >= 1 && k <= UINT32_MAX &&
-           freerknpu_supports_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) &&
+           freerknpu_prefers_matmul(static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)) &&
            a->ne[0] == k && op->ne[0] == n && op->ne[1] == m &&
            ggml_is_matrix(w) && ggml_is_matrix(a) && ggml_is_matrix(op) &&
            ggml_is_contiguous(w) && ggml_is_contiguous(a) && ggml_is_contiguous(op);
