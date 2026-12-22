@@ -463,6 +463,225 @@ static int test_vec_dot_q8_0_nrc2_cancel(bool verbose) {
     return num_failed;
 }
 
+static void vp_fill_gaussian(std::vector<float> & dst, uint32_t state) {
+    auto next_u = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (float)(state >> 8) * (1.0f / 16777216.0f);
+    };
+    for (size_t i = 0; i < dst.size(); i += 2) {
+        const float u1 = std::max(next_u(), 1e-6f);
+        const float r  = std::sqrt(-2.0f * std::log(u1));
+        const float th = 6.28318530718f * next_u();
+        dst[i] = r * std::cos(th);
+        if (i + 1 < dst.size()) {
+            dst[i + 1] = r * std::sin(th);
+        }
+    }
+}
+
+static bool vp_quant_dequant(ggml_type type, const float * src, int64_t nrow, int64_t ncol, const float * imatrix, std::vector<float> & dst, std::vector<uint8_t> * qbuf = nullptr) {
+    const size_t row_sz = ggml_row_size(type, ncol);
+    std::vector<uint8_t> local_buf;
+    std::vector<uint8_t> & buf = qbuf ? *qbuf : local_buf;
+    buf.resize((size_t)nrow * row_sz);
+    ggml_quantize_chunk(type, src, buf.data(), 0, nrow, ncol, imatrix);
+    const bool valid = ggml_validate_row_data(type, buf.data(), buf.size());
+    dst.resize((size_t)(nrow * ncol));
+    const ggml_type_traits * traits = ggml_get_type_traits(type);
+    for (int64_t r = 0; r < nrow; ++r) {
+        traits->to_float(buf.data() + (size_t)r * row_sz, dst.data() + (size_t)(r * ncol), ncol);
+    }
+    return valid && std::all_of(dst.begin(), dst.end(), [](float x) { return std::isfinite(x); });
+}
+
+static double vp_weighted_rho(const float * x, const float * y, const float * w, int64_t n) {
+    double sx2 = 0.0, sy2 = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        const double wj = w ? (double)w[j] : 1.0;
+        sx2 += wj * (double)x[j] * (double)x[j];
+        sy2 += wj * (double)y[j] * (double)y[j];
+    }
+    return std::sqrt(sy2 / sx2);
+}
+
+static int test_quantize_iq_vp(bool verbose) {
+    int num_failed = 0;
+    const int64_t nrow = 4, ncol = 1024, n_blk = 256, ncol_heap = 257 * n_blk;
+
+    std::vector<float> x_gauss((size_t)(nrow * ncol));
+    vp_fill_gaussian(x_gauss, 20260416u);
+    // heterogeneous rows (dense, sparse 1-hot per 16, 0.01x, 100x) so row c_vp values differ
+    for (int64_t j = 0; j < ncol; ++j) {
+        x_gauss[(size_t)(1 * ncol + j)] = (j % 16 == 0) ? (x_gauss[(size_t)(1 * ncol + j)] * 4.0f) : 0.0f;
+        x_gauss[(size_t)(2 * ncol + j)] *= 0.01f;
+        x_gauss[(size_t)(3 * ncol + j)] *= 100.0f;
+    }
+
+    std::vector<float> imat_unif((size_t)ncol, 1.0f);
+    std::vector<float> imat_skew((size_t)ncol);
+    for (int64_t j = 0; j < ncol; ++j) {
+        imat_skew[(size_t)j] = 0.05f + (float)((j * 53) % 101);
+    }
+
+    std::vector<float> x_zero((size_t)n_blk, 0.0f);
+    std::vector<float> x_const((size_t)n_blk, 0.25f);
+    std::vector<float> x_tiny_zero((size_t)n_blk), x_tiny_sub((size_t)n_blk);
+    std::vector<float> x_huge((size_t)(2 * n_blk), 0.0f), imat_huge((size_t)(2 * n_blk), 1.0f);
+    std::vector<float> x_cap((size_t)(2 * n_blk), 0.0f), imat_cap((size_t)(2 * n_blk), 1.0f);
+    std::vector<float> x_badqw((size_t)n_blk, 0.0f), imat_badqw((size_t)n_blk, 1.0f);
+    std::vector<float> x_mixed((size_t)(2 * n_blk));
+    for (int64_t j = 0; j < n_blk; ++j) {
+        x_tiny_zero[(size_t)j]         = x_gauss[(size_t)j] * 1e-6f; // underflows fp16 d to 0
+        x_tiny_sub[(size_t)j]          = x_gauss[(size_t)j] * 1e-4f; // non-zero tiny fp16 scale
+        // block 0 starts near fp16 max; noisy block 1 drives c_vp > 1 so block 0 hits the 65504 clamp
+        x_huge[(size_t)j]              = (j % 2 == 0) ? 2.0e7f : -2.0e7f;
+        x_huge[(size_t)(n_blk + j)]    = (j % 32 == 0) ? 1.0e7f : 0.0f;
+        imat_huge[(size_t)(n_blk + j)] = (j % 32 == 0) ? 100.0f : 500.0f;
+        // low-correlation block 1 drives unclipped c > 2 so c_vp clamps at 2.0 (block 0 ratio -> 0.5)
+        x_cap[(size_t)j]               = (j % 2 == 0) ? 1.0f : -1.0f;
+        x_cap[(size_t)(n_blk + j)]     = (j % 32 == 0) ? 10.0f : 0.0f;
+        imat_cap[(size_t)(n_blk + j)]  = (j % 32 == 0) ? 100.0f : 5000.0f;
+        // negative/NaN imatrix weights on trailing zero subblock must be ignored without poisoning row stats
+        if (j < n_blk - 32) {
+            x_badqw[(size_t)j] = x_gauss[(size_t)j];
+        } else if (j < n_blk - 16) {
+            imat_badqw[(size_t)j] = -1.0f;
+        } else {
+            imat_badqw[(size_t)j] = std::numeric_limits<float>::quiet_NaN();
+        }
+        // clean block 0 vs sparse noisy block 1 to test per-block Wiener ratio invariance
+        x_mixed[(size_t)j]             = (j % 2 == 0) ? 1.0f : -1.0f;
+        x_mixed[(size_t)(n_blk + j)]   = (j % 16 == 0) ? (x_gauss[(size_t)j] * 4.0f) : (x_gauss[(size_t)j] * 0.05f);
+    }
+
+    std::vector<float> x_heap((size_t)ncol_heap), imat_heap((size_t)ncol_heap);
+    vp_fill_gaussian(x_heap, 20260417u);
+    for (int64_t j = 0; j < ncol_heap; ++j) {
+        imat_heap[(size_t)j] = 0.25f + (float)((j * 17) % 29);
+    }
+
+    std::vector<float> imat_zblk((size_t)(2 * n_blk), 1.0f);
+    std::fill(imat_zblk.begin(), imat_zblk.begin() + n_blk, 0.0f);
+
+    auto block_ratio = [](const float * x, const float * y, int64_t n) {
+        double sxy = 0.0, sy2 = 0.0;
+        for (int64_t j = 0; j < n; ++j) {
+            sxy += (double)x[j] * (double)y[j];
+            sy2 += (double)y[j] * (double)y[j];
+        }
+        return sy2 > 0.0 ? sxy / sy2 : 0.0;
+    };
+
+    printf("Testing Wiener+RowVP 3-bit IQ quantizers:\n");
+    for (ggml_type type : { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        ggml_quantize_init(type);
+        const size_t row_sz = ggml_row_size(type, ncol);
+        const float * imats[2] = { imat_unif.data(), imat_skew.data() };
+
+        // 1. Per-row variance preservation & multi-row vs single-row determinism
+        for (int mi = 0; mi < 2; ++mi) {
+            std::vector<float> y;
+            std::vector<uint8_t> buf_all, buf_split((size_t)nrow * row_sz);
+            bool ok = vp_quant_dequant(type, x_gauss.data(), nrow, ncol, imats[mi], y, &buf_all);
+            double max_err = 0.0, worst_rho = 1.0;
+            for (int64_t r = 0; r < nrow; ++r) {
+                const double rho = vp_weighted_rho(x_gauss.data() + r * ncol, y.data() + r * ncol, imats[mi], ncol);
+                const double err = std::fabs(rho - 1.0);
+                if (err > max_err) {
+                    max_err   = err;
+                    worst_rho = rho;
+                }
+                ok &= (err < 0.01);
+                ggml_quantize_chunk(type, x_gauss.data() + r * ncol, buf_split.data() + (size_t)r * row_sz, 0, 1, ncol, imats[mi]);
+            }
+            ok &= (std::memcmp(buf_all.data(), buf_split.data(), buf_all.size()) == 0);
+            num_failed += !ok;
+            if (!ok || verbose) {
+                printf("%7s Wiener+RowVP (mode=%d):        %s (worst_rho_w=%.5f)\n", ggml_type_name(type), mi, RESULT_STR[!ok], worst_rho);
+            }
+        }
+
+        // 2. Per-block Wiener ratio: sum(w*x*y)/sum(w*y*y) must equal common 1/c_vp across blocks
+        {
+            std::vector<float> y_mix;
+            bool ok = vp_quant_dequant(type, x_mixed.data(), 1, 2 * n_blk, imat_unif.data(), y_mix);
+            const double r0   = block_ratio(x_mixed.data(),         y_mix.data(),         n_blk);
+            const double r1   = block_ratio(x_mixed.data() + n_blk, y_mix.data() + n_blk, n_blk);
+            const double diff = std::fabs(r0 - r1);
+            ok &= (diff < 0.01) && (std::fabs(vp_weighted_rho(x_mixed.data(), y_mix.data(), imat_unif.data(), 2 * n_blk) - 1.0) < 0.01);
+            num_failed += !ok;
+            if (!ok || verbose) {
+                printf("%7s Wiener per-block ratio:       %s (r0=%.5f r1=%.5f diff=%.5f)\n", ggml_type_name(type), RESULT_STR[!ok], r0, r1, diff);
+            }
+        }
+
+        auto first_d = [](const std::vector<uint8_t> & buf) {
+            ggml_fp16_t d;
+            std::memcpy(&d, buf.data(), sizeof(d));
+            return ggml_fp16_to_fp32(d);
+        };
+
+        // 3. Null-imatrix path matches from_float_ref bit-for-bit and keeps legacy fudge scales
+        {
+            std::vector<uint8_t> buf_null(row_sz), buf_ref(row_sz), buf_imat(row_sz);
+            ggml_quantize_chunk(type, x_gauss.data(), buf_null.data(), 0, 1, ncol, nullptr);
+            ggml_quantize_chunk(type, x_gauss.data(), buf_imat.data(), 0, 1, ncol, imat_unif.data());
+            ggml_get_type_traits(type)->from_float_ref(x_gauss.data(), buf_ref.data(), ncol);
+            std::vector<float> y_null;
+            const bool valid_const = vp_quant_dequant(type, x_const.data(), 1, n_blk, nullptr, y_null);
+            const double rho_const = valid_const ? vp_weighted_rho(x_const.data(), y_null.data(), nullptr, n_blk) : 0.0;
+            const double exp_rho   = type == GGML_TYPE_IQ3_S ? 1.02012 : 0.99794;
+            const bool ok = std::memcmp(buf_null.data(), buf_ref.data(), row_sz) == 0 &&
+                            std::memcmp(buf_null.data(), buf_imat.data(), row_sz) != 0 &&
+                            valid_const && std::fabs(rho_const - exp_rho) < 0.001;
+            num_failed += !ok;
+            if (!ok || verbose) {
+                printf("%7s null-imatrix == ref:          %s (const_rho=%.5f)\n", ggml_type_name(type), RESULT_STR[!ok], rho_const);
+            }
+        }
+
+        // 4. Numerical edge cases, c_vp cap, bad qw filtering, and zero-imatrix block isolation
+        {
+            std::vector<float> y, y_zblk, y_b0;
+            std::vector<uint8_t> qbuf;
+            bool ok = true;
+            ok &= vp_quant_dequant(type, x_zero.data(),      1, n_blk,     imat_unif.data(),  y) && std::all_of(y.begin(), y.end(), [](float v) { return v == 0.0f; });
+            ok &= vp_quant_dequant(type, x_const.data(),     1, n_blk,     imat_unif.data(),  y);
+            ok &= vp_quant_dequant(type, x_tiny_zero.data(), 1, n_blk,     imat_unif.data(),  y, &qbuf) && first_d(qbuf) == 0.0f;
+            ok &= vp_quant_dequant(type, x_tiny_sub.data(),  1, n_blk,     imat_unif.data(),  y) && std::any_of(y.begin(), y.end(), [](float v) { return v != 0.0f; });
+            ok &= vp_quant_dequant(type, x_huge.data(),      1, 2 * n_blk, imat_huge.data(),  y, &qbuf) && first_d(qbuf) == 65504.0f;
+            ok &= vp_quant_dequant(type, x_cap.data(),       1, 2 * n_blk, imat_cap.data(),   y) && std::fabs(block_ratio(x_cap.data(), y.data(), n_blk) - 0.5) < 0.02;
+            ok &= vp_quant_dequant(type, x_badqw.data(),     1, n_blk,     imat_badqw.data(), y) && std::fabs(vp_weighted_rho(x_badqw.data(), y.data(), nullptr, n_blk - 32) - 1.0) < 0.01;
+            ok &= vp_quant_dequant(type, x_gauss.data(),     1, 2 * n_blk, imat_zblk.data(),  y_zblk);
+            ok &= vp_quant_dequant(type, x_gauss.data(),     1, n_blk,     imat_zblk.data(),  y_b0);
+            if (ok) {
+                const double rho_b1 = vp_weighted_rho(x_gauss.data() + n_blk, y_zblk.data() + n_blk, nullptr, n_blk);
+                ok &= (std::fabs(rho_b1 - 1.0) < 0.01) && std::equal(y_b0.begin(), y_b0.end(), y_zblk.begin());
+            }
+            num_failed += !ok;
+            if (!ok || verbose) {
+                printf("%7s Wiener+RowVP edge cases:       %s\n", ggml_type_name(type), RESULT_STR[!ok]);
+            }
+        }
+
+        // 5. Heap allocation fallback path (nbl = 257 > 256)
+        {
+            std::vector<float> y_heap;
+            bool ok = vp_quant_dequant(type, x_heap.data(), 1, ncol_heap, imat_heap.data(), y_heap);
+            const double rho = ok ? vp_weighted_rho(x_heap.data(), y_heap.data(), imat_heap.data(), ncol_heap) : 0.0;
+            ok &= (std::fabs(rho - 1.0) < 0.01);
+            num_failed += !ok;
+            if (!ok || verbose) {
+                printf("%7s Wiener+RowVP heap (nbl=257):   %s (rho_w=%.5f)\n", ggml_type_name(type), RESULT_STR[!ok], rho);
+            }
+        }
+    }
+
+    return num_failed;
+}
+
 // In every group, all values with importance are equal, and the max (0) has none.
 // The scale search in make_qkx3_quants then fits min == max and passes inf/nan to nearest_int (#29804).
 static int test_quantize_imatrix_degenerate(bool verbose) {
@@ -580,6 +799,7 @@ int main(int argc, char * argv[]) {
     int num_failed = 0;
 
     num_failed += test_vec_dot_f32(verbose);
+    num_failed += test_quantize_iq_vp(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
