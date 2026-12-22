@@ -10,6 +10,10 @@
 
 #define MTMD_INTERNAL_HEADER
 
+// zero-pad each row of embd from n_embd_row to n_embd_out values. No-op when equal.
+// e.g. the audio rows of Qwen3-Omni are padded to the deepstack vision width.
+void mtmd_audio_embd_pad_rows(std::vector<float> & embd, size_t n_tokens, size_t n_embd_row, size_t n_embd_out);
+
 struct mtmd_audio_mel {
     int64_t n_len;
     int64_t n_len_org;
@@ -52,10 +56,10 @@ struct mtmd_audio_cache {
     );
 };
 
-// FFT of N real samples -> N complex values (interleaved), in needs 2 * N floats and out 8 * N floats (scratch)
-void mtmd_audio_fft(const mtmd_audio_cache & cache, float * in, int N, float * out);
-// inverse FFT of N complex values (interleaved), scaled by 1 / N; in and out need 8 * N floats (scratch)
-void mtmd_audio_ifft(const mtmd_audio_cache & cache, float * in, int N, float * out);
+// FFT of N real samples -> N complex values (interleaved), in holds N floats, out needs 8 * N floats (scratch)
+void mtmd_audio_fft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
+// inverse FFT of N complex values (interleaved), scaled by 1 / N; in holds 2 * N floats, out needs 8 * N floats (scratch)
+void mtmd_audio_ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
 
 // compute one log10-mel frame from n_fft windowed samples, cache must be initialized for n_fft
 void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
@@ -208,11 +212,18 @@ struct mtmd_audio_preprocessor_gemma4ua : mtmd_audio_preprocessor {
 
 struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     mtmd_audio_preprocessor_qwen3a(const mtmd_model * model) : mtmd_audio_preprocessor(model) {}
+    mtmd_audio_preprocessor_qwen3a(const mtmd_hparams & hparams, ggml_backend_sched_t sched) : mtmd_audio_preprocessor(hparams, sched) {}
     void initialize() override;
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 
-  private:
+  protected:
     mtmd_audio_cache cache;
+};
+
+// fish_rt_a: same mel config as qwen3a, but center=False and a fixed floor, the whole clip in one entry
+struct mtmd_audio_preprocessor_fish_rt : mtmd_audio_preprocessor_qwen3a {
+    using mtmd_audio_preprocessor_qwen3a::mtmd_audio_preprocessor_qwen3a;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
 struct mtmd_audio_preprocessor_dots3note : mtmd_audio_preprocessor {
@@ -256,7 +267,7 @@ struct mtmd_audio_preprocessor_pockettts : mtmd_audio_preprocessor {
 };
 
 // chatterbox reference front-end: one clip gives five entries, used by position in mtmd.cpp
-//   0: CAMPPlus kaldi fbank            [80 x n_frames]  (mel major)
+//   0: CAMPPlus kaldi fbank, flow cap  [80 x n_frames]  (mel major)
 //   1: s3 tokenizer log-mel, flow cap  [n_mel x n_frames] (mel major)
 //   2: s3 tokenizer log-mel, t3 cap    [n_mel x n_frames] (mel major)
 //   3: s3gen prompt features           [n_frames x 80]  (frame major, 24 kHz mel rate)
@@ -300,6 +311,12 @@ struct mtmd_audio_preprocessor_parakeet : mtmd_audio_preprocessor {
 // one chunk per recording: the raw log-mel of its valid frames
 struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_parakeet {
     mtmd_audio_preprocessor_nemotron_transcribe(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+};
+
+// long audio is cut at the quietest point near the max chunk length, each chunk is normalized on its own
+struct mtmd_audio_preprocessor_cohere_asr_v2 : mtmd_audio_preprocessor_parakeet {
+    mtmd_audio_preprocessor_cohere_asr_v2(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 

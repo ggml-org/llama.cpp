@@ -1,9 +1,7 @@
 <script lang="ts">
-	import { Lightbulb } from '@lucide/svelte';
 	import { CollapsibleContentBlock, MarkdownContent } from '#lib/components/app/index.ts';
 	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX } from '#lib/constants/index.ts';
 	import { AgenticSectionType } from '#lib/enums/index.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra } from '#lib/types/index.ts';
 
 	interface Props {
@@ -23,8 +21,6 @@
 		open,
 		section
 	}: Props = $props();
-
-	const currentConfig = settingsStore.config;
 
 	const REASONING_HEADER = 'Reasoning';
 	const REASONING_HEADER_PENDING = 'Reasoning...';
@@ -125,33 +121,20 @@
 
 <CollapsibleContentBlock
 	class="my-2"
-	icon={Lightbulb}
-	iconClass="size-icon-sm"
 	{onToggle}
 	{open}
+	pinnedChevron
 	{shimmerTitle}
 	{subtitle}
 	{title}
 >
-	<div
-		bind:this={scrollEl}
-		class={['reasoning-content', isPending && 'is-streaming']}
-		onscroll={handleScrollEvent}
-	>
-		{#if currentConfig.renderThinkingAsMarkdown}
-			<MarkdownContent {attachments} class="text-muted-foreground" content={section.content} />
-		{:else}
-			<div
-				class="text-body-sm leading-relaxed wrap-break-word whitespace-pre-wrap text-muted-foreground"
-			>
-				{section.content}
-			</div>
-		{/if}
+	<div bind:this={scrollEl} class="reasoning-content" onscroll={handleScrollEvent}>
+		<MarkdownContent {attachments} class="text-muted-foreground" content={section.content} />
 	</div>
 </CollapsibleContentBlock>
 
 <style>
-	.reasoning-content.is-streaming {
+	.reasoning-content {
 		/* page zoom shrinks the viewport, keep the box inside it */
 		max-height: min(28rem, 50dvh);
 		overflow-y: auto;

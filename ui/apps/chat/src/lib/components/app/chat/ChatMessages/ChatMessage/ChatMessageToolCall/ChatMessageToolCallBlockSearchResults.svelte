@@ -2,12 +2,9 @@
 	import * as HoverCard from '@ggml-org/llama-ui/ui/hover-card';
 	import { Globe, Loader2 } from '@lucide/svelte';
 	import { CollapsibleContentBlock } from '#lib/components/app/index.ts';
-	import { ICON_CLASS_DEFAULT, ICON_CLASS_SPIN } from '#lib/constants/index.ts';
 	import { AgenticSectionType } from '#lib/enums/index.ts';
-	import { mcpStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, SearchResult } from '#lib/types/index.ts';
 	import {
-		buildProxiedIconUrl,
 		extractSearchQuery,
 		extractSearchResults,
 		faviconForUrl,
@@ -29,13 +26,6 @@
 
 	const results = $derived(extractSearchResults(section.toolResult));
 	const query = $derived(extractSearchQuery(section.toolArgs));
-
-	// Same icon-resolution chain as ChatMessageToolCallBlockDefault so
-	// MCP-server branding is consistent across both views. Spinner wins
-	// while the call is in flight so the user sees execution status.
-	const iconUrl = $derived(showSpinner ? null : mcpStore.getServerFaviconForTool(section.toolName));
-	const icon = $derived(showSpinner ? Loader2 : undefined);
-	const iconClass = $derived(showSpinner ? ICON_CLASS_SPIN : ICON_CLASS_DEFAULT);
 
 	// Verb reflects state: "Searching" while the call is in flight, "Searched"
 	// once results (or a definitive empty response) have arrived. Lets the
@@ -83,7 +73,7 @@
 </script>
 
 {#snippet pill(result: SearchResult)}
-	{@const faviconUrl = buildProxiedIconUrl(faviconForUrl(result.url), mcpStore.isProxyAvailable)}
+	{@const faviconUrl = faviconForUrl(result.url)}
 	{@const safeUrl = sanitizeExternalUrl(result.url)}
 	{@const showHoverCard = safeUrl !== null && hasDetails(result)}
 	{#if safeUrl}
@@ -91,7 +81,7 @@
 			<HoverCard.Trigger
 				class="hover:bg-muted/80 focus-visible:ring-ring inline-flex max-w-full items-center gap-1.5 rounded-full border bg-muted px-2.5 py-1 text-caption transition-colors outline-none focus-visible:ring-2"
 				href={safeUrl}
-				rel="noopener noreferrer"
+				rel="external noopener noreferrer"
 				target="_blank"
 			>
 				{#if faviconUrl}
@@ -116,7 +106,7 @@
 						<a
 							class="line-clamp-3 text-label leading-snug hover:underline"
 							href={safeUrl}
-							rel="noopener noreferrer"
+							rel="external noopener noreferrer"
 							target="_blank">{result.title}</a
 						>
 
@@ -154,7 +144,14 @@
 	{/if}
 {/snippet}
 
-<CollapsibleContentBlock class="my-2" {icon} {iconClass} {iconUrl} {onToggle} {open} {title}>
+<CollapsibleContentBlock
+	class="my-2"
+	{onToggle}
+	{open}
+	pinnedChevron
+	shimmerTitle={showSpinner}
+	{title}
+>
 	{#if results.length > 0}
 		<div class="flex flex-wrap items-center gap-2 pb-1">
 			{#each results as result (result.url)}

@@ -8,6 +8,9 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
+# The UI has an optional "Share to Hugging Face" button: nothing is uploaded unless a user
+# signs in and shares a conversation themselves. false leaves the button out of the UI
+ARG VITE_PUBLIC_HUGGING_FACE=true
 
 WORKDIR /app/ui/apps/chat
 
@@ -15,20 +18,19 @@ COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
 RUN npm ci
 
 COPY ui/apps/chat/ ./
-# the app compiles Llama UI and Llama Voice from their sources next to it
+# the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
 COPY ui/lib/ui/package.json /app/ui/lib/ui/package.json
 COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
 COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
+COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
+COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
+COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM docker.io/ubuntu:$UBUNTU_VERSION AS build
 
-# Install build tools
-RUN apt update && apt install -y git build-essential cmake wget xz-utils
-
-# Install SSL and Vulkan SDK dependencies
-RUN apt install -y libssl-dev curl \
-    libxcb-xinput0 libxcb-xinerama0 libxcb-cursor-dev libvulkan-dev glslc spirv-headers
+# Install build dependencies
+RUN apt update && apt install -y build-essential ca-certificates cmake git libssl-dev libvulkan-dev python3
 
 # Build it
 WORKDIR /app

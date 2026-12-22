@@ -1,7 +1,18 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_minimax_m3(const common_chat_template &          tmpl,
-                                                             const autoparser::generation_params & inputs) {
+namespace {
+
+struct minimax_m3_dialect final : common_chat_dialect {
+    const char * name() const override { return "MiniMax-M3"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params minimax_m3_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -64,8 +75,8 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         if (extract_reasoning) {
             auto block = inputs.enable_thinking
                              ? p.literal(THINK_START) + p.space() +
-                                   p.ac(p.reasoning(p.until(THINK_END)) + p.literal(THINK_END), THINK_END)
-                             : p.literal(THINK_START) + p.ac(p.until(THINK_END) + p.literal(THINK_END), THINK_END);
+                                   p.through(p.reasoning(p.until(THINK_END)), THINK_END)
+                             : p.literal(THINK_START) + p.through(p.until(THINK_END), THINK_END);
 
             // A turn without reasoning is prefixed with a bare </mm:think>, written either by the
             // generation prompt (thinking_mode = "disabled") or by the model itself.
@@ -113,7 +124,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
 
                 // A string accepts anything, so a union with a string alternative is a string
                 if (schema.may_be_string()) {
-                    return p.ac(p.tool_arg_string_value(p.until(close)) + close_tag, close);
+                    return p.through(p.tool_arg_string_value(p.until(close)), close_tag);
                 }
 
                 if (schema.kind() == common_chat_schema::KIND_ANY_OF) {
@@ -225,4 +236,18 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_minimax_m3(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
+    // markup delimiters, so detect the template and use a dedicated parser.
+    if (src.find("]<]minimax[>[") != std::string::npos &&
+        src.find("<tool_call>") != std::string::npos &&
+        src.find("<invoke name=") != std::string::npos) {
+        return std::make_unique<minimax_m3_dialect>();
+    }
+    return nullptr;
 }

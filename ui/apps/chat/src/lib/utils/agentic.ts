@@ -20,6 +20,7 @@ import type {
 	DatabaseMessageExtra,
 	DatabaseMessageExtraImageFile
 } from '#lib/types/database.js';
+import { withoutRepeatedAttachments } from '#lib/utils/media-content-parts.ts';
 
 /**
  * Derives display sections from a single assistant message and its direct tool results.
@@ -85,7 +86,7 @@ function deriveSingleTurnSections(
 			toolCwd: resultMsg?.toolCwd,
 			toolName: tc.function?.name,
 			toolResult: resultMsg?.content,
-			toolResultExtras: resultMsg?.extra,
+			toolResultExtras: resultMsg?.extra && withoutRepeatedAttachments(resultMsg.extra),
 			type
 		});
 	}
@@ -498,7 +499,7 @@ const toolCallsParseCache = new Map<string, ApiChatCompletionToolCall[]>();
  * Memoized: the same JSON string is re-parsed on every render during
  * streaming, which is wasted CPU since tool calls don't change mid-stream.
  */
-function parseToolCalls(toolCallsJson?: string): ApiChatCompletionToolCall[] {
+export function parseToolCalls(toolCallsJson?: string): ApiChatCompletionToolCall[] {
 	if (!toolCallsJson) return [];
 
 	const cached = toolCallsParseCache.get(toolCallsJson);
@@ -551,15 +552,11 @@ export function hasAgenticContent(
 export function isSectionExpandedByDefault(
 	section: AgenticSection,
 	{
-		alwaysShowToolCallContent,
 		executingToolCallId,
-		showThoughtInProgress,
-		showToolCallInProgress
+		showWorkInProgress
 	}: {
-		alwaysShowToolCallContent: boolean;
 		executingToolCallId?: string | null;
-		showThoughtInProgress: boolean;
-		showToolCallInProgress: boolean;
+		showWorkInProgress: boolean;
 	}
 ): boolean {
 	const isRunning = section.toolCallId !== undefined && section.toolCallId === executingToolCallId;
@@ -567,17 +564,10 @@ export function isSectionExpandedByDefault(
 	if (
 		isRunning ||
 		section.type === AgenticSectionType.TOOL_CALL_PENDING ||
-		section.type === AgenticSectionType.TOOL_CALL_STREAMING
+		section.type === AgenticSectionType.TOOL_CALL_STREAMING ||
+		section.type === AgenticSectionType.REASONING_PENDING
 	) {
-		return showToolCallInProgress || alwaysShowToolCallContent;
-	}
-
-	if (section.type === AgenticSectionType.TOOL_CALL) {
-		return alwaysShowToolCallContent;
-	}
-
-	if (section.type === AgenticSectionType.REASONING_PENDING) {
-		return showThoughtInProgress;
+		return showWorkInProgress;
 	}
 
 	return false;
@@ -619,4 +609,35 @@ export function classifyContinueIntent(messages: DatabaseMessage[], idx: number)
 	}
 
 	return { kind: ContinueIntentKind.RERUN_TURN, truncateAfter: idx - 1 };
+}
+
+/**
+ * Whether a live reply shows its status row ( "Processing 40%" ) after its
+ * sections. The row shows only while nothing else in the reply is moving: a
+ * section that is still streaming already says what is happening, and text
+ * keeps streaming without a status. After a finished row the reply is waiting
+ * on the next turn, so the row shows even before a finer status is known.
+ *
+ * @param statusText - What the server is doing, empty while tokens stream, null when the reply is not live
+ * @param last - The reply's last section, if it has any
+ * @param isStreaming - Whether this reply is the one streaming
+ */
+export function showsReplyStatus(
+	statusText: string | null,
+	last: AgenticSection | undefined,
+	isStreaming: boolean
+): boolean {
+	if (statusText === null) return false;
+
+	if (!last) return true;
+
+	if (last.type === AgenticSectionType.REASONING_PENDING) return false;
+
+	const isToolCallInFlight =
+		last.type === AgenticSectionType.TOOL_CALL_PENDING ||
+		last.type === AgenticSectionType.TOOL_CALL_STREAMING;
+
+	if (isStreaming && isToolCallInFlight) return false;
+
+	return statusText !== '' || last.type !== AgenticSectionType.TEXT;
 }

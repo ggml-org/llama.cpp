@@ -21,7 +21,7 @@
 	} from './fixtures';
 	import { defineMeta } from '@storybook/addon-svelte-csf';
 	import ChatScreenForm from '#lib/components/app/chat/ChatScreen/ChatScreenForm.svelte';
-	import { ATTACHMENT_TOOLTIP_TEXT } from '#lib/constants/index.ts';
+	import { attachmentTooltipText } from '#lib/constants/index.ts';
 	import { expect, screen } from 'storybook/test';
 
 	const { Story } = defineMeta({
@@ -109,6 +109,7 @@
 	}}
 />
 
+<!-- the loading attachment is an MCP prompt, which the MCP extension draws -->
 <Story
 	args={{ class: FORM_CLASS, uploadedFiles: [fileAttachments[0], loadingAttachment] }}
 	name="WithLoadingAttachment"
@@ -118,7 +119,6 @@
 	args={{ class: FORM_CLASS }}
 	beforeEach={() =>
 		seedStores({
-			config: { autoMicOnEmpty: true },
 			serverProps: modelServerProps({ modalities: { audio: true, video: false, vision: true } }),
 			serverRole: ServerRole.MODEL
 		})}
@@ -170,7 +170,9 @@
 	args={{ class: FORM_CLASS }}
 	name="AddMenuOpen"
 	play={async ({ canvas, userEvent }) => {
-		await userEvent.click(await canvas.findByRole('button', { name: ATTACHMENT_TOOLTIP_TEXT }));
+		await userEvent.click(
+			await canvas.findByRole('button', { name: attachmentTooltipText(true, false) })
+		);
 		await screen.findByRole('menu');
 	}}
 />

@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { Card } from '@ggml-org/llama-ui/ui/card';
 	import { ChatAttachmentsList, MarkdownContent, MentionText } from '#lib/components/app/index.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 
 	interface Props {
@@ -24,7 +23,6 @@
 
 	let isMultiline = $state(false);
 	let messageElement: HTMLElement | undefined = $state();
-	const currentConfig = settingsStore.config;
 
 	$effect(() => {
 		if (!messageElement || !content.trim()) return;
@@ -56,6 +54,7 @@
 	<div class="mb-2 max-w-4/5">
 		<ChatAttachmentsList
 			{attachments}
+			conversationGallery
 			imageHeight="max-h-40"
 			imageWidth="w-auto max-w-full"
 			readonly
@@ -69,7 +68,7 @@
 		data-multiline={isMultiline ? '' : undefined}
 		style="{maxHeightStyle} overflow-wrap: anywhere; word-break: break-word;"
 	>
-		{#if renderMarkdown && currentConfig.renderUserContentAsMarkdown}
+		{#if renderMarkdown}
 			<div bind:this={messageElement}>
 				<MarkdownContent class="markdown-user-content" {content} />
 			</div>

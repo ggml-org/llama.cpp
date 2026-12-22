@@ -9,6 +9,7 @@
 		type ModelQuantGroup,
 		type ModelsTableGroup
 	} from './utils';
+	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import * as Empty from '@ggml-org/llama-ui/ui/empty';
 	import {
 		ArrowDown,
@@ -22,7 +23,6 @@
 	} from '@lucide/svelte';
 	import { DialogConfirmDownload } from '#lib/components/app/dialogs/index.ts';
 	import {
-		CollapsibleRegion,
 		GroupedList,
 		type GroupedListGroup,
 		GroupedListUnit,
@@ -235,18 +235,20 @@
 			onToggle={() => toggleQuants(entry.key)}
 		/>
 
-		<CollapsibleRegion open={!collapsedQuants.has(entry.key)}>
-			{#each entry.quants as quant (quant.id)}
-				<ModelsManagerQuantRow
-					indent={indent + 24}
-					{isFavorite}
-					onDelete={requestDelete}
-					{onSelect}
-					option={quant}
-					selected={selectedId === quant.id}
-				/>
-			{/each}
-		</CollapsibleRegion>
+		<Collapsible.Root open={!collapsedQuants.has(entry.key)}
+			><Collapsible.Content>
+				{#each entry.quants as quant (quant.id)}
+					<ModelsManagerQuantRow
+						indent={indent + 24}
+						{isFavorite}
+						onDelete={requestDelete}
+						{onSelect}
+						option={quant}
+						selected={selectedId === quant.id}
+					/>
+				{/each}
+			</Collapsible.Content></Collapsible.Root
+		>
 	{:else}
 		<ModelsManagerModelRow
 			{indent}
@@ -353,7 +355,7 @@
 	/>
 
 	<div
-		class="{MODEL_ROW_GRID_CLASS} shrink-0 border-b border-border/30 px-2 pb-2 text-label-sm text-muted-foreground max-md:px-3 dark:border-border/20"
+		class="{MODEL_ROW_GRID_CLASS} shrink-0 border-b border-divider px-2 pb-2 text-label-sm text-muted-foreground max-md:px-3"
 	>
 		<span>{@render sortHeader(ModelsTableSortKey.NAME, 'Model')}</span>
 

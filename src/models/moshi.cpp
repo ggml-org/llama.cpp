@@ -47,6 +47,27 @@ void llama_model_moshi::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // every layer attends to the same sliding window: one cache that masks it, the cells past the window are reused
+    return new llama_kv_cache(
+            *this,
+            params.no_alloc,
+            hparams,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            LLAMA_SWA_TYPE_STANDARD,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_moshi::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -81,7 +102,7 @@ llama_model_moshi::graph::graph(const llm_graph_params & params) : llm_graph_con
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                    model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
 
@@ -97,9 +118,9 @@ llama_model_moshi::graph::graph(const llm_graph_params & params) : llm_graph_con
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up,   NULL,
+                model.layers[il].ffn_gate, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -117,7 +138,7 @@ llama_model_moshi::graph::graph(const llm_graph_params & params) : llm_graph_con
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     // pad the logits of the input-only tokens with -inf
     const int64_t pad = model.tok_embd->ne[1] - model.output->ne[1];

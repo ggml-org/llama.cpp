@@ -8,7 +8,7 @@ import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svel
 import { EditorView } from '@codemirror/view';
 import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 import { VoiceRecorderStatus } from '@ggml-org/llama-voice';
-import { SETTINGS_KEYS, VOICE_MODE_MESSAGE } from '#lib/constants/index.ts';
+import { SETTINGS_KEYS, VOICE_MODE_MESSAGE, VOICE_WARMUP_REST_MS } from '#lib/constants/index.ts';
 import { ServerRole, VoiceInputMode } from '#lib/enums/index.ts';
 import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
@@ -32,7 +32,6 @@ function seed(
 	restore = seedStores({
 		config: {
 			...config,
-			autoMicOnEmpty: true,
 			[SETTINGS_KEYS.VOICE_INPUT_MODE]: inputMode,
 			[SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES]: true
 		},
@@ -43,7 +42,7 @@ function seed(
 
 async function renderForm({ isLoading = false } = {}) {
 	const recorder = new FakeVoiceRecorder();
-	const state = $state({ files: [] as ChatUploadedFile[], sent: 0, value: '' });
+	const state = $state({ files: [] as ChatUploadedFile[], sent: 0, stopped: 0, value: '' });
 	const screen = render(ChatFormVoiceTestWrapper, { isLoading, state, voiceRecorder: recorder });
 
 	await tick();
@@ -117,7 +116,7 @@ describe('the microphone', () => {
 		expect(state.value).toContain('Hello');
 	});
 
-	it('stays after the stop button while a reply streams, looking like it', async () => {
+	it('stays in its place while a reply streams, with stop where send was', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
 		const { recorder, screen } = await renderForm({ isLoading: true });
@@ -128,12 +127,12 @@ describe('the microphone', () => {
 
 		await expect.element(mic).toBeEnabled();
 
-		// the last button of the row, filled like the stop button before it
+		// stop takes the send button's place at the end of the row, after the microphone
 		const stop = screen.getByRole('button', { exact: true, name: 'Stop' }).element();
 		const micButton = mic.element();
 
-		expect(stop.compareDocumentPosition(micButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		expect(micButton.getAttribute('data-variant')).toBe(stop.getAttribute('data-variant'));
+		expect(micButton.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(stop.parentElement?.lastElementChild).toBe(stop);
 
 		await mic.click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
@@ -247,13 +246,18 @@ describe('while a reply streams', () => {
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 
-		// nothing said yet: nothing to send
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		// nothing said yet: nothing to send, the reply's stop button stays
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Stop' }))
+			.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('And one more thing');
 		await expect.poll(() => state.value).toBe('And one more thing');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 	});
 
@@ -264,10 +268,12 @@ describe('while a reply streams', () => {
 
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('What about tomorrow');
-		await expect.element(screen.getByRole('button', { name: 'Stop and send' })).toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { exact: true, name: 'Send' })).toBeEnabled();
 	});
 
 	it('keeps the microphone beside the send button once a voice message is attached', async () => {
@@ -286,6 +292,20 @@ describe('while a reply streams', () => {
 		await expect
 			.element(screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last())
 			.toBeEnabled();
+	});
+
+	it('drops the recording on Escape, and the reply goes on', async () => {
+		seed(true, VoiceInputMode.DICTATION);
+
+		const { recorder, recordingRow, screen, state } = await renderForm({ isLoading: true });
+
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
+		await expect.poll(recordingRow).toBeTruthy();
+
+		await userEvent.keyboard('{Escape}');
+		await expect.poll(recordingRow).toBeNull();
+		expect(recorder.cancelled).toBe(1);
+		expect(state.stopped).toBe(0);
 	});
 });
 
@@ -468,7 +488,8 @@ describe('dictation', () => {
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		recorder.say('Hello there');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		// the form's own send button stops the recording and sends
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 		expect(state.value).toBe('Hello there');
 	});
@@ -569,5 +590,61 @@ describe('a voice message', () => {
 		});
 
 		voiceTranscriptsStore.forget(file.name);
+	});
+});
+
+// the microphone opens ahead of a press only once the pointer rests on the button
+describe('the microphone warm-up', () => {
+	function grantMicrophone() {
+		const getUserMedia = vi.fn(async () => new MediaStream());
+		const spies = [
+			vi
+				.spyOn(navigator.permissions, 'query')
+				.mockResolvedValue({ state: 'granted' } as PermissionStatus),
+			vi.spyOn(navigator.mediaDevices, 'getUserMedia').mockImplementation(getUserMedia)
+		];
+
+		return { getUserMedia, restore: () => spies.forEach((spy) => spy.mockRestore()) };
+	}
+
+	const pointer = (type: string) =>
+		new PointerEvent(type, { bubbles: type !== 'pointerenter', pointerType: 'mouse' });
+
+	it('opens nothing for a pointer only passing over the button', async () => {
+		seed(true);
+
+		const mic = grantMicrophone();
+		const { screen } = await renderForm();
+		const button = screen
+			.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage })
+			.last()
+			.element();
+
+		button.dispatchEvent(pointer('pointerenter'));
+		button.dispatchEvent(pointer('pointermove'));
+		await new Promise((resolve) => setTimeout(resolve, VOICE_WARMUP_REST_MS / 2));
+		button.dispatchEvent(pointer('pointerleave'));
+		await new Promise((resolve) => setTimeout(resolve, VOICE_WARMUP_REST_MS * 2));
+
+		expect(mic.getUserMedia).not.toHaveBeenCalled();
+		mic.restore();
+	});
+
+	it('opens the microphone once the pointer rests on the button', async () => {
+		seed(true);
+
+		const mic = grantMicrophone();
+		const { screen } = await renderForm();
+		const button = screen
+			.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage })
+			.last()
+			.element();
+
+		button.dispatchEvent(pointer('pointerenter'));
+
+		await expect.poll(() => mic.getUserMedia.mock.calls.length).toBe(1);
+
+		button.dispatchEvent(pointer('pointerleave'));
+		mic.restore();
 	});
 });

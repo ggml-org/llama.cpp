@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ArrowUp, Edit, Trash2 } from '@lucide/svelte';
+	import { ArrowUp, Edit, X } from '@lucide/svelte';
 	import {
 		ActionIcon,
 		ChatMessageEditForm,
@@ -13,14 +13,15 @@
 		extras?: DatabaseMessageExtra[];
 		onSendImmediately: () => void;
 		onEdit: (newContent: string, extras?: DatabaseMessageExtra[]) => void;
-		onDelete: () => void;
+		/** Takes the message out of the queue, back into the chat form as a draft. */
+		onCancel: () => void;
 	}
 
 	let {
 		class: className = '',
 		content,
 		extras = [],
-		onDelete,
+		onCancel,
 		onEdit,
 		onSendImmediately
 	}: Props = $props();
@@ -34,7 +35,7 @@
 
 <div
 	aria-label="Pending user message"
-	class="group flex flex-col items-end gap-3 transition-opacity hover:opacity-80 md:gap-2 {className} sticky bottom-32"
+	class="group flex flex-col items-end gap-3 transition-opacity hover:opacity-80 md:gap-2 {className}"
 	role="group"
 >
 	{#if editCtx.isEditing}
@@ -56,7 +57,7 @@
 					>
 						<ActionIcon icon={Edit} onclick={editCtx.handleEdit} tooltip="Edit" />
 
-						<ActionIcon icon={Trash2} onclick={onDelete} tooltip="Delete" />
+						<ActionIcon icon={X} onclick={onCancel} tooltip="Cancel" />
 
 						<ActionIcon icon={ArrowUp} onclick={onSendImmediately} tooltip="Send immediately" />
 					</div>

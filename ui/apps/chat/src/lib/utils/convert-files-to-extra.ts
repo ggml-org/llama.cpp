@@ -1,8 +1,7 @@
-import { convertPDFToImage, convertPDFToText } from './pdf-processing';
-import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
+import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
+import { clampPdfDpi } from './pdf-dpi';
+import { convertPdfToImage, convertPdfToText } from './pdf-processing';
 import { isLikelyTextFile, readFileAsText } from './text-files';
-import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { AttachmentType, FileTypeCategory, SpecialFileType } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
@@ -61,13 +60,13 @@ export async function parseFilesToMessageExtras(
 
 				if (isSvgMimeType(file.type)) {
 					try {
-						base64Url = await svgBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataUrl(base64Url);
 					} catch (error) {
 						console.error('Failed to convert SVG to PNG for database storage:', error);
 					}
 				} else if (isWebpMimeType(file.type)) {
 					try {
-						base64Url = await webpBase64UrlToPngDataURL(base64Url);
+						base64Url = await imageBase64UrlToPngDataUrl(base64Url);
 					} catch (error) {
 						console.error('Failed to convert WebP to PNG for database storage:', error);
 					}
@@ -127,34 +126,15 @@ export async function parseFilesToMessageExtras(
 				const hasVisionSupport = activeModelId
 					? modelsStore.props.modelSupportsVision(activeModelId)
 					: false;
-
-				// Force PDF-to-text for non-vision models
-				let shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
-
-				// If user had pdfAsImage enabled but model doesn't support vision, update setting and notify
-				if (currentConfig.pdfAsImage && !hasVisionSupport) {
-					console.log('Non-vision model detected: forcing PDF-to-text mode and updating settings');
-
-					// Update the setting in localStorage
-					settingsStore.updateConfig(SETTINGS_KEYS.PDF_AS_IMAGE, false);
-
-					// Show toast notification to user
-					toast.warning(
-						'PDF setting changed: Non-vision model detected, PDFs will be processed as text instead of images.',
-						{
-							duration: 5000
-						}
-					);
-
-					shouldProcessAsImages = false;
-				}
+				// a model without vision gets the text instead, and the setting stays as it is
+				const shouldProcessAsImages = Boolean(currentConfig.pdfAsImage) && hasVisionSupport;
 
 				if (shouldProcessAsImages) {
 					// Process PDF as images (only for vision models)
 					try {
-						const images = await convertPDFToImage(file.file);
+						const images = await convertPdfToImage(file.file, clampPdfDpi(currentConfig.pdfDpi));
 						// kept for the preview's Text view; the model only receives the images
-						const content = file.textContent ?? (await convertPDFToText(file.file).catch(() => ''));
+						const content = file.textContent ?? (await convertPdfToText(file.file).catch(() => ''));
 
 						// Show success toast for PDF image processing
 						toast.success(
@@ -180,7 +160,7 @@ export async function parseFilesToMessageExtras(
 						);
 
 						// Fallback to text processing
-						const content = await convertPDFToText(file.file);
+						const content = await convertPdfToText(file.file);
 
 						extras.push({
 							base64Data: base64Data,
@@ -193,7 +173,7 @@ export async function parseFilesToMessageExtras(
 					}
 				} else {
 					// Process PDF as text (default or forced for non-vision models)
-					const content = await convertPDFToText(file.file);
+					const content = await convertPdfToText(file.file);
 
 					// Show success toast for PDF text processing
 					toast.success(`PDF "${file.name}" processed as text content.`, {

@@ -2,7 +2,11 @@
 	import ChatTabsItem from './ChatTabsItem.svelte';
 	import ChatTabsNewChatButton from './ChatTabsNewChatButton.svelte';
 	import { ArrowRightToLine, ListX, Square, SquarePen, X } from '@lucide/svelte';
-	import { ContextMenuActions, ScrollCarousel } from '#lib/components/app/index.ts';
+	import {
+		ContextMenuActions,
+		ConversationActions,
+		ScrollCarousel
+	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_TABS_MAX_WIDTH,
 		NEW_CHAT_LABEL,
@@ -12,7 +16,13 @@
 		UNNAMED_CHAT_LABEL
 	} from '#lib/constants/index.ts';
 	import { useScrollCarousel } from '#lib/hooks/use-scroll-carousel.svelte.ts';
-	import { chatStore, conversationsStore, tabsStore, uiStore } from '#lib/stores/index.ts';
+	import {
+		chatStore,
+		conversationsStore,
+		deviceStore,
+		tabsStore,
+		uiStore
+	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { resolveTabView } from '#lib/utils/index.ts';
 	import { page } from '$app/state';
@@ -25,16 +35,20 @@
 	let activeId = $derived(view.activeId);
 
 	let tabs = $derived(
-		view.ids.map((id) =>
-			id === NEW_CHAT_TAB_ID
-				? { href: view.hrefFor(id), icon: SquarePen, id, name: NEW_CHAT_LABEL }
-				: {
-						href: view.hrefFor(id),
-						id,
-						name:
-							conversationsStore.conversations.find((c) => c.id === id)?.name ?? UNNAMED_CHAT_LABEL
-					}
-		)
+		view.ids.map((id) => {
+			if (id === NEW_CHAT_TAB_ID) {
+				return { href: view.hrefFor(id), icon: SquarePen, id, name: NEW_CHAT_LABEL };
+			}
+
+			const conversation = conversationsStore.conversations.find((c) => c.id === id);
+
+			return {
+				conversation,
+				href: view.hrefFor(id),
+				id,
+				name: conversation?.name ?? UNNAMED_CHAT_LABEL
+			};
+		})
 	);
 
 	// hide the New chat button while a new-chat tab is already open
@@ -126,10 +140,34 @@
 	});
 </script>
 
+{#snippet tabItem(tab: (typeof tabs)[number], actions: MenuAction[])}
+	<ContextMenuActions {actions}>
+		<ChatTabsItem
+			isActive={tab.id === activeId}
+			isLoading={loadingIds.has(tab.id)}
+			onActivate={(id) => tabsStore.activate(id)}
+			onAuxClick={handleAuxClick}
+			onClose={handleClose}
+			onStop={handleStop}
+			{tab}
+		/>
+	</ContextMenuActions>
+{/snippet}
+
 <nav
 	aria-label="Open conversations"
 	class={[
-		'group sticky pl-1 top-0 z-10 hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out pt-3.25',
+		'group sticky hidden md:block select-none transition-[padding] duration-200 ease-in-out',
+		// in the title bar strip, centered on the window buttons and clear of the sidebar toggle
+		deviceStore.isWindowControlsOverlay
+			? [
+					// as much below as above, so it takes no room past the strip unless taller than it
+					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-(--tabs-inset) mb-(--tabs-inset) [--tabs-inset:max(0px,calc((var(--titlebar-area-height)-var(--chat-tabs-bar-height))/2))]',
+					uiStore.isSidebarExpanded
+						? 'pl-1'
+						: 'pl-[max(0.25rem,calc(var(--titlebar-area-x)-1.25rem))]'
+				]
+			: 'top-(--titlebar-area-height) z-10 pl-1 pt-(--chat-tabs-padding-top)',
 		uiStore.isSidebarExpanded
 			? CHAT_TABS_MAX_WIDTH.EXPANDED_SIDEBAR
 			: CHAT_TABS_MAX_WIDTH.COLLAPSED_SIDEBAR
@@ -138,22 +176,26 @@
 	<div class="relative">
 		<ScrollCarousel
 			{carousel}
-			class="h-10"
-			containerClass="flex h-10 min-w-0 items-center"
-			innerClass="items-center gap-1.25"
+			class="h-(--chat-tabs-bar-height)"
+			containerClass="flex h-(--chat-tabs-bar-height) min-w-0 items-center"
+			innerClass="items-center gap-1.25 *:titlebar-no-drag"
 		>
 			{#each tabs as tab (tab.id)}
-				<ContextMenuActions actions={tabActions(tab.id)}>
-					<ChatTabsItem
+				<!-- a chat's tab also offers what its sidebar row does, after the tab's own actions -->
+				{#if tab.conversation}
+					<ConversationActions
+						conversation={tab.conversation}
 						isActive={tab.id === activeId}
-						isLoading={loadingIds.has(tab.id)}
-						onActivate={(id) => tabsStore.activate(id)}
-						onAuxClick={handleAuxClick}
-						onClose={handleClose}
-						onStop={handleStop}
-						{tab}
-					/>
-				</ContextMenuActions>
+						leadingActions={tabActions(tab.id)}
+						showOpenInNewTab={false}
+					>
+						{#snippet children(actions)}
+							{@render tabItem(tab, actions)}
+						{/snippet}
+					</ConversationActions>
+				{:else}
+					{@render tabItem(tab, tabActions(tab.id))}
+				{/if}
 			{/each}
 
 			{#if showNewChatButton}

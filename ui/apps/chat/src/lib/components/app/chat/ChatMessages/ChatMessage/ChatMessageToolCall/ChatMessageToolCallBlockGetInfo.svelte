@@ -48,15 +48,7 @@
 	const cwdDisplay = $derived(abbreviateHome(infoMeta.cwd ?? '', home));
 </script>
 
-<ToolCallBlock
-	{isStreaming}
-	meta={infoMeta}
-	{onToggle}
-	{open}
-	{section}
-	spinIconWhenActive
-	title="Runtime info"
->
+<ToolCallBlock {isStreaming} meta={infoMeta} {onToggle} {open} {section}>
 	{#snippet children(meta, _ctx)}
 		{#if meta?.errorMessage}
 			<div
@@ -74,7 +66,7 @@
 					<col />
 				</colgroup>
 
-				<tbody class="divide-y divide-border/50">
+				<tbody class="divide-y divide-divider">
 					{#if infoMeta.os}
 						<tr>
 							<th

@@ -10,6 +10,8 @@ export {
 	AgenticSectionType,
 	ContinueIntentKind,
 	DiffLineKind,
+	HarnessEventType,
+	InferenceEventType,
 	ToolResultKind,
 	ToolCallType
 } from './agentic.enums';
@@ -20,6 +22,7 @@ export {
 	StreamConnectionState,
 	ContentPartType,
 	ConversationSelectionMode,
+	ConversationShareScope,
 	ErrorDialogType,
 	MessageRole,
 	MessageType,
@@ -29,7 +32,7 @@ export {
 	FileMentionEntryType
 } from './chat.enums';
 
-export { SessionRecordType } from './conversation-import.enums';
+export { DataExportScope, SessionRecordType } from './conversation-import.enums';
 
 export { BooleanString } from './boolean-string.enums';
 
@@ -50,29 +53,18 @@ export {
 	MimeTypeVideo,
 	MimeTypeImage,
 	MimeTypePrefix,
-	MimeTypeIncludes,
-	UriPattern,
 	MimeTypeText,
 	SpecialFileType
 } from './files.enums';
 
-export { HfEntryType, HfModelSort, SidecarForm } from './huggingface.enums';
-
-export {
-	MCPConnectionPhase,
-	MCPLogLevel,
-	MCPTransportType,
-	HealthCheckStatus,
-	MCPContentType,
-	MCPRefType,
-	JsonSchemaType
-} from './mcp.enums';
+export { HfModelSort, SidecarForm } from './huggingface.enums';
 
 export {
 	ModelAuxSidecar,
 	ModelCapability,
 	ModelDraftSidecar,
 	ModelModality,
+	ModelNameStyle,
 	ModelSelectableFileKind
 } from './model.enums';
 
@@ -92,7 +84,13 @@ export {
 	ServerModelsSseEventType
 } from './llama-server.enums';
 
-export { ParameterSource, SyncableParameterType, SettingsFieldType } from './settings.enums';
+export {
+	ParameterSource,
+	SettingsFieldBlock,
+	SettingsFieldType,
+	SettingsPlatform,
+	SyncableParameterType
+} from './settings.enums';
 
 export {
 	ColorLevel,
@@ -105,7 +103,7 @@ export {
 	ScrollCarouselVariant,
 	SidebarAction,
 	SidebarSectionKind,
-	SurfaceTheme,
+	TitlebarLayout,
 	TooltipSide,
 	UrlProtocol
 } from './ui.enums';
@@ -113,15 +111,24 @@ export {
 export { KeyboardKey } from './keyboard.enums';
 
 export {
+	BackgroundTaskStatus,
+	BackgroundTasksServerEvent,
 	BuiltInTool,
+	BypassConfirmStep,
 	GlobSearchType,
+	JsonSchemaType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
+	ServerToolType,
+	ToolEnvironment,
 	ToolSource,
 	ToolPermissionDecision,
+	ToolPermissionMode,
 	ToolResponseField
 } from './tools.enums';
 
 export { SplashOrientation } from './splash.enums';
 
 export { ChatFormVoiceState, VoiceInputMode, VoiceMode, VoiceModelRole } from './voice.enums';
+
+export { AddSheetPage, ModelsSheetPage, SettingsSheetPage } from './sheet.enums';

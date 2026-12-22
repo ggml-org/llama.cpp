@@ -35,7 +35,7 @@ concurrency:
 jobs:
   create_tag:
     name: Create and push git tag
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
@@ -119,9 +119,6 @@ jobs:
             jq 'map(select(.platforms != "linux/s390x"))' build-matrix.json > build-matrix.json.tmp
             mv build-matrix.json.tmp build-matrix.json
           fi
-
-          jq 'map(select(.tag != "musa"))' build-matrix.json > build-matrix.json.tmp
-          mv build-matrix.json.tmp build-matrix.json
 
           BUILD_MATRIX="$(jq -c . build-matrix.json)"
           MERGE_MATRIX="$(jq -c '

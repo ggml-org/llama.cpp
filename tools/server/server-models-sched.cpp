@@ -88,13 +88,19 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
         || count_running() < (size_t) models.base_params.models_max;
 }
 
+static void mark_evicted(server_model_meta & meta) {
+    if (meta.is_spawned()) {
+        meta.evicted = true;
+    }
+}
+
 std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
     std::string victim;
     int64_t victim_last_used = 0;
     for (const auto & m : models.mapping) {
         // a busy model is mid-request, one still coming up has no request to finish
-        if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep()) {
+        if (!m.second.can_evict()) {
             continue;
         }
         // already on its way out, or a queued request wants it
@@ -175,7 +181,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_running  = 0;
     int n_stopping = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             n_running++;
             if (models.stopping_models.count(m.first)) {
                 n_stopping++;
@@ -190,7 +196,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             continue;
         }
         auto it = models.mapping.find(e.model_id);
-        if (it != models.mapping.end() && !it->second.meta.is_running()) {
+        if (it != models.mapping.end() && !it->second.occupies_slot()) {
             n_claimed++;
         }
     }
@@ -201,6 +207,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             return; // all remaining models are busy, wait for a request to end
         }
         SRV_INF("evicting idle LRU name=%s for a queued request\n", victim.c_str());
+        mark_evicted(models.mapping[victim].meta);
         models.request_stop(victim);
         n_free++;
     }
@@ -222,7 +229,7 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             count++;
         }
     }
@@ -246,7 +253,7 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     }
     bool any_running = false;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             any_running = true;
             break;
         }
@@ -289,6 +296,9 @@ void server_models_sched::make_room(const std::string & name) {
                 return;
             }
             lru_model_name = pick_victim(lk);
+            if (!lru_model_name.empty()) {
+                mark_evicted(models.mapping[lru_model_name].meta);
+            }
         }
         if (lru_model_name.empty()) {
             return; // every running model is busy, load() reports the limit

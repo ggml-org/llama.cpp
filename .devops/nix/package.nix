@@ -13,13 +13,12 @@
   blas,
   cudaPackages,
   autoAddDriverRunpath,
-  darwin,
   rocmPackages,
   vulkan-headers,
   vulkan-loader,
   openssl,
-  shaderc,
-  spirv-headers,
+  fetchurl,
+  python3,
   nodejs,
   importNpmLock,
   syclToolkit ? null,
@@ -104,19 +103,9 @@ let
     ln -s /usr/bin/xcrun $out/bin
   '';
 
-  # apple_sdk is supposed to choose sane defaults, no need to handle isAarch64
-  # separately
-  darwinBuildInputs =
-    with darwin.apple_sdk.frameworks;
-    [
-      Accelerate
-      CoreVideo
-      CoreGraphics
-    ]
-    ++ optionals useMetalKit [ MetalKit ];
-
   cudaBuildInputs = with cudaPackages; [
     cuda_cudart
+    cuda_nvml_dev
     cccl # <nv/target>
     libcublas
   ];
@@ -130,9 +119,21 @@ let
   vulkanBuildInputs = [
     vulkan-headers
     vulkan-loader
-    shaderc
-    spirv-headers
   ];
+
+  shadercArchives = lib.mapAttrs (_: source: fetchurl source) (
+    lib.importJSON ../../ggml/src/ggml-vulkan/cmake/shaderc/sources.json
+  );
+  shadercSources = runCommand "ggml-vulkan-shaderc-sources" { } ''
+    unpack() {
+      mkdir -p "$2"
+      tar -xzf "$1" --strip-components=1 -C "$2"
+    }
+    unpack ${shadercArchives.shaderc} "$out"
+    unpack ${shadercArchives.glslang} "$out/third_party/glslang"
+    unpack ${shadercArchives.spirv-tools} "$out/third_party/spirv-tools"
+    unpack ${shadercArchives.spirv-headers} "$out/third_party/spirv-headers"
+  '';
 
   syclAot = useSycl && syclDeviceArch != null && syclDeviceArch != "";
 
@@ -182,7 +183,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
   webui = stdenvNoCC.mkDerivation {
     pname = "webui";
     version = llamaVersion;
-    # the app compiles Llama UI from its source in ../../lib/ui, so the source is ui/ as a whole
+    # the app compiles Llama UI and the harness from their sources in ../../lib, so the source is ui/ as a whole
     src = lib.cleanSource ../../ui;
     sourceRoot = "source/apps/chat";
 
@@ -229,6 +230,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
       pkg-config
       git
     ]
+    ++ optionals useVulkan [ python3 ]
     ++ optionals useCuda [
       cudaPackages.cuda_nvcc
 
@@ -243,8 +245,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     ++ optionals syclAot [ oclocAot ];
 
   buildInputs =
-    optionals effectiveStdenv.hostPlatform.isDarwin darwinBuildInputs
-    ++ optionals useCuda cudaBuildInputs
+    optionals useCuda cudaBuildInputs
     ++ optionals useMpi [ mpi ]
     ++ optionals useRocm rocmBuildInputs
     ++ optionals useBlas [ blas ]
@@ -270,6 +271,7 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     (cmakeBool "GGML_STATIC" enableStatic)
     (cmakeBool "GGML_RPC" useRpc)
   ]
+  ++ optionals useVulkan [ (cmakeFeature "GGML_VULKAN_SHADERC_SOURCE_DIR" "${shadercSources}") ]
   ++ optionals useCuda [
     (
       with cudaPackages.flags;

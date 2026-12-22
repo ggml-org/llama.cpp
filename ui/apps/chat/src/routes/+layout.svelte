@@ -1,29 +1,45 @@
 <script lang="ts">
 	import '../app.css';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { GlassKey, MenuIcon, SidebarNavigation } from '#lib/components/app/index.ts';
+	import {
+		DialogConfirmation,
+		DialogConfirmToolChange,
+		DialogConversationSelection,
+		DialogImportConversationPreview,
+		DialogImportConversationsResult,
+		DialogSettingsImportPreview,
+		DropImportOverlay,
+		GlassKey,
+		MenuIcon,
+		SidebarNavigation
+	} from '#lib/components/app/index.ts';
 	import { PwaMetaTags, PwaRefreshAlert } from '#lib/components/pwa/index.ts';
 	import {
 		BOX_BORDER,
 		CHAT_FORM_CHROME_FADE_MS,
+		CHAT_RUNNING_ATTRIBUTE,
 		FAVICON_PATHS,
 		FAVICON_SELECTORS,
 		HEADERS,
-		MODELS_ROUTE_ID,
+		HTTP_STATUS,
 		NEW_CHAT_TAB_ID,
 		ROUTES,
 		SETTINGS_KEYS,
+		THEME_COLOR_OWNERS,
 		TOOLTIP_DELAY_DURATION
 	} from '#lib/constants/index.ts';
+	import { MimeTypeApplication } from '#lib/enums/index.ts';
+	import { useAppOpen } from '#lib/hooks/use-app-open.svelte.ts';
+	import { useDropImport } from '#lib/hooks/use-drop-import.svelte.ts';
 	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
 	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
 	import { useSidebarReveal } from '#lib/hooks/use-sidebar-reveal.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
+	import { startHuggingFace } from '#lib/stores/huggingface.svelte.ts';
 	import {
 		chatStore,
 		conversationsStore,
 		deviceStore,
-		mcpStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -32,12 +48,13 @@
 		versionStore
 	} from '#lib/stores/index.ts';
 	import { initStores } from '#lib/stores/init.ts';
-	import { withBase } from '#lib/utils/base-path.ts';
-	import { applySurfaceTheme, hapticTap } from '#lib/utils/index.ts';
+	import { hapticTap, syncThemeColor } from '#lib/utils/index.ts';
+	import { goto, syncLinkHistoryMode } from '#lib/utils/navigation.ts';
+	import { serverUrl } from '#lib/utils/server-config.ts';
 	import { browser } from '$app/env';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
-	import { ModeWatcher } from 'mode-watcher';
+	import { mode, ModeWatcher } from 'mode-watcher';
 	import { untrack } from 'svelte';
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
@@ -52,11 +69,6 @@
 	let innerWidth = $state(browser ? window.innerWidth : 0);
 
 	let chatSidebar: { editActiveConversation?: () => void } | undefined = $state();
-
-	// the light surface theme (Paper or Matte) follows the saved setting
-	$effect(() => {
-		applySurfaceTheme(settingsStore.config[SETTINGS_KEYS.SURFACE_THEME]);
-	});
 
 	let showBuildVersion = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_BUILD_VERSION] as boolean
@@ -137,6 +149,8 @@
 
 	const sidebarReveal = useSidebarReveal();
 
+	useAppOpen();
+
 	const isRevealed = $derived(uiStore.isSidebarExpanded || sidebarReveal.dragOffset !== null);
 
 	// phone only: the page slides aside by the sidebar's width, or follows the finger mid-drag
@@ -156,6 +170,9 @@
 
 		uiStore.rememberModelsReturnRoute();
 	});
+
+	// Global drag-and-drop import (works on any route)
+	const dropImport = useDropImport();
 
 	// Global keyboard shortcuts
 	const { handleKeydown } = useKeyboardShortcuts({
@@ -178,20 +195,23 @@
 
 		untrack(() => {
 			if (
-				(page.route.id === '/(chat)' ||
-					page.route.id === '/(chat)/chat/[id]' ||
-					page.route.id === MODELS_ROUTE_ID) &&
-				page.status !== 401 &&
-				page.status !== 403
+				(page.route.id === ROUTES.START ||
+					page.route.id === ROUTES.CHAT ||
+					page.route.id === ROUTES.MODELS) &&
+				page.status !== HTTP_STATUS.UNAUTHORIZED &&
+				page.status !== HTTP_STATUS.FORBIDDEN
 			) {
 				const headers: Record<string, string> = {
-					'Content-Type': 'application/json',
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKey.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				};
 
-				fetch(withBase('/props'), { headers })
+				fetch(serverUrl('/props'), { headers })
 					.then((response) => {
-						if (response.status === 401 || response.status === 403) {
+						if (
+							response.status === HTTP_STATUS.UNAUTHORIZED ||
+							response.status === HTTP_STATUS.FORBIDDEN
+						) {
 							window.location.reload();
 						}
 					})
@@ -204,6 +224,9 @@
 
 	onMount(() => {
 		updateFavicon();
+
+		startHuggingFace();
+
 		// snapshot of every backend running stream on first load, populates the sidebar spinners
 		// so the user sees each conv that has a live inference, even ones not opened yet
 		void chatStore.syncRemoteRunningStreams();
@@ -221,6 +244,27 @@
 		void deviceStore.systemTheme.isDark;
 
 		updateFavicon();
+	});
+
+	// a desktop install colors its title bar from theme-color: keep one in step with the page background
+	$effect(() => {
+		if (!deviceStore.isDesktopWebApp) return;
+
+		void mode.current;
+
+		// read once the theme class is on the page
+		requestAnimationFrame(() => syncThemeColor(THEME_COLOR_OWNERS.DESKTOP_APP));
+	});
+
+	$effect(() => {
+		document.documentElement.toggleAttribute(CHAT_RUNNING_ATTRIBUTE, chatStore.isAnyLoading);
+	});
+
+	// an installed app replaces history on link clicks too, see #lib/utils/navigation.ts
+	$effect(() => {
+		void deviceStore.isStandalone;
+
+		syncLinkHistoryMode();
 	});
 
 	// Initialize server properties on app load (run once)
@@ -283,31 +327,6 @@
 		};
 	});
 
-	// Background MCP server health checks on app load.
-	// Health-check every configured server with a URL - including disabled ones -
-	// so the /mcp-servers page can display health metadata for servers that are
-	// currently turned off. Disabled servers never get promoted to active
-	// connections (see runHealthCheck), so their tools/prompts/resources stay
-	// out of the chat-side stores.
-	// Only IDLE servers are checked; already-resolved (SUCCESS / ERROR) servers
-	// keep their existing state, so adding or removing a server does not flash
-	// every other card back through skeleton state.
-	$effect(() => {
-		if (!browser) return;
-
-		const mcpServers = mcpStore.getServers();
-		const serversWithUrls = mcpServers.filter((s) => s.url.trim());
-
-		if (serversWithUrls.length > 0) {
-			untrack(() => {
-				// Run health checks in background (don't await)
-				mcpStore.runHealthChecksForServers(serversWithUrls, true).catch((error) => {
-					console.warn('[layout] MCP health checks failed:', error);
-				});
-			});
-		}
-	});
-
 	// Monitor API key changes and redirect to error page if removed or changed when required
 	$effect(() => {
 		checkApiKey();
@@ -323,7 +342,19 @@
 </svelte:head>
 
 <svelte:window bind:innerHeight bind:innerWidth onkeydown={handleKeydown} />
-<svelte:document onvisibilitychange={handleVisibilityChange} />
+<svelte:document
+	ondragenter={dropImport.dragHandlers.dragenter}
+	ondragleave={dropImport.dragHandlers.dragleave}
+	ondragover={dropImport.dragHandlers.dragover}
+	ondrop={dropImport.dragHandlers.drop}
+	onvisibilitychange={handleVisibilityChange}
+/>
+
+<!-- first in the page: drag regions apply in page order, so later no-drag ones cut out of it;
+     clear, so the chat scrolls up to the window's top edge under it -->
+{#if deviceStore.isWindowControlsOverlay}
+	<div aria-hidden="true" class="titlebar-drag-region z-20"></div>
+{/if}
 
 <Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
 	<!-- clip, not hide: the page slid aside for the phone sidebar must not widen the document,
@@ -338,7 +369,8 @@
 		<div
 			style:transform={revealTransform}
 			class={[
-				'min-w-0 flex-1',
+				// clear of the title bar strip when the page runs under the title bar
+				'min-w-0 flex-1 md:pt-(--titlebar-area-height)',
 				deviceStore.isMobile && 'relative z-10 bg-background',
 				// the installed iOS app sizes the locked, slid page to the screen less its status bar,
 				// so it reaches down by that much more; locked, it cannot scroll by it
@@ -389,7 +421,7 @@
 
 			<!-- the phone sidebar sits under the page, so its toggle rides on the page; it steps
 			     aside while the expanded chat form covers the screen -->
-			{#if deviceStore.isMobile && !page.url.hash.includes(ROUTES.SEARCH) && !uiStore.isComposerExpanded}
+			{#if deviceStore.isMobile && page.route.id !== ROUTES.SEARCH && !uiStore.isComposerExpanded}
 				<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 					<GlassKey
 						class="sidebar-reveal-pin-top fixed top-(--corner-control-top) left-4 z-30"
@@ -445,7 +477,58 @@
 
 	<ModeWatcher />
 
-	<Toaster closeButton richColors />
+	<Toaster closeButton richColors theme={mode.current} />
+
+	{#if dropImport.isDragOver}
+		<DropImportOverlay />
+	{/if}
+
+	<DialogConversationSelection
+		bind:open={dropImport.ui.showSelection}
+		conversations={dropImport.ui.availableConversations}
+		messageCountMap={dropImport.ui.selectionMessageCountMap}
+		mode="import"
+		onCancel={dropImport.cancelSelection}
+		onConfirm={dropImport.handleSelectionConfirm}
+	/>
+
+	<DialogSettingsImportPreview
+		bind:open={dropImport.ui.showSettingsPreview}
+		diff={dropImport.ui.settingsDiff}
+		onCancel={dropImport.cancelSettingsImport}
+		onConfirm={dropImport.confirmSettingsImport}
+	/>
+
+	<DialogImportConversationPreview
+		bind:open={dropImport.ui.showPreview}
+		messages={dropImport.ui.previewData?.messages}
+		onCancel={dropImport.cancelPreview}
+		onConfirm={dropImport.confirmImportSingle}
+	/>
+
+	<DialogConfirmation
+		bind:open={dropImport.ui.showOpenImported}
+		cancelText="Not now"
+		confirmText="Open"
+		description={dropImport.ui.openImported?.alreadyInLibrary
+			? `"${dropImport.ui.openImported.conv.name}" was already in your library. Open it now?`
+			: `"${dropImport.ui.openImported?.conv.name ?? ''}" is now in your library. Open it now?`}
+		onCancel={dropImport.cancelOpenImported}
+		onConfirm={dropImport.confirmOpenImported}
+		title={dropImport.ui.openImported?.alreadyInLibrary
+			? 'Already in your library'
+			: 'Conversation imported'}
+	/>
+
+	<DialogImportConversationsResult
+		bind:open={dropImport.ui.showOpenBulk}
+		conversations={dropImport.ui.importedConversations}
+		messageCountMap={dropImport.ui.bulkMessageCountMap}
+		onClose={dropImport.cancelBulk}
+		onOpen={dropImport.openConversation}
+	/>
+
+	<DialogConfirmToolChange />
 
 	<!-- a debug tool, kept with the tests and loaded on demand, so it stays out of the production bundle -->
 	{#if import.meta.env.DEV && import.meta.env.VITE_DEBUG}

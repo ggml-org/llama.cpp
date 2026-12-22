@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-backend-impl.h"
 #include "utils.hpp"
 
 #include <algorithm>
@@ -65,7 +66,15 @@ int64_t ggml_zdnn_q_group_size(const ggml_tensor * tensor) {
     return GGML_PAD((ne0 + n_groups - 1) / n_groups, 128);
 }
 
+void ggml_zdnn_alloc_ztensor(ggml_backend_zdnn_buffer * buffer) {
+    if (buffer->ztensor.buffer == nullptr) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
+    }
+}
+
 void ggml_zdnn_load_tensor_q(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+    ggml_zdnn_alloc_ztensor(buffer);
+
     const int64_t ne0 = tensor->ne[0];
     const int64_t ne1 = tensor->ne[1];
 
@@ -154,11 +163,19 @@ void ggml_zdnn_load_weights(ggml_backend_zdnn_buffer * buffer, const ggml_tensor
     if (ggml_is_quantized(tensor->type)) {
         ggml_zdnn_load_tensor_q(buffer, tensor);
     } else {
+        ggml_zdnn_alloc_ztensor(buffer);
         ggml_zdnn_load_tensor(buffer->ztensor, tensor->data);
     }
 }
 
-void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor) {
+// ggml allows a larger allocation only for these tensors, the others keep a ztensor allocated by zDNN
+bool ggml_zdnn_ztensor_in_alloc(const ggml_tensor * tensor) {
+    return ggml_op_is_empty(tensor->op) || ggml_is_quantized(tensor->type) || ggml_op_alloc_size_may_expand(tensor->op);
+}
+
+void ggml_zdnn_init_tensor_desc(zdnn_tensor_desc & pre_tfm_desc,
+                                zdnn_tensor_desc & tfm_desc,
+                          const ggml_tensor      * tensor) {
     if (ggml_is_quantized(tensor->type)) {
         GGML_ASSERT(ggml_is_matrix(tensor));
 
@@ -171,26 +188,19 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
             zdnn_init_pre_transformed_desc(
                 ZDNN_3DS,
                 INT8,
-                &buffer->pre_tfm_desc,
+                &pre_tfm_desc,
                 n_groups, gs, tensor->ne[1]
             );
-
-            buffer->scales.resize(n_groups * tensor->ne[1]);
         } else {
             zdnn_init_pre_transformed_desc(
                 ZDNN_2D,
                 INT8,
-                &buffer->pre_tfm_desc,
+                &pre_tfm_desc,
                 tensor->ne[0], tensor->ne[1]
             );
-
-            buffer->scales.resize(tensor->ne[1]);
         }
 
-        buffer->channel_scales.resize(tensor->ne[0]);
-
-        ZDNN_CHECK(zdnn_generate_quantized_transformed_desc(&buffer->pre_tfm_desc, QUANTIZED_WEIGHTS_INT8, &buffer->tfm_desc));
-        ZDNN_CHECK(zdnn_init_quantized_ztensor_with_malloc(&buffer->pre_tfm_desc, &buffer->tfm_desc, 1.0f, 0.0f, &buffer->ztensor));
+        ZDNN_CHECK(zdnn_generate_quantized_transformed_desc(&pre_tfm_desc, QUANTIZED_WEIGHTS_INT8, &tfm_desc));
         return;
     }
 
@@ -200,7 +210,7 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
                 zdnn_init_pre_transformed_desc(
                     ZDNN_2D,
                     ggml_zdnn_type_mapping(tensor->type),
-                    &buffer->pre_tfm_desc,
+                    &pre_tfm_desc,
                     tensor->ne[1], tensor->ne[0]
                 );
             } break;
@@ -214,7 +224,7 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
                 zdnn_init_pre_transformed_desc(
                     ZDNN_NHWC,
                     ggml_zdnn_type_mapping(tensor->type),
-                    &buffer->pre_tfm_desc,
+                    &pre_tfm_desc,
                     tensor->ne[3], tensor->ne[2], tensor->ne[1], tensor->ne[0]
                 );
 
@@ -224,6 +234,35 @@ void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor 
             } break;
     }
 
-    ZDNN_CHECK(zdnn_generate_transformed_desc(&buffer->pre_tfm_desc, &buffer->tfm_desc));
-    ZDNN_CHECK(zdnn_init_ztensor_with_malloc(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor));
+    ZDNN_CHECK(zdnn_generate_transformed_desc(&pre_tfm_desc, &tfm_desc));
+}
+
+void ggml_zdnn_init_tensor(ggml_backend_zdnn_buffer * buffer, const ggml_tensor * tensor, bool mapped) {
+    ggml_zdnn_init_tensor_desc(buffer->pre_tfm_desc, buffer->tfm_desc, tensor);
+
+    if (ggml_is_quantized(tensor->type)) {
+        const bool stacked = buffer->pre_tfm_desc.layout == ZDNN_3DS;
+
+        buffer->scales.resize((stacked ? buffer->pre_tfm_desc.dim3 : 1) * tensor->ne[1]);
+        buffer->channel_scales.resize(tensor->ne[0]);
+
+        zdnn_init_quantized_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, 1.0f, 0.0f, &buffer->ztensor);
+    } else {
+        zdnn_init_ztensor(&buffer->pre_tfm_desc, &buffer->tfm_desc, &buffer->ztensor);
+    }
+
+    // mapped weights have no room for the ztensor, so it is allocated on first use
+    if (mapped && tensor->op == GGML_OP_NONE) {
+        return;
+    }
+
+    if (mapped || !ggml_zdnn_ztensor_in_alloc(tensor)) {
+        ZDNN_CHECK(zdnn_allochelper_ztensor(&buffer->ztensor));
+        return;
+    }
+
+    // the ztensor uses the memory after the tensor data, see ggml_backend_zdnn_buffer_type_get_alloc_size
+    buffer->ztensor.buffer      = (void *)GGML_PAD((uintptr_t)tensor->data + ggml_nbytes(tensor), GGML_ZDNN_ZTENSOR_ALIGN);
+    buffer->ztensor.buffer_size = zdnn_getsize_ztensor(&buffer->tfm_desc);
+    buffer->ztensor_in_buffer   = true;
 }

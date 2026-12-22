@@ -24,6 +24,8 @@ layout (binding = 3) readonly buffer MV2 {f16vec2 data_mv2[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) buffer OV4 {vec4 data_ov4[];};
+layout (binding = 6) readonly buffer BT {float data_bias_table[];};
+layout (binding = 7) readonly buffer BI {int data_bias_idx[];};
 
 layout (push_constant) uniform parameter
 {
@@ -67,16 +69,19 @@ layout (constant_id = 11) const uint acc_count = 1;
 layout (constant_id = 12) const uint Flags = 0;
 layout (constant_id = 13) const uint SubGroupSize = 16;
 layout (constant_id = 14) const uint gqa_fold = 1;
+layout (constant_id = 15) const uint BiasBins = 0;
 
 #define UNALIGNED_SEQ_LEN_BIT (1 << 0)
 #define UNALIGNED_Q_STRIDE_BIT (1 << 1)
 #define PARTIAL_ROW_MASK_BIT (1 << 2)
 #define INTEL_GPU_BIT (1 << 3)
+#define MASK_ENABLE_BIT (1 << 4)
 #define SINK_ENABLE_BIT (1 << 16)
 
 const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
 const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
 const bool partial_row_mask = (Flags & PARTIAL_ROW_MASK_BIT) != 0;
+const bool MASK_ENABLE = (Flags & MASK_ENABLE_BIT) != 0;
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
 const uint matp_count = step_p / TM;
@@ -228,7 +233,7 @@ void main() {
             m_offset /= 4;
         }
     }
-    const bool mask_row_valid = !partial_row_mask || mask_in_boundary;
+    const bool mask_row_valid = MASK_ENABLE && (!partial_row_mask || mask_in_boundary);
     const uint o_offset = (batch_idx * p.nb3 + out_r * folded_row_wg * o_dim + (head_q_idx * gqa_fold + sg_o_r_h) * HSV +
                            sg_o_r_row * TN * o_dim + sg_o_c * Bc + lane_c * o_dim) / 4 + lane_r;
     const uint vsh_offset = sg_v_c * TK * HSV + sg_v_r * TM * TK + vsh_base;
@@ -529,6 +534,20 @@ void main() {
                         }
                     }
                     m_offset += step_p / 4;
+                }
+            }
+
+            if (BiasBins != 0) {
+                const uint bias_row = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
+                if (bias_row < p.neq1) {
+                    const uint bias_q = batch_idx * p.neq1 + bias_row;
+                    const uint bias_t = (bias_q * p.neq2 + head_q_idx * gqa_fold + sg_o_r_h) * BiasBins;
+                    const uint bias_col = loop * step_p + lane_r * softmax_loops;
+                    [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
+                        if (!seq_boundary_check || bias_col + idx < p.nek1) {
+                            Pf[idx] += data_bias_table[bias_t + data_bias_idx[bias_q * p.nek1 + bias_col + idx]];
+                        }
+                    }
                 }
             }
 

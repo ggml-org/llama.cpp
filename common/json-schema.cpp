@@ -244,13 +244,19 @@ class common_chat_schema_builder {
     }
 
     common_chat_schema_ptr build_node_impl(const common_json & schema, const std::string & path) {
+        if (schema.is_boolean()) {
+            if (schema.get<bool>()) {
+                return std::make_unique<common_chat_schema_any>(); // true matches any value, like {}
+            }
+            fail(path, "false schema is not supported"); // false matches nothing, the grammar cannot express it
+        }
         if (!schema.is_object()) {
             fail(path, "schema must be an object");
         }
         if (schema.contains("$ref")) {
             return build_ref(schema.at("$ref"), path);
         }
-        if (schema.contains("oneOf") || schema.contains("anyOf")) {
+        if ((schema.contains("oneOf") || schema.contains("anyOf")) && !schema.contains("properties")) {
             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
         }

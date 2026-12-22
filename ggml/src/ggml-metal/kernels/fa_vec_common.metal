@@ -14,20 +14,36 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+
+template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
+struct fa_vec_dequant {
+    static inline void apply(device const block_q * x, short il, thread T & reg, threadgroup const half * lut) {
+        (void) lut;
+        deq_t4(x, il, reg);
+    }
+};
+
+template<void (*deq_t4)(device const block_f8_e4m3 *, short, thread half4 &)>
+struct fa_vec_dequant<half4, block_f8_e4m3, deq_t4> {
+    static inline void apply(device const block_f8_e4m3 * x, short il, thread half4 & reg, threadgroup const half * lut) {
+        device const uint8_t * q = x->qs + 4*il;
+        reg = half4(lut[q[0]], lut[q[1]], lut[q[2]], lut[q[3]]);
+    }
+};
+
 template<
-    typename q4_t,  // query types in shared memory
-    typename k4_t,  // key types in shared memory
-    typename v4_t,  // value types in shared memory
+    typename q_t,   // query types in shared memory
+    typename k_t,   // key types in shared memory
+    typename v_t,   // value types in shared memory
     typename qk_t,  // Q*K types
     typename s_t,   // soft-max types
-    typename s4_t,
-    typename o4_t,  // attention accumulation types
+    typename o_t,   // attention accumulation types
     typename kd4_t, // key type in device memory
     short nl_k,
-    void (*deq_k_t4)(device const kd4_t *, short, thread k4_t &),
+    void (*deq_k_t4)(device const kd4_t *, short, thread typename value_type_4<k_t>::type &),
     typename vd4_t, // value type in device memory
     short nl_v,
-    void (*deq_v_t4)(device const vd4_t *, short, thread v4_t &),
+    void (*deq_v_t4)(device const vd4_t *, short, thread typename value_type_4<v_t>::type &),
     short DK,       // K head size
     short DV,       // V head size
     short NE = 4,   // head elements per thread
@@ -48,6 +64,12 @@ kernel void kernel_flash_attn_ext_vec(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    using q4_t = typename value_type_4<q_t>::type;
+    using k4_t = typename value_type_4<k_t>::type;
+    using v4_t = typename value_type_4<v_t>::type;
+    using s4_t = typename value_type_4<s_t>::type;
+    using o4_t = typename value_type_4<o_t>::type;
+
     static_assert(DK % 32 == 0, "DK must be divisible by 32");
     static_assert(DV % 32 == 0, "DV must be divisible by 32");
 
@@ -96,6 +118,13 @@ kernel void kernel_flash_attn_ext_vec(
         ? (threadgroup int *) (shmem_f16 + SMEM) + sgitg*C
         : nullptr;
 
+    constexpr bool use_f8_lut =
+        (is_same<kd4_t, block_f8_e4m3>::value && is_same<k_t, half>::value) ||
+        (is_same<vd4_t, block_f8_e4m3>::value && is_same<v_t, half>::value);
+
+    const int SMEM_SPIDX = (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) ? 2*NSG*C : 0;
+    threadgroup half * f8_lut = use_f8_lut ? (shmem_f16 + SMEM + SMEM_SPIDX) : nullptr;
+
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
 
@@ -119,12 +148,12 @@ kernel void kernel_flash_attn_ext_vec(
                     if (i < DK4) {
                         sq4[qq*PK4 + i] = (q4_t) q4[i];
                     } else {
-                        sq4[qq*PK4 + i] = (q4_t) 0.0f;
+                        sq4[qq*PK4 + i] = (q4_t) ((float4) 0.0f);
                     }
                 }
             } else {
                 for (short i = tiisg; i < PK4; i += NW) {
-                    sq4[qq*PK4 + i] = (q4_t) 0.0f;
+                    sq4[qq*PK4 + i] = (q4_t) ((float4) 0.0f);
                 }
             }
         }
@@ -142,6 +171,12 @@ kernel void kernel_flash_attn_ext_vec(
     // zero out shared memory SH
     for (short i = tiisg; i < SH/4; i += NW) {
         ss4[i] = (s4_t) 0.0f;
+    }
+
+    if (use_f8_lut) {
+        for (short i = sgitg*NW + tiisg; i < 256; i += NSG*NW) {
+            f8_lut[i] = f8_e4m3_to_fp16((uint8_t) i);
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -203,7 +238,9 @@ kernel void kernel_flash_attn_ext_vec(
             }
 
             // the last partial chunk uses the pad buffer as source
-            if (FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11) {
+            const bool use_pad = FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11;
+
+            if (use_pad) {
                 k    = pad;
                 v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
@@ -233,7 +270,8 @@ kernel void kernel_flash_attn_ext_vec(
             }
 
             // load the KV row indices for the current block into shared memory
-            if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
+            // note: with kv_rows the pad buffer holds the gathered rows in column order, so no list is needed
+            if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad)) {
                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                     const short i = ii*NW + tiisg;
 
@@ -312,7 +350,7 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                     if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = spidx[NE*cc + ty];
+                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                         if (i11 >= 0) {
                             if (is_same<kd4_t, k4_t>::value) {
                                 device const k4_t * pk4s = (device const k4_t *) (k + i11*args.nb11) + tx;
@@ -330,7 +368,7 @@ kernel void kernel_flash_attn_ext_vec(
                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                                     const short i = ii*NL + tx;
 
-                                    deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+                                    fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -353,7 +391,7 @@ kernel void kernel_flash_attn_ext_vec(
                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                             const short i = ii*NL + tx;
 
-                            deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+                            fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -456,7 +494,7 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = spidx[NE*cc + ty];
+                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                         if (i11 >= 0) {
                             if (is_same<vd4_t, v4_t>::value) {
                                 device const v4_t * pv4 = (device const v4_t *) (v + i11*args.nb21);
@@ -477,7 +515,7 @@ kernel void kernel_flash_attn_ext_vec(
 
                                     v4_t mv;
 
-                                    deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+                                    fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + cc*NE + ty]));
@@ -507,7 +545,7 @@ kernel void kernel_flash_attn_ext_vec(
                             const short i = ii*NL + tx;
 
                             v4_t mv;
-                            deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+                            fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + NE*cc + ty]));

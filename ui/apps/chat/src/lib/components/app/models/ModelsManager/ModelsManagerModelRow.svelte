@@ -7,7 +7,7 @@
 	import ModelVoiceRole from '../ModelVoiceRole.svelte';
 	import ModelsManagerStatusCell from './ModelsManagerStatusCell.svelte';
 	import { modelRowActions } from './row-actions';
-	import { configuredContext, downloadProgressFor, isRowControlClick } from './utils';
+	import { downloadProgressFor, isRowControlClick } from './utils';
 	import { ModelDownloadProgressBar } from '@ggml-org/llama-ui/models';
 	import { Heart, Mic, MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
@@ -144,11 +144,7 @@
 			{/if}
 		</div>
 
-		<ModelContext
-			class="justify-self-end max-md:hidden"
-			configured={configuredContext(option)}
-			{option}
-		/>
+		<ModelContext class="justify-self-end max-md:hidden" {option} />
 
 		<ModelsManagerStatusCell class="max-md:hidden" {download} {option} />
 
