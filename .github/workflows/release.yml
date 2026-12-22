@@ -1501,7 +1501,7 @@ jobs:
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
         with:
-          key: release-ubuntu-24.04-sycl-release
+          key: release-ubuntu-24.04-sycl
 
   ubuntu-24-rocm:
     needs: [check-release, ui-build]
