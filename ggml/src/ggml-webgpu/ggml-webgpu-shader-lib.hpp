@@ -601,14 +601,18 @@ struct ggml_webgpu_binary_pipeline_key_hash {
 
 struct ggml_webgpu_add_id_pipeline_key {
     bool inplace;
+    bool src_overlap;
 
-    bool operator==(const ggml_webgpu_add_id_pipeline_key & other) const { return inplace == other.inplace; }
+    bool operator==(const ggml_webgpu_add_id_pipeline_key & other) const {
+        return inplace == other.inplace && src_overlap == other.src_overlap;
+    }
 };
 
 struct ggml_webgpu_add_id_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_add_id_pipeline_key & key) const {
         size_t seed = 0;
         ggml_webgpu_hash_combine(seed, key.inplace);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -3191,9 +3195,10 @@ class ggml_webgpu_shader_lib {
         return binary_pipelines[key];
     }
 
-    webgpu_pipeline get_add_id_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_add_id_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
         ggml_webgpu_add_id_pipeline_key key = {};
         key.inplace                         = ggml_webgpu_tensor_equal(context.src0, context.dst);
+        key.src_overlap                     = !key.inplace && src_overlap;
 
         auto it = add_id_pipelines.find(key);
         if (it != add_id_pipelines.end()) {
@@ -3207,14 +3212,18 @@ class ggml_webgpu_shader_lib {
         if (key.inplace) {
             defines.push_back("INPLACE");
             variant += "_inplace";
+        } else if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
         }
 
         defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
 
-        auto processed              = preprocessor.preprocess(shader_src, defines);
-        auto pipeline_decisions     = std::make_shared<ggml_webgpu_generic_shader_decisions>();
-        pipeline_decisions->wg_size = context.max_wg_size;
-        pipeline_decisions->inplace = key.inplace;
+        auto processed                  = preprocessor.preprocess(shader_src, defines);
+        auto pipeline_decisions         = std::make_shared<ggml_webgpu_binary_shader_decisions>();
+        pipeline_decisions->wg_size     = context.max_wg_size;
+        pipeline_decisions->inplace     = key.inplace;
+        pipeline_decisions->src_overlap = key.src_overlap;
 
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = pipeline_decisions;
