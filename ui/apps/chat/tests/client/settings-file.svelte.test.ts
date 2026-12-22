@@ -1,4 +1,8 @@
-import { API_STORAGE_SETTINGS, CONFIG_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
+import {
+	API_STORAGE_SETTINGS,
+	CONFIG_LOCALSTORAGE_KEY,
+	SETTING_CONFIG_DEFAULT
+} from '#lib/constants/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,22 +76,32 @@ describe('settings in ui.json', () => {
 		});
 	});
 
-	it("keeps the file's settings when the admin defaults of /props come after it", async () => {
+	it('takes only what the file does not hold from admin defaults that come after it', async () => {
 		serveFile({ open: true, settings: { theme: 'light' } });
 		Object.defineProperty(serverStore, 'props', {
 			configurable: true,
 			get: () => ({
 				default_generation_settings: { params: {} },
-				ui_settings: { showMessageStats: false, theme: 'dark' }
+				ui_settings: {
+					enableMcp: !SETTING_CONFIG_DEFAULT.enableMcp,
+					mcpServers: '[{"id":"admin","url":"https://example.com/mcp"}]',
+					sendOnEnter: !SETTING_CONFIG_DEFAULT.sendOnEnter,
+					showMessageStats: !SETTING_CONFIG_DEFAULT.showMessageStats,
+					theme: 'dark'
+				}
 			})
 		});
 
 		await settingsStore.syncWithFile();
-		const stats = settingsStore.config.showMessageStats;
-
 		settingsStore.syncWithServerDefaults();
 
-		expect(settingsStore.config.theme).toBe('light');
-		expect(settingsStore.config.showMessageStats).toBe(stats);
+		expect(settingsStore.config).toMatchObject({
+			// the file has no say in these, so a new browser takes them from the admin
+			enableMcp: !SETTING_CONFIG_DEFAULT.enableMcp,
+			mcpServers: '[{"id":"admin","url":"https://example.com/mcp"}]',
+			sendOnEnter: !SETTING_CONFIG_DEFAULT.sendOnEnter,
+			showMessageStats: SETTING_CONFIG_DEFAULT.showMessageStats,
+			theme: 'light'
+		});
 	});
 });

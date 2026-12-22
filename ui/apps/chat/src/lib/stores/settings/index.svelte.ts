@@ -67,6 +67,8 @@ class SettingsStore {
 	private fileSettings: Record<string, unknown> = {};
 	private fileTimer: ReturnType<typeof setTimeout> | undefined;
 	private fileWrites = 0;
+	/** The settings ui.json holds came from it, so the server's ui_settings defaults leave them alone */
+	private isFileApplied = false;
 
 	// True until a config exists in localStorage; gates the one-time
 	// application of server ui_settings defaults for new users.
@@ -349,6 +351,8 @@ class SettingsStore {
 			for (const [key, value] of Object.entries(uiSettings)) {
 				if (value === undefined || this.userOverrides.has(key)) continue;
 
+				if (this.isFileApplied && FILE_KEYS.includes(key)) continue;
+
 				if (getConfigValue(this.config, key) !== getConfigValue(SETTING_CONFIG_DEFAULT, key)) {
 					continue;
 				}
@@ -451,8 +455,7 @@ class SettingsStore {
 	/** The file's settings in place of this browser's: a key the file doesn't hold is at its default */
 	private applyFileSettings(settings: Record<string, unknown>) {
 		this.fileSettings = settings;
-		// the admin's defaults are for a browser with no settings of its own
-		this.isFirstVisit = false;
+		this.isFileApplied = true;
 
 		for (const key of FILE_KEYS) {
 			const inFile = key in settings;
