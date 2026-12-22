@@ -168,18 +168,18 @@ The backend extracts or requantizes each quantized GGUF tensor when it builds th
 All devices:
 
 - `FP16` and `BF16` tensors are used as they are.
-- A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`. On GPU `Q5_0`, `Q5_1` and `Q8_0` keep their layout, with both `_all` options selecting `Q8_0_C` for `Q8_0`.
+- A quantized token embedding (`token_embd.weight`) and output weight (`output.weight`) are converted to `Q8_0_C`, except `Q2_0`. On GPU `Q5_0`, `Q5_1` and `Q8_0` keep their layout by default. `q4_asym64_all` selects `Q8_0_C` for `Q8_0`.
 - `Q2_0` tensors stay 2-bit, with one scale per 64 weights, also for the token embedding and output weight. A `Q2_0` tensor that stores each scale twice (from a group-128 checkpoint) loads at group 128. On the GPU, the graph unpacks `Q2_0` weights to 4 bits (twice the memory), except ternary group-128 weights, because the GPU plugin's 2-bit matmul fails in multi-token graphs.
 - `MXFP4` MoE expert tensors stay packed, with one E8M0 scale per 32 weights, on the CPU and the NPU. On the GPU they are converted to i4, or split into planes with `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`: see [MXFP4 expert weights](#mxfp4-expert-weights).
 
 CPU and GPU:
 
-- By default, dense `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout. `q4_sym128_all` and `q4_asym64_all` requantize `Q4_K` and convert dense `Q8_0` to `Q8_0_C`. `q4_asym64_all` also converts `Q5_0` and `Q5_1` to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). Requantization starts from the GGUF values.
+- By default, dense `Q4_0`, `Q4_1`, `Q4_K` and `Q8_0` tensors keep their layout. `q4_asym64_all` converts `Q4_K`, `Q5_0` and `Q5_1` to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64) and dense `Q8_0` to `Q8_0_C`. Requantization starts from the GGUF values.
 - By default, `Q5_0` and `Q5_1` tensors become 8-bit values with the same scales per 32 weights (`Q5_1` also keeps its zero points).
 - `Q5_K` and `Q6_K` tensors are converted to `Q8_0_C`. `GGML_OPENVINO_REQUANT_KQUANT` selects a 4-bit layout instead, or `native`, which keeps 8-bit values with the scales per 32 (`Q5_K`) or 16 (`Q6_K`) weights. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
-- `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_sym128_all` gives `Q4_0_128` and `q4_asym64_all` gives `Q4_1_64`.
-- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `q4_sym128_all` gives `Q4_0_128` (`Q8_0_C` for `IQ4_NL` rows whose width is not a multiple of 128). `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
-- For MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`, `q4_sym128` and `q4_sym128_all` give `Q4_0_64`. `q4_asym64` and `q4_asym64_all` give `Q4_1_64`. Row widths that are not multiples of 64 use `Q8_0_C`. The GPU expert rules below take precedence.
+- `Q3_K` tensors keep their values (in [-4, 3], stored as 4-bit) with one scale per 16 weights. `q4_asym64_all` gives `Q4_1_64`.
+- `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` tensors are converted to `Q4_1_64` (`Q8_0_C` when the row width is not a multiple of 64). `native` keeps the exact 8-bit values from the lookup tables, with one scale per 32 weights.
+- For MoE expert tensors in `Q5_0`, `Q5_1` or `Q8_0`, `q4_asym64` and `q4_asym64_all` give `Q4_1_64`. Row widths that are not multiples of 64 use `Q8_0_C`. The GPU expert rules below take precedence.
 
 GPU:
 
@@ -199,7 +199,7 @@ NPU:
 Layout names:
 
 - `Q8_0_C`: 8-bit, one scale per row.
-- `Q4_0_128` and `Q4_0_64`: 4-bit, symmetric, one scale per 128 or 64 weights.
+- `Q4_0_128`: 4-bit, symmetric, one scale per 128 weights.
 - `Q4_0_C`: 4-bit, symmetric, one scale per row.
 - `Q4_1_64`: 4-bit, asymmetric, one scale and one zero point per 64 weights.
 

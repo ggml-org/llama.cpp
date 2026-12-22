@@ -406,11 +406,8 @@ Notes:
   - `device_f32`: on the device, with the angle in f32. For long prompts on the GPU.
 - `GGML_OPENVINO_REQUANT_KQUANT` values:
   - `q4_asym64`: `Q6_K` and `Q5_K` to `Q4_1_64` (4-bit, asymmetric, group size 64). It does not compile on the GPU. Use `q4_asym64_all` there.
-  - `q4_asym64_all`: also `Q4_K`, `Q5_1`, `Q5_0` and `Q3_K`. Recommended for Qwen3.6-35B-A3B `Q4_K_M`. Rows whose width is not a multiple of 64 use `Q8_0_C`.
-  - `q4_sym128`: `Q6_K` and `Q5_K` to `Q4_0_128` (4-bit, symmetric, group size 128).
-  - `q4_sym128_all`: also `Q4_K`, `Q3_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S`. `IQ4_NL` rows whose width is not a multiple of 128 use `Q8_0_C`.
-  - `native`: no requantization. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
-  - Both `_all` options use `Q8_0_C` for dense `Q8_0` on CPU and GPU. On GPU, `Q8_0` routed experts with rows that fit groups of 64 use `Q4_1_64`. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
+  - `q4_asym64_all`: also converts `Q4_K`, `Q5_1`, `Q5_0` and `Q3_K` to `Q4_1_64`. Dense `Q8_0` and rows that cannot fit groups of 64 use `Q8_0_C`. On GPU, aligned `Q8_0` routed experts use `Q4_1_64`. Recommended for Qwen3.6-35B-A3B `Q4_K_M`. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
+  - `native`: keeps the original K-quant and IQ layouts outside the GPU expert path. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `GGML_OPENVINO_EXACT_ZERO_POINT`: the asymmetric weights are `Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `native`. MoE expert weights that keep their GGUF layout always use the exact zero point. Requantized weights keep an integer zero point, for example the `Q4_1_64` MoE experts on the GPU (see [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts)).
 - `GGML_OPENVINO_ZP_CORRECTION`: the same asymmetric weights, dense ones only, where `MUL_MAT` reads the weight directly. A `GET_ROWS` of the weight (a tied token embedding) keeps the integer zero point. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
 

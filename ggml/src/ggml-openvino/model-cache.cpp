@@ -448,7 +448,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 24 loads MXFP4 MoE experts as i4 on GPU (were raw blocks on the CPU).
     // Version 25 fuses the gpt-oss MoE block into MOECompressed on GPU.
     // Version 26 keeps Q8_0 at channel-wise INT8 under q4_asym64_all.
-    // Version 27 applies the expert and non-expert Q8_0 layouts to both _all policies.
+    // Version 27 restores group-64 INT4 for aligned Q8_0 experts under q4_asym64_all.
     h = fnv1a_u64(h, 27);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {

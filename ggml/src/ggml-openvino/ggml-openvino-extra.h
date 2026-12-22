@@ -17,7 +17,7 @@
 // Requantization target formats. Q4_0_* and Q8_0_C are symmetric: signed i4/i8 weights and no zero point.
 // Q4_1_64 is asymmetric: u4 weights with a scale and an integer zero point per group of 64.
 // The model cache key hashes these values (utils.cpp), so do not change them.
-enum class ExtraQuantType { F16 = 0, Q4_0_C = 1, Q4_0_128 = 3, Q4_0_64 = 4, Q8_0_C = 5, Q4_1_64 = 7 };
+enum class ExtraQuantType { F16 = 0, Q4_0_C = 1, Q4_0_128 = 3, Q8_0_C = 5, Q4_1_64 = 7 };
 
 ov::Core & ov_singleton_core();
 

@@ -149,7 +149,7 @@ constexpr env_var env_vars[] = {
     // One of a fixed set of values
     {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise|int8"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
-    {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
+    {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_asym64|q4_asym64_all|native"},
     {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
     // Numbers
     {"GGML_OPENVINO_PREFILL_CHUNK_SIZE", env_type::INT},
@@ -1180,16 +1180,15 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     auto is_opt = [rq](const char * name) {
         return rq && strcmp(rq, name) == 0;
     };
-    const bool sym128_all = is_opt("q4_sym128_all");
     const bool asym64_all = is_opt("q4_asym64_all");
     const bool expert = is_moe_expert(tensor);
-    if ((sym128_all || asym64_all) && tensor->type == GGML_TYPE_Q8_0 && !expert && !ggml_openvino_is_npu()) {
+    if (asym64_all && tensor->type == GGML_TYPE_Q8_0 && !expert && !ggml_openvino_is_npu()) {
         return ExtraQuantType::Q8_0_C;
     }
 
     const bool is_token_embd = strncmp(tensor->name, "token_embd.weight", 17) == 0;
     const bool is_output = strncmp(tensor->name, "output.weight", 13) == 0;
-    // Q8_0_C keeps one scale per row: an 8-bit table with a scale per 32 weights loses accuracy there
+    // The GPU can use these layouts directly for embeddings and output.
     if ((is_token_embd || is_output) && ggml_openvino_is_gpu() && is_8bit_layout(tensor->type)) {
         return std::nullopt;
     }
@@ -1213,21 +1212,14 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // (an f16 scale plus an f16 zero point per 32 weights = 0.125 B/weight of metadata).
     // Decode of a large model is bandwidth-bound, so both cost throughput.
     //
-    // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead. Names are
-    // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
-    // is the group size. Embedding and output have separate rules above.
-    //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
-    //   q4_sym128_all  and Q4_K too, which drops its per-32 zero point
+    // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead.
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
     //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q3_K/Q5_1/Q5_0 -> Q4_1_64
-    //   native         no requantization at all (keep Q6_K/Q5_K as they are)
-    //
-    // Both _all policies use Q8_0_C for non-expert Q8_0 weights.
-    const bool sym128 = is_opt("q4_sym128");
+    //   native         keep the original K-quant and IQ layouts outside the GPU expert path
     const bool asym64 = is_opt("q4_asym64");
     // A group of 64 must fit within each row; other widths keep channel-wise INT8.
-    auto group64 = [tensor](ExtraQuantType type) {
-        return tensor->ne[0] % 64 == 0 ? type : ExtraQuantType::Q8_0_C;
+    auto group64 = [tensor]() {
+        return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
     };
 
     // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
@@ -1239,36 +1231,18 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         return ExtraQuantType::Q4_1_64;
     }
 
-    if (tensor->type == GGML_TYPE_Q4_K) {
-        if (sym128_all) {
-            return ExtraQuantType::Q4_0_128;
-        }
-        if (asym64_all) {
-            return ExtraQuantType::Q4_1_64;
-        }
+    if (asym64_all && tensor->type == GGML_TYPE_Q4_K) {
+        return ExtraQuantType::Q4_1_64;
     }
     if (asym64_all && (tensor->type == GGML_TYPE_Q5_0 || tensor->type == GGML_TYPE_Q5_1)) {
-        return group64(ExtraQuantType::Q4_1_64);
+        return group64();
     }
-    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0/Q5_0 are the expert-side
-    // equivalent of Q6_K/Q5_K: kept at 8 bits by default while the rest of the model is at 4
-    // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
-    // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
-    // (704/64 = 11) and 128 does not.
-    if (expert && is_8bit_layout(tensor->type)) {
-        if (sym128 || sym128_all) {
-            return group64(ExtraQuantType::Q4_0_64);
-        }
-        if (asym64 || asym64_all) {
-            return group64(ExtraQuantType::Q4_1_64);
-        }
+    if ((asym64 || asym64_all) && expert && is_8bit_layout(tensor->type)) {
+        return group64();
     }
     switch (tensor->type) {
     case GGML_TYPE_Q6_K:
     case GGML_TYPE_Q5_K:
-        if (sym128 || sym128_all) {
-            return ExtraQuantType::Q4_0_128;
-        }
         if (asym64 || asym64_all) {
             return ExtraQuantType::Q4_1_64;
         }
@@ -1277,25 +1251,18 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         }
         return ExtraQuantType::Q8_0_C;
     case GGML_TYPE_Q3_K:
-        if (sym128_all) {
-            return ExtraQuantType::Q4_0_128;
-        }
         if (asym64_all) {
-            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+            return group64();
         }
         return std::nullopt;
     case GGML_TYPE_IQ3_XXS:
     case GGML_TYPE_IQ3_S:
     case GGML_TYPE_IQ4_XS:
     case GGML_TYPE_IQ4_NL:
-        // IQ4_NL rows can be a multiple of 32 only
-        if (sym128_all) {
-            return tensor->ne[0] % 128 == 0 ? ExtraQuantType::Q4_0_128 : ExtraQuantType::Q8_0_C;
-        }
         // Unpacked, these weights are exact but take 8 bits each (i8 + one scale per 32). Q4_1_64 keeps 4 bits:
         // less memory and faster decoding, at a small accuracy cost. GGML_OPENVINO_REQUANT_KQUANT=native keeps i8.
         if (!is_opt("native")) {
-            return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+            return group64();
         }
         return std::nullopt;
     default:
@@ -1402,11 +1369,6 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
             layout.is_u4 = true;
             layout.weights_per_block = 64;
             layout.is_symmetric = false;
-            break;
-        case ExtraQuantType::Q4_0_64:
-            layout.is_u4 = true;
-            layout.weights_per_block = 64;
-            layout.is_symmetric = true;
             break;
         case ExtraQuantType::Q4_0_C:
             layout.is_u4 = true;
