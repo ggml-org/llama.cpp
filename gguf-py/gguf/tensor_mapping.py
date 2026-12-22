@@ -7,6 +7,8 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
+
         # Token embeddings
         MODEL_TENSOR.TOKEN_EMBD: (
             "gpt_neox.embed_in",                         # gptneox
@@ -69,6 +71,7 @@ class TensorNameMap:
             "model.embedding_norm",       # lfm2
             "model.embed_tokens.embed_norm", # inkling2
             "model.embed_norm",           # inkling2
+            "model.norm_emb",             # quark
         ),
 
         # Position embeddings
@@ -3511,6 +3514,59 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.NEMOCHONK: {
+            MODEL_TENSOR.HC_ATTN_READ:     ("layers.{bid}.attention_connection.reader.read_logit",),
+            MODEL_TENSOR.HC_ATTN_WRITE:    ("layers.{bid}.attention_connection.writer.write_logit",),
+            MODEL_TENSOR.HC_ATTN_MIX:      ("layers.{bid}.attention_connection.writer.discount.retention_logit",),
+            MODEL_TENSOR.HC_FFN_READ:      ("layers.{bid}.ffn_connection.reader.read_logit",),
+            MODEL_TENSOR.HC_FFN_WRITE:     ("layers.{bid}.ffn_connection.writer.write_logit",),
+            MODEL_TENSOR.HC_FFN_MIX:       ("layers.{bid}.ffn_connection.writer.discount.retention_logit",),
+            MODEL_TENSOR.HC_MOE_READ:      ("layers.{bid}.shortcut_moe_reader.read_logit",),
+            MODEL_TENSOR.FFN_PRE_EXP_NORM: ("layers.{bid}.shortcut_moe_pre_norm",),
+            MODEL_TENSOR.ATTN_GATE:        ("layers.{bid}.attention.wo_gate",),
+            MODEL_TENSOR.SSM_ALPHA:        ("layers.{bid}.attention.w_decay",),
+            MODEL_TENSOR.SSM_BETA:         ("layers.{bid}.attention.w_beta",),
+            MODEL_TENSOR.SSM_A:            ("layers.{bid}.attention.decay.A_log",),
+            MODEL_TENSOR.SSM_DT:           ("layers.{bid}.attention.decay.dt_bias",),
+            MODEL_TENSOR.SSM_NORM:         ("layers.{bid}.attention.o_norm",),
+            MODEL_TENSOR.SSM_CONV1D:       ("layers.{bid}.attention.conv1d",),
+            MODEL_TENSOR.INDEXER_ATTN_Q_B: ("layers.{bid}.attention.indexer.wq_b",),
+            MODEL_TENSOR.INDEXER_ATTN_K:   ("layers.{bid}.attention.indexer.wk",),
+            MODEL_TENSOR.INDEXER_PROJ:     ("layers.{bid}.attention.indexer.weights_proj",),
+            MODEL_TENSOR.INDEXER_K_NORM:   ("layers.{bid}.attention.indexer.k_norm",),
+            MODEL_TENSOR.INDEXER_Q_NORM:   ("layers.{bid}.attention.indexer.q_input_norm",),
+            MODEL_TENSOR.FFN_UP:           ("layers.{bid}.ffn.ffn.w1",),
+            MODEL_TENSOR.FFN_DOWN:         ("layers.{bid}.ffn.ffn.w2",),
+            MODEL_TENSOR.FFN_UP_SHEXP:     ("layers.{bid}.shared_experts.w1",),
+            MODEL_TENSOR.MOE_LATENT_DOWN:  ("layers.{bid}.routed_expert_down_proj",),
+            MODEL_TENSOR.MOE_LATENT_UP:    ("layers.{bid}.routed_expert_up_proj",),
+            MODEL_TENSOR.FFN_ROUTED_NORM:  ("layers.{bid}.routed_expert_norm",),
+            MODEL_TENSOR.FFN_EXP_PROBS_B:  ("layers.{bid}.router_biases",),
+        },
+        # local layers keep their attention under mixer.swa, global layers directly under mixer
+        # kv_proj and w_gate_up are split by the converter
+        MODEL_ARCH.QUARK: {
+            MODEL_TENSOR.ATTN_NORM:             ("model.layers.{bid}.norm_mix",),
+            MODEL_TENSOR.ATTN_POST_NORM:        ("model.layers.{bid}.post_mix",),
+            MODEL_TENSOR.FFN_NORM:              ("model.layers.{bid}.norm_mlp",),
+            MODEL_TENSOR.FFN_POST_NORM:         ("model.layers.{bid}.post_mlp",),
+            MODEL_TENSOR.ATTN_Q:                ("model.layers.{bid}.mixer.swa.q_proj", "model.layers.{bid}.mixer.q_proj"),
+            MODEL_TENSOR.ATTN_K:                ("model.layers.{bid}.mixer.swa.k_proj", "model.layers.{bid}.mixer.k_proj"),
+            MODEL_TENSOR.ATTN_V:                ("model.layers.{bid}.mixer.swa.v_proj", "model.layers.{bid}.mixer.v_proj"),
+            MODEL_TENSOR.ATTN_OUT:              ("model.layers.{bid}.mixer.swa.o_proj", "model.layers.{bid}.mixer.o_proj"),
+            MODEL_TENSOR.ATTN_Q_NORM:           ("model.layers.{bid}.mixer.swa.q_norm", "model.layers.{bid}.mixer.q_norm"),
+            MODEL_TENSOR.ATTN_K_NORM:           ("model.layers.{bid}.mixer.swa.k_norm", "model.layers.{bid}.mixer.k_norm"),
+            MODEL_TENSOR.ATTN_SINKS:            ("model.layers.{bid}.mixer.swa.sink",),
+            MODEL_TENSOR.ATTN_VALUE_RES_Z:      ("model.layers.{bid}.mixer.swa.mgvr.w_z", "model.layers.{bid}.mixer.mgvr.w_z"),
+            MODEL_TENSOR.ATTN_VALUE_RES_LAMBDA: ("model.layers.{bid}.mixer.swa.mgvr.lam", "model.layers.{bid}.mixer.mgvr.lam"),
+            MODEL_TENSOR.SHORTCONV_CONV:        ("model.layers.{bid}.mixer.conv.conv",),
+            MODEL_TENSOR.SHORTCONV_INPROJ:      ("model.layers.{bid}.mixer.conv.in_proj",),
+            MODEL_TENSOR.SHORTCONV_OUTPROJ:     ("model.layers.{bid}.mixer.conv.out_proj",),
+            MODEL_TENSOR.LOCAL_MIX:             ("model.layers.{bid}.mixer.mix",),
+            MODEL_TENSOR.FFN_GATE:              ("model.layers.{bid}.mlp.gate_proj",),
+            MODEL_TENSOR.FFN_UP:                ("model.layers.{bid}.mlp.up_proj",),
+            MODEL_TENSOR.FFN_DOWN:              ("model.layers.{bid}.mlp.w_down",),
+        },
         MODEL_ARCH.ZAYA1: {
             MODEL_TENSOR.ATTN_Q:        ("model.layers.{bid}.self_attn.qkv_proj.q_proj",),
             MODEL_TENSOR.ATTN_K:        ("model.layers.{bid}.self_attn.qkv_proj.k_proj",),
@@ -3619,10 +3675,9 @@ class TensorNameMap:
             self.mapping[tensor_name] = (tensor, tensor_name)
             for key in keys:
                 self.mapping[key] = (tensor, tensor_name)
-        if arch in self.arch_block_mappings_cfg:
-            self.block_mappings_cfg.update(self.arch_block_mappings_cfg[arch])
+        block_mappings = self.block_mappings_cfg | self.arch_block_mappings_cfg.get(arch, {})
         for bid in range(n_blocks):
-            for tensor, keys in self.block_mappings_cfg.items():
+            for tensor, keys in block_mappings.items():
                 if tensor not in MODEL_TENSORS[arch]:
                     continue
 

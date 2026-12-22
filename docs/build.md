@@ -441,28 +441,18 @@ On Linux it is possible to use unified memory architecture (UMA) to share main m
 
 This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1200, gfx1201) through the HRX runtime. The backend is experimental. Kernels are written in Loom and compiled for the GPU at first use, so ROCm is not required.
 
-Build and install the HRX SDK v0.2.0 from the [hrx-system release](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) source:
+The backend statically links the HRX runtime and Loom compiler. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
+
+Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
 
 ```bash
-curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz
-cd hrx-system-0.2.0
-python3 dev.py cmake setup
-source .venv/bin/activate
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
-      -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
-cmake --build build --target hrx hrx-info loomc_shared loom-link
-cmake --install build --prefix /path/to/hrx-sdk --component HrxPublicDist
-cmake --install build --prefix /path/to/hrx-sdk --component IREETool-loom-link
+cmake -B build -DGGML_HRX=ON
+cmake --build build --config Release -j4
 ```
 
-The HRX build converts the Loom kernels to `.loomb` files with `loom-link`. It looks for `loom-link` in the `bin` directory of the SDK. Set `GGML_HRX_LOOM_LINK` to use another path.
+To use a local copy of HRX, pass `-DGGML_HRX_SOURCE_DIR=/path/to/hrx-system` or set the `GGML_HRX_SOURCE_DIR` environment variable. To use HRX's pinned developer tools, run `python3 dev.py cmake setup` and `source .venv/bin/activate` in that directory before configuring llama.cpp. Creating the virtual environment requires Python 3.12.
 
-Then build llama.cpp with:
-
-```bash
-cmake -B build -DGGML_HRX=ON -DCMAKE_PREFIX_PATH=/path/to/hrx-sdk
-cmake --build build --config Release
-```
+The build compiles `loom-link` from the same sources and uses it to embed the Loom kernels as `.loomb` data.
 
 The devices are named `HRX0`, `HRX1`, ... Use `--list-devices` to show them and `--device HRX0` to select one.
 

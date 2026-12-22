@@ -632,6 +632,8 @@ struct common_params {
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
+    std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+
     // parameters set by the user, which moe_cache_fit keeps
     struct {
         bool load_mode     = false;
@@ -681,6 +683,7 @@ struct common_params {
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+    bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -990,9 +993,15 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// what the user edits: ${XDG_CONFIG_HOME:-~/.config}/llama (%APPDATA%\llama on windows)
 std::filesystem::path fs_get_config_directory();
+// the config directory of older builds, to migrate from: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp (%APPDATA%\llama.cpp on windows)
+std::filesystem::path fs_get_legacy_config_directory();
+// what llama writes on its own: $LLAMA_HOME, else ~/.llama (%LOCALAPPDATA%\llama on windows)
+std::filesystem::path fs_get_data_directory();
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
+// owner_only: other users cannot read the file (no effect on windows)
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only = false);
 
 //
 // TTY utils

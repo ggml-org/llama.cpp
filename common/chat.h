@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,9 +29,19 @@ struct autoparser;
 struct common_chat_params;
 struct common_chat_template;
 
-// Builds the prompt and parser for a template that has a dedicated handler (see common/parsers)
-using common_chat_params_init_fn = common_chat_params (*)(const common_chat_template & tmpl,
-                                                          const autoparser::generation_params & inputs);
+// Base class for dedicated chat template dialects (see common/parsers).
+struct common_chat_dialect {
+    virtual ~common_chat_dialect() = default;
+
+    virtual const char * name() const = 0;
+
+    virtual common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const = 0;
+
+    // Adjusts inferred template capabilities when a template does not encode them directly.
+    virtual void adjust_caps(chat_template_caps & /* caps */) const {}
+};
 
 struct common_chat_tool_call {
     std::string name;
@@ -63,10 +74,10 @@ struct common_chat_template {
     std::string eos_tok;
     std::string src;
     chat_template_caps caps;
-    // Dedicated handler picked once from the source, null when the differential autoparser is used
-    common_chat_params_init_fn params_init = nullptr;
+    // Dedicated dialect picked once from the template, null when the differential autoparser is used
+    std::unique_ptr<common_chat_dialect> dialect;
 
-    // Differential analysis, run once here when there is no dedicated handler. Null when there
+    // Differential analysis, run once here when there is no dedicated dialect. Null when there
     // is one, or when the analysis failed, in which case analysis_error says why.
     std::unique_ptr<autoparser::autoparser> analysis;
     std::string analysis_error;
@@ -522,10 +533,6 @@ std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
     const autoparser::generation_params & inputs);
 
-std::optional<common_chat_params> common_chat_try_specialized_template(
-        const common_chat_template &          tmpl,
-        const autoparser::generation_params & params);
-
 
 // specialized per-task preset
 struct common_chat_prompt_preset {
@@ -535,6 +542,7 @@ struct common_chat_prompt_preset {
     bool has_context        = false; // the preset already handles the context, use preset.user
     bool media_first        = false; // the media goes before the user text
     bool needs_audio_length = false; // the user text depends on the audio length, call again with it
+    std::string assistant_prefix;    // start of the assistant turn, put in the prompt
 };
 
 // audio_length: in seconds, 0 if unknown
