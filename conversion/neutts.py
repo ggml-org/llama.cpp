@@ -44,7 +44,7 @@ def japanese(path):
         index = -1 - int(base[leaf])
         best = 32768
         for i in range(index >> 8, (index >> 8) + (index & 255)):
-            cost, off = struct.unpack_from("<hI", buf, start + 16*i + 6)
+            cost, off = struct.unpack_from("<hI", buf, start + 16 * i + 6)
             if cost >= best:
                 continue
             at = start + tokens + off
@@ -58,8 +58,11 @@ def japanese(path):
 
 
 def frontend(text, src, manifest):
-    from pypinyin import Style, lazy_pinyin
-    from pypinyin.constants import PHRASES_DICT, PINYIN_DICT
+    try:
+        from pypinyin import Style, lazy_pinyin  # ty: ignore[import-not-found]
+        from pypinyin.constants import PHRASES_DICT, PINYIN_DICT  # ty: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("NeuTTS conversion requires pypinyin. Run: python3 -m pip install pypinyin") from exc
 
     def pinyin(s):
         return " ".join(lazy_pinyin(s, style=Style.TONE3))
