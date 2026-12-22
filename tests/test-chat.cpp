@@ -5449,9 +5449,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
-    // Verify the throw path produces a readable error message, not std::out_of_range.
-    // #20424 introduced effective_input = generation_prompt + input, but the throw
-    // uses input.substr(result.end) where result.end is in effective_input space.
+    // Verify the throw path produces a readable error message, not std::out_of_range
+    // when generation_prompt is prepended to the parsed input (regression test for #20424).
     {
         if (!g_template_filter.empty() && std::string("models/templates/GLM-4.7-Flash.jinja").find(g_template_filter) != std::string::npos) {
             auto tmpls = common_chat_templates_ptr(
@@ -5475,8 +5474,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
             auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-            // generation_prompt is non-empty for thinking models, so result.end
-            // will be offset by generation_prompt.size() into effective_input space.
+            // generation_prompt is non-empty for thinking models, so error_pos
+            // is offset by generation_prompt.size() into the session's full input.
             assert(!params.generation_prompt().empty());
 
             std::string bad_input =
@@ -5498,7 +5497,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 got_runtime_error = true;
                 error_msg = e.what();
             }
-            GGML_ASSERT(!got_out_of_range && "throw path crashed with out_of_range (input.substr in effective_input space)");
+            GGML_ASSERT(!got_out_of_range && "throw path crashed with out_of_range");
             GGML_ASSERT(got_runtime_error  && "throw path should produce std::runtime_error with parse position");
         }
     }
@@ -9957,7 +9956,7 @@ static void test_chat_session() {
         assert_equals(true, echoed.msg().empty());
     }
 
-    // dialect names and polymorphic parser cloning across dedicated subclasses
+    // dialect names and copying sessions with shared parsers across dedicated subclasses
     {
         common_chat_session empty;
         assert_equals(std::string("Content-only"), empty.dialect());
