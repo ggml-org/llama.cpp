@@ -51,7 +51,7 @@ With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_A
 
 ## 1. Install FreeRKNPU Runtime
 
-The backend requires the `freerknpu` CMake package version `0.3.0` exactly. On Debian or Ubuntu, install the DRM headers first:
+The backend requires a compatible `freerknpu` 0.3.x CMake package, starting at 0.3.0. On Debian or Ubuntu, install the DRM headers first:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y libdrm-dev
