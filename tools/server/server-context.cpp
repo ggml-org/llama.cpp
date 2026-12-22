@@ -326,7 +326,9 @@ struct server_slot {
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
-    std::unique_ptr<const server_task> task_prev; // used for debugging
+    std::unique_ptr<const server_task> task_prev;
+    bool can_replay_chat = false;
+    bool can_continue_chat = false;
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
@@ -422,6 +424,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        can_replay_chat = false;
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -2199,6 +2202,139 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // Only splice at token boundaries. Never match a control token by its spelling.
+    size_t chat_suffix_start(const server_slot & slot, const server_task & task, size_t end) const {
+        const auto & cached = slot.prompt.tokens;
+        const auto & reply = task.continuation->reply;
+        auto match = [&](llama_token token, size_t & offset) {
+            const auto attr = llama_vocab_get_attr(vocab, token);
+            if (attr != LLAMA_TOKEN_ATTR_NORMAL && attr != LLAMA_TOKEN_ATTR_BYTE) {
+                return false;
+            }
+            const auto piece = common_token_to_piece(vocab, token);
+            if (piece.empty() || reply.compare(offset, piece.size(), piece) != 0) {
+                return false;
+            }
+            offset += piece.size();
+            return true;
+        };
+
+        size_t offset = 0;
+        for (size_t i = slot.task_prev->tokens.size(); i < cached.size(); ++i) {
+            if (!match(cached[i], offset)) {
+                return 0;
+            }
+        }
+        // The last sampled token has not been decoded into the KV cache yet.
+        const bool append_last = !llama_vocab_is_eog(vocab, slot.sampled);
+        if ((append_last && !match(slot.sampled, offset)) || offset != reply.size()) {
+            return 0;
+        }
+
+        offset = 0;
+        while (offset < reply.size() && end < task.tokens.size()) {
+            if (!match(task.tokens[end++], offset)) {
+                return 0;
+            }
+        }
+        if (offset != reply.size() || end == task.tokens.size() ||
+                cached.size() + append_last + (task.tokens.size() - end) >= (size_t) slot.n_ctx) {
+            return 0;
+        }
+
+        return end;
+    }
+
+    // Resolve the input IDs before scoring slots. A retry must use the previous input without its sampled reply.
+    void resolve_chat_tokens(server_task & task) const {
+        const server_slot * replay = nullptr;
+        const server_slot * best = nullptr;
+        size_t best_end = 0;
+        size_t best_cost = task.tokens.size();
+        size_t canonical_cost = task.tokens.size();
+        const int pinned = task.id_slot == -1 ? -1 : (int) (task.id_slot % slots.size());
+        const float threshold = pinned == -1 ? slot_sched.slot_prompt_similarity : 0.0f;
+
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PREEMPTED) {
+                return; // the scheduler will defer this task
+            }
+            if (slot.is_processing() || (pinned != -1 && slot.id != pinned)) {
+                continue;
+            }
+
+            const auto & cached = slot.prompt.tokens;
+            if (cached.has_mtmd || !slot.prompt.lora.empty()) {
+                continue;
+            }
+            const size_t common = cached.get_common_prefix(task.tokens);
+            if (common > threshold * task.tokens.size()) {
+                canonical_cost = std::min(canonical_cost, task.tokens.size() - common);
+            }
+
+            const auto & prev = slot.task_prev;
+            if (!slot.can_replay_chat || !prev || prev->params.chat_format != task.params.chat_format ||
+                    cached.get_common_prefix(prev->tokens) != prev->tokens.size()) {
+                continue;
+            }
+            const auto & original = prev->canonical_prompt ? *prev->canonical_prompt : prev->tokens;
+            if (task.tokens.get_common_prefix(original) != original.size()) {
+                continue;
+            }
+            if (task.tokens.size() == original.size()) {
+                if (!replay || slot.t_last_used > replay->t_last_used) {
+                    replay = &slot;
+                }
+                continue;
+            }
+            if (replay || !slot.can_continue_chat || slot.sampled == LLAMA_TOKEN_NULL ||
+                    cached.size() <= prev->tokens.size() || common == cached.size()) {
+                continue;
+            }
+
+            const size_t end = chat_suffix_start(slot, task, original.size());
+            if (!end) {
+                continue;
+            }
+            const size_t cost = task.tokens.size() - end + !llama_vocab_is_eog(vocab, slot.sampled);
+            if (cached.size() <= threshold * (cached.size() + cost)) {
+                continue;
+            }
+            if (!best || cost < best_cost || (cost == best_cost && slot.t_last_used > best->t_last_used)) {
+                best_cost = cost;
+                best_end = end;
+                best = &slot;
+            }
+        }
+
+        // Only materialize the winning sequence. Prefer canonical encoding on equal prefill cost.
+        server_tokens candidate;
+        if (replay) {
+            if (!replay->task_prev->canonical_prompt) {
+                return;
+            }
+            candidate = replay->task_prev->tokens.clone();
+        } else {
+            if (!best || best_cost >= canonical_cost) {
+                return;
+            }
+            auto ids = best->prompt.tokens.get_tokens();
+            if (!llama_vocab_is_eog(vocab, best->sampled)) {
+                ids.push_back(best->sampled);
+            }
+            const auto & input = task.tokens.get_tokens();
+            ids.insert(ids.end(), input.begin() + best_end, input.end());
+            candidate = server_tokens(ids, false);
+            if (candidate.detokenize(ctx_tgt, true) != task.tokens.detokenize(ctx_tgt, true)) {
+                return;
+            }
+        }
+
+        task.canonical_prompt = std::make_unique<server_tokens>(std::move(task.tokens));
+        task.tokens = std::move(candidate);
+        task.params.message_spans = task.tokens.find_message_spans(task.continuation->delimiters);
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -2675,6 +2811,9 @@ private:
         res->id_slot = slot.id;
 
         res->index = slot.task->index;
+
+        slot.can_replay_chat = slot.task->can_reuse_chat && slot.lora.empty() && !slot.truncated;
+        slot.can_continue_chat = slot.stop == STOP_TYPE_EOS || slot.stop == STOP_TYPE_LIMIT_TOKEN;
 
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
@@ -3305,7 +3444,12 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto lora = get_task_lora(task);
+                    if (task.continuation && lora.empty() && !slots.empty() &&
+                            (task.id_slot != -1 || slot_sched.slot_prompt_similarity > 0.0f)) {
+                        resolve_chat_tokens(task);
+                    }
+                    const auto plan = slot_sched.select(get_slot_infos(), task, lora, prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3340,6 +3484,9 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    task.continuation.reset();
+                    slot->can_replay_chat = false;
+
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3607,6 +3754,7 @@ private:
                         }
 
                         slot->prompt.clear();
+                        slot->can_replay_chat = false;
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
@@ -5813,6 +5961,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
+
+            // A tool result can arrive after the client drops the tool definitions.
+            // Exclude both sides of a match, including tool activity earlier in the history.
+            if (params.cache_reuse_chat && res_type == TASK_RESPONSE_TYPE_OAI_CHAT && task.params.cache_prompt &&
+                    task.params.n_cmpl == 1 && !ctx_server.mctx && !ctx_server.is_enc_dec &&
+                    !data.contains("tools") && !data.contains("tool_calls") && data.contains("messages")) {
+                const auto & messages = data.at("messages");
+                task.can_reuse_chat = messages.is_array() && std::none_of(messages.begin(), messages.end(), [](const json & msg) {
+                    return msg.contains("tool_calls") || json_value(msg, "role", std::string()) == "tool";
+                });
+                if (task.can_reuse_chat && messages.size() >= 2 && json_value(messages.back(), "role", std::string()) == "user") {
+                    const auto & reply = messages.at(messages.size() - 2);
+                    if (json_value(reply, "role", std::string()) == "assistant" && reply.contains("content") && reply.at("content").is_string()) {
+                        task.continuation = std::make_unique<server_task::chat_continuation>();
+                        task.continuation->reply      = reply.at("content").get<std::string>();
+                        task.continuation->delimiters = chat_session.message_delimiters();
+                    }
+                }
+            }
+
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
