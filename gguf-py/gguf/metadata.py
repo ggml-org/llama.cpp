@@ -117,6 +117,7 @@ class Metadata:
         metadata.quantized_by    = metadata_override.get(Keys.General.QUANTIZED_BY,    metadata.quantized_by)
 
         metadata.size_label      = metadata_override.get(Keys.General.SIZE_LABEL,      metadata.size_label)
+        metadata.license         = metadata_override.get(Keys.General.LICENSE,         metadata.license)
         metadata.license_name    = metadata_override.get(Keys.General.LICENSE_NAME,    metadata.license_name)
         metadata.license_link    = metadata_override.get(Keys.General.LICENSE_LINK,    metadata.license_link)
 
