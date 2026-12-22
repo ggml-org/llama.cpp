@@ -5443,11 +5443,18 @@ void ggml_gemm_q4_K_8x8_q8_K(int                        n,
                         for (int sb = 0; sb < QK_K / 64; sb++) {
                             // Need scales for the low and high nibbles
                             // 2 * 12 = 24 bytes per subblock, 4 sbs -> 4 * 24 = 96 bytes total
-                            int8_t    q4sb_scales[2][8];
-                            svint16_t q4sb_mins_0, q4sb_mins_1;
-                            
-                            decode_q_Kx8_6bit_scales_sve(&q4_ptr[b].scales[sb * 24 + 0 * 12], &q4sb_mins_0, q4sb_scales[0]);
-                            decode_q_Kx8_6bit_scales_sve(&q4_ptr[b].scales[sb * 24 + 1 * 12], &q4sb_mins_1, q4sb_scales[1]);
+                            int8_t q4sb_scales[2][8];
+                            int8_t q4sb_mins[2][8];
+
+                            decode_q_Kx8_6bit_scales_sve(&q4_ptr[b].scales[sb * 24 + 0 * 12], q4sb_mins[0], q4sb_scales[0]);
+                            decode_q_Kx8_6bit_scales_sve(&q4_ptr[b].scales[sb * 24 + 1 * 12], q4sb_mins[1], q4sb_scales[1]);
+
+                            // mins 0..3 and 4..7 of each half, widened to s32
+                            const svbool_t  pg_mins        = svptrue_pat_b32(SV_VL4);
+                            const svint32_t q4sb_mins_0_lo = svld1sb_s32(pg_mins, q4sb_mins[0]);
+                            const svint32_t q4sb_mins_0_hi = svld1sb_s32(pg_mins, q4sb_mins[0] + 4);
+                            const svint32_t q4sb_mins_1_lo = svld1sb_s32(pg_mins, q4sb_mins[1]);
+                            const svint32_t q4sb_mins_1_hi = svld1sb_s32(pg_mins, q4sb_mins[1] + 4);
 
                             // q8_ptr[b].qs has interleaved Q8 rows (01, 23)
                             const int8_t * q8_base = q8_ptr[b].qs + sb * 256;
@@ -5567,22 +5574,22 @@ void ggml_gemm_q4_K_8x8_q8_K(int                        n,
                             }
   
                             svbool_t pg_s32 = svptrue_pat_b32(SV_VL4);
-                            bias_acc_00 = svmla_s32_x(pg_s32, bias_acc_00, svdup_n_s32((int32_t)bsums_arr[sb][0]), svunpklo_s32(q4sb_mins_0));
-                            bias_acc_00 = svmla_s32_x(pg_s32, bias_acc_00, svdup_n_s32((int32_t)bsums_arr[sb][1]), svunpklo_s32(q4sb_mins_1));
-                            bias_acc_11 = svmla_s32_x(pg_s32, bias_acc_11, svdup_n_s32((int32_t)bsums_arr[sb][0]), svunpkhi_s32(q4sb_mins_0));
-                            bias_acc_11 = svmla_s32_x(pg_s32, bias_acc_11, svdup_n_s32((int32_t)bsums_arr[sb][1]), svunpkhi_s32(q4sb_mins_1));
-                            bias_acc_22 = svmla_s32_x(pg_s32, bias_acc_22, svdup_n_s32((int32_t)bsums_arr[sb][2]), svunpklo_s32(q4sb_mins_0));
-                            bias_acc_22 = svmla_s32_x(pg_s32, bias_acc_22, svdup_n_s32((int32_t)bsums_arr[sb][3]), svunpklo_s32(q4sb_mins_1));
-                            bias_acc_33 = svmla_s32_x(pg_s32, bias_acc_33, svdup_n_s32((int32_t)bsums_arr[sb][2]), svunpkhi_s32(q4sb_mins_0));
-                            bias_acc_33 = svmla_s32_x(pg_s32, bias_acc_33, svdup_n_s32((int32_t)bsums_arr[sb][3]), svunpkhi_s32(q4sb_mins_1));
-                            bias_acc_44 = svmla_s32_x(pg_s32, bias_acc_44, svdup_n_s32((int32_t)bsums_arr[sb][4]), svunpklo_s32(q4sb_mins_0));
-                            bias_acc_44 = svmla_s32_x(pg_s32, bias_acc_44, svdup_n_s32((int32_t)bsums_arr[sb][5]), svunpklo_s32(q4sb_mins_1));
-                            bias_acc_55 = svmla_s32_x(pg_s32, bias_acc_55, svdup_n_s32((int32_t)bsums_arr[sb][4]), svunpkhi_s32(q4sb_mins_0));
-                            bias_acc_55 = svmla_s32_x(pg_s32, bias_acc_55, svdup_n_s32((int32_t)bsums_arr[sb][5]), svunpkhi_s32(q4sb_mins_1));
-                            bias_acc_66 = svmla_s32_x(pg_s32, bias_acc_66, svdup_n_s32((int32_t)bsums_arr[sb][6]), svunpklo_s32(q4sb_mins_0));
-                            bias_acc_66 = svmla_s32_x(pg_s32, bias_acc_66, svdup_n_s32((int32_t)bsums_arr[sb][7]), svunpklo_s32(q4sb_mins_1));
-                            bias_acc_77 = svmla_s32_x(pg_s32, bias_acc_77, svdup_n_s32((int32_t)bsums_arr[sb][6]), svunpkhi_s32(q4sb_mins_0));
-                            bias_acc_77 = svmla_s32_x(pg_s32, bias_acc_77, svdup_n_s32((int32_t)bsums_arr[sb][7]), svunpkhi_s32(q4sb_mins_1));
+                            bias_acc_00 = svmla_s32_x(pg_s32, bias_acc_00, svdup_n_s32((int32_t)bsums_arr[sb][0]), q4sb_mins_0_lo);
+                            bias_acc_00 = svmla_s32_x(pg_s32, bias_acc_00, svdup_n_s32((int32_t)bsums_arr[sb][1]), q4sb_mins_1_lo);
+                            bias_acc_11 = svmla_s32_x(pg_s32, bias_acc_11, svdup_n_s32((int32_t)bsums_arr[sb][0]), q4sb_mins_0_hi);
+                            bias_acc_11 = svmla_s32_x(pg_s32, bias_acc_11, svdup_n_s32((int32_t)bsums_arr[sb][1]), q4sb_mins_1_hi);
+                            bias_acc_22 = svmla_s32_x(pg_s32, bias_acc_22, svdup_n_s32((int32_t)bsums_arr[sb][2]), q4sb_mins_0_lo);
+                            bias_acc_22 = svmla_s32_x(pg_s32, bias_acc_22, svdup_n_s32((int32_t)bsums_arr[sb][3]), q4sb_mins_1_lo);
+                            bias_acc_33 = svmla_s32_x(pg_s32, bias_acc_33, svdup_n_s32((int32_t)bsums_arr[sb][2]), q4sb_mins_0_hi);
+                            bias_acc_33 = svmla_s32_x(pg_s32, bias_acc_33, svdup_n_s32((int32_t)bsums_arr[sb][3]), q4sb_mins_1_hi);
+                            bias_acc_44 = svmla_s32_x(pg_s32, bias_acc_44, svdup_n_s32((int32_t)bsums_arr[sb][4]), q4sb_mins_0_lo);
+                            bias_acc_44 = svmla_s32_x(pg_s32, bias_acc_44, svdup_n_s32((int32_t)bsums_arr[sb][5]), q4sb_mins_1_lo);
+                            bias_acc_55 = svmla_s32_x(pg_s32, bias_acc_55, svdup_n_s32((int32_t)bsums_arr[sb][4]), q4sb_mins_0_hi);
+                            bias_acc_55 = svmla_s32_x(pg_s32, bias_acc_55, svdup_n_s32((int32_t)bsums_arr[sb][5]), q4sb_mins_1_hi);
+                            bias_acc_66 = svmla_s32_x(pg_s32, bias_acc_66, svdup_n_s32((int32_t)bsums_arr[sb][6]), q4sb_mins_0_lo);
+                            bias_acc_66 = svmla_s32_x(pg_s32, bias_acc_66, svdup_n_s32((int32_t)bsums_arr[sb][7]), q4sb_mins_1_lo);
+                            bias_acc_77 = svmla_s32_x(pg_s32, bias_acc_77, svdup_n_s32((int32_t)bsums_arr[sb][6]), q4sb_mins_0_hi);
+                            bias_acc_77 = svmla_s32_x(pg_s32, bias_acc_77, svdup_n_s32((int32_t)bsums_arr[sb][7]), q4sb_mins_1_hi);
                         }  // for sb
 
                         // Reorder of i8mm output with bias and output layout
