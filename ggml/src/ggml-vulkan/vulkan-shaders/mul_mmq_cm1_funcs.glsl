@@ -604,9 +604,11 @@ void block_b_scale_to_shmem(f16vec2 ds, uint buf_ib, uint k, bool in_bounds) {
 }
 
 #ifdef MIN_K
+// slots 0-3 are written by block_b_scale_to_shmem
 void clear_b_min(uint buf_ib, uint loadr) {
-    [[unroll]] for (uint i = 0; i < MIN_K / 2; i++) {
-        buf_b_min[buf_ib * MIN_K + loadr * (MIN_K / 2) + i] = float16_t(0.0);
+    const uint count = (MIN_K - 4) / 2;
+    [[unroll]] for (uint i = 0; i < count; i++) {
+        buf_b_min[buf_ib * MIN_K + 4 + loadr * count + i] = float16_t(0.0);
     }
 }
 #endif

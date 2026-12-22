@@ -328,6 +328,13 @@ void main() {
     const bool active_col_tile = ic * BN + b_col0 < p.N;
 #endif
 
+#ifdef MIN_K
+    // k slots past the end are multiplied by zero, they must not hold NaN or Inf
+    for (uint i = gl_LocalInvocationIndex; XE2 && i < BM * MIN_K; i += BLOCK_SIZE) {
+        buf_a_min[i] = float16_t(0.0);
+    }
+#endif
+
     barrier();
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
@@ -387,7 +394,7 @@ void main() {
                     }
                 }
             }
-#elif defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#else
             // Preload all A/B fragments up front (ILP). Xe2 loads A per row to not spill registers.
             coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row * K_SUB];
             coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col * K_SUB];
@@ -404,10 +411,14 @@ void main() {
             }
 
             float scale_b[cms_per_col];
+#ifdef MIN_K
             float bs[cms_per_col];
+#endif
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 scale_b[c] = buf_b_d[b_scale_base + c * TN + elem_col0];
+#ifdef MIN_K
                 bs[c] = XE2 ? 0.0 : float(buf_b_s[ks * BN + b_col0 + c * TN + elem_col0]);
+#endif
             }
 
             [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
@@ -417,68 +428,22 @@ void main() {
 
                 float scale_a[CM_ELEMS];
                 float nbias_a[CM_ELEMS];
+#ifdef MIN_K
                 float ma[CM_ELEMS];
+#endif
                 [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
                     const uint row = a_row0 + r * TM + cm_elem_row(e);
-#ifdef A_HEADER
+#if defined(A_HEADER)
                     const vec2 dm = XE2 ? vec2(buf_a_ds[((block / BK) % 8 + ks) * BM + row], 0.0) : buf_a_dm[ks * BM + row];
-#else
+#elif defined(MIN_K)
                     const vec2 dm = buf_a_dm[ks * BM + row];
 #endif
+#ifdef MIN_K
                     scale_a[e] = dm.x;
-                    if (USE_MAGIC_BIAS) {
-                        nbias_a[e] = -ACC_BIAS_F * scale_a[e];
-                    }
                     ma[e] = dm.y;
-                }
-
-                [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
-                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
-                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
-
-                    [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                        acc = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc);
-                    }
-
-                    const uint tile_idx = r * cms_per_col + c;
-                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                        sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
-                            sums[tile_idx * CM_ELEMS + e], int(acc[e]),
-                            scale_a[e], nbias_a[e], scale_b[c], XE2 ? -0.0 : ma[e] * bs[c]);
-                    }
-                }
-            }
 #else
-            // Preload all A/B fragments up front (ILP). Xe2 loads A per row to not spill registers.
-            coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row * K_SUB];
-            coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col * K_SUB];
-
-            [[unroll]] for (uint r = 0; r < cms_per_row && !XE2; r++) {
-                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, a_shmem_idx(a_row0 + r * TM, ks, h * (TK / 4)), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                }
-            }
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, b_shmem_idx(b_col0 + c * TN, ks, h * (TK / 16)), QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
-                }
-            }
-
-            float scale_b[cms_per_col];
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                scale_b[c] = buf_b_d[b_scale_base + c * TN + elem_col0];
-            }
-
-            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-                [[unroll]] for (uint h = 0; h < K_SUB && XE2; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, a_shmem_idx(a_row0 + r * TM, ks, h * (TK / 4)), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                }
-
-                float scale_a[CM_ELEMS];
-                float nbias_a[CM_ELEMS];
-                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                    scale_a[e] = buf_a_d[ks * BM + a_row0 + r * TM + cm_elem_row(e)];
+                    scale_a[e] = buf_a_d[ks * BM + row];
+#endif
                     if (USE_MAGIC_BIAS) {
                         nbias_a[e] = -ACC_BIAS_F * scale_a[e];
                     }
@@ -495,9 +460,14 @@ void main() {
 
                     const uint tile_idx = r * cms_per_col + c;
                     [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+#ifdef MIN_K
+                        const float min_term = XE2 ? -0.0 : ma[e] * bs[c];
+#else
+                        const float min_term = -0.0;
+#endif
                         sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
                             sums[tile_idx * CM_ELEMS + e], int(acc[e]),
-                            scale_a[e], nbias_a[e], scale_b[c], -0.0);
+                            scale_a[e], nbias_a[e], scale_b[c], min_term);
                     }
                 }
             }
