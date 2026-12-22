@@ -92,7 +92,7 @@ enum tensor_category {
 };
 
 // max amount of tensor data kept in memory while quantizing a single tensor
-static const size_t LLAMA_QUANT_MAX_BUF_SIZE = 8ull*1024*1024*1024;
+static constexpr size_t LLAMA_QUANT_MAX_BUF_SIZE = 8ull * 1024 * 1024 * 1024;
 
 static void zeros(std::ofstream & file, const size_t n) {
     constexpr char zero = 0;

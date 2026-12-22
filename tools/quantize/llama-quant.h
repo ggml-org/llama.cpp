@@ -12,7 +12,6 @@ struct tensor_type_option {
     ggml_type type = GGML_TYPE_COUNT;
 };
 
-// the model attributes that the quantizer reads, as plain data that a test can fill without a model file
 struct quant_model_attributes {
     std::string arch_name; // general.architecture
     uint32_t    n_layer       = 0; // without the NextN layers
@@ -24,8 +23,6 @@ struct quant_model_attributes {
     const llama_model * model = nullptr; // for libllama calls that take a model; no attribute is read from it
 };
 
-// fill the attributes from a model with loaded hparams, through the public getters and the metadata
-// kv_overrides: the overrides given to the model load, or nullptr
 quant_model_attributes quant_attributes_from_model(const llama_model * model, const llama_model_kv_override * kv_overrides);
 
 ggml_type ftype_get_default_type(llama_ftype ftype);
@@ -39,7 +36,6 @@ uint32_t model_quantize(
 
 struct quantize_state_impl;
 
-// the state refers to attr and params, so both must outlive it
 quantize_state_impl * quant_init(
         const quant_model_attributes * attr,
         const llama_model_quantize_params * params);
