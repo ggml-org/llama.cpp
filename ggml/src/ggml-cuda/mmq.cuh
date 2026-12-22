@@ -849,8 +849,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = args.ntj * nti * ntzw;
     const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = int64_t(100) * ntiles_dst / (nsm*tiles_nwaves);
-    // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
-    const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+    // GCN, CDNA, and RDNA3.5 configs run several blocks per CU, so stream-k uses one block per occupancy slot.
+    const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc);
     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
     // Empty tiles in the per-column layout can cause poor load balancing with Stream-K.
     const bool tiles_by_col = args.ids_dst && ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, J);

@@ -32,10 +32,20 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   I = 16 * nwarps (64 rows for 128 threads, 128 rows for 256 threads); the
   TQ2_0 J=16/32/64/128 configs and the Q4_1 J=48..128 configs use the
   128-thread/I=64 tile after measurement.
+- RDNA3.5 MMQ Stream-K: the fallback-free TQ2_0 and Q4_1 J=16..128 configs use
+  Stream-K and an occupancy target of 3. RDNA3.5 is included in the multi-block
+  CU path so Stream-K launches nsm * occupancy blocks (120 on gfx1151) instead
+  of one block per CU. This balances the smaller attention and FFN-down tiles
+  across the CUs while keeping the fused FFN gate/up tiles on the tiled path.
 - RDNA3.5 MMVQ: single-token Q4_1 uses VDR=4 and two output rows per block;
   paired dot-product helpers share activation loads across the two rows.
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
+- RDNA3.5 single-token Q4_1 single-output MMVQ: a dedicated kernel
+  (mul_mat_vec_q_q4_1_1out) handles the O projection, K/V projections, LM head,
+  and the last-layer attention gate with one warp per output row, mirroring the
+  paired Q/gate kernel. The generic two-row helper remains in use for other
+  Q4_1 paths and batch sizes.
 - Attention Q/gate fusion: the Muse Glimmer graph places the gate projection
   next to Q for all layers except the last, and a dedicated RDNA3.5 MMVQ kernel
   computes both Q4_1 projections in one launch with one q8_1 activation load.
@@ -125,6 +135,28 @@ using the faster TQ2_0 shadow layout, and enabling the fused TQ2_0 gate/up/GLU
 MMQ path. The decode gain comes from the paired two-row MMVQ dot products and
 the VDR=4 Q4_1 path. The Q/gate and softcap fusions reduce launches but have a
 small effect on decode because Q4_1 weight bandwidth dominates.
+
+### Final RDNA3.5 kernel pass (Stream-K and single-output Q4_1 MMVQ)
+
+The final pass enables Stream-K with occupancy 3 for the fallback-free TQ2_0
+and Q4_1 MMQ tiles on RDNA3.5 and adds a single-output Q4_1 MMVQ kernel for the
+single-token O/K/V/LM-head/last-gate projections.
+
+Measured on the same Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads,
+-ngl 99, FP4 KV + FlashAttention, text-only GGUF:
+
+- Short context (-p 128 -n 64 -r 5): pp128 = 354.16 +- 6.64 t/s and 387.72 +- 15.13 t/s
+  in two final runs (PP variance is about +/-10-15 t/s), tg64 = 22.07 +- 0.13 t/s
+  and 21.82 +- 0.30 t/s.
+- Depth 2048 (-p 128 -n 64 -d 2048 -r 3): pp128 = 366.42 +- 5.29 t/s, tg64 = 20.99 +- 0.11 t/s.
+- Alternating A/B runs on the same binary: Stream-K + occupancy 3 measured
+  pp128 = 379.00/372.12 t/s vs 362.16/359.40 t/s for the previous occupancy-2
+  tiled configuration (about +4% PP).
+- Alternating A/B runs with and without the single-output Q4_1 kernel measured
+  O projection cost 3.52 -> 3.22 ms/token and LM head cost 3.82 -> 3.68 ms/token
+  (about 0.4 ms/token less in TG); end-to-end TG is within run-to-run noise.
+- Verification on the final build: test-backend-ops Q4_1 102/102 and TQ2_0 51/51
+  MUL_MAT tests passed; text-only FP4 KV generation produced coherent output.
 
 Measured device copy bandwidth on this machine is about 209 GB/s total
 (read+write), and a read-only kernel reaches about 239 GB/s, consistent with the
