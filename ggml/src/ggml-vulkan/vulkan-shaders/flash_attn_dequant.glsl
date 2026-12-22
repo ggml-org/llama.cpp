@@ -33,9 +33,9 @@ layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 dat
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
 
-// u8vec4 block of 4 elements, FaBlockBytesK/V == 4
-layout (binding = 1) readonly buffer K_PACKED_F8_E4M3 { u8vec4 data[]; } k_packed_f8_e4m3;
-layout (binding = 2) readonly buffer V_PACKED_F8_E4M3 { u8vec4 data[]; } v_packed_f8_e4m3;
+// packed block of 4 elements, FaBlockBytesK/V == 4
+layout (binding = 1) readonly buffer K_PACKED_F8_E4M3 { uint32_t data[]; } k_packed_f8_e4m3;
+layout (binding = 2) readonly buffer V_PACKED_F8_E4M3 { uint32_t data[]; } v_packed_f8_e4m3;
 
 // Q4_1 and Q5_1 packed32 views: aliased to the same memory as the packed16
 // views, used by the MMQ K-side hot path for fast 4-uint loads.
@@ -124,7 +124,7 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 
 #if defined(FLOAT16)
 #define FA_DEQUANT4_F8_E4M3(BUF) \
-    return FLOAT_TYPEV4(e4m3_to_f16(pack32(BUF.data[a_offset + ib])));
+    return FLOAT_TYPEV4(e4m3_to_f16(BUF.data[a_offset + ib]));
 #else
 #define FA_DEQUANT4_F8_E4M3(BUF) \
     return FLOAT_TYPEV4(e4m3_to_fp32(BUF.data[a_offset + ib]));
