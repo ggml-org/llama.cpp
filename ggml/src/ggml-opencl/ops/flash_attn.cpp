@@ -3669,7 +3669,7 @@ static bool ggml_cl_flash_attn_can_decompose(
     }
 
     static const char * p8_env = getenv("GGML_OPENCL_FA_KQ_P8");
-    const bool kq_p8 = (!p8_env || p8_env[0] != '0') && measured_gen &&
+    bool kq_p8 = (!p8_env || p8_env[0] != '0') && measured_gen &&
         backend_ctx->fa.kernel_mul_mm_f16_f32_kq_p8 != nullptr &&
         backend_ctx->fa.kernel_mul_mm_q8_f32_kqv != nullptr &&
         backend_ctx->fa.kernel_fa_v_transpose_q8 != nullptr &&
@@ -3693,6 +3693,15 @@ static bool ggml_cl_flash_attn_can_decompose(
         v->ne[1] == n_kv && v->ne[2] == n_head_kv &&
         n_q <= 32 / (n_head / n_head_kv) && dv >= 128 && dv <= INT_MAX && (dv % 128) == 0 &&
         n_head <= INT_MAX / (n_q * dv) && (v->nb[1] % 4) == 0 && (v->nb[2] % 4) == 0;
+    // A sparse mask (the n_kv_max hint) leaves masked entries in nearly every 32-entry block, and the
+    // int8 KQV GEMM sums each such block again from the F16 V. Use the F16 path there.
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max > 0 && n_kv_max < n_kv && kq_p8 && !kqv_direct) {
+        if (dk < 128) {
+            return false;
+        }
+        kq_p8 = false;
+    }
     const bool small_p8 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E &&
         kq_p8 && dk >= 128 && n_kv >= 1024;
     // Small batches without direct PV need P8 and a long KV cache on X2E.
@@ -3797,6 +3806,222 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     } else {
         ggml_cl_flash_attn_decompose(backend, q, k, dst, n_q_chunk, scale, max_bias);
     }
+    return true;
+}
+
+static void ggml_opencl_ensure_fa_sparse_kernels(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->fa.sparse_kernels_attempted) {
+        return;
+    }
+    backend_ctx->fa.sparse_kernels_attempted = true;
+    cl_int err;
+    // no fast math: the visibility test checks for -inf
+    const std::string compile_opts = std::string("-cl-std=CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." +
+        std::to_string(backend_ctx->opencl_c_version.minor);
+
+#ifdef GGML_OPENCL_EMBED_KERNELS
+    const std::string kernel_src {
+        #include "flash_attn_sparse.cl.h"
+    };
+#else
+    const std::string kernel_src = read_file("flash_attn_sparse.cl");
+#endif
+    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
+                                                  compile_opts, /*fatal=*/false);
+    if (prog != nullptr) {
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_compact = clCreateKernel(prog, "kernel_flash_attn_sparse_compact", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_gather = clCreateKernel(prog, "kernel_flash_attn_sparse_gather", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+    }
+}
+
+// FLASH_ATTN_EXT with n_kv_max (op param 4): every mask row sees at most n_kv_max cells, so the
+// queries together see at most n_q*n_kv_max of them. When that bound is well below n_kv, gather the
+// visible cells into dense scratch K/V/mask and run the ordinary kernels over them instead of the
+// whole cache. GGML_OPENCL_FA_SPARSE=0 keeps the dense path.
+static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    static const bool enabled = []{
+        const char * e = getenv("GGML_OPENCL_FA_SPARSE");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max <= 0 || mask == nullptr) {
+        return false;
+    }
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16) {
+        return false;
+    }
+    // one sequence, rows of whole 8-element chunks with unit element stride
+    if (k->ne[3] != 1 || v->ne[3] != 1 || q->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        k->ne[0] % 8 != 0 || v->ne[0] % 8 != 0 ||
+        k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t) || mask->nb[0] != sizeof(ggml_fp16_t)) {
+        return false;
+    }
+
+    const int64_t n_kv = k->ne[1];
+    const int64_t n_q  = q->ne[1];
+    // padded to a multiple of 256 so the dense kernels see a well-shaped KV length
+    const int64_t cap  = (std::min<int64_t>(n_kv, n_q*int64_t(n_kv_max)) + 255) / 256 * 256;
+    if (2*cap > n_kv) {
+        return false;
+    }
+
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    ggml_opencl_ensure_fa_sparse_kernels(backend_ctx);
+    if (backend_ctx->fa.kernel_flash_attn_sparse_compact == nullptr || backend_ctx->fa.kernel_flash_attn_sparse_gather == nullptr) {
+        return false;
+    }
+
+    const int64_t dk       = k->ne[0];
+    const int64_t dv       = v->ne[0];
+    const int64_t n_hkv    = k->ne[2];
+    const int64_t n_mrows  = mask->ne[1];
+
+    // scratch layout: count | idx[cap] | K [dk, cap, n_hkv] | V [dv, cap, n_hkv] | mask [cap, n_mrows]
+    const size_t align   = 4096; // covers CL_DEVICE_MEM_BASE_ADDR_ALIGN for sub-buffer origins
+    const size_t off_idx = align;
+    const size_t off_k   = GGML_PAD(off_idx + cap*sizeof(int32_t), align);
+    const size_t off_v   = GGML_PAD(off_k + cap*dk*n_hkv*sizeof(ggml_fp16_t), align);
+    const size_t off_m   = GGML_PAD(off_v + cap*dv*n_hkv*sizeof(ggml_fp16_t), align);
+    const size_t total   = off_m + cap*n_mrows*sizeof(ggml_fp16_t);
+
+    backend_ctx->prealloc_flash_attn_sparse.allocate(backend_ctx->context, total);
+    cl_mem scratch = backend_ctx->prealloc_flash_attn_sparse.buffer;
+
+    // sub-buffers keep the kernels' pointer arithmetic local; origins honour the device alignment
+    auto sub = [&](size_t off, size_t size) {
+        cl_buffer_region region = { off, size };
+        cl_int err;
+        cl_mem m = clCreateSubBuffer(scratch, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+        CL_CHECK(err);
+        return m;
+    };
+    cl_mem m_count = sub(0,       sizeof(int32_t));
+    cl_mem m_idx   = sub(off_idx, cap*sizeof(int32_t));
+    cl_mem m_k     = sub(off_k,   cap*dk*n_hkv*sizeof(ggml_fp16_t));
+    cl_mem m_v     = sub(off_v,   cap*dv*n_hkv*sizeof(ggml_fp16_t));
+    cl_mem m_m     = sub(off_m,   cap*n_mrows*sizeof(ggml_fp16_t));
+
+    const cl_int zero = 0;
+    CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, m_count, &zero, sizeof(zero), 0, sizeof(zero), 0, NULL, NULL));
+
+    ggml_tensor_extra_cl * extrak = (ggml_tensor_extra_cl *) k->extra;
+    ggml_tensor_extra_cl * extrav = (ggml_tensor_extra_cl *) v->extra;
+    ggml_tensor_extra_cl * extram = (ggml_tensor_extra_cl *) mask->extra;
+    cl_ulong offk = extrak->offset + k->view_offs;
+    cl_ulong offv = extrav->offset + v->view_offs;
+    cl_ulong offm = extram->offset + mask->view_offs;
+
+    {
+        cl_kernel kernel = backend_ctx->fa.kernel_flash_attn_sparse_compact;
+        const int      n_kv_i = (int) n_kv;
+        const int      n_q_i  = (int) n_q;
+        const int      cap_i  = (int) cap;
+        const cl_ulong nbm1   = mask->nb[1];
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extram->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offm));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &m_idx));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &m_count));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(int),      &n_kv_i));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &n_q_i));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &nbm1));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &cap_i));
+        size_t global_work_size[] = { (size_t) (n_kv + 63) / 64 * 64 };
+        size_t local_work_size[] = { 64 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
+    }
+    {
+        cl_kernel kernel = backend_ctx->fa.kernel_flash_attn_sparse_gather;
+        const int      dk8      = (int) (dk/8);
+        const int      dv8      = (int) (dv/8);
+        const int      cap_i    = (int) cap;
+        const int      n_mrow_i = (int) n_mrows;
+        const cl_ulong nbk1 = k->nb[1], nbk2 = k->nb[2];
+        const cl_ulong nbv1 = v->nb[1], nbv2 = v->nb[2];
+        const cl_ulong nbm1 = mask->nb[1];
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extrak->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extrav->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &offv));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extram->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offm));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_mem),   &m_idx));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_mem),   &m_count));
+        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_mem),   &m_k));
+        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_mem),   &m_v));
+        CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &m_m));
+        CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &dk8));
+        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &dv8));
+        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &cap_i));
+        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &n_mrow_i));
+        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nbv1));
+        CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nbv2));
+        CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nbm1));
+        size_t global_work_size[] = { (size_t) std::max(dk8, dv8), (size_t) cap, (size_t) n_hkv };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, nullptr, dst);
+    }
+
+    // dense stand-ins over the gathered cells; they share the originals' types and backend buffer.
+    // They point into the scratch buffer itself, not the sub-buffers: paths that make their own
+    // sub-buffer of K or V (the bin prefill) cannot take a sub-buffer of a sub-buffer.
+    ggml_tensor_extra_cl extra_kc = {}, extra_vc = {}, extra_mc = {};
+    extra_kc.data_device = scratch;
+    extra_kc.offset      = off_k;
+    extra_vc.data_device = scratch;
+    extra_vc.offset      = off_v;
+    extra_mc.data_device = scratch;
+    extra_mc.offset      = off_m;
+
+    ggml_tensor kc = *k;
+    kc.ne[1] = cap;
+    kc.nb[1] = dk*sizeof(ggml_fp16_t);
+    kc.nb[2] = kc.nb[1]*cap;
+    kc.nb[3] = kc.nb[2]*n_hkv;
+    kc.view_src = nullptr;
+    kc.view_offs = 0;
+    kc.extra = &extra_kc;
+
+    ggml_tensor vc = *v;
+    vc.ne[1] = cap;
+    vc.nb[1] = dv*sizeof(ggml_fp16_t);
+    vc.nb[2] = vc.nb[1]*cap;
+    vc.nb[3] = vc.nb[2]*n_hkv;
+    vc.view_src = nullptr;
+    vc.view_offs = 0;
+    vc.extra = &extra_vc;
+
+    ggml_tensor mc = *mask;
+    mc.ne[0] = cap;
+    mc.nb[1] = cap*sizeof(ggml_fp16_t);
+    mc.nb[2] = mc.nb[1]*n_mrows;
+    mc.nb[3] = mc.nb[2];
+    mc.view_src = nullptr;
+    mc.view_offs = 0;
+    mc.extra = &extra_mc;
+
+    ggml_tensor dst_c = *dst;
+    dst_c.src[1] = &kc;
+    dst_c.src[2] = &vc;
+    dst_c.src[3] = &mc;
+    ggml_set_op_params_i32(&dst_c, 4, 0);
+
+    ggml_cl_flash_attn(backend, q, &kc, &dst_c);
+
+    // the queue keeps the sub-buffers alive until the kernels that use them have run
+    CL_CHECK(clReleaseMemObject(m_count));
+    CL_CHECK(clReleaseMemObject(m_idx));
+    CL_CHECK(clReleaseMemObject(m_k));
+    CL_CHECK(clReleaseMemObject(m_v));
+    CL_CHECK(clReleaseMemObject(m_m));
     return true;
 }
 
@@ -4219,6 +4444,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+
+    if (ggml_cl_flash_attn_sparse(backend, q, k, dst)) {
+        return;
+    }
 
     GGML_ASSERT(q->extra);
     GGML_ASSERT(k->extra);

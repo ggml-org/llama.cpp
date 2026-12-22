@@ -453,6 +453,10 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+    // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
+    bool sparse_kernels_attempted = false;
+    cl_kernel kernel_flash_attn_sparse_compact = nullptr;
+    cl_kernel kernel_flash_attn_sparse_gather = nullptr;
     // prefill in on-chip global memory, key is (dk, dv, gqa)
     std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
     // the same for a few query rows, key is (dk, dv, rows per job)
@@ -615,6 +619,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
+    // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+    ggml_cl_buffer prealloc_flash_attn_sparse;
     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
     ggml_cl_buffer prealloc_moe_qa;   // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da;   // per-block d  [tok_slots * ne00/32] (half)
