@@ -121,7 +121,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: sycl-ubuntu-26-release
+          key: sycl-ubuntu-26-x64
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
