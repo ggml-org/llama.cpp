@@ -316,7 +316,8 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
                                                 const ggml_tensor * view,
                                                 const ggml_tensor * set_rows) {
 
-    if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+    if (rope->op != GGML_OP_ROPE || (view->op != GGML_OP_VIEW && view->op != GGML_OP_RESHAPE) ||
+        set_rows->op != GGML_OP_SET_ROWS) {
         return false;
     }
     // ne3 not tested
@@ -325,6 +326,10 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
     }
 
     if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
+        return false;
+    }
+
+    if (rope->type == GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F16) {
         return false;
     }
 
@@ -901,11 +906,11 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                // src[1] of a CPY is the tensor it writes to, not an input
                 if (!src || (src->op == GGML_OP_NONE && (!check_inputs || !src->buffer)) || src == may_alias ||
                     (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
                      ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) && ggml_is_contiguous(may_alias)) ||
-                    (cgraph->nodes[j]->op == GGML_OP_CPY && src_idx == 1)) {
+                    (cgraph->nodes[j]->op == GGML_OP_CPY && src_idx == 1) ||
+                    (cgraph->nodes[j] == dst && dst->op == GGML_OP_SET_ROWS && src_idx == 2)) {
                     continue;
                 }
 
@@ -929,6 +934,102 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     }
 
     return is_ok;
+}
+
+static bool ggml_cuda_is_view_or_reshape(ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE;
+}
+
+static bool ggml_cuda_is_valid_set_rows_destination(const ggml_tensor * set_rows) {
+    if (set_rows->op != GGML_OP_SET_ROWS || !set_rows->src[2]) {
+        return false;
+    }
+    const ggml_tensor * storage = set_rows->src[2];
+    const ggml_tensor * owner = storage->view_src ? storage->view_src : storage;
+    return (storage->op == GGML_OP_NONE || ggml_cuda_is_view_or_reshape(storage->op)) &&
+           owner->op == GGML_OP_NONE && set_rows->view_src == owner &&
+           set_rows->view_offs == storage->view_offs && set_rows->data == storage->data &&
+           set_rows->type == storage->type && ggml_are_same_shape(set_rows, storage) &&
+           ggml_are_same_stride(set_rows, storage);
+}
+
+static int ggml_cuda_match_rope_set_rows(const ggml_cgraph * cgraph, int node_idx, bool with_norm,
+                                          ggml_tensor ** set_rows_out) {
+    const int count = with_norm ? 5 : 3;
+    if (node_idx + count > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op flatten_op = cgraph->nodes[node_idx + count - 2]->op;
+    if (!ggml_cuda_is_view_or_reshape(flatten_op)) {
+        return 0;
+    }
+    const std::initializer_list<ggml_op> rope_ops = { GGML_OP_ROPE, flatten_op, GGML_OP_SET_ROWS };
+    const std::initializer_list<ggml_op> norm_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, flatten_op, GGML_OP_SET_ROWS };
+    const auto & ops = with_norm ? norm_ops : rope_ops;
+
+    ggml_tensor * nodes[5];
+    auto op = ops.begin();
+    for (int j = 0; j < count - 1; ++j, ++op) {
+        nodes[j] = cgraph->nodes[node_idx + j];
+        if (nodes[j]->op != *op) {
+            return 0;
+        }
+    }
+
+    int last = node_idx + count - 1;
+    const int metadata_start = last;
+    while (last < cgraph->n_nodes && ggml_cuda_is_view_or_reshape(cgraph->nodes[last]->op)) {
+        ++last;
+    }
+    if (last >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * set_rows = cgraph->nodes[last];
+    if (!ggml_cuda_is_valid_set_rows_destination(set_rows)) {
+        return 0;
+    }
+    const ggml_tensor * storage = set_rows->src[2];
+    const ggml_tensor * owner = storage->view_src ? storage->view_src : storage;
+    const ggml_tensor * parent = storage;
+    for (int j = last - 1; j >= metadata_start; --j) {
+        if (cgraph->nodes[j] != parent || parent->view_src != owner) {
+            return 0;
+        }
+        parent = parent->src[0];
+    }
+    nodes[count - 1] = set_rows;
+
+    // Borrow graph state and the local node array only for validation within this call.
+    // Keep original use counts so external consumers prevent elision.
+    ggml_cgraph graph = *cgraph;
+    graph.nodes = nodes;
+    graph.n_nodes = count;
+    int outputs[] = { count - 1 };
+    if (!ggml_can_fuse_subgraph(&graph, 0, count, ops.begin(), outputs, 1)) {
+        return 0;
+    }
+    const ggml_tensor * rope = nodes[count - 3];
+    const ggml_tensor * flatten = nodes[count - 2];
+    if (set_rows->src[0] != flatten || flatten->src[0] != rope || flatten->view_offs != 0 ||
+        flatten->data != rope->data || flatten->type != rope->type ||
+        flatten->ne[1] != rope->ne[2] || flatten->ne[2] != 1 || flatten->ne[3] != 1 ||
+        !ggml_cuda_should_fuse_rope_set_rows(rope, flatten, set_rows)) {
+        return 0;
+    }
+    if (!with_norm && ((const int32_t *) rope->op_params)[2] == GGML_ROPE_TYPE_NORMAL &&
+        !ggml_cuda_is_aligned(set_rows, 2*ggml_type_size(set_rows->type))) {
+        return 0;
+    }
+    if (with_norm && (!ggml_check_edges(&graph, 0, {{1, 0, 0}, {2, 0, 1}}) ||
+                      !ggml_cuda_should_fuse_rms_norm_mul_rope(nodes[0], nodes[1], rope))) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(&graph, 0, count, outputs, 1, nullptr, true)) {
+        return 0;
+    }
+
+    *set_rows_out = set_rows;
+    return last - node_idx + 1;
 }
 
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
@@ -1128,22 +1229,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_cpy_ops      = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CPY };
-    std::initializer_list<enum ggml_op> rms_norm_mul_rope_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
-    if (is_equal(rms_norm_mul_rope_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
-        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
-        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
-        const ggml_tensor * view     = cgraph->nodes[node_idx + 3];
-        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
-
-        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
-            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
-            int out_nodes[] = { node_idx + 4 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
-        }
-    }
 
     if (is_equal(rms_norm_mul_rope_cpy_ops, ops) && ggml_can_fuse(cgraph, node_idx, ops)) {
         const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
@@ -1172,19 +1257,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, x_in_place ? x : nullptr);
         }
         return false;
-    }
-
-    std::initializer_list<enum ggml_op> rope_set_rows_ops = { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
-    if (is_equal(rope_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
-        const ggml_tensor * rope     = cgraph->nodes[node_idx];
-        const ggml_tensor * view     = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
-
-        if (ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
-            int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
-        }
     }
 
     std::initializer_list<enum ggml_op> rope_cpy_ops = { GGML_OP_ROPE, GGML_OP_CPY };
@@ -2178,13 +2250,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    //RoPE + view + set-rows
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
-        ggml_tensor * rope     = cgraph->nodes[i];
-        ggml_tensor * set_rows = cgraph->nodes[i + 2];
-
-        ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
-        return 2;
+    ggml_tensor * set_rows = nullptr;
+    int rope_set_rows_count = ggml_cuda_match_rope_set_rows(cgraph, i, false, &set_rows);
+    if (rope_set_rows_count != 0) {
+        ggml_cuda_op_rope_fused(*cuda_ctx, cgraph->nodes[i], set_rows);
+        return rope_set_rows_count - 1;
     }
 
     // RoPE + cast
@@ -2507,9 +2577,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
-        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
-        return 4;
+    rope_set_rows_count = ggml_cuda_match_rope_set_rows(cgraph, i, true, &set_rows);
+    if (rope_set_rows_count != 0) {
+        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], set_rows);
+        return rope_set_rows_count - 1;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CPY }, {})) {

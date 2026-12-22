@@ -2789,7 +2789,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
-                    } else {
+                    } else if (!ggml_cuda_is_view_or_noop(node)) {
                         GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
@@ -2799,8 +2799,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const ggml_tensor * prev_node = cgraph->nodes[i - 1];
                     try_launch_concurrent_event(prev_node);
 
-                    if (is_concurrent_event_active) {
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
+                    if (is_concurrent_event_active && !ggml_cuda_is_view_or_noop(node)) {
+                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping.at(node);
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -2817,7 +2817,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = 0;
+                if (!ggml_cuda_fusion_disabled()) {
+                    if (is_concurrent_event_active) {
+                        ggml_cgraph fusion_graph = *cgraph;
+                        fusion_graph.n_nodes = concurrent_event->fusion_end(cgraph, i, cuda_ctx->curr_stream_no);
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &fusion_graph, i);
+                    } else {
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    }
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3137,11 +3146,35 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
             //find the join point
             const ggml_tensor * join_node = nullptr;
+            std::vector<const ggml_tensor *> independent_noops;
+
+            const auto & accesses_owner = [](const ggml_tensor * node, const ggml_tensor * owner) -> bool {
+                if ((node->view_src ? node->view_src : node) == owner) {
+                    return true;
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * src = node->src[s];
+                    if (src && (src->view_src ? src->view_src : src) == owner) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // Owner-level hazards are symmetric and conservatively include disjoint views.
+            const auto & has_storage_dependency = [&](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                return !is_noop(a) && !is_noop(b) &&
+                       ((a->view_src && accesses_owner(b, a->view_src)) ||
+                        (b->view_src && accesses_owner(a, b->view_src)));
+            };
 
             const auto & belongs_to_branch = [&](const ggml_tensor *                      node,
                                                  const std::vector<const ggml_tensor *> & branch) -> bool {
                 for (const ggml_tensor * n : branch) {
                     if (depends_on(node, n)) {
+                        return true;
+                    }
+                    if (has_storage_dependency(node, n)) {
                         return true;
                     }
                 }
@@ -3176,8 +3209,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
 
                 if (!found_branch && is_noop(curr_node)) {
-                    // we can put it in any branch because it will be ignored
-                    nodes_per_branch[0].push_back({ curr_node });
+                    // An arbitrary branch assignment creates false joins at the metadata's users.
+                    independent_noops.push_back(curr_node);
                 }
             }
 
@@ -3199,8 +3232,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 int       current_node_idx   = fork_node_idx + 1;
                 const int n_branches         = nodes_per_branch.size();
 
-                int total_branch_nodes = 0;
-                for (std::vector<const ggml_tensor *> branch_nodes : nodes_per_branch) {
+                int total_branch_nodes = independent_noops.size();
+                for (const auto & branch_nodes : nodes_per_branch) {
                     total_branch_nodes += branch_nodes.size();
                 }
 
@@ -3221,6 +3254,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     concurrent_event.original_order.push_back(cgraph->nodes[i]);
                 }
 
+                // Metadata reads must survive every branch, not only their allocation-order last use.
+                for (const ggml_tensor * node : independent_noops) {
+                    const ggml_tensor * owner = node->view_src ? node->view_src : node;
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(owner),
+                                          const_cast<ggml_tensor *>(join_node));
+                }
+
                 std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> & concurrent_events = cuda_ctx->stream_context().concurrent_events;
                 GGML_ASSERT(concurrent_events.find(root_node) == concurrent_events.end());
                 concurrent_events.emplace(root_node, std::move(concurrent_event));
@@ -3231,6 +3271,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 // example transformation:
                 // [attn-norm, QMul, QNorm, QRope, KMul, KNorm, KRope, VMul, attn] ->
                 // [attn-norm, QMul, KMul, VMul, QNorm, VNorm, QRope, KRope, attn]
+                // Metadata with no branch dependency does not extend a branch's device lifetime.
+                for (const ggml_tensor * node : independent_noops) {
+                    cgraph->nodes[current_node_idx++] = const_cast<ggml_tensor *>(node);
+                }
                 while (current_node_idx < join_node_idx) {
                     std::vector<const ggml_tensor *> & branch_nodes = nodes_per_branch[current_branch_idx];
 

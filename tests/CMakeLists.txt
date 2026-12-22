@@ -371,6 +371,12 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+if ((GGML_CUDA AND GGML_CUDA_GRAPHS) OR (GGML_HIP AND GGML_HIP_GRAPHS))
+    llama_build_and_test(test-cuda-graph-optimize.cpp LABEL "backend" LINK ggml)
+    target_include_directories(test-cuda-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_tests_properties(test-cuda-graph-optimize PROPERTIES ENVIRONMENT "GGML_CUDA_GRAPH_OPT=1" SKIP_RETURN_CODE 77)
+endif()
+
 set(LLAMA_TEST_NAME test-backend-ops)
 llama_build(test-backend-ops/main.cpp
             test-backend-ops/common.cpp
