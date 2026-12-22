@@ -362,34 +362,18 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
 
 class common_chat_parser {
   public:
-    common_chat_parser() { result.role = "assistant"; }
     virtual ~common_chat_parser() = default;
-
-    virtual std::unique_ptr<common_chat_parser> clone() const = 0;
 
     // Underlying PEG arena when backed by a PEG grammar, or nullptr.
     virtual const common_peg_arena * peg_arena() const { return nullptr; }
 
-    void set_debug(bool enabled) { debug = enabled; }
-    void set_generation_prompt(common_chat_input prefix);
-    void set_dialect(std::string name) { dialect_name = std::move(name); }
-
-    const std::string &     dialect() const { return dialect_name; }
-    const common_chat_msg & msg()     const { return result; }
-
-    const common_chat_msg & feed(const common_chat_input & chunk);
-    const common_chat_msg & finish(const common_chat_input & chunk = {});
-
-  protected:
-    virtual common_chat_msg parse(const common_chat_input & input, bool is_partial) const = 0;
-
-    std::string       dialect_name;
-    common_chat_input input;
-    common_chat_msg   result;
-    bool              started  = false;
-    bool              finished = false;
-    bool              debug    = false;
+    virtual common_chat_msg parse(const common_chat_input & input,
+                                  bool                      is_partial,
+                                  const std::string &       dialect = "",
+                                  bool                      debug   = false) const = 0;
 };
+
+using common_chat_parser_ptr = std::shared_ptr<const common_chat_parser>;
 
 // Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
 bool common_chat_verify_template(const std::string & tmpl, bool use_jinja);
@@ -451,14 +435,7 @@ struct common_chat_session_options {
     std::vector<std::string>            preserved_tokens;
     std::vector<std::string>            additional_stops;
     common_chat_msg_delimiters          message_delimiters;
-    std::unique_ptr<common_chat_parser> parser;
-
-    common_chat_session_options() = default;
-    common_chat_session_options(const common_chat_session_options & other);
-    common_chat_session_options & operator=(const common_chat_session_options & other);
-    common_chat_session_options(common_chat_session_options &&) noexcept = default;
-    common_chat_session_options & operator=(common_chat_session_options &&) noexcept = default;
-    ~common_chat_session_options() = default;
+    common_chat_parser_ptr              parser;
 };
 
 class common_chat_session {
@@ -475,8 +452,8 @@ class common_chat_session {
                         const common_chat_session_params &   params = {});
 
     const common_chat_prompt & prompt()       const { return opts.prompt; }
-    const std::string &        dialect()      const { return opts.parser->dialect(); }
-    const common_chat_msg &    msg()          const { return opts.parser->msg(); }
+    const std::string &        dialect()      const { return opts.dialect; }
+    const common_chat_msg &    msg()          const { return result; }
     const common_chat_parser & parser()       const { return *opts.parser; }
     const std::string &        media_marker() const { return media_marker_text; }
 
@@ -504,7 +481,11 @@ class common_chat_session {
     common_chat_session_options opts;
     std::set<llama_token>       preserved_token_ids;
     std::string                 media_marker_text;
+    common_chat_input           input;
+    common_chat_msg             result;
     bool                        templated = false;
+    bool                        finished  = false;
+    bool                        debug     = false;
 };
 
 // used by arg and server

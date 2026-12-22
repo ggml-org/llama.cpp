@@ -80,7 +80,7 @@ common_chat_session_options gigachat_v3_dialect::init(
             {COMMON_GRAMMAR_TRIGGER_TYPE_WORD, tool_call_start_prefix}
         };
     }
-    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
+    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

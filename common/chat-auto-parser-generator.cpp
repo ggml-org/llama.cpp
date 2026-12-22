@@ -105,7 +105,7 @@ common_chat_session_options peg_generator::generate_parser(const common_chat_tem
         }
     }
 
-    opts.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
+    opts.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return opts;
 }

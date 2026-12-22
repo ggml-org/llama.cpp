@@ -167,10 +167,6 @@ class gemma4_parser final : public common_chat_peg_parser {
   public:
     using common_chat_peg_parser::common_chat_peg_parser;
 
-    std::unique_ptr<common_chat_parser> clone() const override {
-        return std::make_unique<gemma4_parser>(*this);
-    }
-
   protected:
     std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const override {
         return std::make_unique<gemma4_mapper>(msg);
@@ -590,7 +586,7 @@ common_chat_session_options gemma4_dialect::init(
         });
     }
 
-    data.parser = std::make_unique<gemma4_parser>(std::move(arena));
+    data.parser = std::make_shared<gemma4_parser>(std::move(arena));
 
     return data;
 }

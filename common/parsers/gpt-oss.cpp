@@ -163,7 +163,7 @@ common_chat_session_options gpt_oss_dialect::init(
         });
     }
 
-    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
+    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

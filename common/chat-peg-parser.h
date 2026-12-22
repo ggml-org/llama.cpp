@@ -35,18 +35,18 @@ class common_chat_peg_mapper {
 class common_chat_peg_parser : public common_chat_parser {
   public:
     explicit common_chat_peg_parser(common_peg_arena arena);
-    explicit common_chat_peg_parser(std::shared_ptr<const common_peg_arena> arena);
 
-    std::unique_ptr<common_chat_parser> clone() const override;
+    const common_peg_arena * peg_arena() const override { return &arena_; }
 
-    const common_peg_arena * peg_arena() const override { return arena_.get(); }
+    common_chat_msg parse(const common_chat_input & input,
+                          bool                      is_partial,
+                          const std::string &       dialect = "",
+                          bool                      debug   = false) const override;
 
   protected:
-    common_chat_msg parse(const common_chat_input & input, bool is_partial) const override;
-
     virtual std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const;
 
-    std::shared_ptr<const common_peg_arena> arena_;
+    common_peg_arena arena_;
 };
 
 // JSON-escape a string and return the inner content (without surrounding quotes).

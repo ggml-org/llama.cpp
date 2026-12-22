@@ -150,10 +150,6 @@ class minimax_m3_parser final : public common_chat_peg_parser {
   public:
     using common_chat_peg_parser::common_chat_peg_parser;
 
-    std::unique_ptr<common_chat_parser> clone() const override {
-        return std::make_unique<minimax_m3_parser>(*this);
-    }
-
   protected:
     std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const override {
         return std::make_unique<minimax_m3_mapper>(msg);
@@ -392,7 +388,7 @@ common_chat_session_options minimax_m3_dialect::init(
         };
     }
 
-    data.parser = std::make_unique<minimax_m3_parser>(std::move(arena));
+    data.parser = std::make_shared<minimax_m3_parser>(std::move(arena));
 
     return data;
 }

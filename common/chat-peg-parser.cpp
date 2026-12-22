@@ -978,27 +978,19 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
     return force_tool_calls ? section : optional(section);
 }
 
-static std::shared_ptr<const common_peg_arena> default_content_only_arena() {
-    static const auto arena = std::make_shared<const common_peg_arena>(
-        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); }));
-    return arena;
-}
-
 common_chat_peg_parser::common_chat_peg_parser(common_peg_arena arena) :
-    arena_(arena.empty() ? default_content_only_arena() : std::make_shared<const common_peg_arena>(std::move(arena))) {}
-
-common_chat_peg_parser::common_chat_peg_parser(std::shared_ptr<const common_peg_arena> arena) :
-    arena_((!arena || arena->empty()) ? default_content_only_arena() : std::move(arena)) {}
-
-std::unique_ptr<common_chat_parser> common_chat_peg_parser::clone() const {
-    return std::make_unique<common_chat_peg_parser>(*this);
-}
+    arena_(arena.empty()
+        ? build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); })
+        : std::move(arena)) {}
 
 std::unique_ptr<common_chat_peg_mapper> common_chat_peg_parser::make_mapper(common_chat_msg & msg) const {
     return std::make_unique<common_chat_peg_mapper>(msg);
 }
 
-common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input, bool is_partial) const {
+common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input,
+                                              bool                      is_partial,
+                                              const std::string &       dialect,
+                                              bool                      debug) const {
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
@@ -1008,7 +1000,7 @@ common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input, b
     }
 
     common_peg_parse_context ctx(input.text, input.tokens, flags);
-    auto parse_result = arena_->parse(ctx);
+    auto parse_result = arena_.parse(ctx);
 
     if (parse_result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
@@ -1025,7 +1017,7 @@ common_chat_msg common_chat_peg_parser::parse(const common_chat_input & input, b
             }
             return msg;
         }
-        const char * name = dialect_name.empty() ? "PEG" : dialect_name.c_str();
+        const char * name = dialect.empty() ? "PEG" : dialect.c_str();
         LOG_WRN("%s: unparsed %s output: %s\n", __func__, name, ctx.input.substr(parse_result.end).c_str());
         LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, name, ctx.input.c_str());
         throw std::runtime_error(std::string("The model produced output that does not match the expected ") + name + " format");

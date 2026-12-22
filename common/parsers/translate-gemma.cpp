@@ -67,7 +67,7 @@ common_chat_session_options translate_gemma_dialect::init(
         return p.literal(data.generation_prompt) << p.content(p.rest());
     });
 
-    data.parser = std::make_unique<common_chat_peg_parser>(std::move(arena));
+    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

@@ -1678,7 +1678,7 @@ static common_chat_session_options common_chat_templates_apply_jinja(const struc
         opts.dialect                   = "Content-only";
         opts.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
         opts.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
-        opts.parser                    = std::make_unique<common_chat_peg_parser>(
+        opts.parser                    = std::make_shared<common_chat_peg_parser>(
             build_chat_peg_parser([&opts](common_chat_peg_builder & p) {
                 return p.literal(opts.generation_prompt) << p.content(p.rest());
             }));
@@ -1965,65 +1965,14 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
     return input;
 }
 
-void common_chat_parser::set_generation_prompt(common_chat_input prefix) {
-    GGML_ASSERT(!started && "set_generation_prompt() called after parsing started");
-    input = std::move(prefix);
-}
-
-const common_chat_msg & common_chat_parser::feed(const common_chat_input & chunk) {
-    GGML_ASSERT(!finished && "feed() after finish()");
-    started = true;
-    input.append(chunk);
-    auto parsed = parse(input, true);
-    if (!parsed.empty()) {
-        result = std::move(parsed);
-    }
-    return result;
-}
-
-const common_chat_msg & common_chat_parser::finish(const common_chat_input & chunk) {
-    GGML_ASSERT(!finished && "finish() called twice");
-    started  = true;
-    finished = true;
-    input.append(chunk);
-    auto parsed = parse(input, false);
-    if (!parsed.empty()) {
-        result = std::move(parsed);
-    }
-    return result;
-}
-
-static std::unique_ptr<common_chat_parser> make_default_chat_parser() {
-    auto parser = std::make_unique<common_chat_peg_parser>(common_peg_arena{});
-    parser->set_dialect("Content-only");
+static common_chat_parser_ptr default_chat_parser() {
+    static const auto parser = std::make_shared<const common_chat_peg_parser>(common_peg_arena{});
     return parser;
 }
 
-common_chat_session_options::common_chat_session_options(const common_chat_session_options & other) :
-    dialect(other.dialect),
-    prompt(other.prompt),
-    grammar(other.grammar),
-    grammar_lazy(other.grammar_lazy),
-    generation_prompt(other.generation_prompt),
-    supports_thinking(other.supports_thinking),
-    thinking_start_tag(other.thinking_start_tag),
-    thinking_end_tags(other.thinking_end_tags),
-    grammar_triggers(other.grammar_triggers),
-    preserved_tokens(other.preserved_tokens),
-    additional_stops(other.additional_stops),
-    message_delimiters(other.message_delimiters),
-    parser(other.parser ? other.parser->clone() : nullptr) {}
-
-common_chat_session_options & common_chat_session_options::operator=(const common_chat_session_options & other) {
-    if (this != &other) {
-        common_chat_session_options copy(other);
-        *this = std::move(copy);
-    }
-    return *this;
-}
-
 common_chat_session::common_chat_session() {
-    opts.parser = make_default_chat_parser();
+    opts.parser = default_chat_parser();
+    result.role = "assistant";
 }
 
 common_chat_session::common_chat_session(common_chat_session_options        options,
@@ -2031,19 +1980,22 @@ common_chat_session::common_chat_session(common_chat_session_options        opti
                                          const common_chat_session_params & params) :
     opts(std::move(options)),
     media_marker_text(params.media_marker),
-    templated(true) {
+    templated(true),
+    debug(params.debug) {
+    result.role = "assistant";
     if (!opts.parser) {
-        opts.parser = make_default_chat_parser();
+        opts.parser = default_chat_parser();
     }
-    opts.parser->set_dialect(opts.dialect.empty() ? "Content-only" : opts.dialect);
-    opts.parser->set_debug(params.debug);
+    if (opts.dialect.empty()) {
+        opts.dialect = "Content-only";
+    }
 
     if (vocab) {
-        opts.parser->set_generation_prompt(common_chat_input_tokenize(vocab, opts.generation_prompt));
+        input = common_chat_input_tokenize(vocab, opts.generation_prompt);
     } else if (params.tokenize) {
-        opts.parser->set_generation_prompt(params.tokenize(opts.generation_prompt));
+        input = params.tokenize(opts.generation_prompt);
     } else if (!opts.generation_prompt.empty()) {
-        opts.parser->set_generation_prompt(common_chat_input(opts.generation_prompt));
+        input = common_chat_input(opts.generation_prompt);
     }
 
     if (vocab) {
@@ -2065,7 +2017,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     common_chat_session(common_chat_templates_apply_impl(tmpls, inputs), vocab, params) {
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !params.echo) {
         // start from the prefill so it is not emitted as part of the first delta
-        opts.parser->feed({});
+        feed({});
     }
 }
 
@@ -2086,11 +2038,24 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
 }
 
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
-    return opts.parser->feed(chunk);
+    GGML_ASSERT(!finished && "feed() after finish()");
+    input.append(chunk);
+    auto parsed = opts.parser->parse(input, /* is_partial= */ true, opts.dialect, debug);
+    if (!parsed.empty()) {
+        result = std::move(parsed);
+    }
+    return result;
 }
 
 const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
-    return opts.parser->finish(chunk);
+    GGML_ASSERT(!finished && "finish() called twice");
+    finished = true;
+    input.append(chunk);
+    auto parsed = opts.parser->parse(input, /* is_partial= */ false, opts.dialect, debug);
+    if (!parsed.empty()) {
+        result = std::move(parsed);
+    }
+    return result;
 }
 
 common_json common_chat_templates_get_caps(const common_chat_templates * chat_templates) {
