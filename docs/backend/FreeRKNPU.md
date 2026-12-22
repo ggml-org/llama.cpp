@@ -14,7 +14,7 @@ FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs thro
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
 | Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`) |
 
-Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI for FreeRKNPU revision 73e634f](https://github.com/allbilly/freerknpu/actions/runs/51018490412) passed the llama.cpp integration tests on both drivers with [adapter revision 3688d7f62](https://github.com/allbilly/llama.cpp/commit/3688d7f62ea1a9aaa145dc78fa22491c15787018).
+Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI #76](https://github.com/allbilly/freerknpu/actions/runs/51067969187) tested both drivers before the single-row scheduling change described below.
 
 GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable or another process holds an exclusive lock.
 
@@ -26,7 +26,9 @@ FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [.
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
 | `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N=1..UINT32_MAX`, `K=1..4096` |
 
-The table shows the default runtime limits. The backend calls `freerknpu_supports_matmul` to check the installed library's limits. The library handles tiling and alignment padding. Activations outside the finite F16 range fail at execution time. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
+The table shows the default runtime limits. `freerknpu_prefers_matmul()` checks these limits and the driver's scheduling preference. On `rocket`, single-row operations (`M=1`, typical of token generation) stay on the CPU by default. Both drivers can offload larger supported operations. The vendor driver also offloads supported single-row operations.
+
+The library handles tiling and alignment padding. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
 
 ## CMake Options
 
@@ -39,13 +41,14 @@ The table shows the default runtime limits. The backend calls `freerknpu_support
 | Environment Variable | Default Value | Description                                                                                 |
 | -------------------- | ------------- | ------------------------------------------------------------------------------------------- |
 | `FREERKNPU_DRIVER`   | `auto`        | Driver selection: `auto` (`rknpu` then `rocket`), `rknpu`, `rknpu-exclusive`, or `rocket`   |
+| `FREERKNPU_FORCE_MATMUL` | `0` | For supported `M=1` operations, use `cpu` for CPU, `1` for NPU, or `0` for the driver default. Larger shapes are unaffected. |
 
 ## Performance Tunables
 
 | Option / Tool            | Default | Description                                                                          |
 | ------------------------ | ------- | ------------------------------------------------------------------------------------ |
 | `--flash-attn` / `-fa`   | `auto`  | Pass `-fa on` (or `-fa 1` in `llama-bench`) when using `-dev FreeRKNPU -ngl 99`      |
-| `taskset -c 4-7`         | —       | Pin threads to the four Cortex-A76 cores on RK3588 to avoid Cortex-A55 decode jitter |
+| `taskset -c 4-7`         | N/A     | Pin threads to the four Cortex-A76 cores on RK3588 to avoid Cortex-A55 decode jitter |
 
 With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_ATTN_EXT` runs on the CPU rather than on `FreeRKNPU`. Passing `-fa on` (or omitting `-dev FreeRKNPU -ngl 99` so `FreeRKNPU` acts as an `ACCEL` device with `-ngl 0`) keeps Flash Attention enabled for significantly faster prefill.
 
@@ -60,8 +63,7 @@ sudo apt-get update && sudo apt-get install -y libdrm-dev
 Build and install a matching [freerknpu](https://github.com/allbilly/freerknpu) checkout from its parent directory:
 
 ```sh
-git clone https://github.com/allbilly/freerknpu.git
-git -C freerknpu checkout --detach 73e634fcfb12da14c302e9c4f4125ce687735d55
+git clone --branch v0.3.0 --depth 1 https://github.com/allbilly/freerknpu.git
 cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
@@ -86,10 +88,10 @@ For dynamically loaded backends, add `-DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=O
 
 ## 3. Run and Verify
 
-Run the `MUL_MAT` backend ops suite:
+Run the `MUL_MAT` backend ops suite with all supported shapes enabled:
 
 ```sh
-build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
+FREERKNPU_FORCE_MATMUL=1 build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
 ```
 
 A passing run prints `Backend FreeRKNPU: OK`.
@@ -97,7 +99,7 @@ A passing run prints `Backend FreeRKNPU: OK`.
 To regenerate the support table, query only `MUL_MAT`. Support mode checks the output node of each test. For composite operations such as `CONV_1D_DW`, a final reshape can pass even though the backend cannot run the convolution.
 
 ```sh
-build/bin/test-backend-ops support -b FreeRKNPU -o MUL_MAT --output csv > docs/ops/FreeRKNPU.csv
+FREERKNPU_FORCE_MATMUL=1 build/bin/test-backend-ops support -b FreeRKNPU -o MUL_MAT --output csv > docs/ops/FreeRKNPU.csv
 ./scripts/create_ops_docs.py
 ```
 
