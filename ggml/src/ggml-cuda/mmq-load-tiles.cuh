@@ -1330,23 +1330,105 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
 
-    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
-    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XS)) / 2;
+    constexpr int nrows           = warp_size / threads_per_row;
+    const int kqsx                = threadIdx.x % threads_per_row;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    // iq2xs_grid only contains 3 unique unsigned byte values {8, 25, 43} (with (g >> 4) in {0, 1, 2}).
+    // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
+    // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) / 16, so the larger sub-block maps
+    // {8, 25, 43} exactly to {16, 50, 86} and the smaller sub-block scales by min(s0, s1) / max(s0, s1).
+    //
+    // 8-byte signed LUT layout across (lut_pos, lut_neg) for byte permutation:
+    //   bytes 0..3 (lut_pos): [+q0, +q1, +q2, unused]
+    //   bytes 4..7 (lut_neg): [-q0, -q1, -q2, unused]
+    constexpr uint32_t lut_max_pos = 0x00563210u; // [ +16,  +50,  +86, 0]
+    constexpr uint32_t lut_max_neg = 0x00AACEF0u; // [ -16,  -50,  -86, 0]
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
+
+        const int ls        = bxi->scales[kqsx];
+        const int s0        = 2*(ls & 0x0F) + 1;
+        const int s1        = 2*(ls >>   4) + 1;
+        const bool s0_is_max = s0 >= s1;
+        const int s_max     = s0_is_max ? s0 : s1;
+        const int s_min     = s0_is_max ? s1 : s0;
+
+        x_df[i*sram_stride + kqsx] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
+
+        const float r = (float) s_min / (float) s_max;
+        const int q0  = __float2int_rn(16.0f * r);
+        const int q1  = __float2int_rn(50.0f * r);
+        const int q2v = __float2int_rn(86.0f * r);
+
+        // Pack byte 0 of (q0, q1, q2v) into bytes [0, 1, 2] of lut_min_pos (and negated into lut_min_neg):
+        //   inner perm: [q0, q1, q0, q0]  (byte 0 from q0, byte 4 = byte 0 of q1)
+        //   outer perm: [q0, q1, q2v, q0] (bytes 0, 1 from inner, byte 4 = byte 0 of q2v; byte 3 is unused)
+#ifdef GGML_USE_HIP
+        // ggml_hip_perm(hi, lo, sel): 1 selector byte per output byte (0..3 -> lo, 4..7 -> hi).
+        const uint32_t lut_min_pos = ggml_hip_perm( q2v, ggml_hip_perm( q1,  q0, 0x00000400u), 0x00040100u);
+        const uint32_t lut_min_neg = ggml_hip_perm(-q2v, ggml_hip_perm(-q1, -q0, 0x00000400u), 0x00040100u);
+#else
+        // __byte_perm(lo, hi, sel): 1 selector nibble per output byte (0..3 -> lo, 4..7 -> hi).
+        const uint32_t lut_min_pos = __byte_perm(__byte_perm( q0,  q1, 0x0040),  q2v, 0x0410);
+        const uint32_t lut_min_neg = __byte_perm(__byte_perm(-q0, -q1, 0x0040), -q2v, 0x0410);
+#endif // GGML_USE_HIP
+
+        const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+        const uint16_t * q2 = (const uint16_t *) &q2_packed;
+
+#pragma unroll
+        for (int l = 0; l < QR2_XS; ++l) {
+            const bool is_max_sb = (l < 2) ? s0_is_max : !s0_is_max;
+            const uint32_t lut_pos = is_max_sb ? lut_max_pos : lut_min_pos;
+            const uint32_t lut_neg = is_max_sb ? lut_max_neg : lut_min_neg;
+
+            const uint2 grid_pos = ((const uint2 *) iq2xs_grid)[q2[l] & 0x1FF];
+            const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+
+            // Build 4 byte-wide LUT indices in {0, 1, 2, 4, 5, 6}:
+            //   bits 0..1: (grid_byte >> 4) maps {8, 25, 43} -> {0, 1, 2}
+            //   bit  2:    sign bit (+4 selects lut_neg bytes 4..6 instead of lut_pos bytes 0..2)
+            // Layout of idx0/idx1 (MSB..LSB): [0x0i3, 0x0i2, 0x0i1, 0x0i0]
+            const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x08040201u, 0) & 0x04040404u);
+            const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x80402010u, 0) & 0x04040404u);
+
+#ifdef GGML_USE_HIP
+            // ggml_hip_perm(hi, lo, sel) takes 1 selector byte per output byte directly (0..3 -> lut_pos, 4..7 -> lut_neg).
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_hip_perm(lut_neg, lut_pos, idx0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_hip_perm(lut_neg, lut_pos, idx1);
+#else
+            // __byte_perm(lo, hi, sel) takes 4 selector nibbles packed in the low 16 bits: 0x0000[i3][i2][i1][i0].
+            // Since each i_k only uses bits 0..2:
+            //   idx | (idx >> 4) -> [..., (i3<<4)|i2, ..., (i1<<4)|i0] in bytes [3, 2, 1, 0]
+            //   __byte_perm(..., 0, 0x0020) extracts bytes 0 and 2 -> 0x0000[i3][i2][i1][i0].
+            const int sel0 = __byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
+            const int sel1 = __byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = __byte_perm(lut_pos, lut_neg, sel0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
+#endif // GGML_USE_HIP
+        }
+    }
 #else
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ2_XS, I);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + txs.qs);
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-
-    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XS)) / 2;
-    constexpr int nrows = warp_size / threads_per_row;
-    const int kqsx = threadIdx.x % threads_per_row;
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1372,25 +1454,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
-#else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid_h;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
 
         const int ls = bxi->scales[kqsx];
         const float d = bxi->d;
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
-#else
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_s(
@@ -1401,18 +1474,111 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
 
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_S)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    // iq2s_grid only contains 3 unique unsigned byte values {8, 25, 43} (with (g >> 4) in {0, 1, 2}).
+    // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
+    // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) / 16, so the larger sub-block maps
+    // {8, 25, 43} exactly to {16, 50, 86} and the smaller sub-block scales by min(s0, s1) / max(s0, s1).
+    //
+    // 8-byte signed LUT layout across (lut_pos, lut_neg) for byte permutation:
+    //   bytes 0..3 (lut_pos): [+q0, +q1, +q2, unused]
+    //   bytes 4..7 (lut_neg): [-q0, -q1, -q2, unused]
+    constexpr uint32_t lut_max_pos = 0x00563210u; // [ +16,  +50,  +86, 0]
+    constexpr uint32_t lut_max_neg = 0x00AACEF0u; // [ -16,  -50,  -86, 0]
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
+
+        const int ls         = bxi->scales[kqsx];
+        const int s0         = 2*(ls & 0x0F) + 1;
+        const int s1         = 2*(ls >>   4) + 1;
+        const bool s0_is_max = s0 >= s1;
+        const int s_max      = s0_is_max ? s0 : s1;
+        const int s_min      = s0_is_max ? s1 : s0;
+
+        x_df[i*sram_stride + kqsx] = __half2float(bxi->d) * (float) s_max * (1.0f / 16.0f);
+
+        const float r = (float) s_min / (float) s_max;
+        const int q0  = __float2int_rn(16.0f * r);
+        const int q1  = __float2int_rn(50.0f * r);
+        const int q2v = __float2int_rn(86.0f * r);
+
+        // Pack byte 0 of (q0, q1, q2v) into bytes [0, 1, 2] of lut_min_pos (and negated into lut_min_neg):
+        //   inner perm: [q0, q1, q0, q0]  (byte 0 from q0, byte 4 = byte 0 of q1)
+        //   outer perm: [q0, q1, q2v, q0] (bytes 0, 1 from inner, byte 4 = byte 0 of q2v; byte 3 is unused)
+#ifdef GGML_USE_HIP
+        // ggml_hip_perm(hi, lo, sel): 1 selector byte per output byte (0..3 -> lo, 4..7 -> hi).
+        const uint32_t lut_min_pos = ggml_hip_perm( q2v, ggml_hip_perm( q1,  q0, 0x00000400u), 0x00040100u);
+        const uint32_t lut_min_neg = ggml_hip_perm(-q2v, ggml_hip_perm(-q1, -q0, 0x00000400u), 0x00040100u);
+#else
+        // __byte_perm(lo, hi, sel): 1 selector nibble per output byte (0..3 -> lo, 4..7 -> hi).
+        const uint32_t lut_min_pos = __byte_perm(__byte_perm( q0,  q1, 0x0040),  q2v, 0x0410);
+        const uint32_t lut_min_neg = __byte_perm(__byte_perm(-q0, -q1, 0x0040), -q2v, 0x0410);
+#endif // GGML_USE_HIP
+
+        const int       qs_packed       = get_int_b2(bxi->qs, kqsx);
+        const uint8_t * qs              = (const uint8_t *) &qs_packed;
+        const int       qh              = bxi->qh[kqsx];
+        const uint32_t  signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
+
+#pragma unroll
+        for (int l = 0; l < QR2_S; ++l) {
+            const bool is_max_sb = (l < 2) ? s0_is_max : !s0_is_max;
+            const uint32_t lut_pos = is_max_sb ? lut_max_pos : lut_min_pos;
+            const uint32_t lut_neg = is_max_sb ? lut_max_neg : lut_min_neg;
+
+            const uint2 grid_pos = ((const uint2 *) iq2s_grid)[qs[l] | ((qh << (8 - 2*l)) & 0x300)];
+
+            // Broadcast byte l of signs_packed_32 into all 4 bytes so bitmasks 0x08040201 / 0x80402010
+            // test sign bits 0..3 / 4..7 in bytes 0..3 respectively.
+#ifdef GGML_USE_HIP
+            const uint32_t signs = ggml_hip_perm(0u, signs_packed_32, 0x01010101u * l);
+#else
+            const uint32_t signs = __byte_perm(signs_packed_32, 0u, 0x1111u * l);
+#endif // GGML_USE_HIP
+
+            // Build 4 byte-wide LUT indices in {0, 1, 2, 4, 5, 6}:
+            //   bits 0..1: (grid_byte >> 4) maps {8, 25, 43} -> {0, 1, 2}
+            //   bit  2:    sign bit (+4 selects lut_neg bytes 4..6 instead of lut_pos bytes 0..2)
+            // Layout of idx0/idx1 (MSB..LSB): [0x0i3, 0x0i2, 0x0i1, 0x0i0]
+            const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x08040201u, 0) & 0x04040404u);
+            const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x80402010u, 0) & 0x04040404u);
+
+#ifdef GGML_USE_HIP
+            // ggml_hip_perm(hi, lo, sel) takes 1 selector byte per output byte directly (0..3 -> lut_pos, 4..7 -> lut_neg).
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_hip_perm(lut_neg, lut_pos, idx0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_hip_perm(lut_neg, lut_pos, idx1);
+#else
+            // __byte_perm(lo, hi, sel) takes 4 selector nibbles packed in the low 16 bits: 0x0000[i3][i2][i1][i0].
+            // Since each i_k only uses bits 0..2:
+            //   idx | (idx >> 4) -> [..., (i3<<4)|i2, ..., (i1<<4)|i0] in bytes [3, 2, 1, 0]
+            //   __byte_perm(..., 0, 0x0020) extracts bytes 0 and 2 -> 0x0000[i3][i2][i1][i0].
+            const int sel0 = __byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
+            const int sel1 = __byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = __byte_perm(lut_pos, lut_neg, sel0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
+#endif // GGML_USE_HIP
+        }
+    }
 #else
     constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ2_S, I);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + txs.qs);
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_S)) / 2;
-    constexpr int nrows = warp_size / threads_per_row;
-    const int kqsx = threadIdx.x % threads_per_row;
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1442,25 +1608,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
 
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
-#else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid_h;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
 
         const int ls = bxi->scales[kqsx];
         const float d = bxi->d;
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
-#else
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
         x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_xxs(

@@ -45,6 +45,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <regex>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 #undef MIN
@@ -354,7 +355,7 @@ struct ggml_opencl_fa_kernels {
         cl_kernel prefill = nullptr;   // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         cl_kernel vec     = nullptr;   // single-token decode without the matrix unit (head <= 128)
         cl_kernel deq     = nullptr;   // q8_0 / q4_0: K/V to f16 for the f16 prefill build
-        cl_kernel i8      = nullptr;   // prefill with int8 Q K^T (FA_QK_I8)
+        cl_kernel i8      = nullptr;   // prefill with int8 Q K^T (FA_QK_I8); the only f16 build at DK 512
         cl_kernel i8_pre[5] = {};      // its pre-pass
         int       ndv     = 1;         // waves per 64 rows of plain / sb (DV = 512 splits O over them)
         bool      shared_s = false;    // those waves form one work group and share S (FA_SHARED_S)
@@ -368,7 +369,7 @@ struct ggml_opencl_fa_kernels {
     ggml_cl_buffer prealloc_fa_cm_i8_pq;       // max |Q| per dim and split
     ggml_cl_buffer prealloc_fa_cm_i8_gain;     // gain per kv head and dim
     ggml_cl_buffer prealloc_fa_cm_i8_k8;       // K as int8
-    ggml_cl_buffer prealloc_fa_cm_i8_qg;       // scaled Q, f32
+    ggml_cl_buffer prealloc_fa_cm_i8_qg;       // scaled Q: f32, or int8 rows at DK 512
     // kv-head-coalesced vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec_mq;
     // kv-head-coalesced + flash-decoding split
@@ -456,6 +457,12 @@ struct ggml_opencl_fa_kernels {
     bool sparse_kernels_attempted = false;
     cl_kernel kernel_flash_attn_sparse_compact = nullptr;
     cl_kernel kernel_flash_attn_sparse_gather = nullptr;
+    // prefill in on-chip global memory, key is (dk, dv, gqa)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
+    // the same for a few query rows, key is (dk, dv, rows per job)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_decode_kernels;
+    ggml_cl_buffer gmem;
+    cl_mem gmem_counters = nullptr;
     // generic prefill tile dims (f16 / f32 paths)
     std::map<std::pair<int, int>, int>       bm;
     std::map<std::pair<int, int>, int>       bn;
@@ -538,6 +545,7 @@ struct ggml_backend_opencl_context {
     size_t max_alloc_size;
     cl_ulong local_mem_size;
     size_t max_workgroup_size;
+    size_t gmem_size = 0;                    // cl_qcom_onchip_global_memory
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
@@ -556,6 +564,8 @@ struct ggml_backend_opencl_context {
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
+    bool fuse_gdn_cache = true;                  // opt-out GGML_OPENCL_FUSE_GDN_CACHE=0 (gated_delta_net writes its snapshots into the cache)
+    bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 
@@ -696,6 +706,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffers for MoE router table preprocess
     bool toggle_reorder = false;
+    // the routing table the post-router tables were last built from; cleared per graph
+    const ggml_tensor * moe_reorder_ids = nullptr;
     ggml_cl_buffer prealloc_post_router;
     ggml_cl_buffer prealloc_emap;
     ggml_cl_buffer prealloc_hist;
@@ -770,6 +782,11 @@ struct ggml_backend_opencl_context {
     ggml_opencl_conv_3d_kernels conv_3d = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
+    std::string gated_delta_net_opts[4][2][2][2]; // build options of gated_delta_net.kernel_gated_delta_net_f32
+    static constexpr int gdn_chunk_ncol = 8; // state columns per scan workgroup (NCOL)
+    bool gdn_chunk = false;
+    ggml_cl_buffer prealloc_gdn_chunk; // W/Qg/Kg/U/Kb/Qb/P/gamma per (chunk, head, seq)
+    ggml_cl_buffer prealloc_gdn_state; // state hand-over from the chunk scan to the recurrent tail
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
 #ifdef GGML_OPENCL_PROFILING
@@ -954,6 +971,7 @@ struct ggml_backend_opencl_context {
                 fill.kernel_fill_f16,
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
+                relu.kernel_leaky_relu,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -1011,6 +1029,15 @@ struct ggml_backend_opencl_context {
                 CL_CHECK(clReleaseMemObject(fa.fd_partial.buffer));
                 fa.fd_partial.buffer = nullptr;
                 fa.fd_partial.size = 0;
+            }
+            if (fa.gmem.buffer) {
+                CL_CHECK(clReleaseMemObject(fa.gmem.buffer));
+                fa.gmem.buffer = nullptr;
+                fa.gmem.size = 0;
+            }
+            if (fa.gmem_counters) {
+                CL_CHECK(clReleaseMemObject(fa.gmem_counters));
+                fa.gmem_counters = nullptr;
             }
 #ifdef GGML_OPENCL_PROFILING
             flush_profiling_batch();
@@ -2534,6 +2561,10 @@ cl_program build_program_from_source_ex(
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal = true);
+cl_program build_program_from_source_cached_ex(
+        ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+        const std::string & compile_opts, bool fatal,
+        const char * tag, cl_command_queue retry_queue);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
         const std::string & compile_opts, size_t bin_size = 0);
@@ -2570,6 +2601,7 @@ bool ggml_cl_iq3_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 bool ggml_cl_iq1_m_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq1_s_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq4_xs_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor);
 bool adreno_e17_compiler_quirks(const ggml_backend_opencl_context * backend_ctx);
 bool use_adreno_moe_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool enable_adreno_trans_weight(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);

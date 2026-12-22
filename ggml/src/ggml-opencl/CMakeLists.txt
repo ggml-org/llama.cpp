@@ -48,6 +48,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/concat.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
+                         ops/flash_attn_gmem.cpp
                          ops/mul_mat.cpp
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
@@ -377,6 +378,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_id_f32_f32
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
+    mul_mv_id_iq4_xs_f32
     mul_mv_id_f16_f32
     mul_mv_id_q8_0_f32_flat
     mul_mv_id_mxfp4_f32
@@ -384,6 +386,7 @@ set(GGML_OPENCL_KERNELS
     mul_mat_id_utils
     gemm_moe_q4_0_f32_ns
     gemm_moe_q4_0_q8_1_dp4a
+    gemm_moe_iq4_xs_q8_1_dp4a
     gemv_moe_q4_0_f32_ns
     gemm_moe_q8_0_f32_ns
     gemm_moe_f16_f32_ns
@@ -500,6 +503,7 @@ set(GGML_OPENCL_KERNELS
     ssm_conv
     ssm_scan
     gated_delta_net
+    gated_delta_net_chunk
     sub
     sum_rows
     cumsum
@@ -541,6 +545,8 @@ set(GGML_OPENCL_KERNELS
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     list(APPEND GGML_OPENCL_KERNELS
+        flash_attn_gmem
+        flash_attn_gmem_decode
         gemm_xmem_f16_f32_os8
         gemm_moe_mxfp4_f32_ns_coopmat
         gemm_moe_mxfp4_f32_ns_coopmat_rp
