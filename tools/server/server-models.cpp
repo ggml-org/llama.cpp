@@ -1560,6 +1560,7 @@ std::map<std::string, std::string> server_models_spawn_env() {
             out[key] = kv.substr(eq + 1);
         }
     }
+    out["LLAMA_CACHE"] = hf_cache::get_cache_path();
     return out;
 }
 
