@@ -59,6 +59,18 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // cache/slot capability discovery (read-only, exposed by GET /props)
+    std::string slot_save_path;
+    int32_t cache_ram_mib;
+    bool cache_ram_explicit;
+    std::string cache_disk_path;
+    int32_t cache_disk_max_size_mib;
+    int32_t cache_disk_min_tokens;
+    float slot_prompt_similarity;
+    bool kv_unified;
+    int32_t kv_unified_per_slot;
+    bool cache_idle_slots;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

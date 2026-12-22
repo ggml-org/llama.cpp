@@ -64,6 +64,16 @@ def test_server_props():
     assert server.n_ctx is not None and server.n_slots is not None
     assert default_val["n_ctx"] == server.n_ctx / server.n_slots
     assert default_val["params"]["seed"] == server.seed
+    assert res.body["slot_save_path"] == ""
+    assert res.body["prompt_cache"]["ram_mib"] == 8192
+    assert res.body["prompt_cache"]["ram_explicit"] is False
+    assert res.body["prompt_cache"]["disk_path"] == ""
+    assert res.body["prompt_cache"]["disk_max_size_mib"] == -1
+    assert res.body["prompt_cache"]["disk_min_tokens"] == 1024
+    assert res.body["slot_prompt_similarity"] == 0.1
+    assert res.body["kv_unified"] is False
+    assert res.body["kv_unified_per_slot"] == 0
+    assert res.body["cache_idle_slots"] is True
 
 
 def test_server_models():
