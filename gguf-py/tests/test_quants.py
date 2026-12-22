@@ -68,6 +68,7 @@ class GGMLQuants:
             "q2_K", "q3_K", "q4_K", "q5_K", "q6_K",
             "tq1_0", "tq2_0", "ptq1_0",
             "mxfp4",
+            "mxfp6_e2m3",
             "nvfp4",
             "q1_0", "q2_0",
             "f8_e4m3",
@@ -194,6 +195,23 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
             # Compare finite values by bits to also check signed zeros.
             np.testing.assert_array_equal(pydq[~nan_mask].view(np.uint32), ggdq[~nan_mask].view(np.uint32))
             logger.info("All 256 FP8 E4M3 encodings match C")
+
+        if qtype == GGMLQuantizationType.MXFP6_E2M3:
+            # blocks that random data does not reach: the smallest and largest scales, ties, clamping, zeros, NaN and Inf
+            kv = np.array(gguf.quants.MXFP6_E2M3.kvalues, dtype=np.float32) / 8
+            ties = np.append((kv[:-1] + kv[1:]) / 2, 7.75).astype(np.float32)
+            blocks = [np.ldexp(v, k).astype(np.float32) for v in (kv, -kv, ties, -ties) for k in (-127, -126, -125, -124, 0, 120)]
+            blocks += [np.zeros(32, dtype=np.float32), np.full(32, -0.0, dtype=np.float32), np.full(32, 3.0e38, dtype=np.float32)]
+            for bad in (np.nan, np.inf, -np.inf):
+                b = kv.copy()
+                b[7] = bad
+                blocks.append(b)
+            special = np.stack(blocks).reshape((1, -1))
+            pyq = gguf.quants.quantize(special, qtype)
+            ggq = ggml_quants.quantize(special, qtype)
+            assert compare_tensors(pyq, ggq, qtype), "MXFP6 special blocks quantize differently"
+            assert compare_tensors(gguf.quants.dequantize(ggq, qtype), ggml_quants.dequantize(ggq, qtype), qtype), "MXFP6 special blocks dequantize differently"
+            logger.info("MXFP6 E2M3 special blocks match C")
 
         rc = r.copy(order="C")
 

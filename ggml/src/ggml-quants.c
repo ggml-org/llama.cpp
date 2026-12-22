@@ -378,6 +378,75 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
+// index (0..31) of the E2M3 magnitude nearest to ax = |x|*8/scale, as kvalues_mxfp6_e2m3 holds the values times 8
+// ties go to the even index (roundTiesToEven), values above 60 (7.5) saturate
+static inline int best_index_mxfp6_e2m3(float ax) {
+    int   best_index = 0;
+    float best_err   = ax;
+    for (int i = 1; i < 32; ++i) {
+        const float err = fabsf(ax - kvalues_mxfp6_e2m3[i]);
+        if (err < best_err || (err == best_err && (i & 1) == 0)) {
+            best_index = i;
+            best_err   = err;
+        }
+    }
+    return best_index;
+}
+
+void quantize_row_mxfp6_e2m3_ref(const float * GGML_RESTRICT x, block_mxfp6_e2m3 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP6;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+
+        float amax      = 0.0f;
+        bool  nonfinite = false;
+        for (int j = 0; j < qk; j++) {
+            const float ax = fabsf(xb[j]);
+            if (!isfinite(ax)) {
+                nonfinite = true;
+            } else if (amax < ax) {
+                amax = ax;
+            }
+        }
+
+        // OCP MX v1.1 sec 6.3: a NaN or Inf in the block makes the scale NaN (0xFF); the values are zero
+        if (nonfinite) {
+            y[i].e = 0xFF;
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+
+        // OCP MX v1.1 sec 6.3: scale = 2^(floor(log2(amax)) - 2), 2 is the exponent of 7.5, no optional round-up (expAdj = 0)
+        // frexpf gives floor(log2(amax)) exactly. A zero block gets the smallest scale, a finite amax gives e <= 252
+        int e = 0;
+        if (amax > 0.0f) {
+            int ex;
+            frexpf(amax, &ex);
+            e = MAX(0, ex - 1 - 2 + 127);
+        }
+        y[i].e = (uint8_t) e;
+
+        for (int j = 0; j < qk/4; ++j) {
+            uint32_t u = 0;
+            for (int l = 0; l < 4; ++l) {
+                const float v = xb[4*j + l];
+                // |v|*8/scale = |v|*2^(130 - e), exact (8/scale would overflow for e < 3); -0 becomes +0
+                const int      q = best_index_mxfp6_e2m3(ldexpf(fabsf(v), 130 - e));
+                const uint32_t c = (uint32_t) q | (v < 0.0f && q != 0 ? 0x20 : 0x00);
+                u |= c << (6*l);
+            }
+            y[i].qs[3*j + 0] = (uint8_t) (u >>  0);
+            y[i].qs[3*j + 1] = (uint8_t) (u >>  8);
+            y[i].qs[3*j + 2] = (uint8_t) (u >> 16);
+        }
+    }
+}
+
 void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
@@ -585,6 +654,29 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
 
             y[i*qk + j + 0   ] = x0*d;
             y[i*qk + j + qk/2] = x1*d;
+        }
+    }
+}
+
+void dequantize_row_mxfp6_e2m3(const block_mxfp6_e2m3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP6;
+
+    assert(k % qk == 0);
+
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; i++) {
+        // the table holds the values times 8; a 0xFF scale is NaN (OCP MX v1.1 sec 5.1)
+        const float d = x[i].e == 0xFF ? NAN : GGML_E8M0_TO_FP32(x[i].e)*0.125f;
+
+        for (int j = 0; j < qk/4; ++j) {
+            const uint8_t * q = x[i].qs + 3*j;
+            const uint32_t  u = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16);
+
+            y[i*qk + 4*j + 0] = kvalues_mxfp6_e2m3[(u >>  0) & 0x3F]*d;
+            y[i*qk + 4*j + 1] = kvalues_mxfp6_e2m3[(u >>  6) & 0x3F]*d;
+            y[i*qk + 4*j + 2] = kvalues_mxfp6_e2m3[(u >> 12) & 0x3F]*d;
+            y[i*qk + 4*j + 3] = kvalues_mxfp6_e2m3[(u >> 18) & 0x3F]*d;
         }
     }
 }
@@ -2313,6 +2405,12 @@ size_t quantize_mxfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_mxfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_MXFP4, n_per_row);
+}
+
+size_t quantize_mxfp6_e2m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_mxfp6_e2m3_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_MXFP6_E2M3, n_per_row);
 }
 
 size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5754,6 +5852,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
+            } break;
+        case GGML_TYPE_MXFP6_E2M3:
+            {
+                VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp6_e2m3, data, nb);
             } break;
         case GGML_TYPE_NVFP4:
             {

@@ -83,6 +83,9 @@ float ggml_table_f32_f16[1 << 16];
 // precomputed f32 table for e8m0 half (1 KB) (simd-mappings.h)
 float ggml_table_f32_e8m0_half[1 << 8];
 
+// precomputed f32 table for the MXFP6 E2M3 block scale (1 KB) (simd-mappings.h)
+float ggml_table_f32_mxfp6_e2m3_scale[1 << 8];
+
 // precomputed f32 table for ue4m3 (1 KB) (simd-mappings.h)
 float ggml_table_f32_ue4m3[1 << 8];
 
@@ -290,6 +293,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_MXFP4] = {
         .from_float               = quantize_row_mxfp4,
         .vec_dot                  = ggml_vec_dot_mxfp4_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_MXFP6_E2M3] = {
+        .from_float               = quantize_row_mxfp6_e2m3,
+        .vec_dot                  = ggml_vec_dot_mxfp6_e2m3_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
@@ -4098,6 +4107,11 @@ void ggml_cpu_init(void) {
             // initialize E8M0 half table (256 entries)
             for (int i = 0; i < (1 << 8); ++i) {
                 ggml_table_f32_e8m0_half[i] = GGML_E8M0_TO_FP32_HALF(i);
+            }
+
+            // initialize the MXFP6 E2M3 scale table (256 entries), for kvalues_mxfp6_e2m3 (values times 8); 0xFF is NaN (OCP MX v1.1 sec 5.1)
+            for (int i = 0; i < (1 << 8); ++i) {
+                ggml_table_f32_mxfp6_e2m3_scale[i] = i == 0xFF ? NAN : GGML_E8M0_TO_FP32(i)*0.125f;
             }
 
             // initialize UE4M3 table (256 entries)

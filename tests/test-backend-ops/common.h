@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-extern const std::array<ggml_type, 30> all_types;
+extern const std::array<ggml_type, 31> all_types;
 
 extern const std::array<ggml_type, 12> base_types;
 
@@ -27,7 +27,8 @@ unsigned test_hardware_concurrency();
 
 int test_parallel_workers(int default_workers);
 
-void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
+// block_exp > 0: every 32 values are multiplied by 2^e, e random in [-block_exp, block_exp], so block-scaled types get a different scale in every block
+void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f, int block_exp = 0);
 void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max);
 void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);

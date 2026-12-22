@@ -140,6 +140,11 @@ extern float ggml_table_f32_e8m0_half[1 << 8];
 // defined in ggml-cpu.c, initialized in ggml_cpu_init()
 extern float ggml_table_f32_ue4m3[1 << 8];
 
+// precomputed f32 table for the MXFP6 E2M3 block scale: 2^(e - 127)/8, NaN for 0xFF (1 KB)
+// defined in ggml-cpu.c, initialized in ggml_cpu_init()
+extern float ggml_table_f32_mxfp6_e2m3_scale[1 << 8];
+#define GGML_CPU_MXFP6_E2M3_SCALE(x) ggml_table_f32_mxfp6_e2m3_scale[(uint8_t)(x)]
+
 extern float ggml_table_f32_f8_e4m3[1 << 8];
 
 // Use lookup table for E8M0 on x86 (faster than bit manipulation)

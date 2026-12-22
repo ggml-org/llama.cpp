@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::array<ggml_type, 30> all_types = {
+const std::array<ggml_type, 31> all_types = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
@@ -32,6 +32,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_MXFP6_E2M3,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -85,7 +86,7 @@ int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
-void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
+void init_tensor_uniform(ggml_tensor * tensor, float min, float max, int block_exp) {
     if (ggml_is_empty(tensor)) {
         return;
     }
@@ -116,6 +117,17 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
             }
             for (auto & t : tasks) {
                 t.get();
+            }
+        }
+    }
+
+    if (block_exp > 0) {
+        std::default_random_engine gen(std::random_device{}());
+        std::uniform_int_distribution<int> distribution(-block_exp, block_exp);
+        for (size_t i = 0; i < nels; i += 32) {
+            const float f = std::ldexp(1.0f, distribution(gen));
+            for (size_t j = i; j < std::min(nels, i + 32); j++) {
+                data[j] *= f;
             }
         }
     }

@@ -99,6 +99,7 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
+    GGMLQuantizationType.MXFP6_E2M3: (),                                             # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
     GGMLQuantizationType.I8:      (),                                                 # noop
@@ -853,6 +854,72 @@ class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
         qs = np.take_along_axis(kvalues, qs, axis=-1).reshape((n_blocks, cls.block_size))
 
         return (d * qs.astype(np.float32))
+
+
+class MXFP6_E2M3(__Quant, qtype=GGMLQuantizationType.MXFP6_E2M3):
+    # e2m3 magnitudes times 8 (see kvalues_mxfp6_e2m3 in ggml-common.h), bit 5 of a code is the sign
+    kvalues = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+               16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60)
+
+    @staticmethod
+    def pack_codes(codes: np.ndarray) -> np.ndarray:
+        # [..., 32] 6-bit codes -> [..., 24] bytes: little-endian bit stream, code i of a group of 4 in bits [6i, 6i + 6)
+        c = codes.astype(np.uint32).reshape((*codes.shape[:-1], -1, 4))
+        u = c[..., 0] | (c[..., 1] << np.uint32(6)) | (c[..., 2] << np.uint32(12)) | (c[..., 3] << np.uint32(18))
+        b = np.stack([u & 0xFF, (u >> np.uint32(8)) & 0xFF, (u >> np.uint32(16)) & 0xFF], axis=-1).astype(np.uint8)
+        return b.reshape((*codes.shape[:-1], -1))
+
+    @staticmethod
+    def unpack_codes(qs: np.ndarray) -> np.ndarray:
+        # [..., 24] bytes -> [..., 32] 6-bit codes
+        b = qs.astype(np.uint32).reshape((*qs.shape[:-1], -1, 3))
+        u = b[..., 0] | (b[..., 1] << np.uint32(8)) | (b[..., 2] << np.uint32(16))
+        c = np.stack([(u >> np.uint32(s)) & 0x3F for s in (0, 6, 12, 18)], axis=-1).astype(np.uint8)
+        return c.reshape((*qs.shape[:-1], -1))
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        # a NaN or Inf in the block makes the scale NaN (0xFF) and the values zero, like the C reference
+        nonfinite = ~np.isfinite(blocks).all(axis=-1, keepdims=True)
+        blocks = np.where(nonfinite, np.float32(0.0), blocks)
+
+        # scale = 2^(floor(log2(amax)) - 2), and floor(log2(amax)) is the frexp exponent minus 1, exactly
+        amax = np.abs(blocks).max(axis=-1, keepdims=True)
+        _, ex = np.frexp(amax)
+        e = np.where(amax > 0, np.maximum(ex.astype(np.int32) - 1 - 2 + 127, 0), 0).astype(np.int32)
+
+        # |x| * 8 / scale = |x| * 2^(130 - e), compared with the E2M3 values times 8
+        ax = np.ldexp(np.abs(blocks), 130 - e).astype(np.float32)
+        kvalues = np.array(cls.kvalues, dtype=np.float32).reshape((1, 1, 32))
+        errs = np.abs(ax.reshape((n_blocks, cls.block_size, 1)) - kvalues)
+        # argmin takes the first of two equally close values, and a tie goes to the even code, like the C reference
+        best = np.argmin(errs, axis=-1)
+        nxt = np.minimum(best + 1, 31)
+        tie = (np.take_along_axis(errs, nxt[..., None], axis=-1) == np.take_along_axis(errs, best[..., None], axis=-1))[..., 0]
+        best = np.where(tie & (nxt != best) & ((best & 1) == 1), nxt, best).astype(np.uint8)
+
+        sign = ((blocks < 0) & (best != 0)).astype(np.uint8) << np.uint8(5)
+        qs = cls.pack_codes(best | sign)
+        e = np.where(nonfinite, 0xFF, e).astype(np.uint8)
+
+        return np.concatenate([e, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        e, qs = np.hsplit(blocks, [1])
+
+        # 2^(e - 127) / 8 (the values are times 8), like the C code; 0xFF is NaN (OCP MX v1.1 sec 5.1)
+        d = np.ldexp(np.float32(0.125), e.astype(np.int32) - 127).astype(np.float32)
+        d = np.where(e == 0xFF, np.float32(np.nan), d)
+
+        codes = cls.unpack_codes(qs)
+        values = np.array(cls.kvalues + tuple(-v for v in cls.kvalues), dtype=np.int8).astype(np.float32)
+
+        # the largest scales with the largest values overflow to inf, like the C code
+        with np.errstate(over="ignore"):
+            return d * values[codes]
 
 
 class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):

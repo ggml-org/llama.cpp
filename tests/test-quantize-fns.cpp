@@ -303,6 +303,206 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+// OCP MX v1.1 rules for MXFP6 E2M3: element values (5.3.2), ties to even and clamping, scale range and NaN/Inf (5.1, 6.3)
+static int test_mxfp6_e2m3(bool verbose) {
+    const auto * traits        = ggml_get_type_traits(GGML_TYPE_MXFP6_E2M3);
+    const auto * traits_cpu    = ggml_get_type_traits_cpu(GGML_TYPE_MXFP6_E2M3);
+    const auto * traits_q8     = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const auto * traits_q8_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    constexpr int bs = 25;
+    int num_failed = 0;
+
+    auto check = [&](bool ok, const char * what, int i) {
+        if (!ok) {
+            num_failed++;
+            if (verbose) {
+                printf("mxfp6_e2m3 %s failed at %d\n", what, i);
+            }
+        }
+    };
+
+    check(traits->blck_size == 32 && traits->type_size == bs && traits->is_quantized && traits_cpu->vec_dot_type == GGML_TYPE_Q8_0, "type traits", 0);
+
+    // E2M3: exponent bias 1, 3 mantissa bits, subnormal when the exponent is 0
+    auto e2m3 = [](int code) {
+        const int   e   = (code >> 3) & 3;
+        const int   m   = code & 7;
+        const float mag = e == 0 ? m / 8.0f : std::ldexp(1.0f + m / 8.0f, e - 1);
+        return (code & 0x20) ? -mag : mag;
+    };
+    // block = scale byte + 32 codes, 4 codes in each 3 bytes, little-endian
+    auto pack = [](uint8_t * blk, int e, const int * codes) {
+        blk[0] = (uint8_t) e;
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t u = (uint32_t) (codes[4*j] | (codes[4*j + 1] << 6) | (codes[4*j + 2] << 12) | (codes[4*j + 3] << 18));
+            blk[1 + 3*j + 0] = (uint8_t) (u >>  0);
+            blk[1 + 3*j + 1] = (uint8_t) (u >>  8);
+            blk[1 + 3*j + 2] = (uint8_t) (u >> 16);
+        }
+    };
+    auto code_at = [](const uint8_t * blk, int i) {
+        const uint8_t * q = blk + 1 + 3*(i/4);
+        const uint32_t  u = (uint32_t) (q[0] | (q[1] << 8) | (q[2] << 16));
+        return (int) ((u >> (6*(i % 4))) & 0x3F);
+    };
+
+    // decode all 64 codes at several scales
+    {
+        int codes[64];
+        for (int c = 0; c < 64; ++c) {
+            codes[c] = c;
+        }
+        for (const int e : {0, 1, 120, 127, 130, 254}) {
+            uint8_t raw[2*bs];
+            pack(raw, e, codes);
+            pack(raw + bs, e, codes + 32);
+            float out[64];
+            traits->to_float(raw, out, 64);
+            for (int c = 0; c < 64; ++c) {
+                check(out[c] == e2m3(c) * std::ldexp(1.0f, e - 127), "decode", 64*e + c);
+            }
+        }
+    }
+
+    // every E2M3 value quantizes back to its own code (-0 gives +0), also at the smallest scales, where 8/scale does not fit in a float
+    for (const int e : {127, 0, 1, 2, 3}) {
+        float in[64];
+        for (int c = 0; c < 64; ++c) {
+            in[c] = e2m3(c) * std::ldexp(1.0f, e - 127);
+        }
+        uint8_t q[2*bs];
+        traits_cpu->from_float(in, q, 64);
+        check(q[0] == e && q[bs] == e, "round trip scale", e);
+        for (int c = 0; c < 64; ++c) {
+            check(code_at(q + bs*(c/32), c % 32) == (c == 32 ? 0 : c), "round trip code", 64*e + c);
+        }
+    }
+
+    // scale 1 (amax in [4, 8)): round to nearest, ties to even, clamp to 7.5
+    {
+        const float in[16]       = { 7.5f, 0.0625f, 0.1875f, 1.0625f, 1.1875f, 2.125f, 2.375f, 7.25f, 7.9f, -7.75f, -2.375f, 0.03f, -0.03f, 3.875f, 5.75f, 0.9375f };
+        const float expected[16] = { 7.5f, 0.0f,    0.25f,   1.0f,    1.25f,   2.0f,   2.5f,   7.0f,  7.5f, -7.5f,  -2.5f,   0.0f,  0.0f,   4.0f,   6.0f,  1.0f    };
+        float x[32] = {};
+        std::copy(in, in + 16, x);
+        uint8_t q[bs];
+        float out[32];
+        traits_cpu->from_float(x, q, 32);
+        traits->to_float(q, out, 32);
+        check(q[0] == 127, "rounding scale", 0);
+        for (int i = 0; i < 16; ++i) {
+            check(out[i] == expected[i], "rounding", i);
+        }
+    }
+
+    // scale range: a zero block has a finite scale, a tiny amax gets the minimum scale, a huge amax does not overflow
+    {
+        float in[96] = {};
+        in[32] = 1e-40f;
+        in[64] = 3.0e38f;
+        uint8_t q[3*bs];
+        float out[96];
+        traits_cpu->from_float(in, q, 96);
+        traits->to_float(q, out, 96);
+        check(q[0] != 0xFF && out[0] == 0.0f, "zero block", 0);
+        check(q[bs] == 0 && out[32] == 0.0f, "minimum scale", 0);
+        check(q[2*bs] == 252 && std::isfinite(out[64]), "large scale", 0);
+    }
+
+    // dot product over blocks with different scales (int8 sums are exact, so only the float sums may round)
+    {
+        constexpr int nb = 64;
+        std::vector<float> a(32*nb);
+        std::vector<float> b(32*nb);
+        generate_data(0.0f, a.size(), a.data());
+        generate_data(1.0f, b.size(), b.data());
+        for (int ib = 0; ib < nb; ++ib) {
+            for (int j = 0; j < 32; ++j) {
+                a[32*ib + j] *= std::ldexp(1.0f, ib % 17 - 8);
+            }
+        }
+        std::vector<uint8_t> a_q(bs*nb);
+        std::vector<float>   a_dq(a.size());
+        std::vector<uint8_t> b_q8(ggml_row_size(GGML_TYPE_Q8_0, b.size()));
+        std::vector<float>   b_dq(b.size());
+        traits_cpu->from_float(a.data(), a_q.data(), a.size());
+        traits->to_float(a_q.data(), a_dq.data(), a.size());
+        traits_q8_cpu->from_float(b.data(), b_q8.data(), b.size());
+        traits_q8->to_float(b_q8.data(), b_dq.data(), b.size());
+
+        for (int n : {32, 64, 96, 32*nb}) {
+            float dot = NAN;
+            traits_cpu->vec_dot(n, &dot, 0, a_q.data(), 0, b_q8.data(), 0, 1);
+            double ref     = 0.0;
+            double sum_abs = 0.0;
+            for (int i = 0; i < n; ++i) {
+                ref     += (double) a_dq[i] * b_dq[i];
+                sum_abs += std::fabs((double) a_dq[i] * b_dq[i]);
+            }
+            check(std::fabs(dot - ref) <= 1e-5*sum_abs, "dot product", n);
+        }
+    }
+
+    // a NaN or Inf input makes the scale NaN (0xFF) and the values zero; decode and dot product give NaN
+    {
+        constexpr int nb = 4;
+        std::vector<float> a(32*nb);
+        std::vector<float> b(32*nb);
+        generate_data(0.5f, a.size(), a.data());
+        generate_data(1.0f, b.size(), b.data());
+        a[32*1 + 5]  = NAN;
+        a[32*2 + 0]  = INFINITY;
+        a[32*3 + 31] = -INFINITY;
+
+        std::vector<uint8_t> q(bs*nb);
+        ggml_quantize_chunk(GGML_TYPE_MXFP6_E2M3, a.data(), q.data(), 0, 1, 32*nb, nullptr);
+        check(q[0] != 0xFF, "finite block scale", 0);
+        for (int blk = 1; blk < nb; ++blk) {
+            check(q[bs*blk] == 0xFF, "NaN/Inf block scale", blk);
+            for (int j = 1; j < bs; ++j) {
+                check(q[bs*blk + j] == 0, "NaN/Inf block codes", blk);
+            }
+        }
+
+        std::vector<float> dq(32*nb);
+        traits->to_float(q.data(), dq.data(), dq.size());
+        for (int i = 0; i < 32*nb; ++i) {
+            check(i < 32 ? std::isfinite(dq[i]) : std::isnan(dq[i]), "NaN block decode", i);
+        }
+
+        std::vector<uint8_t> b_q8(ggml_row_size(GGML_TYPE_Q8_0, b.size()));
+        traits_q8_cpu->from_float(b.data(), b_q8.data(), b.size());
+
+        float dot = 0.0f;
+        traits_cpu->vec_dot(32*nb, &dot, 0, q.data(), 0, b_q8.data(), 0, 1);
+        check(std::isnan(dot), "dot product with a NaN block", 0);
+
+        // a 0xFF scale gives NaN whatever the codes
+        int codes[32];
+        for (int c = 0; c < 32; ++c) {
+            codes[c] = c;
+        }
+        uint8_t nan_blk[bs];
+        pack(nan_blk, 0xFF, codes);
+        float nan_out[32];
+        traits->to_float(nan_blk, nan_out, 32);
+        for (int c = 0; c < 32; ++c) {
+            check(std::isnan(nan_out[c]), "0xFF scale decode", c);
+        }
+        float dot_nan = 0.0f;
+        traits_cpu->vec_dot(32, &dot_nan, 0, nan_blk, 0, b_q8.data(), 0, 1);
+        check(std::isnan(dot_nan), "dot product with a 0xFF scale", 0);
+
+        // row validation (llama.cpp --check-tensors) rejects a 0xFF scale
+        check(ggml_validate_row_data(GGML_TYPE_MXFP6_E2M3, q.data(), bs), "validate finite row", 0);
+        check(!ggml_validate_row_data(GGML_TYPE_MXFP6_E2M3, q.data(), q.size()), "validate NaN row", 0);
+    }
+
+    if (verbose || num_failed) {
+        printf("mxfp6_e2m3 OCP MX checks:            %s (%d failures)\n", RESULT_STR[num_failed != 0], num_failed);
+    }
+    return num_failed;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -581,6 +781,7 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_mxfp6_e2m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);

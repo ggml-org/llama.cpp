@@ -2308,3 +2308,7 @@ blk.63.attn_v.weight q8_0
 blk.63.ffn_down.weight q8_0
 blk.63.ffn_gate.weight q8_0
 blk.63.ffn_up.weight q8_0
+
+[MXFP6_E2M3] mxfp6_e2m3
+output.weight q8_0
+token_embd.weight q8_0
