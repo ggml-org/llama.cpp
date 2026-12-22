@@ -136,6 +136,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    prompt_hints: Literal['on', 'off'] | None = None
     chat_input_special: bool | None = None
     json_schema: str | None = None
     server_path: str | None = None
@@ -338,6 +339,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.prompt_hints:
+            server_args.extend(["--prompt-hints", self.prompt_hints])
         if self.chat_input_special is not None:
             server_args.append("--chat-input-special" if self.chat_input_special else "--no-chat-input-special")
         if self.json_schema:
