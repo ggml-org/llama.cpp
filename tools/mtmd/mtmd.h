@@ -498,6 +498,7 @@ enum mtmd_gen_audio_type {
     MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
     MTMD_GEN_AUDIO_TYPE_REVERB,
+    MTMD_GEN_AUDIO_TYPE_NEUTTS,
 };
 
 struct mtmd_gen_audio_info {

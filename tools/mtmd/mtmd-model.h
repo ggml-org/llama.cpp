@@ -1569,6 +1569,7 @@ struct mtmd_model {
 
     // pocket-tts: voice latent -> backbone embd (speaker path)
     ggml_tensor * spk_proj_w      = nullptr;
+    ggml_tensor * spk_proj_b      = nullptr;
     ggml_tensor * downsample_w    = nullptr;
 
     // pocket-tts: flow-matching decoder, backbone hidden state -> next latent
@@ -1588,6 +1589,7 @@ struct mtmd_model {
 
     // chatterbox tensors read on the host, see cbx_read_tensor()
     std::map<std::string, ggml_tensor *> cbx_tensors;
+    std::map<std::string, ggml_tensor *> neutts;
     std::map<std::string, ggml_tensor *> zonos3_spk; // a.spk.*
     // predefined voices, no rows if the voice is named in the prompt (lfm3a)
     std::map<std::string, mtmd_gen_voice> gen_voices;

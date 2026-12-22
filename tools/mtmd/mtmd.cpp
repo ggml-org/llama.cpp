@@ -1596,6 +1596,7 @@ struct mtmd_context {
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_zonos3_spk>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_NEUTTS_SPKENC:
             case PROJECTOR_TYPE_POCKETTTS_SPKENC:
                 {
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_pockettts>(models.a.get());
@@ -3036,6 +3037,10 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
             info.type = MTMD_GEN_AUDIO_TYPE_POCKETTTS;
             info.sample_rate = 24000;
             break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_NEUTTS;
+            info.sample_rate = 24000;
+            break;
         case PROJECTOR_TYPE_MOSHI_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_MOSHI;
             info.sample_rate = 24000;
@@ -3559,6 +3564,7 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             inp.top_p = 1.0f;
             inp.temp  = 0.9f; // TODO: handle this on graph
             break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             // https://github.com/kyutai-labs/pocket-tts/blob/main/pocket_tts/default_parameters.py
             inp.top_k = 50;
@@ -4839,6 +4845,9 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
 
     const bool has_codes = inp->codes && inp->n_codes > 0;
     const bool has_feats = inp->feats && inp->n_feats > 0;
+    if (sctx->model.proj_type == PROJECTOR_TYPE_NEUTTS_GEN && (!has_feats || inp->n_feats % 96 || inp->n_feats > 375 * 96)) {
+        return 1;
+    }
     if (has_codes == has_feats) {
         LOG_ERR("%s: gen_wav requires exactly one of codes or feats\n", __func__);
         return 1;

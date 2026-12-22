@@ -6,12 +6,14 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -589,6 +591,435 @@ private:
     bool   stream          = false;
     size_t pcm_sent        = 0; // samples already returned by get_output()
     bool   wav_header_sent = false;
+};
+
+struct neutts_timing {
+    static constexpr int frame = 0;
+    static constexpr int eos   = 1;
+    static constexpr int ticks_per_frame = 4;
+    static constexpr int start = 2;
+    static constexpr int end   = start + ticks_per_frame;
+    static constexpr int dur   = end   + ticks_per_frame;
+    static constexpr int n_events = dur + 101;
+    using mask = std::array<bool, n_events>;
+
+    enum phase { duration, in_word, gap, silence };
+
+    int remaining;
+    int frame_tick = 0;
+    int next_tick  = 0;
+    bool first = true;
+    phase state = silence;
+
+    explicit neutts_timing(int n_units) : remaining(n_units) {}
+
+    mask allowed() const {
+        mask valid = {};
+        const int offset = next_tick - frame_tick;
+        switch (state) {
+            case duration:
+                std::fill(valid.begin() + dur + (first ? 8 : 1), valid.end(), true);
+                break;
+            case gap:
+                if (remaining > 0) {
+                    valid[start + offset] = true;
+                } else {
+                    valid[eos] = offset == 0;
+                }
+                for (int i = 1; i < n_events - dur; ++i) {
+                    valid[dur + i] = remaining > 0 || (offset + i) % ticks_per_frame == 0;
+                }
+                break;
+            case in_word:
+            case silence:
+                if (offset >= ticks_per_frame) {
+                    valid[frame] = true;
+                } else if (state == in_word) {
+                    valid[end + offset] = true;
+                } else if (remaining > 0) {
+                    valid[start + offset] = true;
+                } else {
+                    valid[eos] = true;
+                }
+                break;
+        }
+        return valid;
+    }
+
+    void advance(int event) {
+        if (event == frame) {
+            frame_tick += ticks_per_frame;
+        } else if (event >= dur) {
+            next_tick += event - dur;
+            state = state == gap ? silence : in_word;
+        } else if (event >= end) {
+            --remaining;
+            first = false;
+            state = gap;
+        } else if (event >= start) {
+            next_tick = frame_tick + event - start;
+            state = duration;
+        }
+    }
+};
+
+class neutts_pipeline : public mtmd_gen_audio_pipeline {
+    using timing = neutts_timing;
+    static constexpr int event_base = 4012;
+    static constexpr int n_latent = 96;
+    static constexpr int samples_per_frame = 1920;
+    timing clock{0};
+    std::vector<float> table, prompt, tail, frames, pcm;
+    std::vector<char> wav;
+    llama_seq_id seq[2] = {};
+    llama_pos pos[2] = {};
+    int shared = 0;
+    int offset = 0;
+    bool gap = false;
+    bool stream = false;
+    bool sent_header = false;
+    size_t sent = 0;
+    float temp = 0.3f;
+    mtmd_helper_gen_audio_outtype output = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+    std::mt19937 rng;
+    std::array<float, 512> hidden[2] = {}, guided = {};
+
+    const float * row(int id) const {
+        return table.data() + (size_t) id * n_embd;
+    }
+
+    void append(int id) {
+        prompt.insert(prompt.end(), row(id), row(id) + n_embd);
+    }
+
+    int text(const std::string & input, std::vector<int> * lengths = nullptr) {
+        std::istringstream words(input);
+        std::string word;
+        int count = 0;
+        while (words >> word) {
+            if (std::any_of(word.begin(), word.end(), [](unsigned char c) { return c >= 128 || std::isalnum(c); })) {
+                append(4010);
+                if (lengths) {
+                    lengths->push_back(1 + (int) word.size());
+                }
+                ++count;
+            }
+            std::vector<llama_token> ids(word.size() + 8);
+            int n = llama_tokenize(vocab, word.data(), word.size(), ids.data(), ids.size(), false, false);
+            if (n <= 0) {
+                return -1;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (ids[i] < 1 || ids[i] > 4000) {
+                    return -1;
+                }
+                append(ids[i]);
+            }
+        }
+        return count;
+    }
+
+    bool reference(const std::vector<float> & ref, const std::vector<int> & lengths) {
+        const int n = ref.size() / n_embd;
+        if (n <= 0 || n > 375 || lengths.empty() || lengths.size() > (size_t) n*4) {
+            return false;
+        }
+        int total = 0;
+        for (int length : lengths) {
+            total += length;
+        }
+        int tick = 0;
+        int frame = 0;
+        int sum = 0;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            sum += lengths[i];
+            const int last = 4*n - (int) (lengths.size() - i - 1);
+            const int end = std::clamp((4*n*sum + total/2) / total, tick + 1, last);
+            if (end - tick > 100) {
+                LOG_ERR("neutts: the reference transcript is too short for the recording\n");
+                return false;
+            }
+            append(event_base + timing::start + tick%4);
+            append(event_base + timing::dur + end - tick);
+            prompt.insert(prompt.end(), ref.begin() + frame*n_embd, ref.begin() + (end/4)*n_embd);
+            frame = end/4;
+            tick = end;
+            append(event_base + timing::end + tick%4);
+        }
+        offset = 0;
+        return true;
+    }
+
+    bool decode(const float * embd, int n_seq) {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+        for (int i = 0; i < n_seq; ++i) {
+            int idx = llama_batch_ext_add_embd(batch.get(), seq[i], {embd, 1, (size_t) n_embd});
+            if (idx < 0) {
+                return false;
+            }
+            llama_batch_ext_set_pos(batch.get(), idx, &pos[i]);
+            llama_batch_ext_set_output_logits(batch.get(), idx, true);
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            return false;
+        }
+        for (int i = 0; i < n_seq; ++i) {
+            const float * h = llama_get_embeddings_ith(lctx, i);
+            if (!h) {
+                return false;
+            }
+            std::copy_n(h, n_embd, hidden[i].begin());
+            ++pos[i];
+        }
+        return true;
+    }
+
+    int sample(const float * logits, const timing::mask & mask) {
+        int best = -1;
+        float score = -INFINITY;
+        std::extreme_value_distribution<float> noise;
+        for (int i = 0; i < timing::n_events; ++i) {
+            if (mask[i]) {
+                float v = logits[i] + (temp > 0 ? noise(rng) : 0.0f);
+                if (v > score) {
+                    score = v;
+                    best = i;
+                }
+            }
+        }
+        return best;
+    }
+
+public:
+    using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
+
+    bool check_context() const override {
+        return n_embd == 512 && llama_vocab_n_tokens(vocab) == 4183 &&
+               llama_model_classifier_free_guidance(model) && llama_n_seq_max(lctx) >= 2;
+    }
+
+    int32_t max_frames() const override { return 375; }
+
+    void reset() override {
+        gen_state.reset();
+        prompt.clear();
+        tail.clear();
+        frames.clear();
+        pcm.clear();
+        wav.clear();
+        sent = 0;
+        sent_header = false;
+        pos[0] = pos[1] = 0;
+    }
+
+    int32_t set_input(const mtmd_helper_gen_audio_inp * inp) override {
+        reset();
+        const int half = llama_n_seq_max(lctx) / 2;
+        seq[0] = inp->seq_id;
+        if (seq[0] < 0 || seq[0] >= half || !inp->speaker_ref || !inp->prompt ||
+            inp->prompt_len > 4096 || !init_gen_state(inp->seed)) {
+            return 1;
+        }
+        seq[1] = seq[0] + half;
+        for (auto id : seq) {
+            if (!llama_memory_seq_rm(llama_get_memory(lctx), id, 0, -1)) {
+                return 1;
+            }
+        }
+        if (table.empty()) {
+            table.resize(4183 * 512);
+            if (llama_model_get_tok_embd(model, nullptr) != table.size() ||
+                llama_model_get_tok_embd(model, table.data()) != table.size()) {
+                table.clear();
+                return 1;
+            }
+        }
+        const bool stock = mtmd_bitmap_is_voice(inp->speaker_ref);
+        const char * voice = stock ? mtmd_bitmap_get_id(inp->speaker_ref) : "";
+        if (!voice || (!stock && (!inp->speaker_ref_text || !*inp->speaker_ref_text || strlen(inp->speaker_ref_text) > 4096))) {
+            LOG_ERR("neutts: pass the reference transcript with --tts-speaker-text\n");
+            return 1;
+        }
+        auto meta = [&](const std::string & kind) {
+            char buf[1024];
+            const std::string key = "neutts." + kind + "." + voice;
+            int n = llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf));
+            return n > 0 && n < (int) sizeof(buf) ? std::string(buf, n) : std::string();
+        };
+        const std::string lang = inp->lang && *inp->lang ? inp->lang : stock ? meta("lang") : "en";
+        const int language = find_special_token(vocab, "<|" + lang + "|>");
+        if (language < 4001 || language >= 4010) {
+            LOG_ERR("neutts: unknown language %s\n", lang.c_str());
+            return 1;
+        }
+        append(language);
+        append(4011);
+        std::vector<int> lengths;
+        if (text(stock ? meta("voice") : inp->speaker_ref_text, &lengths) <= 0) {
+            return 1;
+        }
+        const int units = text(std::string(inp->prompt, inp->prompt_len));
+        if (units <= 0) {
+            return 1;
+        }
+        append(0);
+        shared = prompt.size() / n_embd;
+        std::vector<float> ref;
+        if (!encode_speaker(inp->speaker_ref, ref)) {
+            return 1;
+        }
+        if (stock) {
+            int ticks = 0;
+            if (!(std::istringstream(meta("tail")) >> ticks) || ticks < 0 || ticks > 1500 ||
+                ref.size() <= (size_t) (ticks/4)*n_embd) {
+                return 1;
+            }
+            auto split = ref.end() - (ticks/4)*n_embd;
+            prompt.insert(prompt.end(), ref.begin(), split);
+            tail.assign(split, ref.end());
+            offset = ticks % 4;
+        } else if (!reference(ref, lengths)) {
+            return 1;
+        }
+        gap = true;
+        clock = timing(units);
+        rng.seed(inp->seed == UINT32_MAX ? std::random_device{}() : inp->seed);
+        temp = inp->temp < 0 ? 0.3f : inp->temp;
+        stream = inp->stream;
+        output = inp->out_type;
+        return 0;
+    }
+
+    int32_t step_prompt(int32_t n_batch) override {
+        const int total = prompt.size() / n_embd;
+        const int stop = pos[0] < shared ? shared : total;
+        const int n = std::min(n_batch, stop - pos[0]);
+        if (n <= 0) {
+            return 0;
+        }
+        decode_embd_batch batch(prompt.data() + (size_t) pos[0]*n_embd, n, 1, n_embd);
+        batch.set_position_normal(pos[0], seq[0]);
+        std::fill(batch.logits.begin(), batch.logits.end(), 1);
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.render(lctx, 0, n))) {
+            return -1;
+        }
+        pos[0] += n;
+        const float * h = llama_get_embeddings_ith(lctx, -1);
+        if (!h) {
+            return -1;
+        }
+        std::copy_n(h, n_embd, hidden[0].begin());
+        if (pos[0] == shared) {
+            llama_memory_seq_cp(llama_get_memory(lctx), seq[0], seq[1], 0, shared);
+            pos[1] = shared;
+            hidden[1] = hidden[0];
+        }
+        return total - pos[0];
+    }
+
+    int32_t step_gen(llama_token, const float *, const float ** next, bool * stop) override {
+        *next = nullptr;
+        *stop = false;
+        if (clock.frame_tick >= max_frames()*timing::ticks_per_frame) {
+            *stop = true;
+            return flush();
+        }
+        for (;;) {
+            for (int i = 0; i < n_embd; ++i) {
+                guided[i] = hidden[0][i] + 0.3f * (hidden[0][i] - hidden[1][i]);
+            }
+            mtmd_gen_inp in = mtmd_gen_inp_default(mctx);
+            in.embd = guided.data();
+            in.temp = temp;
+            mtmd_gen_out out{};
+            if (mtmd_gen_audio_process(mctx, gen_state.get(), &in, &out) || out.n_feats != n_latent + timing::n_events) {
+                return 1;
+            }
+            auto mask = clock.allowed();
+            if (gap) {
+                mask.fill(false);
+                std::fill(mask.begin() + timing::dur, mask.end(), true);
+            }
+            const int event = sample(out.feats + n_latent, mask);
+            if (event < 0) {
+                return 1;
+            }
+            if (gap) {
+                gap = false;
+                if (!decode(row(event_base + event), 1)) {
+                    return 1;
+                }
+                clock.next_tick = offset + event - timing::dur;
+                for (size_t i = 0; i < tail.size() && clock.next_tick >= 4; i += n_embd) {
+                    if (!decode(tail.data() + i, 1)) {
+                        return 1;
+                    }
+                    clock.next_tick -= 4;
+                }
+                continue;
+            }
+            if (event == timing::eos) {
+                *stop = true;
+                return flush();
+            }
+            clock.advance(event);
+            if (!decode(event == timing::frame ? out.embd : row(event_base + event), 2)) {
+                return 1;
+            }
+            if (event == timing::frame) {
+                frames.insert(frames.end(), out.feats, out.feats + n_latent);
+                *next = hidden[0].data();
+                return frames.size() >= 8*n_latent || stream ? flush() : 0;
+            }
+        }
+    }
+
+    int32_t flush() override {
+        if (frames.empty()) {
+            return 0;
+        }
+        mtmd_gen_inp in = mtmd_gen_inp_default(mctx);
+        in.type = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+        in.feats = frames.data();
+        in.n_feats = frames.size();
+        mtmd_gen_out out{};
+        if (mtmd_gen_audio_process(mctx, gen_state.get(), &in, &out) || out.n_samples != frames.size()/n_latent*samples_per_frame) {
+            return 1;
+        }
+        pcm.insert(pcm.end(), out.audio, out.audio + out.n_samples);
+        frames.clear();
+        return 0;
+    }
+
+    int32_t get_output(int32_t * rate, const char ** data, size_t * bytes, int64_t * samples) override {
+        if (flush()) {
+            return 1;
+        }
+        *rate = info.sample_rate;
+        const size_t n = pcm.size() - sent;
+        if (samples) {
+            *samples = n;
+        }
+        if (output == MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM) {
+            *data = n ? reinterpret_cast<const char *>(pcm.data() + sent) : nullptr;
+            *bytes = n * sizeof(float);
+        } else {
+            wav.clear();
+            if (!stream || !sent_header) {
+                write_wav16_header(wav, stream ? UINT32_MAX : 2*n, *rate);
+                sent_header = true;
+            }
+            if (n) {
+                append_wav16_pcm(wav, pcm.data() + sent, n);
+            }
+            *data = wav.data();
+            *bytes = wav.size();
+        }
+        if (stream) {
+            sent = pcm.size();
+        }
+        return 0;
+    }
 };
 
 // settings that only live in the reference's per-pack yaml, not in the checkpoint
@@ -6329,6 +6760,8 @@ static std::unique_ptr<mtmd_gen_audio_pipeline> make_pipeline(llama_context * lc
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new qwen3tts_gen_audio_pipeline(lctx, mctx));
         case MTMD_GEN_AUDIO_TYPE_POCKETTTS:
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new pockettts_gen_audio_pipeline(lctx, mctx));
+        case MTMD_GEN_AUDIO_TYPE_NEUTTS:
+            return std::make_unique<neutts_pipeline>(lctx, mctx);
         case MTMD_GEN_AUDIO_TYPE_SOPRANO:
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new soprano_gen_audio_pipeline(lctx, mctx));
         case MTMD_GEN_AUDIO_TYPE_KOKORO:

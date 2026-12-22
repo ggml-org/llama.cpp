@@ -1205,6 +1205,27 @@ struct mtmd_model_loader {
                         hparams.wav_dac_n_block      = 4;
                         hparams.wav_dac_n_res        = 3;
                     } break;
+                case PROJECTOR_TYPE_NEUTTS_GEN:
+                    if (hparams.n_embd != 512 || hparams.n_head != 8 || hparams.n_layer != 2) {
+                        throw std::runtime_error("invalid NeuTTS decoder dimensions");
+                    }
+                    hparams.audio_sample_rate = 24000;
+                    hparams.mimi_tfm_context = 96;
+                    hparams.rope_theta = 10000.0f;
+                    hparams.flow_n_step = 4;
+                    break;
+                case PROJECTOR_TYPE_NEUTTS_SPKENC:
+                    if (hparams.n_embd != 512 || hparams.n_head != 8 || hparams.n_layer != 8) {
+                        throw std::runtime_error("invalid NeuTTS voice encoder dimensions");
+                    }
+                    hparams.audio_sample_rate = 24000;
+                    hparams.seanet_ratios = {4, 5, 6, 8};
+                    hparams.seanet_n_stage = 4;
+                    hparams.mimi_downsample = 2;
+                    hparams.mimi_tfm_context = 250;
+                    hparams.rope_theta = 10000.0f;
+                    hparams.warmup_audio_size = mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate;
+                    break;
                 case PROJECTOR_TYPE_POCKETTTS_SPKENC:
                 case PROJECTOR_TYPE_POCKETTTS_GEN:
                     {
@@ -1564,6 +1585,7 @@ struct mtmd_model_loader {
                                        model.proj_type != PROJECTOR_TYPE_MUSE_SPARK_AUDIO &&
                                        model.proj_type != PROJECTOR_TYPE_VIBEVOICE_ASR &&
                                        model.proj_type != PROJECTOR_TYPE_POCKETTTS_SPKENC &&
+                                       model.proj_type != PROJECTOR_TYPE_NEUTTS_SPKENC &&
                                        model.proj_type != PROJECTOR_TYPE_MOSHI &&
                                        model.proj_type != PROJECTOR_TYPE_FISH_S2_SPKENC &&
                                        model.proj_type != PROJECTOR_TYPE_VOXCPM2_SPKENC &&
@@ -1761,6 +1783,7 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_QWEN3TTS_SPKENC &&
             model.proj_type != PROJECTOR_TYPE_ZONOS3_SPKENC &&
             model.proj_type != PROJECTOR_TYPE_POCKETTTS_GEN &&
+            model.proj_type != PROJECTOR_TYPE_NEUTTS_GEN &&
             model.proj_type != PROJECTOR_TYPE_SOPRANO &&
             model.proj_type != PROJECTOR_TYPE_KOKORO &&
             model.proj_type != PROJECTOR_TYPE_TINY_VOCA &&
@@ -2881,14 +2904,24 @@ struct mtmd_model_loader {
                     model.gen_code_embd_w     = get_tensor(mtmd_format(TN_A_GEN_CODE_EMBD,     "weight"));
                     model.gen_code_out_embd_w = get_tensor(mtmd_format(TN_A_GEN_CODE_OUT_EMBD, "weight"));
                 } break;
+            case PROJECTOR_TYPE_NEUTTS_SPKENC:
             case PROJECTOR_TYPE_POCKETTTS_SPKENC:
                 {
                     load_seanet(model.seanet, false);
                     model.downsample_w = get_tensor(mtmd_format(TN_A_DOWNSAMPLE_CONV, "weight"));
                     model.spk_proj_w   = get_tensor(mtmd_format(TN_A_SPEAKER_PROJ, "weight"));
+                    if (model.proj_type == PROJECTOR_TYPE_NEUTTS_SPKENC) {
+                        model.spk_proj_b = get_tensor(mtmd_format(TN_A_SPEAKER_PROJ, "bias"));
+                        if (model.spk_proj_w->ne[0] != 512 || model.spk_proj_w->ne[1] != 512 ||
+                            ggml_nelements(model.spk_proj_b) != 512 || model.downsample_w->ne[0] != 4) {
+                            throw std::runtime_error("invalid NeuTTS voice projection");
+                        }
+                    }
                 } break;
+            case PROJECTOR_TYPE_NEUTTS_GEN:
             case PROJECTOR_TYPE_POCKETTTS_GEN:
                 {
+                    const bool neu = model.proj_type == PROJECTOR_TYPE_NEUTTS_GEN;
                     auto & flow = model.flow;
                     flow.input_proj_w = get_tensor(mtmd_format(TN_A_GEN_FLOW_INPUT_PROJ, "weight"));
                     flow.input_proj_b = get_tensor(mtmd_format(TN_A_GEN_FLOW_INPUT_PROJ, "bias"));
@@ -2899,7 +2932,7 @@ struct mtmd_model_loader {
                     flow.final_proj_w = get_tensor(mtmd_format(TN_A_GEN_FLOW_FINAL_PROJ, "weight"));
                     flow.final_proj_b = get_tensor(mtmd_format(TN_A_GEN_FLOW_FINAL_PROJ, "bias"));
 
-                    flow.time.resize(2);
+                    flow.time.resize(neu ? 1 : 2);
                     for (size_t i = 0; i < flow.time.size(); i++) {
                         auto & t = flow.time[i];
                         t.freqs  = get_tensor(mtmd_format(TN_A_GEN_FLOW_TIME_FREQS, (int) i));
@@ -2928,16 +2961,99 @@ struct mtmd_model_loader {
                         flow.blocks.push_back(blk);
                     }
 
-                    model.gen_out_eos_w   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "weight"));
-                    model.gen_out_eos_b   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "bias"));
                     model.gen_input_lin_w = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "weight"));
                     model.gen_input_lin_b = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "bias"), false);
-                    model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
-                    model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
-
-                    // mimi decoder
-                    model.gen_quant_out_w = get_tensor(mtmd_format(TN_A_GEN_WAV_QUANT_OUT, "weight"));
-                    load_mimi_decoder(hparams.n_layer);
+                    if (neu) {
+                        auto load = [&](const std::string & key, int x, int y = 1, int z = 1) {
+                            auto * t = get_tensor("a.gen." + key);
+                            if (t->ne[0] != x || t->ne[1] != y || t->ne[2] != z || t->ne[3] != 1) {
+                                throw std::runtime_error("invalid NeuTTS shape: " + key);
+                            }
+                            model.neutts[key] = t;
+                            return t;
+                        };
+                        auto shape = [](const ggml_tensor * t, int x, int y = 1) {
+                            return t && t->ne[0] == x && t->ne[1] == y && t->ne[2] == 1 && t->ne[3] == 1;
+                        };
+                        const auto & time = flow.time.front();
+                        if (flow.blocks.size() != 4 || !shape(model.gen_input_lin_b, 512) || !shape(model.gen_input_lin_w, 96, 512) ||
+                            !shape(flow.input_proj_w, 96, 512) || !shape(flow.input_proj_b, 512) ||
+                            !shape(flow.cond_embd_w, 128, 512) || !shape(flow.cond_embd_b, 512) ||
+                            !shape(flow.final_ada_w, 512, 1024) || !shape(flow.final_ada_b, 1024) ||
+                            !shape(flow.final_proj_w, 512, 96) || !shape(flow.final_proj_b, 96) ||
+                            !shape(time.freqs, 128) || !shape(time.up_w, 256, 512) || !shape(time.up_b, 512) ||
+                            !shape(time.down_w, 512, 512) || !shape(time.down_b, 512) || !shape(time.norm, 512)) {
+                            throw std::runtime_error("invalid NeuTTS flow");
+                        }
+                        for (const auto & blk : flow.blocks) {
+                            if (!shape(blk.norm_w, 512) || !shape(blk.norm_b, 512) ||
+                                !shape(blk.up_w, 512, 512) || !shape(blk.up_b, 512) ||
+                                !shape(blk.down_w, 512, 512) || !shape(blk.down_b, 512) ||
+                                !shape(blk.ada_w, 512, 1536) || !shape(blk.ada_b, 1536)) {
+                                throw std::runtime_error("invalid NeuTTS flow block");
+                            }
+                        }
+                        load("zproj.weight", 512, 128);
+                        load("ev.weight", 128, 111);
+                        load("ev.bias", 111);
+                        load("wav.proj.weight", 96, 512);
+                        load("wav.proj.bias", 512);
+                        load("wav.inp.weight", 512, 512);
+                        load("wav.inp.bias", 512);
+                        load("wav.up.weight", 512, 4);
+                        load("wav.up.bias", 512);
+                        load("wav.tf.norm", 512);
+                        model.gen_tfm_layers.resize(2);
+                        for (int i = 0; i < 2; ++i) {
+                            auto & l = model.gen_tfm_layers[i];
+                            const std::string p = "wav.tf." + std::to_string(i) + ".";
+                            l.q_w       = load(p + "q", 512, 512);
+                            l.k_w       = load(p + "k", 512, 512);
+                            l.v_w       = load(p + "v", 512, 512);
+                            l.o_w       = load(p + "o", 512, 512);
+                            l.ln_1_w    = load(p + "n1", 512);
+                            l.ln_2_w    = load(p + "n2", 512);
+                            l.ls_1_w    = load(p + "ls1", 512);
+                            l.ls_2_w    = load(p + "ls2", 512);
+                            l.ff_gate_w = load(p + "w1g", 512, 1280);
+                            l.ff_up_w   = load(p + "w1u", 512, 1280);
+                            l.ff_down_w = load(p + "w2", 1280, 512);
+                        }
+                        auto snake = [&](const std::string & p, int c) {
+                            load(p + ".alpha", c);
+                            load(p + ".inv", c);
+                        };
+                        load("wav.conv0.weight", 512, 512, 3);
+                        load("wav.conv0.bias", 512);
+                        int c = 512;
+                        int i = 0;
+                        for (int r : {8, 6, 5, 4}) {
+                            const std::string p = "wav.st" + std::to_string(i++) + ".";
+                            snake(p + "act", c);
+                            load(p + "up.weight", c, c*r);
+                            c /= 2;
+                            load(p + "up.bias", c);
+                            for (int j = 0; j < 3; ++j) {
+                                const std::string b = p + "res" + std::to_string(j) + ".";
+                                snake(b + "a1", c);
+                                snake(b + "a2", c/2);
+                                load(b + "conv1.weight", c, c/2, 3);
+                                load(b + "conv1.bias", c/2);
+                                load(b + "conv2.weight", c/2, c);
+                                load(b + "conv2.bias", c);
+                            }
+                        }
+                        snake("wav.out.act", c);
+                        load("wav.out.conv.weight", c, 1, 7);
+                        load("wav.out.conv.bias", 1);
+                    } else {
+                        model.gen_out_eos_w   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "weight"));
+                        model.gen_out_eos_b   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "bias"));
+                        model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
+                        model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
+                        model.gen_quant_out_w = get_tensor(mtmd_format(TN_A_GEN_WAV_QUANT_OUT, "weight"));
+                        load_mimi_decoder(hparams.n_layer);
+                    }
 
                     for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
                         const char * name = gguf_get_tensor_name(ctx_gguf.get(), i);
@@ -2945,7 +3061,8 @@ struct mtmd_model_loader {
                             continue;
                         }
                         const ggml_tensor * t = ggml_get_tensor(ctx_meta.get(), name);
-                        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) > 2 || t->ne[0] != model.gen_input_lin_w->ne[1]) {
+                        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) > 2 || t->ne[0] != model.gen_input_lin_w->ne[1] ||
+                            (neu && (t->ne[1] < 1 || t->ne[1] > 1500))) {
                             throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name));
                         }
                         auto & embd = model.gen_voices[name + 6].rows;
@@ -5439,12 +5556,17 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
                 // one backbone row per codec frame, the preprocessor pads to whole frames
                 n_patches = (int) (img->nx() / hparams.audio_samples_per_token());
             } break;
+        case PROJECTOR_TYPE_NEUTTS_SPKENC:
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             {
                 // one conditioning row per 12.5Hz frame
-                const int hop = hparams.mimi_downsample * 120;
+                int hop = hparams.mimi_downsample;
+                for (int ratio : hparams.seanet_ratios) {
+                    hop *= ratio;
+                }
                 n_patches = img->nx() / hop;
             } break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
                 // one latent per call for GEN_CODE, GEN_WAV sizes its input from the caller
@@ -5655,8 +5777,10 @@ int mtmd_model::n_mmproj_embd() const {
             return reverb.code_embd->ne[0];
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             return gen_code_out_embd_w->ne[0];
+        case PROJECTOR_TYPE_NEUTTS_SPKENC:
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             return spk_proj_w->ne[1];
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             return gen_input_lin_w->ne[1];
         case PROJECTOR_TYPE_MOSHI:

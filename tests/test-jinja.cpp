@@ -47,6 +47,7 @@ static void test_fuzzing(testing & t);
 static void test_tts_norm_patterns(testing & t);
 static void test_tts_dict(testing & t);
 static void test_tts_template_zonos3(testing & t);
+static void test_tts_template_neutts(testing & t);
 static void test_tts_template_music3(testing & t);
 
 static void test_shared_render(testing & t);
@@ -62,6 +63,10 @@ static std::shared_ptr<const common_tts_dicts> test_tts_dicts() {
              "{\"DEFAULT\":\"rid\",\"VBD\":\"rEd\"}", "{\"a\":1.5,\"b\":-2}", "{\"a\":0.25}", "\"zu\"", "\"ete\"", "\"ni\""},
         }},
         {"other", {{"hello"}, {"\"bonjour\""}}},
+        {"langs", {{"wei"}, {"\"zh\""}}},
+        {"zh", {{"一", "一起", "去", "起"}, {"\"yi1\"", "\"yi4 qi3\"", "\"qu4\"", "\"qi3\""}}},
+        {"ja", {{"今日", "天気"}, {"\"きょー\"", "\"てんき\""}}},
+        {"ko", {{"가", "나"}, {"\"ga\"", "\"na\""}}},
         {"empty", {}},
         // values that must be rejected: nested deeper than the engine allows, and not JSON
         {"bad", {{"deep", "json"}, {std::string(200, '[') + std::string(200, ']'), "{not json"}}},
@@ -105,6 +110,7 @@ int main(int argc, char *argv[]) {
     t.test("tts norm patterns", test_tts_norm_patterns);
     t.test("tts dict", test_tts_dict);
     t.test("tts template zonos3", test_tts_template_zonos3);
+    t.test("tts template neutts", test_tts_template_neutts);
     t.test("tts template music3", test_tts_template_music3);
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
@@ -3749,6 +3755,36 @@ static void test_tts_dict(testing & t) {
             }
             t.assert_true("every hit is an entry of the dictionary", ok);
         });
+    }
+}
+
+static void test_tts_template_neutts(testing & t) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/";
+    auto read = [&](const std::string & name) {
+        std::ifstream fs(path + name, std::ios_base::binary);
+        return std::string(std::istreambuf_iterator<char>(fs), std::istreambuf_iterator<char>());
+    };
+    auto tmpl = read("neuphonic-neutts-mini-1-tts.jinja");
+    const std::string marker = "{# numbers #}";
+    if (!t.assert_true("missing number template", tmpl.find(marker) != std::string::npos)) {
+        return;
+    }
+    tmpl.replace(tmpl.find(marker), marker.size(), read("Zyphra-ZONOS3-Mini-tts.jinja"));
+    const std::vector<std::array<std::string, 4>> cases = {
+        {"en", "", "It costs $5.", "It costs five dollars."},
+        {"", "wei", "一起去。", "yi4 qi3 qu4."},
+        {"ja", "", "今日天気。", "きょー てんき。"},
+        {"ko", "", "가나 가.", "gana ga."},
+    };
+    for (const auto & c : cases) {
+        const json vars = {
+            {"messages", json::array({{{"role", "user"}, {"content", c[2]}}})},
+            {"language", c[0]},
+            {"voice", c[1]},
+        };
+        test_template(t, c[2], tmpl, vars, c[3], true);
     }
 }
 

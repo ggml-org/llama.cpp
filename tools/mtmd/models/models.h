@@ -674,6 +674,7 @@ struct mtmd_graph_pockettts_gen : mtmd_graph {
     ggml_tensor * modulate(ggml_tensor * x, ggml_tensor * shift, ggml_tensor * scale) const;
     ggml_tensor * time_embed(const mtmd_flow_net::time_embd & te, float t) const;
     ggml_tensor * flow_forward(ggml_tensor * cond, ggml_tensor * x, float s, float t) const;
+    ggml_tensor * neutts_decode(ggml_tensor * feats);
 };
 
 //
@@ -729,6 +730,7 @@ std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams
 
 // same, for the streaming mimi decoder (pocket-tts GEN_WAV)
 std::vector<c2w_state_slot> list_pockettts_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+std::vector<c2w_state_slot> list_neutts_state_slots();
 
 // streaming mimi encoder of moshi, "pos" leads
 std::vector<c2w_state_slot> list_moshi_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);

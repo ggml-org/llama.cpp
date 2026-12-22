@@ -52,8 +52,10 @@ ggml_tensor * mtmd_graph_pockettts_gen::flow_forward(ggml_tensor * cond, ggml_te
     cur = ggml_add(ctx0, cur, flow.input_proj_b);
 
     // the two time conditions are averaged, then added to the projected backbone state
-    ggml_tensor * ts = ggml_add(ctx0, time_embed(flow.time[0], s), time_embed(flow.time[1], t));
-    ts = ggml_scale(ctx0, ts, 1.0f / (float) flow.time.size());
+    ggml_tensor * ts = time_embed(flow.time[0], s);
+    if (flow.time.size() == 2) {
+        ts = ggml_scale(ctx0, ggml_add(ctx0, ts, time_embed(flow.time[1], t)), 0.5f);
+    }
 
     ggml_tensor * c = build_mm(flow.cond_embd_w, cond);
     c = ggml_add(ctx0, c, flow.cond_embd_b);
@@ -104,6 +106,9 @@ ggml_tensor * mtmd_graph_pockettts_gen::flow_forward(ggml_tensor * cond, ggml_te
 // and the transposed-conv overlap tails
 std::vector<c2w_state_slot> list_pockettts_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
     std::vector<c2w_state_slot> slots;
+    if (model.proj_type == PROJECTOR_TYPE_NEUTTS_GEN) {
+        return list_neutts_state_slots();
+    }
     if (model.gen_upsample_w == nullptr) {
         return slots; // not a pocket-tts decoder
     }
@@ -145,12 +150,17 @@ ggml_cgraph * mtmd_graph_pockettts_gen::build() {
         ggml_tensor * h_state = build_inp_raw(1);
         h_state = ggml_reshape_2d(ctx0, h_state, n_mmproj_embd, 1);
 
-        // end-of-speech probe, thresholded on the host side
-        ggml_tensor * eos = build_mm(model.gen_out_eos_w, h_state);
-        eos = ggml_add(ctx0, eos, model.gen_out_eos_b);
-        ggml_set_name(eos, "out_eos_score");
-        ggml_set_output(eos);
-        ggml_build_forward_expand(gf, eos);
+        ggml_tensor * events = nullptr;
+        if (model.proj_type == PROJECTOR_TYPE_NEUTTS_GEN) {
+            h_state = build_mm(model.neutts.at("zproj.weight"), h_state);
+            events = ggml_add(ctx0, build_mm(model.neutts.at("ev.weight"), h_state), model.neutts.at("ev.bias"));
+        } else {
+            ggml_tensor * eos = build_mm(model.gen_out_eos_w, h_state);
+            eos = ggml_add(ctx0, eos, model.gen_out_eos_b);
+            ggml_set_name(eos, "out_eos_score");
+            ggml_set_output(eos);
+            ggml_build_forward_expand(gf, eos);
+        }
 
         const int64_t n_latent = model.gen_input_lin_w->ne[0];
 
@@ -168,9 +178,10 @@ ggml_cgraph * mtmd_graph_pockettts_gen::build() {
         }
         cb(cur, "flow_latent", -1);
 
-        ggml_set_name(cur, "out_feats");
-        ggml_set_output(cur);
-        ggml_build_forward_expand(gf, cur);
+        ggml_tensor * feats = events ? ggml_concat(ctx0, cur, events, 0) : cur;
+        ggml_set_name(feats, "out_feats");
+        ggml_set_output(feats);
+        ggml_build_forward_expand(gf, feats);
 
         // the same latent, projected into the backbone's input space for the next step
         ggml_tensor * embd = build_mm(model.gen_input_lin_w, cur);
@@ -188,6 +199,13 @@ ggml_cgraph * mtmd_graph_pockettts_gen::build() {
                                              model.gen_input_lin_w->ne[0], n_frames);
     ggml_set_name(feats, "inp_feats");
     ggml_set_input(feats);
+    if (model.proj_type == PROJECTOR_TYPE_NEUTTS_GEN) {
+        ggml_tensor * audio = neutts_decode(feats);
+        ggml_set_name(audio, "out_audio");
+        ggml_set_output(audio);
+        ggml_build_forward_expand(gf, audio);
+        return gf;
+    }
 
     // denormalize, then the DummyQuantizer up-projection
     ggml_tensor * cur = ggml_add(ctx0, ggml_mul(ctx0, feats, model.gen_emb_std), model.gen_emb_mean);
