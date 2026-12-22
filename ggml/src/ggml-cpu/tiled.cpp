@@ -1,8 +1,8 @@
-#include "tiled.h"
-
 #include "ggml-cpu-impl.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+
+#include "tiled.h"
 
 // kvalues table (impl section) for the iq4_xs unpack
 #define GGML_COMMON_IMPL_CPP

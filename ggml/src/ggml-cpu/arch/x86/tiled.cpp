@@ -1,7 +1,6 @@
+#include "ggml.h"
 
 #include "../../tiled.h"
-
-#include "ggml.h"
 
 #if (defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)) || defined(__AVX2__) || defined(__AVX__)
 #include <immintrin.h>
