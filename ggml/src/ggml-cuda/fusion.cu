@@ -1786,6 +1786,12 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
         return;
     }
 
+    // the gather checks only the state against the nodes in between, so the cast must read the state
+    const ggml_tensor * state = ggml_cuda_view_root(cpy->src[1]);
+    if (cast && ggml_cuda_view_root(cast->src[0]) != state) {
+        return;
+    }
+
     // the nodes of the run in graph order, the view of the state has a RESHAPE in front with rollback
     std::vector<const ggml_tensor *> run = { cat, cpy->src[0], cpy->src[1], cpy };
     if (cast) {
@@ -1804,7 +1810,7 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
         moved.push_back(idx);
     }
 
-    if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1]))) {
+    if (ggml_cuda_gather_nodes(cgraph, moved, end, state)) {
         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
     }
 }
