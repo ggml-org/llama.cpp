@@ -1832,6 +1832,37 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // per-layer MoE expert routing overrides from llama_model_params
+    if (params.expert_used_overrides != nullptr) {
+        if (hparams.n_expert == 0) {
+            throw std::runtime_error("per-layer expert_used_count overrides require a MoE model with n_expert > 0");
+        }
+
+        for (const llama_model_expert_used_override * ov = params.expert_used_overrides; ov->n_expert_used != 0; ++ov) {
+            if (ov->n_expert_used > hparams.n_expert) {
+                throw std::runtime_error(format(
+                    "expert_used_count override %u exceeds n_expert %u",
+                    ov->n_expert_used, hparams.n_expert));
+            }
+
+            if (ov->layer == LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL) {
+                for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                    if (hparams.n_expert_used_arr[il] > 0) {
+                        hparams.n_expert_used_arr[il] = ov->n_expert_used;
+                    }
+                }
+            } else if (ov->layer < 0 || (uint32_t) ov->layer >= hparams.n_layer_all) {
+                throw std::runtime_error(format(
+                    "expert_used_count override layer %d is out of range [0, %u)",
+                    ov->layer, hparams.n_layer_all));
+            } else {
+                hparams.n_expert_used_arr[ov->layer] = ov->n_expert_used;
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: applied per-layer MoE expert routing overrides\n", __func__);
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -2776,7 +2807,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: f_attn_value_scale    = %.4f\n",   __func__, hparams.f_attn_value_scale);
         LLAMA_LOG_INFO("%s: n_ff                  = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert              = %u\n",     __func__, hparams.n_expert);
-        LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
+        LLAMA_LOG_INFO("%s: n_expert_used         = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_expert_used(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
         LLAMA_LOG_INFO("%s: causal attn           = %d\n",     __func__, hparams.causal_attn);
@@ -3306,6 +3337,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.expert_used_overrides       =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

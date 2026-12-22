@@ -1004,6 +1004,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.kv_overrides.back().key[0] = 0;
     }
 
+    if (!params.moe_expert_used_overrides.empty() &&
+            params.moe_expert_used_overrides.back().n_expert_used != 0) {
+        params.moe_expert_used_overrides.push_back({0, 0});
+    }
+
     const bool mcp_enabled = !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
     if ((!params.server_tools.empty() || mcp_enabled || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
         LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
@@ -2858,6 +2863,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    add_opt(common_arg(
+        {"--moe-expert-used"}, "LAYER=K,...",
+        "override the number of routed experts per token (top-k) for specific MoE layers\n"
+        "  LAYER is a 0-based layer index, a range A-B, or 'all'; separate entries with commas\n"
+        "  K must be between 1 and the number of experts in the model\n"
+        "  examples: --moe-expert-used 0=2,4-7=4  |  --moe-expert-used all=3,2=1  |  --moe-expert-used 2",
+        [](common_params & params, const std::string & value) {
+            if (!string_parse_moe_expert_used_override(value.c_str(), params.moe_expert_used_overrides)) {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_USED"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
