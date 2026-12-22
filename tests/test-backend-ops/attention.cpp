@@ -1843,6 +1843,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 1, 12, 768,  8, 2, 17));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 12, 768,  8, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
 
+    // small batches over a cache that does not split evenly between the CPU threads, with nb=63 the CPU backend needs two passes
+    for (int64_t nb : {2, 63}) {
+        for (bool mask : {true, false}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {4, 1}, 1100, nb, mask));
+        }
+    }
+    // neighboring q heads have different masks, and a tile of the CPU backend holds rows of several q heads
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, 7, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 2));
+
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));
     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));

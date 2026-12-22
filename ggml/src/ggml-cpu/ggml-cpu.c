@@ -3196,6 +3196,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK)*n_tasks;
 
+                        // Small batches: each thread also has the partials (M, S, VKQ) of the q rows of one pass
+                        if (ggml_flash_attn_ext_can_split_kv(node)) {
+                            prefill += sizeof(float)*(MIN(ggml_nrows(node->src[0]), GGML_FA_PASS_Q)*(2+DV))*n_tasks;
+                        }
+
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
