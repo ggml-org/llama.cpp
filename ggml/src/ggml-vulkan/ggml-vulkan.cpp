@@ -2718,12 +2718,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool use_cm1_int = device->coopmat_int_support &&
                                  (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4 || cm1_int_xe2);
 
-        const bool alchemist_cm = device->coopmat_support && device->architecture == INTEL_XE_HPG;
+        const bool xe_hpg_cm = device->coopmat_support && device->architecture == INTEL_XE_HPG;
 
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
 
-            if (alchemist_cm) {
+            if (xe_hpg_cm) {
                 // Alchemist coopmat uses the s and m tiles only, for both coopmat and int8 dot product
                 device->mul_mat_l[i]        = false;
                 device->mul_mat_id_l[i]     = false;
