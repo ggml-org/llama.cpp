@@ -603,6 +603,15 @@ static void test_expressions(testing & t) {
         "k"
     );
 
+    test_template(t, "dot notation (nested index)",
+        "{{ user.1.0 }}",
+        {{"user", json::array({
+            json::array({"a", "b"}),
+            json::array({"c", "d"})
+        })}},
+        "c"
+    );
+
     test_template(t, "negative float (not dot notation)",
         "{{ -1.0 }}",
         json::object(),
@@ -2908,6 +2917,12 @@ static void test_object_methods(testing & t) {
         "{% for v in obj.values() %}{{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"b", 2}}}},
         "1 2 "
+    );
+
+    test_template(t, "dictsort sanity check",
+        "{% set o_s = obj|dictsort %}{{ o_s.0[1] }}{{ obj.a }}",
+        {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
+        "33"
     );
 
     test_template(t, "dictsort ascending by key",
