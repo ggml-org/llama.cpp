@@ -1414,10 +1414,6 @@ jobs:
     needs: [check-release, ui-build]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
 
-    strategy:
-      matrix:
-        build: [release]
-
     runs-on: ubuntu-24.04
 
     env:
@@ -1470,7 +1466,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: release-ubuntu-24.04-sycl-${{ matrix.build }}
+          key: release-ubuntu-24.04-sycl-release
           evict-old-files: 1d
 
       - name: Build
@@ -1494,18 +1490,18 @@ jobs:
         id: pack_artifacts
         run: |
           cp LICENSE ./build/bin/
-          tar -czvf llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-sycl-${{ matrix.build }}-x64.tar.gz --transform "s,^\.,llama-${{ needs.check-release.outputs.tag_name }}," -C ./build/bin .
+          tar -czvf llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-sycl-release-x64.tar.gz --transform "s,^\.,llama-${{ needs.check-release.outputs.tag_name }}," -C ./build/bin .
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          path: llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-sycl-${{ matrix.build }}-x64.tar.gz
+          path: llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-sycl-release-x64.tar.gz
           archive: false
 
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
         with:
-          key: release-ubuntu-24.04-sycl-${{ matrix.build }}
+          key: release-ubuntu-24.04-sycl-release
 
   ubuntu-24-rocm:
     needs: [check-release, ui-build]
