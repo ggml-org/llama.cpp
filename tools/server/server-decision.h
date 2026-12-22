@@ -54,11 +54,17 @@ struct server_decision_context {
     // max questions and options in one prompt, see llama_n_spans_max(), set after init()
     uint32_t n_spans_max = 0;
 
+    // attention of the context, set after init(): a non-causal prompt must be read whole in one ubatch
+    bool causal_attn = true;
+
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 
     // true if the questions of a request start with the same tokens, and the model can continue from them
     bool can_share_prompt() const {
+        if (!causal_attn) {
+            return false;
+        }
         switch (type) {
             case COMMON_DECISION_TYPE_OPENJEV:
             case COMMON_DECISION_TYPE_GRANITE_SWITCH:
