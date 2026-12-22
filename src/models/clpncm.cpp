@@ -160,9 +160,9 @@ llama_model_clpncm::graph::graph(const llm_graph_params & params) : llm_graph_co
             K = ggml_mul(ctx0, ggml_rms_norm(ctx0, K, eps), k_norm);
         }
 
-        // [h_dim, t_len, n_h]
-        Q = ggml_permute(ctx0, Q, 0, 2, 1, 3);
-        K = ggml_permute(ctx0, K, 0, 2, 1, 3);
+        // [h_dim, t_len, n_h] — ggml_mul_mat requires non-transposed src0 (K)
+        Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
+        K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
         V = ggml_cont(ctx0, ggml_permute(ctx0, V, 1, 2, 0, 3)); // [t_len, h_dim, n_h_kv]
 
         ggml_tensor * KQ = ggml_mul_mat(ctx0, K, Q); // [t_len, t_len, n_h]
@@ -210,8 +210,8 @@ llama_model_clpncm::graph::graph(const llm_graph_params & params) : llm_graph_co
             K = ggml_mul(ctx0, ggml_rms_norm(ctx0, K, eps), r.cross_k_norm);
         }
 
-        Q = ggml_permute(ctx0, Q, 0, 2, 1, 3);
-        K = ggml_permute(ctx0, K, 0, 2, 1, 3);
+        Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
+        K = ggml_cont(ctx0, ggml_permute(ctx0, K, 0, 2, 1, 3));
         V = ggml_cont(ctx0, ggml_permute(ctx0, V, 1, 2, 0, 3));
 
         ggml_tensor * KQ = ggml_scale(ctx0, ggml_mul_mat(ctx0, K, Q), 1.0f / sqrtf(float(h_dim)));
