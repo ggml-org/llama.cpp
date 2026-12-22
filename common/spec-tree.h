@@ -9,11 +9,9 @@
 
 // Draft tree for one verification batch, built from a DFlash2 lattice.
 //
-// Verification at a node is lossless for any tree and any q as long as
-// - the decision to draw a child is made before its value is seen, and a drawn child is never dropped
+// Verification at a node is lossless for any tree and any q as long as the decision to draw a child is made before its value is seen, and a drawn child is never dropped.
 // - the drawn child d is accepted with probability min(1, p(d)/q(d)), otherwise the token comes from norm(max(0, p - q))
-// - the token (the residual draw, or the target's own draw at a node without a drawn child) only continues the step
-//   when it equals one of the other children, which are fixed candidates
+// - the token (the residual draw, or the target's own draw at a node without a drawn child) only continues the step when it equals one of the other children, which are fixed candidates
 struct common_draft_tree {
     struct node {
         llama_token id     = LLAMA_TOKEN_NULL;
@@ -40,8 +38,7 @@ struct common_draft_tree_builder {
 
     struct options {
         int32_t n_nodes   = 16;
-        // env SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than
-        // this chance. The decision is made before that node is drawn, so it does not touch the losslessness
+        // env SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than this chance. The decision is made before that node is drawn, so it does not touch the losslessness.
         float   grow[3]   = { 0.0f, 0.0f, 0.0f };
         int32_t depth_max = 99;
         bool    draw      = true;  // false: fixed candidates only (greedy targets)

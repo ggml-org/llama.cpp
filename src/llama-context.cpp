@@ -15,8 +15,8 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
-// [tp2-topk] meta 后端导出（定义在 ggml/src/ggml-backend-meta.cpp，声明见 ggml-backend-impl.h；
-// src/ 的 include 路径不含 ggml/src，这里直接前向声明，extern "C" 匹配 C linkage 符号）
+// Forward declarations for the meta backend exports (defined in ggml/src/ggml-backend-meta.cpp, declared in ggml-backend-impl.h).
+// src/ has no ggml/src include path, so declare them here with extern "C" to match the C linkage symbols.
 extern "C" bool ggml_backend_is_meta(ggml_backend_t backend);
 extern "C" ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
@@ -1409,12 +1409,8 @@ bool llama_context::topk_compute(ggml_backend_t backend, const ggml_tensor * t_l
         return false;
     }
     using top_k_t = void (*)(ggml_backend_t, const ggml_tensor *, int64_t, void *);
-    // [tp2-topk] tensor-split target 下 backend_res 是 meta 后端：meta 设备没有 get_backend_reg（接口表为 null）、
-    // 查不到 CUDA 的 top-k 入口，且 ggml_backend_dev_host_buffer_type(meta) 为 null → 原来直接回退整行全量回读（12.93MB/步）。
-    // 先 unwrap 到 rank0 的 CUDA 子后端 + rank0 simple tensor（t_logits 是 MIRRORED，rank0 副本是完整全量 logits），
-    // 再用 rank0 设备的 reg 查 top-k 入口、用 rank0 设备的 host buffer type（pinned）分配 host buffer。
-    // 非 meta（单卡）路径完全不变。stream 顺序：top-k kernel 入队在 rank0 子后端的 stream 上，
-    // t_logits 由同一 stream 上 target 最后一个子图产出；topk.backend 记 rank0 子后端，topk_fetch/get_top_k_ith 与之一致。
+    // With a tensor-split target, backend_res is a meta backend with no get_backend_reg and a null host buffer type, so the old code read the whole row (12.93MB per step).
+    // Unwrap to the rank0 CUDA sub-backend and use the rank0 simple tensor (t_logits is MIRRORED; its rank0 copy is the full logits) for the top-k entry and the pinned host buffer on the rank0 device.
     if (ggml_backend_is_meta(backend)) {
         backend = ggml_backend_meta_simple_backend(backend, 0);
         GGML_ASSERT(backend != nullptr && "meta backend has no rank0 simple backend");
@@ -1814,11 +1810,8 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
-// [tp2-H1] meta 后端导出的前向声明已移到文件顶部（topk_compute 之前），见文件头。
-
-// [tp2-H1] tensor-split（meta）target 下，layer_inp_dev 是 MIRRORED 的 meta buffer 张量（每卡一份完整副本）。
-// 取 rank0 的 simple tensor —— 它是草稿器所在卡（CUDA0）普通 CUDA buffer 上的普通张量，草稿图可直接读，
-// 零拷贝、无 host 回读；非 meta buffer（单卡 target）原样返回，行为与之前完全一致（eb5ae105 判定不受影响）。
+// With a tensor-split (meta) target, layer_inp_dev is a MIRRORED meta buffer tensor (a full copy on each GPU).
+// Return the rank0 simple tensor, a regular tensor on the draft's own CUDA0 buffer that the draft graph reads with zero copy; non-meta buffers (single-GPU target) are returned unchanged.
 static ggml_tensor * llama_context_layer_inp_readable(const llama_context * ctx) {
     ggml_tensor * t = ctx->get_layer_inp_dev();
     if (t == nullptr) {
@@ -1837,8 +1830,8 @@ bool llama_context::supports_embd_row() const {
         return false;
     }
 
-    // [tp2-H1] meta（tensor-split）target 下取 rank0 simple tensor：buft 变成草稿器自己卡的默认 CUDA buft，
-    // 下面的 model.devices 判定自然通过 → device 路径启用（D2H 特征回读消失）；单卡 target 行为不变。
+    // With a meta (tensor-split) target we take the rank0 simple tensor, so buft becomes the default CUDA buft of the draft's own GPU and the model.devices check below passes (the D2H feature readback disappears).
+    // The single-GPU target behavior is unchanged.
     const ggml_tensor * src = cparams.ctx_other ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr;
     if (src == nullptr) {
         return false;
@@ -1846,8 +1839,8 @@ bool llama_context::supports_embd_row() const {
 
     // one of our backends must be able to read the buffer, e.g. not a draft on another GPU than the target output
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
-    // [tp2] 与上游 eb5ae105 对齐：按模型设备列表判定（ctx_other 加入的设备不算），都不支持时回退 CPU 后端，
-    // 避免 draft 把整块 layer_inp_dev 每轮验证都拷一遍（tensor-split target + 单卡 draft 场景）。
+    // Match upstream eb5ae105: decide by the model device list (devices added via ctx_other do not count) and fall back to the CPU backend when none supports the buffer,
+    // so the draft does not copy the whole layer_inp_dev on every verification (tensor-split target with a single-GPU draft).
     for (const auto & dev : model.devices) {
         if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
             return true;
@@ -3595,7 +3588,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        // [tp2-H1] meta target 下给草稿图 rank0 simple tensor（普通 CUDA buffer），GET_ROWS 直接在本卡执行
+        // For a meta target, give the draft graph the rank0 simple tensor (plain CUDA buffer) so GET_ROWS runs on this GPU directly.
         /*.layer_inp_src =*/ supports_embd_row() ? llama_context_layer_inp_readable(cparams.ctx_other) : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,

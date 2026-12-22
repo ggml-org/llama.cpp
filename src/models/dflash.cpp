@@ -1,6 +1,6 @@
 #include "models.h"
 
-// [tp2-topk] meta 后端导出（声明见 ggml-backend-impl.h；src/ 不含该 include 路径，直接前向声明）
+// Forward declaration of the meta backend export (declared in ggml-backend-impl.h; src/ has no ggml/src include path).
 extern "C" ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank);
 
 #include "llama-impl.h"
@@ -341,11 +341,9 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
 
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
 
-    // [tp2-topk] tensor-split target 下 target 的 output.weight 是 MIRRORED 的 meta buffer 张量（每卡一份完整副本）。
-    // 直接拿它做 build_lora_mm 会让 draft 的 lm_head 落在 meta split，result_output（全词表 logits，12.93MB/步）
-    // 被 scheduler 经 host 中转到 draft 所在的 CUDA0（D2H + H2D 各 12.93MB/步）。改取 rank0 的 simple tensor
-    // （GPU0 普通 CUDA buffer 上的完整副本，与 draft 同卡），mul_mat 落在 CUDA0，中转消失。
-    // 非 meta（单卡）原样返回，行为不变。
+    // With a tensor-split target, output.weight is a MIRRORED meta buffer tensor (a full copy on each GPU).
+    // Using it directly in build_lora_mm puts the draft lm_head on the meta split, so result_output (full-vocab logits, 12.93MB per step) bounces through the host to CUDA0 (D2H + H2D every step).
+    // Take the rank0 simple tensor instead (full copy on the GPU0 CUDA buffer, same GPU as the draft) so mul_mat runs on CUDA0 with no bounce; non-meta (single-GPU) returns unchanged.
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model_other->output->buffer);
     if (buft != nullptr && ggml_backend_dev_type(ggml_backend_buft_get_device(buft)) == GGML_BACKEND_DEVICE_TYPE_META) {
         return ggml_backend_meta_get_rank_tensor(model_other->output, 0);

@@ -261,8 +261,7 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 133 bytes per 256 values, whole matrices of 16*n rows.
-                                // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
-                                // then {f16 d, f16 dmin} [row/16][block][row%16], then u8 m [row/16][block][row%16]: w = d*q - dmin*m
+                                // Layout: u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63}, then {f16 d, f16 dmin} [row/16][block][row%16], then u8 m [row/16][block][row%16]: w = d*q - dmin*m
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

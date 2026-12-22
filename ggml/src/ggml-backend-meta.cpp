@@ -494,10 +494,8 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     return it->second[index];
 }
 
-// [tp2-H1] 取 MIRRORED meta buffer 张量在某个 rank 上的 simple tensor。
-// simple tensor 是对应 simple 设备普通 buffer 上的完整副本（MIRRORED 语义：每卡一份全量），
-// 例如 rank0 = GPU0 CUDA buffer 里的完整副本；调用方（DFlash 草稿器读 target 的 layer_inp_dev）
-// 可直接把它当普通 CUDA 张量用，零拷贝、无 host 回读。非 MIRRORED 张量断言失败。
+// Return the simple tensor of a MIRRORED meta buffer tensor at one rank; asserts on non-MIRRORED tensors.
+// The result is the full copy on the matching plain device buffer (e.g. rank0 = GPU0 CUDA buffer), so callers get zero copy.
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 ggml_tensor * ggml_backend_meta_get_rank_tensor(const ggml_tensor * tensor, size_t rank) {
@@ -1638,18 +1636,11 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
-    // M3: Q4_U weights under a tensor split. The Q4_U stream layout is xq || xd || xm where every
-    // (row-group ig, column-block u) cell holds 16 rows x 256 columns interleaved for the INT4 tensor
-    // cores (2048B of xq, 64B of xd, 16B of xm per cell). Both split axes cut on cell boundaries
-    // (split points are multiples of 16 rows / 256 columns), but the generic branches below cannot slice
-    // this layout: the whole-tensor branch assumes one contiguous chunk per rank laid out in stream
-    // order, and the AXIS_0 branch cuts at row-byte granularity.
+    // M3: Q4_U weights under a tensor split use the stream layout xq || xd || xm, where each (row-group ig, column-block u) cell holds 16 rows x 256 columns interleaved for the INT4 tensor cores (2048B of xq, 64B of xd, 16B of xm per cell).
+    // Both split axes cut on cell boundaries (split points are multiples of 16 rows / 256 columns), but the generic branches below cannot slice this layout: the whole-tensor branch assumes one contiguous chunk per rank laid out in stream order, and the AXIS_0 branch cuts at row-byte granularity.
     //
-    // Loader contract (llama-model-loader.cpp Q4_U branch): it converts group-aligned slices into a
-    // temporary buffer laid out slice-locally as xq || xd || xm, then calls set three times with
-    //   data = tmp + <slice-local segment start>, offset = <global stream coordinate>, size = <segment bytes>.
-    // So here: `data` already points at the slice-local segment start; offset/size are global stream
-    // coordinates. Source indexing must be local to [ig0, ig0 + n_ig) (the slice's groups).
+    // Loader contract (llama-model-loader.cpp Q4_U branch): group-aligned slices are converted into a temporary buffer laid out slice-locally as xq || xd || xm, then set is called three times with data = tmp + <slice-local segment start>, offset = <global stream coordinate>, size = <segment bytes>.
+    // So `data` already points at the slice-local segment start while offset/size are global stream coordinates, and source indexing must be local to [ig0, ig0 + n_ig) (the slice's groups).
     if (tensor->type == GGML_TYPE_Q4_U
             && (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1)
             && split_state.n_segments == 1 && split_state.nr[0] == 1) {
@@ -1728,8 +1719,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     u_lo += split_state.ne[jj]/256;
                 }
                 const int64_t nu_r  = share/256;
-                // rank-local stream: xq/xd/xm hold the rank's nu_r blocks per group,
-                // with the FULL tensor's group count (column split keeps all rows)
+                // rank-local stream: xq/xd/xm hold the rank's nu_r blocks per group, with the FULL tensor's group count (column split keeps all rows)
                 const int64_t nt_r   = n_groups*nu_r*16;
                 const size_t  base_r = seg == 0 ? 0 : (seg == 1 ? (size_t) nt_r*128 : (size_t) nt_r*132);
                 const size_t  len    = (size_t) nu_r*cell[seg];

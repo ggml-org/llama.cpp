@@ -113,7 +113,7 @@ extern "C" {
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
-    // [tp2-H1] MIRRORED meta 张量取某 rank 的 simple tensor（普通设备 buffer 上的完整副本），供零拷贝读取链使用
+    // Get the simple tensor of a MIRRORED meta buffer tensor at one rank (a full copy on a plain device buffer).
     GGML_API struct ggml_tensor * ggml_backend_meta_get_rank_tensor(const struct ggml_tensor * tensor, size_t rank);
 
     //
