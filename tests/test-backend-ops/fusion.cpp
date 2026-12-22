@@ -1328,7 +1328,7 @@ struct test_short_conv : public test_case {
 };
 
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
-// the weighted sum as [Q, n, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
+// the weighted sum as [n, Q, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
@@ -1381,7 +1381,7 @@ struct test_depth_mix : public test_case {
         ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
-        ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        ggml_tensor * out     = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -1398,7 +1398,7 @@ struct test_depth_mix : public test_case {
 // and forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
-    const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
+    const int views; // 1: msg is a strided view of one row of a [n, 4, T] tensor as mix_query() makes it, 2: cur is one too
     const bool in_place;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -1425,23 +1425,26 @@ struct test_loop_ctrl : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        ggml_tensor * x = views ? ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, n, T), 1.0f) : nullptr;
-        auto column = [&](int j) {
-            return ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, x, 1, n, T, x->nb[1], x->nb[2], j*x->nb[0])), n, T);
+        ggml_tensor * x = views ? ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, T), 1.0f) : nullptr;
+        auto query = [&](int j) {
+            return ggml_view_2d(ctx, x, n, T, x->nb[2], j*x->nb[1]);
+        };
+        auto rows = [&](ggml_tensor * t) {
+            return ggml_view_3d(ctx, t, n, 1, T, t->nb[1], t->nb[1], 0);
         };
 
         // in a model dst lands on cur because ggml-alloc reuses its buffer, which is hard to reproduce here,
         // so in_place makes SUB a view of cur instead, which ggml_can_fuse_subgraph allows only for a weight
         ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
-            views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+            views == 2 ? query(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        ggml_tensor * msg = views >= 1 ? query(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
         ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
 
-        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), ggml_reshape_3d(ctx, msg, n, 1, T), 1);
+        ggml_tensor * gate = ggml_concat(ctx, rows(cur), rows(msg), 1);
         gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n, T);
         gate = ggml_mul_mat(ctx, wd, gate);
 
@@ -3586,6 +3589,56 @@ struct test_mul_mat_epilogue : public test_case {
     }
 };
 
+// An OUT_PROD followed by elementwise ops a backend may fuse into it, as in the depth mix of Inkling 2:
+// [n, Q, T] = states [n, k, T] times the transposed scores [k, Q, T]. With query, the ops follow a strided
+// view of one query's output instead. Each entry of ops is scale, tanh, or mul or add with a new operand.
+struct test_out_prod_epilogue : public test_case {
+    const bool query;
+    const std::vector<std::string> ops;
+
+    test_out_prod_epilogue(bool query, std::vector<std::string> ops)
+        : query(query), ops(std::move(ops)) {}
+
+    std::string vars() override {
+        std::string chain;
+        for (const std::string & op : ops) {
+            chain += (chain.empty() ? "" : "+") + op;
+        }
+        return VARS_TO_STR2(query, chain);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "OUT_PROD_EPILOGUE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n = 64, k = 6, Q = 3, T = 5;
+        ggml_tensor * states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, k, T);
+        ggml_tensor * scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, Q, T);
+        ggml_tensor * x = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        if (query) {
+            x = ggml_view_2d(ctx, x, n, T, x->nb[2], x->nb[1]);
+        }
+
+        for (const std::string & op : ops) {
+            if (op == "scale") {
+                x = ggml_scale(ctx, x, 0.5f);
+            } else if (op == "tanh") {
+                x = ggml_tanh(ctx, x);
+            } else {
+                ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+                ggml_set_name(o, "operand");
+                x = op == "mul" ? ggml_mul(ctx, x, o) : ggml_add(ctx, x, o);
+            }
+        }
+        ggml_set_name(x, "out");
+        return x;
+    }
+};
+
 // Mat-vecs whose result is split into parts (slices, permutations) that are processed and stored
 // separately, as when a fused projection is split up afterwards. A backend may fuse each part's ops
 // into the mat-vec.
@@ -4365,7 +4418,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, views));
     }
-    // dst is cur itself, with cur read directly and msg read directly or from its column
+    // dst is cur itself, with msg contiguous or a strided view
     for (int views : { 0, 1 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
     }
@@ -4707,6 +4760,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const char * pattern : {"permute", "slices", "heads", "cpy", "multi_use", "inplace", "cpy_transposed", "concat_conv", "concat_rows"}) {
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_F16, n, pattern));
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
+        }
+    }
+    // fusable ops after an outer product
+    for (bool query : {false, true}) {
+        for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {
+            test_cases.emplace_back(new test_out_prod_epilogue(query, ops));
         }
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",
