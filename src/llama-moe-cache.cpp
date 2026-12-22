@@ -361,6 +361,7 @@ static void llama_moe_cache_for_each_host_fill_run(
         const std::vector<moe_cache_lru::fill> & fills,
         const std::vector<uint8_t> & host_miss,
         const int32_t * host_slots,
+        int32_t chunk_slots,
         bool select_miss,
         F && fn) {
     GGML_ASSERT(fills.size() == host_miss.size());
@@ -375,7 +376,8 @@ static void llama_moe_cache_for_each_host_fill_run(
                 (host_miss[i + n] != 0) == select_miss &&
                 fills[i + n].expert == fills[i].expert + (int32_t) n &&
                 fills[i + n].slot == fills[i].slot + (int32_t) n &&
-                host_slots[fills[i + n].expert] == host_slot + (int32_t) n) {
+                host_slots[fills[i + n].expert] == host_slot + (int32_t) n &&
+                (host_slot + (int32_t) n) % chunk_slots != 0) {
             n++;
         }
         fn(fills[i], host_slot, n);
@@ -1030,9 +1032,8 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr buf;
         size_t buf_size = 0;
 
-        ggml_context_ptr host_ctx;
-        ggml_backend_buffer_ptr host_buf;
-        size_t host_buf_size = 0;
+        size_t host_buf_size = 0; // host tier of its groups
+        size_t host_pageable = 0; // of which not pinned
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -1044,13 +1045,24 @@ struct llama_moe_cache::impl {
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
-        std::vector<ggml_tensor *> host_banks;
+        // the host tier is allocated in chunks of up to 512 MiB, a large pinned allocation can fail where smaller ones succeed
+        struct host_chunk {
+            ggml_backend_buffer_ptr buf;
+            size_t size = 0;
+            std::vector<uint8_t *> data; // of each expert tensor
+        };
+        std::vector<host_chunk> host_chunks;
+        int32_t host_chunk_slots = 0;
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         int32_t n_host_slots = 0;
         moe_cache_lru lru;
         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
         moe_cache_lru host_lru;
+
+        uint8_t * host_slot(size_t ip, int32_t slot) const {
+            return host_chunks[slot/host_chunk_slots].data[ip] + (size_t) (slot % host_chunk_slots)*ref[ip]->nb[2];
+        }
 
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
         // a graph looks up all the layers of the group on one side: the host (lru and the slot maps) or the device
@@ -1253,7 +1265,8 @@ struct llama_moe_cache::impl {
             res += g.n_scalar*GGML_PAD(sizeof(float), alignment);
             return res;
         };
-        auto alloc_size_host = [&](const group & g, int32_t n_slots) {
+        static constexpr size_t host_chunk_size = 512ull*1024*1024;
+        auto chunk_size_host = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].host_buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
@@ -1261,6 +1274,12 @@ struct llama_moe_cache::impl {
             }
             return res;
         };
+        auto alloc_size_host = [&](const group & g, int32_t n_slots) {
+            const int32_t n_full = n_slots/g.host_chunk_slots;
+            const int32_t n_tail = n_slots%g.host_chunk_slots;
+            return n_full*chunk_size_host(g, g.host_chunk_slots) + (n_tail > 0 ? chunk_size_host(g, n_tail) : 0);
+        };
+        bool host_fallback = false;
 
         // the budget is split among the devices with host experts like the layers, by the tensor split or by default by free memory
         const float * tensor_split = model.tensor_split();
@@ -1308,7 +1327,6 @@ struct llama_moe_cache::impl {
         const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
-        std::vector<size_t> n_tensors_host_cache(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
@@ -1342,12 +1360,51 @@ struct llama_moe_cache::impl {
                 });
             });
             if (budget_host > 0 && g.host && !pinned) {
+                g.host_chunk_slots = 1;
+                while (g.host_chunk_slots < max_slots && chunk_size_host(g, g.host_chunk_slots + 1) <= host_chunk_size) {
+                    g.host_chunk_slots++;
+                }
                 while (g.n_host_slots < max_slots && alloc_size_host(g, g.n_host_slots + 1) <= budget_host) {
                     g.n_host_slots++;
                 }
+                // pinned memory first, then pageable memory, the tier is cut to the chunks that could be allocated
+                device & dh = devices[g.id];
+                ggml_backend_buffer_type_t buft_cpu = ggml_backend_cpu_buffer_type();
+                for (int32_t s = 0; s < g.n_host_slots; s += g.host_chunk_slots) {
+                    const int32_t n = std::min(g.host_chunk_slots, g.n_host_slots - s);
+                    group::host_chunk c;
+                    c.size = chunk_size_host(g, n);
+                    if (!no_alloc) {
+                        c.buf.reset(ggml_backend_buft_alloc_buffer(host_fallback ? buft_cpu : dh.host_buft, c.size));
+                        if (c.buf == nullptr && dh.host_buft != buft_cpu && !host_fallback) {
+                            c.buf.reset(ggml_backend_buft_alloc_buffer(buft_cpu, c.size));
+                        }
+                        if (c.buf == nullptr) {
+                            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB for the MoE host cache, %d of %d slots of %zu layers\n", __func__,
+                                c.size/1024.0/1024.0, s, g.n_host_slots, g.layers.size());
+                            g.n_host_slots = s;
+                            break;
+                        }
+                        // the pinned buffer types fall back to CPU memory, the next chunks skip the pinned allocation
+                        if (ggml_backend_buffer_get_type(c.buf.get()) != dh.host_buft) {
+                            if (!host_fallback) {
+                                LLAMA_LOG_WARN("%s: failed to pin the MoE host cache, the rest of it is in pageable memory\n", __func__);
+                            }
+                            host_fallback = true;
+                            dh.host_pageable += c.size;
+                        }
+                        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(c.buf.get());
+                        const size_t alignment = ggml_backend_buft_get_alignment(dh.host_buft);
+                        for (const ggml_tensor * t : g.ref) {
+                            c.data.push_back(base);
+                            base += GGML_PAD(t->nb[2]*n, alignment);
+                        }
+                    }
+                    dh.host_buf_size += c.size;
+                    g.host_chunks.push_back(std::move(c));
+                }
                 if (g.n_host_slots > 0) {
                     g.host_lru.init(model.layers.size(), n_expert, g.n_host_slots);
-                    n_tensors_host_cache[g.id] += g.ref.size();
                 }
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
@@ -1372,9 +1429,6 @@ struct llama_moe_cache::impl {
         for (size_t id = 0; id < devices.size(); ++id) {
             if (n_tensors[id] > 0) {
                 devices[id].ctx = init_ctx(n_tensors[id]);
-            }
-            if (n_tensors_host_cache[id] > 0) {
-                devices[id].host_ctx = init_ctx(n_tensors_host_cache[id]);
             }
         }
         ctx_host  = init_ctx(n_tensors_host);
@@ -1405,15 +1459,6 @@ struct llama_moe_cache::impl {
                     }
                 }
                 g.scale_banks.push_back(scale_banks);
-            }
-            if (g.n_host_slots > 0) {
-                ggml_context * ctx_host_cache = devices[g.id].host_ctx.get();
-                for (const ggml_tensor * t : g.ref) {
-                    ggml_tensor * bank = ggml_new_tensor_3d(ctx_host_cache, t->type, t->ne[0], t->ne[1], g.n_host_slots);
-                    GGML_ASSERT(bank->nb[2] == t->nb[2]);
-                    ggml_format_name(bank, "moe_cache.host.%zu.%s", ig, t->name);
-                    g.host_banks.push_back(bank);
-                }
             }
             for (int32_t il : g.layers) {
                 layer & l = layers[il];
@@ -1467,7 +1512,6 @@ struct llama_moe_cache::impl {
                 }
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
-            devices[g.id].host_buf_size += alloc_size_host(g, g.n_host_slots);
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
@@ -1479,12 +1523,6 @@ struct llama_moe_cache::impl {
             if (!no_alloc) {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
-            }
-            if (d.host_ctx) {
-                d.host_buf = llama_memory_bufs::alloc_buf(d.host_ctx.get(), d.host_buft, no_alloc, "MoE host cache");
-                if (!no_alloc) {
-                    d.host_buf_size = ggml_backend_buffer_get_size(d.host_buf.get());
-                }
             }
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
@@ -1574,9 +1612,9 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
-            if (d.host_buf) {
-                LLAMA_LOG_INFO("%s: %10s MoE host cache size = %8.2f MiB\n", __func__,
-                    ggml_backend_buft_name(d.host_buft), d.host_buf_size/1024.0/1024.0);
+            if (d.host_buf_size > 0) {
+                LLAMA_LOG_INFO("%s: %10s MoE host cache size = %8.2f MiB, %.2f MiB of it pageable\n", __func__,
+                    ggml_backend_buft_name(d.host_buft), d.host_buf_size/1024.0/1024.0, d.host_pageable/1024.0/1024.0);
             }
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
@@ -1637,8 +1675,12 @@ struct llama_moe_cache::impl {
                 size_t mem_avail = mem_after;
                 if (mem_after > 0) {
                     // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use
+                    // the pageable chunks of the host cache use their memory once they are filled
                     const size_t dropped  = mem_before > mem_after ? mem_before - mem_after : 0;
-                    const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+                    size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+                    for (const device & d : devices) {
+                        deferred += d.host_pageable;
+                    }
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
                 bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
@@ -2116,18 +2158,17 @@ struct llama_moe_cache::impl {
             const size_t expert_size = w->nb[2];
             const bool use_reader    = reader && !pins.has(w);
             if (use_host_cache) {
-                const ggml_tensor * bank_host  = g.host_banks[ip];
-                const int32_t     * slots_host = g.host_lru.slot_map[il];
-                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, false,
+                const int32_t * slots_host = g.host_lru.slot_map[il];
+                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, g.host_chunk_slots, false,
                         [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
-                    const uint8_t * host = (const uint8_t *) bank_host->data + (size_t) host_slot*expert_size;
+                    const uint8_t * host = g.host_slot(ip, host_slot);
                     ggml_backend_tensor_set_async(backend, bank, host, (size_t) fill.slot*expert_size, n*expert_size);
                 });
                 // the misses of the host tier are read into its slots, with direct I/O when it is on, and uploaded from there
-                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, true,
+                llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, g.host_chunk_slots, true,
                         [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
                     const uint8_t * src = (const uint8_t *) w->data + (size_t) fill.expert*expert_size;
-                    uint8_t * host = (uint8_t *) bank_host->data + (size_t) host_slot*expert_size;
+                    uint8_t * host = g.host_slot(ip, host_slot);
                     if (use_reader) {
                         uploads.push_back({ bank, (size_t) fill.slot*expert_size, src, n*expert_size, host });
                     } else {
@@ -2422,8 +2463,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         if (d.buf) {
             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
         }
-        if (d.host_buf) {
-            res[ggml_backend_buffer_get_type(d.host_buf.get())] += d.host_buf_size;
+        if (d.host_buf_size > 0) {
+            res[d.host_buft] += d.host_buf_size - d.host_pageable;
+            if (d.host_pageable > 0) {
+                res[ggml_backend_cpu_buffer_type()] += d.host_pageable;
+            }
         }
     }
     if (pimpl->buf_host) {
