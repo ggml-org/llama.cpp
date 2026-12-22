@@ -1282,6 +1282,34 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         SUCCESS,
+        "allOf with patternProperties and sibling required",
+        R"""({
+            "type": "object",
+            "allOf": [
+                {
+                    "patternProperties": {
+                        "^[a-zA-Z0-9_]+$": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                },
+                {
+                    "required": ["_id"]
+                }
+            ]
+        })""",
+        R"""(
+            -id-kv ::= "\"_id\"" space ":" space string
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            pattern-0-k ::= "\"" ([a-zA-Z0-9_]+) "\""
+            pattern-0-kv ::= pattern-0-k space ":" space string
+            root ::= "{" space -id-kv ( "," space ( pattern-0-kv ( "," space pattern-0-kv )* ) )? space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
         "allOf with enum schema",
         R"""({
             "allOf": [

@@ -211,11 +211,19 @@ struct common_chat_schema_property {
     bool                   required = false;
 };
 
+struct common_chat_schema_pattern_property {
+    std::string            pattern;
+    common_chat_schema_ptr schema;
+};
+
 struct common_chat_schema_object : common_chat_schema {
     static constexpr node_kind KIND = KIND_OBJECT;
 
-    std::vector<common_chat_schema_property> properties;             // in schema order
-    common_chat_schema_ptr                   additional_properties;  // null when not allowed
+    std::vector<common_chat_schema_property>         properties;             // in schema order
+    std::vector<common_chat_schema_pattern_property> pattern_properties;     // in schema order
+    std::vector<std::string>                         extra_required;         // required keys not in properties
+    common_chat_schema_ptr                           additional_properties;  // null when not allowed
+    bool                                             has_additional_properties = false;
 
     node_kind kind() const override { return KIND; }
 };

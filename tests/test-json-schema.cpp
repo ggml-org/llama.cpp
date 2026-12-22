@@ -323,6 +323,29 @@ static void test_all_of(testing & t) {
         t.assert_equal("size", (size_t) 1, root<common_chat_schema_object>(t, doc).properties.size());
     });
 
+    t.test("patternProperties and extra required", [](testing & t) {
+        auto doc = parse(R"({
+            "type": "object",
+            "allOf": [
+                {
+                    "patternProperties": {"^[a-zA-Z0-9_]+$": {"type": "string"}},
+                    "additionalProperties": false
+                },
+                {"required": ["_id"]}
+            ]
+        })");
+        const auto & all = root<common_chat_schema_all_of>(t, doc);
+        t.assert_equal("size", (size_t) 2, all.children.size());
+        const auto & c0 = as<common_chat_schema_object>(t, all.children[0].get(), "children[0]");
+        t.assert_equal("pattern_properties size", (size_t) 1, c0.pattern_properties.size());
+        t.assert_equal("pattern", "^[a-zA-Z0-9_]+$", c0.pattern_properties[0].pattern);
+        t.assert_true("has_additional_properties", c0.has_additional_properties);
+        t.assert_true("closed", c0.additional_properties == nullptr);
+        const auto & c1 = as<common_chat_schema_object>(t, all.children[1].get(), "children[1]");
+        t.assert_equal("extra_required size", (size_t) 1, c1.extra_required.size());
+        t.assert_equal("extra_required[0]", "_id", c1.extra_required[0]);
+    });
+
     t.test("other types ignore allOf", [](testing & t) {
         auto doc = parse(R"({"type": "integer", "allOf": [{"minimum": 1}]})");
         root<common_chat_schema_integer>(t, doc);

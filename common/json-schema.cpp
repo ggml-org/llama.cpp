@@ -145,26 +145,49 @@ class common_chat_schema_builder {
     common_chat_schema_ptr build_object(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_object>();
 
+        std::vector<std::string> required_order;
         std::unordered_set<std::string> required;
         if (schema.contains("required") && schema.at("required").is_array()) {
             for (const auto & name : schema.at("required")) {
                 if (name.is_string()) {
-                    required.insert(name.get<std::string>());
+                    const std::string key = name.get<std::string>();
+                    if (required.insert(key).second) {
+                        required_order.push_back(key);
+                    }
                 }
             }
         }
 
+        std::unordered_set<std::string> prop_names;
         if (schema.contains("properties")) {
             const common_json & properties = schema.at("properties");
             if (!properties.is_object()) {
                 fail(path, "properties must be an object");
             }
             for (const auto & [name, prop] : properties.items()) {
+                prop_names.insert(name);
                 node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
             }
         }
 
+        for (const auto & name : required_order) {
+            if (prop_names.count(name) == 0) {
+                node->extra_required.push_back(name);
+            }
+        }
+
+        if (schema.contains("patternProperties")) {
+            const common_json & pattern_props = schema.at("patternProperties");
+            if (!pattern_props.is_object()) {
+                fail(path, "patternProperties must be an object");
+            }
+            for (const auto & [pattern, prop] : pattern_props.items()) {
+                node->pattern_properties.push_back({pattern, build_node(prop, path + "/patternProperties/" + pattern)});
+            }
+        }
+
         if (schema.contains("additionalProperties")) {
+            node->has_additional_properties = true;
             const common_json & additional = schema.at("additionalProperties");
             if (additional.is_boolean()) {
                 if (additional.get<bool>()) {
@@ -175,7 +198,7 @@ class common_chat_schema_builder {
             } else {
                 fail(path, "additionalProperties must be a boolean or a schema");
             }
-        } else if (!schema.contains("properties")) {
+        } else if (!schema.contains("properties") && !schema.contains("patternProperties")) {
             // {"type": "object"} on its own accepts any object
             node->additional_properties = std::make_unique<common_chat_schema_any>();
         }
@@ -299,7 +322,9 @@ class common_chat_schema_builder {
 
         const std::string type_name = type.is_string() ? type.get<std::string>() : "";
         const bool has_properties = schema.contains("properties") ||
+            schema.contains("patternProperties") ||
             (schema.contains("additionalProperties") && schema.at("additionalProperties") != true);
+        const bool has_required = schema.contains("required") && schema.at("required").is_array() && !schema.at("required").empty();
 
         if (type_name.empty()) {
             // without a type the structural keywords decide, in the same order as the converter
@@ -308,6 +333,9 @@ class common_chat_schema_builder {
             }
             if (schema.contains("allOf")) {
                 return build_alternatives<common_chat_schema_all_of>(schema.at("allOf"), path + "/allOf");
+            }
+            if (has_required) {
+                return build_object(schema, path);
             }
             if (schema.contains("items") || schema.contains("prefixItems")) {
                 return build_array(schema, path);

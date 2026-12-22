@@ -726,11 +726,50 @@ private:
         return ref_name;
     }
 
+    static void _resolve_extra_required(
+        const std::vector<std::string> & extra_required,
+        const std::vector<std::pair<std::string, const common_chat_schema *>> & pattern_properties,
+        const common_chat_schema * additional_properties,
+        std::vector<std::pair<std::string, const common_chat_schema *>> & properties,
+        std::unordered_set<std::string> & required)
+    {
+        std::unordered_set<std::string> prop_names;
+        for (const auto & kv : properties) {
+            prop_names.insert(kv.first);
+        }
+        for (const auto & req_name : extra_required) {
+            if (prop_names.count(req_name) > 0) {
+                required.insert(req_name);
+                continue;
+            }
+            const common_chat_schema * matched_schema = nullptr;
+            for (const auto & pp : pattern_properties) {
+                try {
+                    if (std::regex_search(req_name, std::regex(pp.first))) {
+                        matched_schema = pp.second;
+                        break;
+                    }
+                } catch (const std::regex_error &) {
+                    // ignore invalid regexes here; _visit_pattern reports them during grammar generation
+                }
+            }
+            if (!matched_schema) {
+                matched_schema = additional_properties;
+            }
+            if (matched_schema) {
+                properties.emplace_back(req_name, matched_schema);
+                prop_names.insert(req_name);
+                required.insert(req_name);
+            }
+        }
+    }
+
     std::string _build_object_rule(
         const std::vector<std::pair<std::string, const common_chat_schema *>> & properties,
         const std::unordered_set<std::string> & required,
         const std::string & name,
-        const common_chat_schema * additional_properties)
+        const common_chat_schema * additional_properties,
+        const std::vector<std::pair<std::string, const common_chat_schema *>> & pattern_properties = {})
     {
         std::vector<std::string> required_props;
         std::vector<std::string> optional_props;
@@ -751,6 +790,19 @@ private:
                 optional_props.push_back(prop_name);
             }
             prop_names.push_back(prop_name);
+        }
+        for (size_t i = 0; i < pattern_properties.size(); i++) {
+            const auto & pat = pattern_properties[i].first;
+            const auto * pat_schema = pattern_properties[i].second;
+            std::string sub_name = name + (name.empty() ? "" : "-") + "pattern-" + std::to_string(i);
+            std::string key_rule = _visit_pattern(pat, sub_name + "-k");
+            std::string value_rule =
+                pat_schema->kind() != common_chat_schema::KIND_ANY ? visit(*pat_schema, sub_name + "-value")
+                : _add_primitive("value", PRIMITIVE_RULES.at("value"));
+            std::string kv_rule = _add_rule(sub_name + "-kv", key_rule + " space \":\" space " + value_rule);
+            std::string marker = "*pattern-" + std::to_string(i);
+            prop_kv_rule_names[marker] = kv_rule;
+            optional_props.push_back(marker);
         }
         if (additional_properties) {
             std::string sub_name = name + (name.empty() ? "" : "-") + "additional";
@@ -790,12 +842,13 @@ private:
                     return res;
                 }
                 const std::string& k = ks[0];
+                const bool is_repeatable = !k.empty() && k[0] == '*';
                 std::string kv_rule_name = prop_kv_rule_names[k];
                 std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
                 if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
+                    res = comma_ref + (is_repeatable ? "*" : "?");
                 } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
+                    res = kv_rule_name + (is_repeatable ? " " + comma_ref + "*" : "");
                 }
                 if (ks.size() > 1) {
                     res += " " + _add_rule(
@@ -862,6 +915,11 @@ public:
     std::string _visit_all_of(const common_chat_schema_all_of & schema, const std::string & name, const std::string & rule_name) {
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const common_chat_schema *>> properties;
+        std::vector<std::pair<std::string, const common_chat_schema *>> pattern_properties;
+        std::vector<std::string> extra_required;
+        const common_chat_schema * additional_properties = nullptr;
+        const common_chat_schema * implicit_additional = nullptr;
+        bool additional_closed = false;
         std::map<std::string, size_t> enum_values;
         std::vector<const common_chat_schema *> leaves;
         std::function<void(const common_chat_schema &, bool, int)> add_component = [&](const common_chat_schema & comp, bool is_required, int depth) {
@@ -873,11 +931,30 @@ public:
                     add_component(*target, is_required, depth + 1);
                 }
             } else if (comp.kind() == common_chat_schema::KIND_OBJECT) {
-                for (const auto & prop : as<common_chat_schema_object>(comp).properties) {
+                const auto & obj = as<common_chat_schema_object>(comp);
+                for (const auto & prop : obj.properties) {
                     properties.emplace_back(prop.name, prop.schema.get());
                     if (is_required) {
                         required.insert(prop.name);
                     }
+                }
+                for (const auto & pp : obj.pattern_properties) {
+                    pattern_properties.emplace_back(pp.pattern, pp.schema.get());
+                }
+                if (is_required) {
+                    for (const auto & req_name : obj.extra_required) {
+                        extra_required.push_back(req_name);
+                    }
+                }
+                if (obj.has_additional_properties) {
+                    if (!obj.additional_properties) {
+                        additional_closed = true;
+                        additional_properties = nullptr;
+                    } else if (!additional_closed && !additional_properties) {
+                        additional_properties = obj.additional_properties.get();
+                    }
+                } else if (obj.additional_properties && !implicit_additional) {
+                    implicit_additional = obj.additional_properties.get();
                 }
             } else if (comp.kind() == common_chat_schema::KIND_ENUM) {
                 for (const auto & v : as<common_chat_schema_enum>(comp).values) {
@@ -941,7 +1018,9 @@ public:
                 return visit(*leaves[0], name);
             }
         }
-        return _add_rule(rule_name, _build_object_rule(properties, required, name, nullptr));
+        const common_chat_schema * eff_additional = additional_closed ? nullptr : (additional_properties ? additional_properties : implicit_additional);
+        _resolve_extra_required(extra_required, pattern_properties, eff_additional, properties, required);
+        return _add_rule(rule_name, _build_object_rule(properties, required, name, eff_additional, pattern_properties));
     }
 
     std::string visit(const common_chat_schema & schema, const std::string & name) {
@@ -968,10 +1047,11 @@ public:
             }
             case common_chat_schema::KIND_OBJECT: {
                 const auto & obj = as<common_chat_schema_object>(schema);
-                if (obj.properties.empty() && obj.additional_properties && obj.additional_properties->kind() == common_chat_schema::KIND_ANY) {
+                if (obj.properties.empty() && obj.pattern_properties.empty() && obj.extra_required.empty() && obj.additional_properties && obj.additional_properties->kind() == common_chat_schema::KIND_ANY) {
                     return _add_rule(rule_name, _add_primitive("object", PRIMITIVE_RULES.at("object")));
                 }
                 std::vector<std::pair<std::string, const common_chat_schema *>> properties;
+                std::vector<std::pair<std::string, const common_chat_schema *>> pattern_properties;
                 std::unordered_set<std::string> required;
                 for (const auto & prop : obj.properties) {
                     properties.emplace_back(prop.name, prop.schema.get());
@@ -979,7 +1059,11 @@ public:
                         required.insert(prop.name);
                     }
                 }
-                return _add_rule(rule_name, _build_object_rule(properties, required, name, obj.additional_properties.get()));
+                for (const auto & pp : obj.pattern_properties) {
+                    pattern_properties.emplace_back(pp.pattern, pp.schema.get());
+                }
+                _resolve_extra_required(obj.extra_required, pattern_properties, obj.additional_properties.get(), properties, required);
+                return _add_rule(rule_name, _build_object_rule(properties, required, name, obj.additional_properties.get(), pattern_properties));
             }
             case common_chat_schema::KIND_TUPLE: {
                 const auto & items = as<common_chat_schema_tuple>(schema).items;
