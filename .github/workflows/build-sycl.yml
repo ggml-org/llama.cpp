@@ -39,10 +39,6 @@ env:
 
 jobs:
   ubuntu-26-sycl:
-    strategy:
-      matrix:
-        build: [release]
-
     runs-on: ubuntu-26.04
 
     env:
@@ -98,7 +94,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-26-release
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -125,7 +121,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-26-release
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
