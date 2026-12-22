@@ -418,6 +418,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_bienenelfe1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
+        case LLM_ARCH_CLPNCM:
+            return new llama_model_clpncm(params);
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -3511,6 +3513,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_TINY_VOCA:
         case LLM_ARCH_ERGO:
+        case LLM_ARCH_CLPNCM:
             return LLAMA_ROPE_TYPE_NORM;
         case LLM_ARCH_BAILINGMOE3:
             // VL files carry mrope sections; text-only files keep NORM rope

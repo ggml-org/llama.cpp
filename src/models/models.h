@@ -3802,3 +3802,87 @@ struct llama_model_domyn_edge : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+struct llama_model_clpncm : public llama_model_base {
+    llama_model_clpncm(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    // 4-Tower C-LPNCM / AetherLoop hyperparameters
+    uint32_t d_enc        = 1536;
+    uint32_t d_dec        = 1536;
+    uint32_t n_enc_layers = 6;
+    uint32_t n_enc_heads  = 24;
+    uint32_t n_enc_kv     = 6;
+    uint32_t n_enc_ff     = 4096;
+    uint32_t n_loop_layers = 4;
+    uint32_t n_loop_heads  = 24;
+    uint32_t n_max_loops   = 8;
+    uint32_t n_dec_layers = 6;
+    uint32_t n_dec_heads  = 24;
+    uint32_t n_dec_ff     = 4096;
+    float    tau_low      = 0.873f;
+    float    tau_high     = 0.85f;
+
+    struct tower_layer {
+        ggml_tensor * attn_norm   = nullptr;
+        ggml_tensor * wq          = nullptr;
+        ggml_tensor * wk          = nullptr;
+        ggml_tensor * wv          = nullptr;
+        ggml_tensor * wo          = nullptr;
+        ggml_tensor * q_norm      = nullptr;
+        ggml_tensor * k_norm      = nullptr;
+        ggml_tensor * ffn_norm    = nullptr;
+        ggml_tensor * ffn_gate    = nullptr;
+        ggml_tensor * ffn_up      = nullptr;
+        ggml_tensor * ffn_down    = nullptr;
+    };
+
+    struct refiner_layer {
+        ggml_tensor * attn_norm    = nullptr;
+        ggml_tensor * wq           = nullptr;
+        ggml_tensor * wk           = nullptr;
+        ggml_tensor * wv           = nullptr;
+        ggml_tensor * wo           = nullptr;
+        ggml_tensor * q_norm       = nullptr;
+        ggml_tensor * k_norm       = nullptr;
+        ggml_tensor * attn_gate_w  = nullptr;
+        ggml_tensor * attn_gate_b  = nullptr;
+        ggml_tensor * cross_norm   = nullptr;
+        ggml_tensor * cross_q      = nullptr;
+        ggml_tensor * cross_k      = nullptr;
+        ggml_tensor * cross_v      = nullptr;
+        ggml_tensor * cross_o      = nullptr;
+        ggml_tensor * cross_q_norm = nullptr;
+        ggml_tensor * cross_k_norm = nullptr;
+        ggml_tensor * cross_gate_w = nullptr;
+        ggml_tensor * cross_gate_b = nullptr;
+        ggml_tensor * ffn_norm     = nullptr;
+        ggml_tensor * ffn_gate     = nullptr;
+        ggml_tensor * ffn_up       = nullptr;
+        ggml_tensor * ffn_down     = nullptr;
+    };
+
+    // Tower 1 (Encoder) + Isometric Bridge
+    std::vector<tower_layer> enc_layers;
+    ggml_tensor * enc_out_norm = nullptr;
+    ggml_tensor * vq_to_core   = nullptr;
+
+    // Tower 3 (Weight-Tied Equilibrium Refiner)
+    ggml_tensor * ref_concept_proj = nullptr;
+    ggml_tensor * ref_anchor_inj   = nullptr;
+    ggml_tensor * ref_pos_queries  = nullptr;
+    ggml_tensor * ref_out_norm     = nullptr;
+    std::vector<refiner_layer> ref_layers;
+
+    // Tower 4 (Surface Decoder)
+    std::vector<tower_layer> dec_layers;
+    ggml_tensor * dec_out_norm = nullptr;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};

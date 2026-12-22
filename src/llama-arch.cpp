@@ -198,6 +198,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
+    { LLM_ARCH_CLPNCM,           "clpncm"           },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -552,6 +553,22 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },
     { LLM_KV_TOKENIZER_SUFFIX_ID, "tokenizer.ggml.suffix_token_id" },
     { LLM_KV_TOKENIZER_MIDDLE_ID, "tokenizer.ggml.middle_token_id" },
+
+    // C-LPNCM / AetherLoop 4-Tower metadata
+    { LLM_KV_CLPNCM_D_ENC,        "%s.d_enc"        },
+    { LLM_KV_CLPNCM_D_DEC,        "%s.d_dec"        },
+    { LLM_KV_CLPNCM_ENC_LAYERS,   "%s.enc_layers"   },
+    { LLM_KV_CLPNCM_ENC_HEADS,    "%s.enc_heads"    },
+    { LLM_KV_CLPNCM_ENC_KV_HEADS, "%s.enc_kv_heads" },
+    { LLM_KV_CLPNCM_ENC_FF,       "%s.enc_ff"       },
+    { LLM_KV_CLPNCM_LOOP_LAYERS,  "%s.loop_layers"  },
+    { LLM_KV_CLPNCM_LOOP_HEADS,   "%s.loop_heads"   },
+    { LLM_KV_CLPNCM_DEC_LAYERS,   "%s.dec_layers"   },
+    { LLM_KV_CLPNCM_DEC_HEADS,    "%s.dec_heads"    },
+    { LLM_KV_CLPNCM_DEC_FF,       "%s.dec_ff"       },
+    { LLM_KV_CLPNCM_MAX_LOOPS,    "%s.max_loops"    },
+    { LLM_KV_CLPNCM_TAU_LOW,      "%s.tau_low"      },
+    { LLM_KV_CLPNCM_TAU_HIGH,     "%s.tau_high"     },
 };
 
 static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -987,6 +1004,59 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
+
+    // C-LPNCM / AetherLoop 4-Tower tensors
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_NORM,                   "clpncm_enc.blk.%d.attn_norm" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_Q,                      "clpncm_enc.blk.%d.attn_q" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_K,                      "clpncm_enc.blk.%d.attn_k" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_V,                      "clpncm_enc.blk.%d.attn_v" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_OUT,                    "clpncm_enc.blk.%d.attn_output" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_Q_NORM,                 "clpncm_enc.blk.%d.attn_q_norm" },
+    { LLM_TENSOR_CLPNCM_ENC_ATTN_K_NORM,                 "clpncm_enc.blk.%d.attn_k_norm" },
+    { LLM_TENSOR_CLPNCM_ENC_FFN_NORM,                    "clpncm_enc.blk.%d.ffn_norm" },
+    { LLM_TENSOR_CLPNCM_ENC_FFN_GATE,                    "clpncm_enc.blk.%d.ffn_gate" },
+    { LLM_TENSOR_CLPNCM_ENC_FFN_UP,                      "clpncm_enc.blk.%d.ffn_up" },
+    { LLM_TENSOR_CLPNCM_ENC_FFN_DOWN,                    "clpncm_enc.blk.%d.ffn_down" },
+    { LLM_TENSOR_CLPNCM_ENC_OUT_NORM,                    "clpncm_enc.output_norm" },
+    { LLM_TENSOR_CLPNCM_VQ_TO_CORE,                      "clpncm_vq_to_core" },
+
+    { LLM_TENSOR_CLPNCM_REF_CONCEPT_PROJ,                "clpncm_ref.concept_proj" },
+    { LLM_TENSOR_CLPNCM_REF_ANCHOR_INJ,                  "clpncm_ref.anchor_inj" },
+    { LLM_TENSOR_CLPNCM_REF_POS_QUERIES,                 "clpncm_ref.pos_queries" },
+    { LLM_TENSOR_CLPNCM_REF_OUT_NORM,                    "clpncm_ref.output_norm" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_NORM,                   "clpncm_ref.blk.%d.attn_norm" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_Q,                      "clpncm_ref.blk.%d.attn_q" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_K,                      "clpncm_ref.blk.%d.attn_k" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_V,                      "clpncm_ref.blk.%d.attn_v" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_OUT,                    "clpncm_ref.blk.%d.attn_output" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_Q_NORM,                 "clpncm_ref.blk.%d.attn_q_norm" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_K_NORM,                 "clpncm_ref.blk.%d.attn_k_norm" },
+    { LLM_TENSOR_CLPNCM_REF_ATTN_GATE,                   "clpncm_ref.blk.%d.attn_gate" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_NORM,                  "clpncm_ref.blk.%d.cross_norm" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_Q,                     "clpncm_ref.blk.%d.cross_q" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_K,                     "clpncm_ref.blk.%d.cross_k" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_V,                     "clpncm_ref.blk.%d.cross_v" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_OUT,                   "clpncm_ref.blk.%d.cross_output" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_Q_NORM,                "clpncm_ref.blk.%d.cross_q_norm" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_K_NORM,                "clpncm_ref.blk.%d.cross_k_norm" },
+    { LLM_TENSOR_CLPNCM_REF_CROSS_GATE,                  "clpncm_ref.blk.%d.cross_gate" },
+    { LLM_TENSOR_CLPNCM_REF_FFN_NORM,                    "clpncm_ref.blk.%d.ffn_norm" },
+    { LLM_TENSOR_CLPNCM_REF_FFN_GATE,                    "clpncm_ref.blk.%d.ffn_gate" },
+    { LLM_TENSOR_CLPNCM_REF_FFN_UP,                      "clpncm_ref.blk.%d.ffn_up" },
+    { LLM_TENSOR_CLPNCM_REF_FFN_DOWN,                    "clpncm_ref.blk.%d.ffn_down" },
+
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_NORM,                   "clpncm_dec.blk.%d.attn_norm" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_Q,                      "clpncm_dec.blk.%d.attn_q" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_K,                      "clpncm_dec.blk.%d.attn_k" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_V,                      "clpncm_dec.blk.%d.attn_v" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_OUT,                    "clpncm_dec.blk.%d.attn_output" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_Q_NORM,                 "clpncm_dec.blk.%d.attn_q_norm" },
+    { LLM_TENSOR_CLPNCM_DEC_ATTN_K_NORM,                 "clpncm_dec.blk.%d.attn_k_norm" },
+    { LLM_TENSOR_CLPNCM_DEC_FFN_NORM,                    "clpncm_dec.blk.%d.ffn_norm" },
+    { LLM_TENSOR_CLPNCM_DEC_FFN_GATE,                    "clpncm_dec.blk.%d.ffn_gate" },
+    { LLM_TENSOR_CLPNCM_DEC_FFN_UP,                      "clpncm_dec.blk.%d.ffn_up" },
+    { LLM_TENSOR_CLPNCM_DEC_FFN_DOWN,                    "clpncm_dec.blk.%d.ffn_down" },
+    { LLM_TENSOR_CLPNCM_DEC_OUT_NORM,                    "clpncm_dec.output_norm" },
 };
 
 // declare information about the model weight tensors:
@@ -1439,6 +1509,59 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+
+    // C-LPNCM / AetherLoop 4-Tower tensor info
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_NORM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_Q,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_K,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_V,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_OUT,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_Q_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_ENC_ATTN_K_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_ENC_FFN_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_ENC_FFN_GATE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_FFN_UP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_FFN_DOWN,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_ENC_OUT_NORM,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_VQ_TO_CORE,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+
+    {LLM_TENSOR_CLPNCM_REF_CONCEPT_PROJ,    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_ANCHOR_INJ,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_POS_QUERIES,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
+    {LLM_TENSOR_CLPNCM_REF_OUT_NORM,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_NORM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_Q,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_K,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_V,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_OUT,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_Q_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_K_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_ATTN_GATE,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_NORM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_Q,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_K,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_V,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_OUT,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_Q_NORM,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_K_NORM,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_CROSS_GATE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_FFN_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_REF_FFN_GATE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_FFN_UP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_REF_FFN_DOWN,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_NORM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_Q,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_K,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_V,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_OUT,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_Q_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_DEC_ATTN_K_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_DEC_FFN_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_CLPNCM_DEC_FFN_GATE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_FFN_UP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_FFN_DOWN,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_CLPNCM_DEC_OUT_NORM,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
@@ -1606,6 +1729,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_CLPNCM:
             return false;
         default:
             return true;
@@ -1663,6 +1787,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_LIMITE:
+        case LLM_ARCH_CLPNCM:
             return false;
         default:
             return true;
