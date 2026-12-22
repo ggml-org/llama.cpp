@@ -127,7 +127,7 @@ template void ggml_tiled_unpack_or<7, 2, 1>(uint8_t * dst, const uint8_t * src);
 // 8-row band (s2_acc has no dpbusd dependency, so it is computed after the
 // band pass and adds no register pressure);
 template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
-static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+static void ggml_tiled_run_micro_vnni_8x16(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                           int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     constexpr int NB = TILED_TILE_K / SUBBLK;
     constexpr int NS = SUBBLK / 16;
@@ -238,10 +238,10 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
 
 // 16x16 microtile as two explicit 8x16 band passes
 template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
-static void tiled_run_microtile_vnni(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+static void ggml_tiled_run_microtile_vnni(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
-    tiled_run_micro_vnni_8x16<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0,      j0, num_k, slab, buf, buf_stride);
-    tiled_run_micro_vnni_8x16<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + 8,  j0, num_k, slab, buf, buf_stride);
+    ggml_tiled_run_micro_vnni_8x16<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0,      j0, num_k, slab, buf, buf_stride);
+    ggml_tiled_run_micro_vnni_8x16<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + 8,  j0, num_k, slab, buf, buf_stride);
 }
 
 #endif // __AVX512VNNI__ && __AVX512VL__
@@ -264,7 +264,7 @@ static void tiled_run_microtile_vnni(const tiled_tile_src0 & src0, const tiled_t
 //   else (iq4_xs, Wmax = 127): the signed-int8 sign trick, ax = |w|, sy = q1*sign(w),
 //     one maddubs (2*127*127 < 32767) so it always fits.
 template <int SUBBLK, bool HAS_MIN, int BIAS, int NK, bool ACTBIAS>
-static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+static void ggml_tiled_run_microtile_avx2(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                      int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     constexpr int NB = TILED_TILE_K / SUBBLK;
     constexpr int GROUP = 8; // Process 8 src1 columns concurrently (1 YMM vector)
@@ -443,7 +443,7 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
 
 #if defined(__AVX__) && !defined(__AVX2__)
 template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
-static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+static void ggml_tiled_run_microtile_avx(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                     int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     constexpr int NB = TILED_TILE_K / SUBBLK;
     constexpr int NS = SUBBLK / 16;
@@ -543,26 +543,26 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
 // constants (shifts/scaled-leas). num_k>1 (the narrow path) uses the NK=0 runtime-strided
 // version; it is memory-bound, so one version serves all of it.
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
-void ggml_tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+void ggml_tiled_run_microtile(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
     const bool standard = (num_k == 1);
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
     if (standard) {
-        tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     } else {
-        tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     }
 #elif defined(__AVX2__)
     if (standard) {
-        tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     } else {
-        tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 0, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 0, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     }
 #elif defined(__AVX__)
     if (standard) {
-        tiled_run_microtile_avx<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_avx<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     } else {
-        tiled_run_microtile_avx<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+        ggml_tiled_run_microtile_avx<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     }
 #endif
 }
@@ -570,25 +570,25 @@ void ggml_tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src
 // explicit instantiations for the in-use formats (q4_K and q5_K share the constants)
 // ACTBIAS selects the act-bias MAC (Wmax <= 64); iq4_xs (Wmax 127) keeps the sign trick
 // q4_K / q5_K: BIAS = 0
- template void ggml_tiled_run_microtile<32, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+ template void ggml_tiled_run_microtile<32, true, 0, false>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq4_xs: sign trick (Wmax 127 overflows act-bias)
-template void ggml_tiled_run_microtile<32, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<32, false, 128, false>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xxs, iq3_xxs, iq3_s, iq1_s: act-bias (Wmax <= 62)
-template void ggml_tiled_run_microtile<32, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<32, false, 128, true>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // iq2_xs, iq2_s, iq1_m: act-bias
-template void ggml_tiled_run_microtile<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 128, true>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q6_K: act-bias (Wmax 32)
-template void ggml_tiled_run_microtile<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 32, true>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q3_K: act-bias (Wmax 4)
-template void ggml_tiled_run_microtile<16, false, 4, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, false, 4, true>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                 int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q2_K: BIAS = 0
-template void ggml_tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+template void ggml_tiled_run_microtile<16, true, 0, false>(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                                int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -598,7 +598,7 @@ template void ggml_tiled_run_microtile<16, true, 0, false>(const tiled_tile_src0
 // n_tiles 16x16 int32 tiles are transposed to the right (tile t occupies bytes
 // [t*64, t*64+64) per row). Each 16-row group is self-contained in row_stride*16 bytes.
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
-void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(bias);
     const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
     const int row_stride = num_k * TILED_TILE_K;
@@ -667,7 +667,7 @@ void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bi
 #elif defined(__AVX2__)
 // act-bias: pre-bias the activation in place (+128) so the MAC's maddubs(q1b, w) sees unsigned bytes;
 // no transpose on AVX2 (natural layout). 16 rows x n_tiles*64 bytes, row r at base + r*row_stride
-void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     if (!bias) {
         return;
     }
@@ -684,14 +684,14 @@ void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bi
     }
 }
 #else
-void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
     GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
 }
 #endif
 
 #if defined(__AVX2__)
 // sum 32 unsigned bytes to int32 (via maddubs -> int16 pairs -> hsum)
-static int32_t tiled_byte_sum_32(const uint8_t * p) {
+static int32_t ggml_tiled_byte_sum_32(const uint8_t * p) {
     const __m256i dot = _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i *) p), _mm256_set1_epi8(1));
     const __m256i sum = _mm256_madd_epi16(_mm256_set1_epi16(1), dot); // 8 int32
     // reduce 8 lanes: lo+hi -> 4 lanes, hadd -> 2, hadd -> 1 (a single hadd pair only folds 4 lanes)
@@ -700,7 +700,7 @@ static int32_t tiled_byte_sum_32(const uint8_t * p) {
     return _mm_cvtsi128_si32(_mm_hadd_epi32(h, h));
 }
 // sum 16 unsigned bytes to int32
-static int32_t tiled_byte_sum_16(const uint8_t * p) {
+static int32_t ggml_tiled_byte_sum_16(const uint8_t * p) {
     const __m128i dot = _mm_maddubs_epi16(_mm_loadu_si128((const __m128i *) p), _mm_set1_epi8(1));
     const __m128i sum = _mm_madd_epi16(_mm_set1_epi16(1), dot); // 4 int32
     const __m128i h = _mm_hadd_epi32(sum, sum);
@@ -713,7 +713,7 @@ static int32_t tiled_byte_sum_16(const uint8_t * p) {
 // HAS_MIN = false, which is exactly the act-bias case). Reused across all act bands and weight groups.
 // No-op off AVX2 (the act-bias MAC is AVX2-only) and when corr is false (iq4_xs / BIAS = 0).
 template <int SUBBLK>
-void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
+void ggml_tiled_repack_src0(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
 #if defined(__AVX2__)
     if (!corr) {
         return;
@@ -726,7 +726,7 @@ void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int B
             const int32_t * scales = &tile->scales[r * nb_stride + slab * NB];
             int32_t corr_val = 0;
             for (int s = 0; s < NB; s++) {
-                const int32_t qsum = (SUBBLK == 32) ? tiled_byte_sum_32(&q[s * SUBBLK]) : tiled_byte_sum_16(&q[s * SUBBLK]);
+                const int32_t qsum = (SUBBLK == 32) ? ggml_tiled_byte_sum_32(&q[s * SUBBLK]) : ggml_tiled_byte_sum_16(&q[s * SUBBLK]);
                 corr_val += 128 * scales[s] * (qsum - SUBBLK * BIAS);
             }
             tile->mins[r * nb_stride + slab * NB] = corr_val;
@@ -737,6 +737,6 @@ void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int B
 #endif
 }
 
-template void ggml_tiled_repack_src0<16>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
-template void ggml_tiled_repack_src0<32>(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0<16>(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+template void ggml_tiled_repack_src0<32>(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 #endif

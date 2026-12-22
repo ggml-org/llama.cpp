@@ -49,7 +49,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * pa
 // src0 tile: weight side, shared by all formats.
 // scales/mins are sized for the max subblock count (SUBBLK=16);
 // SUBBLK=32 formats index at stride 8 and leave the slack unused.
-struct tiled_tile_src0 {
+struct ggml_tiled_tile_src0 {
     static constexpr int NB_MAX = TILED_TILE_K / 16; // max subblocks per 256-elem block
 
     alignas(64) uint8_t q[TILED_TILE_ROWS * TILED_TILE_K]; // unsigned quants, widened to uint8
@@ -60,7 +60,7 @@ struct tiled_tile_src0 {
 };
 
 // src1 tile: built from q8_K (wdata)
-struct tiled_tile_src1 {
+struct ggml_tiled_tile_src1 {
     // q8 codes, one byte per element. Note for VNNI these are reshaped + transposed to be suitable for dpbusd.
     alignas(64) int8_t  q[TILED_TILE_ROWS * TILED_TILE_K];
     // per-16 code sums from q8_k (int16), widened to int32 so the kernels load them directly, no per-use cvt
@@ -72,18 +72,18 @@ static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4,
               "block_q8_K layout changed, fix the src1 repack");
 
 // per-thread workspace: all tiled state lives here, allocated in wdata (one slot per thread)
-struct tiled_ws {
-    tiled_tile_src0 src0;
-    tiled_tile_src1 src1;
+struct ggml_tiled_ws {
+    ggml_tiled_tile_src0 src0;
+    ggml_tiled_tile_src1 src1;
     alignas(64) float acc[TILED_TILE_ROWS * TILED_TILE_ROWS];
 };
 
-static_assert(sizeof(tiled_ws) <= TILED_WS_SLOT, "tiled workspace exceeds the 512KB per-thread slot");
+static_assert(sizeof(ggml_tiled_ws) <= TILED_WS_SLOT, "tiled workspace exceeds the 512KB per-thread slot");
 // the slot base is 64B-aligned and TILED_WS_SLOT is a multiple of 64B, so each per-thread slot
 // is 64B-aligned; these pin the tile fields and the acc buffer at aligned offsets within a slot
-static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the workspace");
-static_assert(offsetof(tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
-static_assert(offsetof(tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
+static_assert(offsetof(ggml_tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the workspace");
+static_assert(offsetof(ggml_tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
+static_assert(offsetof(ggml_tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
 
 void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
@@ -99,31 +99,31 @@ void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst);
 // Accumulate one 16x16 microtile (src0 rows [i0, i0+16), src1 cols [j0, j0+16))
 // over one 256-K slab held in the tiles into a j-major float buffer
 // (row width buf_stride): buf[i*buf_stride + j] += partial.
-// SUBBLK/HAS_MIN/BIAS are the src0 format constants (see tiled_tile_src0).
+// SUBBLK/HAS_MIN/BIAS are the src0 format constants (see ggml_tiled_tile_src0).
 // ACTBIAS (AVX2 only): the activation is pre-biased +128 by ggml_tiled_repack_src1,
 // num_k = K-blocks per row: the tile holds num_k slabs at row stride num_k*256
 // (Default case is num_k=1, 256x256 tiles, we go to longer num_k to improve memory bandwidth when num_rows is small)
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
-void ggml_tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+void ggml_tiled_run_microtile(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
 // Optional repack, if profitable for the kernel.
 // Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
-void ggml_tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
+void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 
 // Optional repack, if profitable for the kernel
 // Repack the entire src0 panel in place, called by the driver immediately after dequant
 template <int SUBBLK>
-void ggml_tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+void ggml_tiled_repack_src0(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
-void ggml_tiled_run_microtile_generic(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+void ggml_tiled_run_microtile_generic(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
-void ggml_tiled_repack_src1_generic(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
+void ggml_tiled_repack_src1_generic(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 
 template <int SUBBLK>
-void ggml_tiled_repack_src0_generic(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+void ggml_tiled_repack_src0_generic(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
 void ggml_tiled_unpack_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
