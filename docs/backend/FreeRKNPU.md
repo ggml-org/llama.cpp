@@ -12,7 +12,7 @@ FreeRKNPU offloads matrix multiplication to the Rockchip RK3588 and RK3588S NPUs
 | Vendor `rknpu` | `6.1.99-rockchip-rk3588` | NPU |
 | Mainline `rocket` | `6.18.70-current-rockchip64` | CPU |
 
-Mainline `rocket` requires Linux 6.18 or newer.
+Mainline `rocket` requires Linux 6.18 or newer. FreeRKNPU uses one NPU core per `rocket` job. With the vendor driver, it uses one to three cores depending on the padded output width.
 
 GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable.
 
@@ -38,6 +38,7 @@ The table shows the default runtime limits. The runtime handles tiling and paddi
 | -------------------- | ------------- | ------------------------------------------------------------------------------------------- |
 | `FREERKNPU_DRIVER`   | `auto`        | Driver selection: `auto` (`rknpu` then `rocket`), `rknpu`, `rknpu-exclusive`, or `rocket`   |
 | `FREERKNPU_FORCE_MATMUL` | `0` | For supported `M=1` operations, use `cpu` for CPU, `1` for NPU, or `0` for the driver default. Larger shapes are unaffected. |
+| `FREERKNPU_PROFILE` | `0` | Set to `1` to print successful matrix multiplications and driver submissions to stderr when each device closes. Counts include warmup. |
 
 ## 1. Install FreeRKNPU Runtime
 
