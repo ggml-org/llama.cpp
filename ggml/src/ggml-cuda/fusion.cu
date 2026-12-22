@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize-types.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -555,11 +556,15 @@ static int ggml_cuda_try_ssm_scan_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_ssm_scan_fused_cache & fused_state_cpy) {
     const ggml_tensor * ssm = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the scan output must not be a graph output
-    if (ssm->op != GGML_OP_SSM_SCAN || ssm->type != GGML_TYPE_F32 || (ssm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    if ((ssm->op != GGML_OP_SSM_SCAN && ssm->op != GGML_OP_SSM_SCAN_TREE) ||
+        ssm->type != GGML_TYPE_F32 || (ssm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
 
     const int64_t K = ggml_get_op_params_i32(ssm, 0); // snapshot slot count
+    if (K == 0) {
+        return 0; // output-only scan
+    }
 
     const ggml_tensor * s = ssm->src[0];
     const ggml_tensor * x = ssm->src[1];
@@ -931,8 +936,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
-// The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
-// 31 nodes, so k <= 15; larger values use the per-operation path.
+// The general reduction handles up to 15 experts. GB10 also has a width-eight F32 kernel for 22 experts.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
 
 struct ggml_cuda_moe_weighted_reduction_match {
@@ -946,7 +950,8 @@ struct ggml_cuda_moe_weighted_reduction_match {
 static bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
-        ggml_cuda_moe_weighted_reduction_match & match) {
+        ggml_cuda_moe_weighted_reduction_match & match,
+        int device, bool planning = false) {
     // the experts, the products, the views and the sums are all F32 or all BF16, the router weights F32
     const ggml_tensor * first = cgraph->nodes[node_idx];
     if (first->op != GGML_OP_MUL || (first->type != GGML_TYPE_F32 && first->type != GGML_TYPE_BF16) || !ggml_is_contiguous(first)) {
@@ -1009,7 +1014,10 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 
     const int     n_expert_used = (int) weighted->ne[1];
     const int64_t n_tokens      = weighted->ne[2] * weighted->ne[3];
-    if (n_expert_used < 2 || n_expert_used > MOE_WEIGHTED_REDUCTION_MAX_EXPERTS) {
+    // Keep both source lifetimes consistent across ubatch sizes during graph allocation.
+    const bool wide = n_expert_used == 22 && act_type == GGML_TYPE_F32 && !expert_scale && weighted->ne[0] == 1024 &&
+                      (planning || n_tokens == 8) && ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_GB10;
+    if (n_expert_used < 2 || (n_expert_used > MOE_WEIGHTED_REDUCTION_MAX_EXPERTS && !wide)) {
         return false;
     }
 
@@ -1065,7 +1073,14 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     }
 
     const int output_idx = node_idx + node_count - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
+    // The contiguous convenience wrapper has a 32-index buffer. Use the same underlying
+    // use-count, output and view checks for the full 44-node reduction.
+    int idxs[44];
+    GGML_ASSERT(node_count <= (int) (sizeof(idxs) / sizeof(idxs[0])));
+    for (int j = 0; j < node_count; ++j) {
+        idxs[j] = node_idx + j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, node_count, ops.data(), &output_idx, 1)) {
         return false;
     }
 
@@ -2061,6 +2076,88 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// ReplaySSM stores whole history rows. A tree gathers four rows per node, transposes the
+// windows, and consumes them in a single convolution. Snapshot and external readers need the windows.
+static int ggml_cuda_try_fuse_ssm_conv_tree(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i,
+                                           ggml_backend_graph_optimize_params * planning = nullptr) {
+    const int out_idx = i + 6;
+    if (out_idx >= graph->n_nodes || ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_GB10 ||
+            (!planning && !ctx->stream_context().concurrent_events.empty())) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(graph, i,
+            { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY },
+            { out_idx })) {
+        return 0;
+    }
+
+    const ggml_tensor * gather  = graph->nodes[i];
+    const ggml_tensor * reshape = graph->nodes[i + 1];
+    const ggml_tensor * permute = graph->nodes[i + 2];
+    const ggml_tensor * windows = graph->nodes[i + 3];
+    const ggml_tensor * conv    = graph->nodes[i + 4];
+    const ggml_tensor * add     = graph->nodes[i + 5];
+    ggml_tensor *       silu    = graph->nodes[out_idx];
+    if (reshape->src[0] != gather || permute->src[0] != reshape || windows->src[0] != permute ||
+            conv->src[0] != windows || (add->src[0] != conv && add->src[1] != conv) ||
+            silu->src[0] != add || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return 0;
+    }
+
+    const ggml_tensor * history = gather->src[0];
+    const ggml_tensor * indices = gather->src[1];
+    const ggml_tensor * weights = conv->src[1];
+    const ggml_tensor * bias    = add->src[0] == conv ? add->src[1] : add->src[0];
+    const int64_t channels = history->ne[0];
+    const int64_t nodes    = silu->ne[2];
+    // The measured GB10 path has 10,240 channels, four taps, and one sequence per verifier row.
+    if (channels != 10240 || (!planning && (nodes < 5 || nodes > 8)) || history->ne[1] != nodes + 3 || !ggml_is_matrix(history) ||
+            !ggml_is_vector(indices) || indices->ne[0] != 4*nodes || indices->type != GGML_TYPE_I32 ||
+            !ggml_is_matrix(gather) || gather->ne[0] != channels || gather->ne[1] != 4*nodes ||
+            reshape->ne[0] != channels || reshape->ne[1] != 4 || reshape->ne[2] != nodes || reshape->ne[3] != 1 ||
+            permute->ne[0] != 4 || permute->ne[1] != channels || permute->ne[2] != nodes ||
+            permute->nb[0] != reshape->nb[1] || permute->nb[1] != reshape->nb[0] || permute->nb[2] != reshape->nb[2] ||
+            reshape->view_src != gather || permute->view_src != gather || reshape->view_offs != 0 || permute->view_offs != 0 ||
+            !ggml_are_same_shape(permute, windows) || !ggml_is_contiguous(windows) ||
+            !ggml_are_same_shape(conv, silu) || !ggml_are_same_shape(add, silu) ||
+            !ggml_is_matrix(weights) || weights->ne[0] != 4 || weights->ne[1] != channels ||
+            !ggml_is_vector(bias) || bias->ne[0] != channels ||
+            silu->ne[0] != channels || silu->ne[1] != 1 || silu->ne[3] != 1 ||
+            history->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(silu)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : {gather, reshape, permute, windows, conv, add, (const ggml_tensor *) silu}) {
+        if (t->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    // Reserve the same dependencies for every verifier width. The output otherwise can reuse
+    // the CONCAT allocation as soon as GET_ROWS finishes, before the direct kernel reads it.
+    if (planning) {
+        if (history->op != GGML_OP_NONE) {
+            planning->add_alloc_dep(planning->user_data, gather->src[0], silu);
+        }
+        return out_idx - i;
+    }
+    const auto device_buft = ggml_backend_cuda_buffer_type(ctx->device);
+    if (!silu->data || !silu->buffer || silu->buffer->buft != device_buft) {
+        return 0;
+    }
+    // Each thread reads arbitrary history rows. Even exact aliasing with the output is unsafe.
+    for (const ggml_tensor * src : {history, indices, weights, bias}) {
+        if (!src->data || !src->buffer || src->buffer->buft != device_buft ||
+                !ggml_is_contiguous(src) || ggml_cuda_tensors_overlap(silu, src)) {
+            return 0;
+        }
+    }
+    ggml_cuda_op_ssm_conv_tree(*ctx, history, indices, weights, bias, silu);
+    return out_idx - i;
+}
+#endif
+
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2070,6 +2167,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (int n = ggml_cuda_try_fuse_ssm_conv_tree(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+#endif
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
@@ -2112,7 +2214,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
-        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match, cuda_ctx->device)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
@@ -2137,7 +2239,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // ssm_scan -> cpy: scatter recurrent-state snapshots into the cache
-    if (node->op == GGML_OP_SSM_SCAN) {
+    if (node->op == GGML_OP_SSM_SCAN || node->op == GGML_OP_SSM_SCAN_TREE) {
         ggml_cuda_ssm_scan_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_ssm_scan_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -2618,7 +2720,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
-        ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * sqr = cgraph->nodes[i + 1];
+        if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT_ID) {
+            ggml_tensor *       down  = cgraph->nodes[i + 2];
+            const ggml_tensor * input = node->src[0];
+            const ggml_tensor * w     = down->src[0];
+            const ggml_tensor * ids   = down->src[2];
+            const ggml_tensor * scale = ggml_get_src_scale(down, 0);
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const auto on_device = [&](const ggml_tensor * t) {
+                return t->buffer && t->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device);
+            };
+            // The width-eight, 22-expert GB10 verifier uses three launches for ReLU², Q8_1, and PRQ MMVQ.
+            // Quantize directly from the pre-ReLU values, retaining the usual expert scales and dot products.
+            // As in ordinary PRQ MMVQ, Q8_1 computes its own activation scales from each block.
+            if (cc == GGML_CUDA_CC_GB10 && ggml_cuda_is_prq(w->type) && ggml_cuda_prq_bits(w->type) <= 2 &&
+                    sqr->src[0] == node && down->src[1] == sqr && input->type == GGML_TYPE_F32 &&
+                    node->type == GGML_TYPE_F32 && sqr->type == GGML_TYPE_F32 && down->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(input) && ggml_is_contiguous(sqr) && ggml_is_contiguous(down) &&
+                    ggml_is_contiguous(w) && !w->view_src && on_device(input) && on_device(w) && on_device(down) &&
+                    input->ne[1] == 22 && input->ne[2] == 8 && input->ne[3] == 1 &&
+                    ids->type == GGML_TYPE_I32 && on_device(ids) && ids->nb[0] == sizeof(int32_t) &&
+                    ids->nb[1] % sizeof(int32_t) == 0 && ids->nb[1] >= ids->ne[0]*sizeof(int32_t) &&
+                    ids->nb[1] / sizeof(int32_t) <= INT32_MAX &&
+                    (!scale || (scale->type == GGML_TYPE_F32 && on_device(scale) &&
+                        ggml_is_contiguous(scale) && ggml_nelements(scale) == w->ne[2])) &&
+                    !ggml_cuda_should_use_mmq_few(w, sqr, ids, down, cc) && down->ne[2] <= get_mmvq_mmid_max_batch(w->type, cc) &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID }, { i + 2 })) {
+                const int output = i + 2;
+                // The Q8_1 conversion consumes input before MMVQ writes down, so the two may share storage.
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &output, 1, input)) {
+                    ggml_cuda_mul_mat_vec_q_relu_sqr(*cuda_ctx, input, down);
+                    return 2;
+                }
+            }
+        }
+        ggml_cuda_op_relu_sqr(*cuda_ctx, node, sqr);
         return 1;
     }
 
@@ -2662,6 +2799,11 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
+            ggml_cuda_try_fuse_ssm_conv_tree(cuda_ctx, cgraph, i, params);
+        }
+#endif
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
@@ -2710,7 +2852,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         ggml_cuda_moe_weighted_reduction_match match;
-        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match, cuda_ctx->device, /*planning=*/ true)) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
             if (match.expert_scale != nullptr) {
@@ -2781,14 +2923,6 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 }
 
 // [TAG_CONVERT_SCRATCH]
-// the producer of src1: src1 itself or the source of a view/reshape of all of it
-static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
-    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
-        return src1->view_src;
-    }
-    return src1;
-}
-
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;

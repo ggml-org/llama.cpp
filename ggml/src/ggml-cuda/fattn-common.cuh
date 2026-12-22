@@ -535,6 +535,9 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
+        return uint16_t{}; // packed FP8 pair, indexed in the same units as half2
+
     } else if constexpr (type == GGML_TYPE_Q4_0) {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {

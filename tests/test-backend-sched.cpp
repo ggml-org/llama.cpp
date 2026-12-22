@@ -20,6 +20,7 @@
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <set>
@@ -351,6 +352,70 @@ static test_result test_inplace_placement(ggml_backend_t gpu, ggml_backend_t cpu
     }
     return TEST_OK;
 }
+
+// A computed convolution history must remain live through the fused SiLU. Observing
+// values alone would miss a missing dependency, because execution falls back on aliasing.
+static test_result test_tree_conv_history_lifetime(ggml_backend_t gpu, ggml_backend_t cpu) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(gpu);
+    const char * desc = ggml_backend_dev_description(dev);
+    // The public device properties expose a description but no per-device compute capability.
+    if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0 ||
+        (strcmp(desc, "NVIDIA GB10") != 0 && strcmp(desc, "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)") != 0)) {
+        return skip("requires a known GB10 CUDA device");
+    }
+    const char * disable_fusion = std::getenv("GGML_CUDA_DISABLE_FUSION");
+    if (disable_fusion && std::atoi(disable_fusion) != 0) {
+        return skip("CUDA fusion is disabled");
+    }
+
+    constexpr int channels = 10240, taps = 4, rows = 8;
+    constexpr size_t graph_size = 32;
+    ggml_context_ptr leaves(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * past    = ggml_new_tensor_2d(leaves.get(), GGML_TYPE_F32, channels, taps - 1);
+    ggml_tensor * current = ggml_new_tensor_2d(leaves.get(), GGML_TYPE_F32, channels, rows);
+    ggml_tensor * ring    = ggml_new_tensor_2d(leaves.get(), GGML_TYPE_F32, channels, rows + taps - 1);
+    ggml_tensor * indices = ggml_new_tensor_1d(leaves.get(), GGML_TYPE_I32, taps * rows);
+    ggml_tensor * weights = ggml_new_tensor_2d(leaves.get(), GGML_TYPE_F32, taps, channels);
+    ggml_tensor * bias    = ggml_new_tensor_1d(leaves.get(), GGML_TYPE_F32, channels);
+    ggml_backend_buffer_ptr inputs(ggml_backend_alloc_ctx_tensors(leaves.get(), gpu));
+    if (!inputs) {
+        return fail("failed to allocate inputs");
+    }
+    ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(), nullptr, true }));
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_tensor * history = ggml_concat(ctx.get(), past, current, 1);
+    ggml_tensor * store = ggml_cpy(ctx.get(), history, ring);
+    ggml_build_forward_expand(graph, store);
+    ggml_set_output(store);
+    ggml_tensor * selected = ggml_get_rows(ctx.get(), history, indices);
+    ggml_tensor * view = ggml_reshape_3d(ctx.get(), selected, channels, taps, rows);
+    ggml_tensor * windows = ggml_cont(ctx.get(), ggml_permute(ctx.get(), view, 1, 0, 2, 3));
+    ggml_tensor * silu = ggml_silu(ctx.get(), ggml_add(ctx.get(), ggml_ssm_conv(ctx.get(), windows, weights), bias));
+    ggml_tensor * out = ggml_reshape_3d(ctx.get(), silu, channels, rows, 1);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+
+    auto sched = create_test_scheduler({ gpu, cpu }, graph_size, false);
+    if (!ggml_backend_sched_reserve(sched.get(), graph) || !ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+        return fail("failed to reserve or allocate the convolution graph");
+    }
+    const auto buft = ggml_backend_get_default_buffer_type(gpu);
+    for (const ggml_tensor * t : { history, silu }) {
+        if (!t->data || !t->buffer || ggml_backend_buffer_get_type(t->buffer) != buft) {
+            return fail("expected history and SiLU on %s", ggml_backend_name(gpu));
+        }
+    }
+    const uintptr_t h = reinterpret_cast<uintptr_t>(history->data);
+    const uintptr_t s = reinterpret_cast<uintptr_t>(silu->data);
+    const size_t nh = ggml_backend_buffer_get_alloc_size(history->buffer, history);
+    const size_t ns = ggml_backend_buffer_get_alloc_size(silu->buffer, silu);
+    if (h <= s ? s - h < nh : h - s < ns) {
+        return fail("computed history (%p + %zu) overlaps SiLU (%p + %zu)", history->data, nh, silu->data, ns);
+    }
+    note("computed history (%p + %zu) and SiLU (%p + %zu) are disjoint", history->data, nh, silu->data, ns);
+    return TEST_OK;
+}
+
 
 // stress test: a tensor is incremented and sent back and forth between the backends in a ping-pong pattern.
 // One pass pairs every backend a with every other backend b via nested loops.
@@ -1486,6 +1551,9 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        case_begin("test_tree_conv_history_lifetime %-8s", name_backend);
+        case_end(test_tree_conv_history_lifetime(backend, cpu));
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

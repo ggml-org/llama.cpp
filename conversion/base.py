@@ -107,6 +107,7 @@ class ModelBase:
 
     # subclasses should define this!
     model_arch: gguf.MODEL_ARCH
+    _extra_fp8_scale_types: frozenset[gguf.MODEL_TENSOR] = frozenset()
 
     # subclasses should initialize this!
     block_count: int
@@ -189,6 +190,7 @@ class ModelBase:
         self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
+        self._prq_n_weights: dict[gguf.GGMLQuantizationType, int] = {} # PRQ type -> number of weights, for the file type
 
         # Apply heuristics to figure out typical tensor encoding based on first tensor's dtype
         # NOTE: can't use field "torch_dtype" in config.json, because some finetunes lie.
@@ -729,7 +731,7 @@ class ModelBase:
             gguf.MODEL_TENSOR.FFN_GATE_EXP, gguf.MODEL_TENSOR.FFN_UP_EXP, gguf.MODEL_TENSOR.FFN_DOWN_EXP,
             gguf.MODEL_TENSOR.SSM_IN, gguf.MODEL_TENSOR.SSM_OUT, gguf.MODEL_TENSOR.SSM_ALPHA, gguf.MODEL_TENSOR.SSM_BETA,
             gguf.MODEL_TENSOR.NEXTN_EH_PROJ, gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD, gguf.MODEL_TENSOR.OUTPUT,
-        }
+        } | self._extra_fp8_scale_types
 
         for scale_name in list(self.model_tensors.keys()):
             weight_name = None
@@ -1503,6 +1505,155 @@ class ModelBase:
 
         del experts, merged
 
+    # ModelOpt PRQ (quant_algo, group_size) -> ggml type
+    _PRQ_TYPES = {
+        ("PRQ1", 128): gguf.GGMLQuantizationType.PRQ1,
+        ("PRQ2", 128): gguf.GGMLQuantizationType.PRQ2,
+        ("PRQ2",  32): gguf.GGMLQuantizationType.PRQ2_G32,
+        ("PRQ2",  16): gguf.GGMLQuantizationType.PRQ2_G16,
+        ("PRQ3", 128): gguf.GGMLQuantizationType.PRQ3,
+        ("PRQ3",  16): gguf.GGMLQuantizationType.PRQ3_G16,
+    }
+
+    @classmethod
+    def _prq_type(cls, recipe: dict[str, Any], module: str) -> tuple[gguf.GGMLQuantizationType, int]:
+        algo, group = recipe.get("quant_algo"), recipe.get("group_size")
+        qtype = cls._PRQ_TYPES.get((algo, group))
+        if qtype is None or recipe.get("moe_w2_group_size", group) != group:
+            raise ValueError(f"{module}: unsupported PRQ recipe {recipe}")
+        if str(recipe.get("scale_kind", "direct")).lower() != "direct":
+            raise ValueError(f"{module}: only direct PRQ group scales are supported, not {recipe['scale_kind']!r}")
+        if algo == "PRQ1" and str(recipe.get("seed_decode_codebook", "dual32")).lower() != "dual32":
+            raise ValueError(f"{module}: PRQ1 seeds must use the dual32 codebook")
+        return qtype, cast(int, group)
+
+    @staticmethod
+    def _prq_pack(name: str, weight: Tensor, scale: Tensor, n_scales: int) -> np.ndarray:
+        """Repack ModelOpt PRQ weights into ggml blocks. Lossless - only moves bytes.
+
+        Source: weight uint8 [rows, cols*bits/8], the little-endian seed bytes, and weight_scale E4M3 [rows, cols/group_size].
+        Destination, per block of 128 values: its n_scales scales, then its seed bytes.
+        """
+        q = weight.contiguous().view(torch.uint8).numpy()
+        s = scale.contiguous().view(torch.uint8).numpy()
+        if np.any((s & 0x7F) == 0x7F):
+            raise ValueError(f"PRQ weight {name!r} has non-finite scales")
+        rows, n_blocks = s.shape[0], s.shape[1] // n_scales
+        return np.concatenate((s.reshape(rows, n_blocks, n_scales), q.reshape(rows, n_blocks, -1)), axis=-1).reshape(rows, -1)
+
+    def _prq_tensor(self, name: str, loaders: list[tuple[Callable[[], Tensor], Callable[[], Tensor]]],
+                    qtype: gguf.GGMLQuantizationType, group: int, stacked: bool):
+        """One PRQ tensor, [n_expert, rows, cols] if stacked, built lazily like _mxfp4_expert_tensor."""
+        block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+        n_scales = block_size // group
+        # meta shapes, so this does not read any weights
+        shapes = set()
+        for weight_fn, scale_fn in loaders:
+            weight, scale = weight_fn(), scale_fn()
+            n_blocks = scale.shape[1] // n_scales if scale.ndim == 2 else 0
+            if (n_blocks == 0 or weight.dtype != torch.uint8 or scale.dtype != torch.float8_e4m3fn or weight.ndim != 2
+                    or scale.shape[0] != weight.shape[0] or scale.shape[1] != n_blocks * n_scales
+                    or weight.shape[1] != n_blocks * (type_size - n_scales)):
+                raise ValueError(f"PRQ weight {name!r} has incompatible shapes: weight {list(weight.shape)}, scale {list(scale.shape)}")
+            shapes.add((weight.shape[0], n_blocks))
+        if len(shapes) != 1:
+            raise ValueError(f"PRQ experts of {name!r} have different shapes")
+        rows, n_blocks = shapes.pop()
+        self._prq_n_weights[qtype] = self._prq_n_weights.get(qtype, 0) + len(loaders) * rows * n_blocks * block_size
+        byte_shape = (len(loaders), rows, n_blocks * type_size) if stacked else (rows, n_blocks * type_size)
+
+        def load(fns: list[tuple[Callable[[], Tensor], Callable[[], Tensor]]]) -> np.ndarray:
+            out = np.empty((len(fns), rows, n_blocks * type_size), dtype=np.uint8)
+            for i, (weight_fn, scale_fn) in enumerate(fns):
+                out[i] = self._prq_pack(name, LazyTorchTensor.to_eager(weight_fn()), LazyTorchTensor.to_eager(scale_fn()), n_scales)
+            return out.reshape(byte_shape)
+
+        return gguf.LazyNumpyTensor(
+            meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, byte_shape),
+            args=(loaders,),
+            func=load,
+        )
+
+    def _repack_prq(self, name: str, qtype: gguf.GGMLQuantizationType, group: int):
+        module = name.removesuffix(".weight")
+        new_name = self.map_tensor_name(name)
+        data = self._prq_tensor(name, [(self.model_tensors[name], self.model_tensors[module + ".weight_scale"])], qtype, group, stacked=False)
+        logger.info(f"Repacked {new_name} with shape {list(gguf.quant_shape_from_byte_shape(data.shape, qtype))} and quantization {qtype.name}")
+        self.gguf_writer.add_tensor(new_name, data, raw_dtype=qtype)
+        for suffix, target in ((".weight_scale_2", ".scale"), (".input_scale", ".input_scale")):
+            if module + suffix in self.model_tensors:
+                self._write_scale_tensor(new_name.replace(".weight", target), LazyTorchTensor.to_eager(self.model_tensors[module + suffix]()))
+
+    def _generate_prq_tensors(self, recipes: dict[str, dict[str, Any]]):
+        # recipes: the quantized_layers entry of each tensor
+        experts: dict[tuple[int, str], dict[int, tuple[str, gguf.GGMLQuantizationType, int]]] = {}
+        consumed: list[str] = []
+        for name, recipe in recipes.items():
+            if not name.endswith(".weight") or name not in self.model_tensors or self.model_tensors[name]().dtype != torch.uint8:
+                continue
+            module = name.removesuffix(".weight")
+            qtype, group = self._prq_type(recipe, module)
+            if module + ".weight_scale" not in self.model_tensors:
+                raise ValueError(f"Cannot convert PRQ weight {name!r}: source block scale is missing")
+            consumed.extend(n for n in (name, module + ".weight_scale", module + ".weight_scale_2", module + ".input_scale") if n in self.model_tensors)
+
+            m = re.search(r'\.layers\.(\d+)\.(?:.*\.)?experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$', name)
+            if m:
+                proj_type = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(m.group(3), m.group(3))
+                experts.setdefault((int(m.group(1)), proj_type), {})[int(m.group(2))] = (name, qtype, group)
+            else:
+                self._repack_prq(name, qtype, group)
+
+        for (bid, proj_type), group_experts in experts.items():
+            names = [group_experts[e][0] for e in sorted(group_experts)]
+            if sorted(group_experts) != list(range(len(group_experts))):
+                raise ValueError(f"PRQ experts of {names[0]!r}: expert IDs must be contiguous from zero")
+            if len({group_experts[e][1:] for e in group_experts}) != 1:
+                raise ValueError(f"PRQ experts of {names[0]!r} have different recipes")
+            _, qtype, group = group_experts[0]
+            modules = [n.removesuffix(".weight") for n in names]
+            new_name = self.map_tensor_name(f"model.layers.{bid}.mlp.experts.{proj_type}.weight")
+            data = self._prq_tensor(names[0], [(self.model_tensors[m + ".weight"], self.model_tensors[m + ".weight_scale"]) for m in modules], qtype, group, stacked=True)
+            logger.info(f"Repacked {new_name} with shape {list(gguf.quant_shape_from_byte_shape(data.shape, qtype))} and quantization {qtype.name}")
+            self.gguf_writer.add_tensor(new_name, data, raw_dtype=qtype)
+            for suffix, target in ((".weight_scale_2", ".scale"), (".input_scale", ".input_scale")):
+                present = [m + suffix in self.model_tensors for m in modules]
+                if any(present) and not all(present):
+                    raise ValueError(f"PRQ experts of {names[0]!r}: {suffix[1:]} is missing for some experts")
+                if all(present):
+                    self._write_scales_tensor(new_name.replace(".weight", target), [float(LazyTorchTensor.to_eager(self.model_tensors[m + suffix]()).item()) for m in modules])
+
+        for name in consumed:
+            del self.model_tensors[name]
+
+    # ModelOpt weights stored as ggml blocks ("packing": "ggml"), quant_algo -> ggml type
+    _PREPACKED_GGML_TYPES = {"Q8_0": gguf.GGMLQuantizationType.Q8_0}
+
+    def _generate_prepacked_ggml_tensors(self, recipes: dict[str, dict[str, Any]]):
+        # recipes: the quantized_layers entry of each tensor
+        for name, recipe in recipes.items():
+            if not name.endswith(".weight") or name not in self.model_tensors:
+                continue
+            qtype = self._PREPACKED_GGML_TYPES.get(recipe.get("quant_algo"))
+            if qtype is None or (recipe.get("group_size"), recipe.get("block_payload_bytes")) != gguf.GGML_QUANT_SIZES[qtype]:
+                raise ValueError(f"{name}: unsupported ggml packing {recipe}")
+            if self.is_big_endian:
+                raise ValueError(f"{name}: ggml packed weights require a little-endian GGUF")
+            load = self.model_tensors.pop(name)
+            tensor = load()
+            type_size = gguf.GGML_QUANT_SIZES[qtype][1]
+            if tensor.dtype != torch.uint8 or tensor.ndim != 3 or tensor.shape[2] != type_size:
+                raise ValueError(f"{name}: invalid {qtype.name} blocks of shape {list(tensor.shape)}")
+            byte_shape = (tensor.shape[0], tensor.shape[1] * type_size)
+            data = cast(np.ndarray, gguf.LazyNumpyTensor(
+                meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, byte_shape),
+                args=(load,),
+                func=lambda load, shape=byte_shape: LazyTorchTensor.to_eager(load()).numpy().reshape(shape),
+            ))
+            new_name = self.map_tensor_name(name)
+            logger.info(f"Copied {new_name} with shape {list(gguf.quant_shape_from_byte_shape(byte_shape, qtype))} and quantization {qtype.name}")
+            self.gguf_writer.add_tensor(new_name, data, raw_dtype=qtype)
+
     def _include_ple_tensor(self, name: str) -> bool:
         is_ple = name == gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD] + ".weight"
         self._has_ple |= is_ple
@@ -1562,6 +1713,8 @@ class ModelBase:
 
         # Per-tensor NVFP4 precision.
         self._nvfp4_layer_algo = {}
+        prq_recipes: dict[str, dict[str, Any]] = {}
+        prepacked_recipes: dict[str, dict[str, Any]] = {}
         if quant_layers:
             # quantized_layers keys are module paths in the source checkpoint, not tensor names
             # resolve each source tensor to the closest quantized_layers parent and record the algo under its filtered name for _tag_prec_a4
@@ -1579,11 +1732,22 @@ class ModelBase:
                 # filter_tensors may drop a tensors so we need to check for that here.
                 if filtered_name is not None:
                     self._nvfp4_layer_algo[filtered_name.removesuffix(".weight").removesuffix(".bias")] = layer_algo[module]
+                    if layer_algo[module] in ("PRQ1", "PRQ2", "PRQ3"):
+                        prq_recipes[filtered_name] = quant_layers[module]
+                    elif quant_layers[module].get("packing") == "ggml":
+                        prepacked_recipes[filtered_name] = quant_layers[module]
 
             unmatched = layer_algo.keys() - matched
             assert not unmatched, f"quantized_layers entries not in the model tensors: {sorted(unmatched)}"
 
+        if self._nvfp4_global_algo in ("PRQ1", "PRQ2", "PRQ3"):
+            raise NotImplementedError("PRQ weights are only supported in MIXED_PRECISION quantized_layers entries")
+
         self._prepare_kv_cache_scales()
+
+        # PRQ weights are uint8 with E4M3 block scales like NVFP4, so they must be claimed first
+        self._generate_prq_tensors(prq_recipes)
+        self._generate_prepacked_ggml_tensors(prepacked_recipes)
 
         # NVFP4 weights are repacked and written directly to gguf_writer.
         # This must run before dequant_model so NVFP4 tensors are removed
@@ -1766,7 +1930,13 @@ class ModelBase:
             self.metadata.name = self.dir_model.name
 
         if self.ftype in (gguf.LlamaFileType.ALL_F32, gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.MOSTLY_BF16):
-            if self._is_nvfp4:
+            if self._prq_n_weights:
+                self.ftype = gguf.LlamaFileType["MOSTLY_" + max(self._prq_n_weights, key=self._prq_n_weights.__getitem__).name]
+            elif self._is_nvfp4 and (
+                self.model_arch != gguf.MODEL_ARCH.MMPROJ
+                # A mixed checkpoint can use NVFP4 only in the language model.
+                or any(info.dtype == gguf.GGMLQuantizationType.NVFP4 for shard in self.gguf_writer.tensors for info in shard.values())
+            ):
                 self.ftype = gguf.LlamaFileType.MOSTLY_NVFP4
             elif self._is_mxfp4:
                 self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE

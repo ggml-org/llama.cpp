@@ -170,7 +170,7 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
 #endif // GGML_USE_HIP
     if (blackwell_mma_available(cc)) {
         // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-        if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+        if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4 || ggml_cuda_is_prq(type))) {
             return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
         }
         return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
@@ -179,7 +179,7 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
         return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
     }
     if (ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) {
-        return ggml_cuda_mmq_get_config_volta(type, J, fallback);
+        return ggml_cuda_is_prq(type) ? ggml_cuda_mmq_get_config_ampere(type, J, fallback) : ggml_cuda_mmq_get_config_volta(type, J, fallback);
     }
     if (ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A) {
         return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
@@ -207,14 +207,14 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
 #else
 #ifdef BLACKWELL_MMA_AVAILABLE
     // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-    if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
+    if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4 || ggml_cuda_is_prq(type))) {
         return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
     }
     return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
 #elif defined(TURING_MMA_AVAILABLE)
     return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    return ggml_cuda_mmq_get_config_volta(type, J, fallback);
+    return ggml_cuda_is_prq(type) ? ggml_cuda_mmq_get_config_ampere(type, J, fallback) : ggml_cuda_mmq_get_config_volta(type, J, fallback);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
     return ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback);
 #else
@@ -370,3 +370,16 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+// -----------------------------------------
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2_G32);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ2_G16);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ1);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ3);
+extern DECL_MMQ_CASE(GGML_TYPE_PRQ3_G16);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2_G32);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ2_G16);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ1);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ3);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_PRQ3_G16);

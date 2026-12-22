@@ -13,15 +13,10 @@ struct ggml_cuda_batch_copy_descriptor {
     size_t size;
 };
 
-static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_descriptor * copies, size_t count) {
+static __device__ __forceinline__ void ggml_cuda_batch_copy(const ggml_cuda_batch_copy_descriptor copy) {
     // Blocks along y cooperate on each descriptor.
-    const size_t index = blockIdx.x;
-    if (index >= count) {
-        return;
-    }
     const size_t first = (size_t) blockIdx.y * blockDim.x + threadIdx.x;
     const size_t stride = (size_t) gridDim.y * blockDim.x;
-    const auto copy = copies[index];
     // Use 16-, 8-, 4-, or 2-byte copies when both pointers meet that alignment; threads copy separate chunks.
     const uintptr_t alignment = (uintptr_t) copy.src | (uintptr_t) copy.dst;
     size_t tail = 0;
@@ -51,6 +46,24 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
         ggml_cuda_memcpy_1<1>(copy.dst + i, copy.src + i);
     }
 }
+
+static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_descriptor * copies) {
+    ggml_cuda_batch_copy(copies[blockIdx.x]);
+}
+
+// Pass small device-to-device batches by value, within CUDA's legacy 4 KiB argument limit.
+struct ggml_cuda_batch_copy_args {
+    static constexpr size_t capacity = 4096 / sizeof(ggml_cuda_batch_copy_descriptor);
+    ggml_cuda_batch_copy_descriptor copies[capacity];
+};
+
+static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_args args) {
+    ggml_cuda_batch_copy(args.copies[blockIdx.x]);
+}
+
+// Provisional dispatch values based on experiments.
+static constexpr size_t min_batch_reads = 128;
+static constexpr size_t max_kernel_read_bytes = 128 * 1024;
 
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
@@ -82,6 +95,39 @@ struct ggml_cuda_batch_copy_mapping {
         }
     }
 };
+
+bool ggml_cuda_cpy_tensor_n(const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
+    if (n_tensors < min_batch_reads || n_tensors > ggml_cuda_batch_copy_args::capacity) {
+        return false;
+    }
+
+    ggml_cuda_batch_copy_args args = {};
+    std::pair<uintptr_t, uintptr_t> ranges[2*ggml_cuda_batch_copy_args::capacity];
+    for (size_t i = 0; i < n_tensors; ++i) {
+        const size_t size = ggml_nbytes(srcs[i]);
+        const uintptr_t src = (uintptr_t) srcs[i]->data;
+        const uintptr_t dst = (uintptr_t) dsts[i]->data;
+        if (!src || !dst || !size || size > max_kernel_read_bytes || std::max(src, dst) > UINTPTR_MAX - size) {
+            return false;
+        }
+        args.copies[i] = { (const unsigned char *) src, (unsigned char *) dst, size };
+        ranges[2*i]     = { src, src + size };
+        ranges[2*i + 1] = { dst, dst + size };
+    }
+
+    // Only parallelize disjoint ranges. Keep dependent copies on the ordered path.
+    std::sort(ranges, ranges + 2*n_tensors);
+    for (size_t i = 1; i < 2*n_tensors; ++i) {
+        if (ranges[i].first < ranges[i-1].second) {
+            return false;
+        }
+    }
+
+    ggml_cuda_batch_copy_kernel<<<dim3((unsigned int) n_tensors, 4), 256, 0, cudaStreamPerThread>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+}
 #endif
 
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
@@ -98,9 +144,6 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     return false;
 #else
     const bool to_host = direction == cudaMemcpyDeviceToHost;
-    // Provisional dispatch values based on experiments.
-    constexpr size_t min_batch_reads = 128;
-    constexpr size_t max_kernel_read_bytes = 128 * 1024;
     // Collect destination ranges; repeated sources are allowed.
     std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
     ranges.reserve(n_tensors);
@@ -186,7 +229,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
             const dim3 blocks((unsigned int) n_batch, (unsigned int) blocks_per_copy);
             // Stream ordering keeps each kernel ahead of the next descriptor overwrite.
             CUDA_CHECK(cudaMemcpyAsync(device_copies, copies, n_batch * sizeof(copies[0]), cudaMemcpyHostToDevice, cudaStreamPerThread));
-            ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(device_copies, n_batch);
+            ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(device_copies);
             CUDA_CHECK(cudaGetLastError());
             if (first + n_batch < n_reads_kernel) {
                 // Wait before refilling the pinned host descriptor buffer.

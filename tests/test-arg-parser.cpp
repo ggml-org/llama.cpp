@@ -285,6 +285,25 @@ static void test(void) {
 
     std::vector<std::string> argv;
 
+    {
+        for (int window : { 0, 1, 32 }) {
+            common_params replay;
+            argv = {"binary_name", "--model", "dummy.gguf"};
+            if (window) { argv.insert(argv.end(), {"--replayssm-buffer-len", std::to_string(window)}); }
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), replay, LLAMA_EXAMPLE_COMMON));
+            assert(!common_context_params_to_llama(replay).use_replayssm);
+            argv.push_back("--use-replayssm");
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), replay, LLAMA_EXAMPLE_COMMON));
+            assert(common_context_params_to_llama(replay).use_replayssm);
+            assert(common_context_params_to_llama(replay).ssm_replay_window == (window ? window : 16));
+        }
+        for (const char * value : { "0", "33", "-1" }) {
+            common_params replay;
+            argv = {"binary_name", "--model", "dummy.gguf", "--replayssm-buffer-len", value};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), replay, LLAMA_EXAMPLE_COMMON));
+        }
+    }
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     // missing value
@@ -397,6 +416,25 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    {
+        common_params menu;
+        argv = {"binary_name", "--ans-widths", "5,8"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), menu, LLAMA_EXAMPLE_SERVER));
+        assert(!menu.speculative.ans_enabled.has_value());
+        assert(menu.speculative.ans_widths == std::vector<int>({5, 8}));
+
+        common_params disabled;
+        argv.insert(argv.begin() + 1, {"--ans", "off"});
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), disabled, LLAMA_EXAMPLE_SERVER));
+        assert(disabled.speculative.ans_enabled == false);
+
+        common_params fixed;
+        argv = {"binary_name", "--ans", "on", "--ans-calibration", "calibration.json"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), fixed, LLAMA_EXAMPLE_SERVER));
+        assert(fixed.speculative.ans_enabled == true);
+        assert(fixed.speculative.ans_calibration_path == "calibration.json");
+    }
 
     {
         common_params synth_params;

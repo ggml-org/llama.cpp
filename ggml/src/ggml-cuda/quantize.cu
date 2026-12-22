@@ -33,6 +33,13 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_PRQ2:
+        case GGML_TYPE_PRQ2_G32:
+        case GGML_TYPE_PRQ2_G16:
+        case GGML_TYPE_PRQ1:
+        case GGML_TYPE_PRQ3:
+        case GGML_TYPE_PRQ3_G16:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q3_K:
@@ -156,7 +163,31 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-template <typename src_t>
+template <bool relu_sqr>
+static __device__ __forceinline__ void store_q8_1_value(block_q8_1 * y, int64_t ib, int64_t iqs, float xi) {
+    if constexpr (relu_sqr) {
+        const float r = fmaxf(xi, 0.0f);
+        xi = r * r;
+    }
+    float amax = fabsf(xi);
+
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, d * sum);
+}
+
+template <typename src_t, bool relu_sqr>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
@@ -188,23 +219,94 @@ static __global__ void quantize_q8_1(
     const int64_t iqs = i_cont % QK8_1; // quant index
 
     ggml_cuda_pdl_sync();
-    const float xi = i0 < ne00 ? ggml_cuda_cast<float>(x[i03*s03 + i02*s02 + i01*s01 + i00]) : 0.0f;
-    float amax = fabsf(xi);
+    float xi = i0 < ne00 ? ggml_cuda_cast<float>(x[i03*s03 + i02*s02 + i01*s01 + i00]) : 0.0f;
+    store_q8_1_value<relu_sqr>(y, ib, iqs, xi);
+}
 
-    amax = warp_reduce_max<QK8_1>(amax);
-
-    const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-
-    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
-
-    y[ib].qs[iqs] = q;
-
-    if (iqs > 0) {
-        return;
+// Stable two-pass radix order for one 8-token verifier block. The packed low byte
+// retains the original token and rank for MMVQ output and negative expert IDs.
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ void order_prq_routes(const int32_t * ids, uint32_t stride, int32_t * order) {
+    constexpr unsigned nwarps = CUDA_QUANTIZE_BLOCK_SIZE/WARP_SIZE;
+    __shared__ unsigned counts[nwarps][WARP_SIZE];
+    __shared__ unsigned keys[CUDA_QUANTIZE_BLOCK_SIZE];
+    const unsigned i = threadIdx.x, lane = i % WARP_SIZE, warp = i / WARP_SIZE;
+    unsigned key = UINT32_MAX;
+    if (i < PRQ_ROUTE_TOKENS*PRQ_ROUTE_RANKS) {
+        const unsigned token = i/PRQ_ROUTE_RANKS, rank = i%PRQ_ROUTE_RANKS;
+        const int32_t id = ids[token*stride + rank];
+        key = ((id < 0 ? PRQ_ROUTE_SKIP : uint32_t(id)) << 8) | (token << 5) | rank;
     }
+#pragma unroll
+    for (int shift = 8; shift <= 13; shift += 5) {
+        const unsigned bin = (key >> shift) & 31;
+        counts[warp][lane] = 0;
+        __syncwarp();
+#if __CUDA_ARCH__ >= 700
+        const unsigned peers = __match_any_sync(~0u, bin);
+#else
+        // CUDA toolkits can JIT an older PTX image on GB10.
+        unsigned peers = ~0u;
+#pragma unroll
+        for (int bit = 0; bit < 5; ++bit) {
+            const bool set = (bin & (1u << bit)) != 0;
+            const unsigned mask = __ballot_sync(~0u, set);
+            peers &= set ? mask : ~mask;
+        }
+#endif
+        if (int(lane) == __ffs(peers) - 1) {
+            counts[warp][bin] = __popc(peers);
+        }
+        __syncthreads();
+        unsigned prior = 0, total = 0;
+#pragma unroll
+        for (unsigned w = 0; w < nwarps; ++w) {
+            const unsigned n = counts[w][lane];
+            total += n;
+            prior += w < warp ? n : 0;
+        }
+        unsigned end = total;
+#pragma unroll
+        for (unsigned step = 1; step < WARP_SIZE; step *= 2) {
+            const unsigned value = __shfl_up_sync(~0u, end, step);
+            if (lane >= step) {
+                end += value;
+            }
+        }
+        const unsigned base = __shfl_sync(~0u, end - total + prior, bin);
+        keys[base + __popc(peers & ((1u << lane) - 1))] = key;
+        __syncthreads();
+        key = keys[i];
+        __syncthreads();
+    }
+    if (i < PRQ_ROUTE_TOKENS*PRQ_ROUTE_RANKS) {
+        order[i] = key;
+    }
+}
+#endif
 
-    y[ib].ds = make_half2(d, d * sum);
+template <bool relu_sqr>
+static __global__ void quantize_q8_1_prq_ordered(const float * x, block_q8_1 * y, const int32_t * ids,
+        uint32_t ids_stride, int32_t * order, uint32_t k, uint32_t padded_k) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    if (blockIdx.x == 0) {
+        order_prq_routes(ids, ids_stride, order);
+    }
+    const uint32_t i = blockIdx.x*blockDim.x + threadIdx.x;
+    const uint32_t col = i % padded_k;
+    const float val = col < k ? x[(i/padded_k)*k + col] : 0.0f;
+    store_q8_1_value<relu_sqr>(y, i/QK8_1, i%QK8_1, val);
+#endif
+}
+
+void quantize_row_q8_1_prq_ordered_cuda(const float * x, void * q8, const int32_t * ids, uint32_t ids_stride,
+                                       int32_t * order, uint32_t k, uint32_t padded_k, bool relu_sqr, cudaStream_t stream) {
+    const dim3 blocks(PRQ_ROUTE_TOKENS*PRQ_ROUTE_RANKS*padded_k/CUDA_QUANTIZE_BLOCK_SIZE);
+    const ggml_cuda_kernel_launch_params params(blocks, dim3(CUDA_QUANTIZE_BLOCK_SIZE), 0, stream);
+    auto kernel = relu_sqr ? quantize_q8_1_prq_ordered<true> : quantize_q8_1_prq_ordered<false>;
+    ggml_cuda_kernel_launch(kernel, params, x, (block_q8_1 *) q8, ids, ids_stride, order, k, padded_k);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -695,7 +797,7 @@ static void quantize_launch_typed(const void * x, const ggml_type type_src1, con
     }
 }
 
-template <typename src_t>
+template <bool relu_sqr = false, typename src_t>
 static void quantize_row_q8_1_cuda(
         const src_t * x, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -708,7 +810,13 @@ static void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    ggml_cuda_kernel_launch(quantize_q8_1<src_t, relu_sqr>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+}
+
+void quantize_row_q8_1_relu_sqr_cuda(const float * x, void * vy, int64_t ncols, int64_t ncols_padded,
+                                     int64_t n_expert_used, int64_t n_tokens, cudaStream_t stream) {
+    quantize_row_q8_1_cuda<true>(x, vy, ncols, ncols, ncols*n_expert_used, ncols*n_expert_used*n_tokens,
+                                 ncols_padded, n_expert_used, n_tokens, 1, stream);
 }
 
 void quantize_row_q8_1_cuda(

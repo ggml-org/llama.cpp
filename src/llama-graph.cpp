@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "models/tree-history.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -267,6 +268,16 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
+
+        if (ubatch->tree) {
+            GGML_ASSERT(n_pos_per_embd == 1);
+            std::array<llama_pos, llama_tree_batch::max_nodes> logical;
+            for (int i = 0; i < ubatch->tree->n_nodes; ++i) {
+                logical[i] = ubatch->tree->root + ubatch->tree->depth[i];
+            }
+            ggml_backend_tensor_set(pos, logical.data(), 0, n_tokens*sizeof(llama_pos));
+            return;
+        }
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
@@ -570,6 +581,27 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+    if (tree_conv_rows) {
+        const auto & tree = *ubatch->tree;
+        const int width = tree_conv_rows->ne[0] / tree.n_nodes;
+        std::vector<int32_t> rows(tree_conv_rows->ne[0]);
+        std::array<int32_t, llama_tree_batch::max_nodes> slots;
+        for (int node = 0; node < tree.n_nodes; ++node) {
+            slots[node] = tree.n_nodes - 1 - node;
+            int ancestor = node;
+            for (int k = width - 1; k >= 0; --k) {
+                // Negative indices select the committed convolution history.
+                rows[node*width + k] = width - 1 + ancestor;
+                ancestor = ancestor >= 0 ? tree.parent[ancestor] : ancestor - 1;
+            }
+        }
+        ggml_backend_tensor_set(tree_conv_rows, rows.data(), 0, rows.size()*sizeof(int32_t));
+        if (tree_parents) {
+            ggml_backend_tensor_set(tree_parents, tree.parent.data(), 0, tree.n_nodes*sizeof(int32_t));
+            ggml_backend_tensor_set(tree_snapshot_rows, slots.data(), 0, tree.n_nodes*sizeof(int32_t));
+        }
+    }
+
     const int64_t n_rs = mctx->get_n_rs();
 
     if (s_copy) {
@@ -596,25 +628,41 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     int32_t * cols = (int32_t *) rep_cols->data;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(!cols || ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(!input_rows || ggml_backend_buffer_is_host(input_rows->buffer));
+
+    if (rep_n->ne[1] > 2) {
+        std::copy_n(ubatch->tree->parent.begin(), ubatch->n_tokens, reps + 2);
+    }
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
         reps[s] = n_rep*n_rep_stride;
+        if (rep_n->ne[1] >= 2) {
+            const bool update = mctx->writes_state(s);
+            reps[n_seqs + s] = update;
+            if (input_rows) {
+                const int64_t width = input_rows->ne[0];
+                auto * dst = (int64_t *) input_rows->data + s*width;
+                std::iota(dst, dst + width, update ? 0 : reps[s]);
+            }
+        }
 
         // the conv history is [window | pending]: the window after the kept tokens
-        for (int64_t c = 0; c < n_conv; ++c) {
+        for (int64_t c = 0; cols && c < n_conv; ++c) {
             cols[s*n_conv + c] = n_rep + c;
         }
     }
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
+    return can_reuse(params, static_cast<const llama_memory_recurrent_context *>(params.mctx));
+}
 
-    this->mctx = mctx;
+bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur) {
+    mctx = cur;
 
     bool res = true;
 
@@ -626,7 +674,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res;
+    return res && has_rep == mctx->get_rs_replay() && (!has_rep || state_output == mctx->needs_state_output());
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1320,19 +1368,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
-
-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    inp_rs->mctx = mctx->get_recr();
+    inp_rs->set_input(ubatch);
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1347,13 +1384,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1395,13 +1426,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1469,13 +1494,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1557,13 +1576,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1628,6 +1641,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_tree_history = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1674,6 +1688,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (t_tree_history) {
+        ggml_set_output(t_tree_history);
+    }
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
@@ -2942,6 +2959,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                     cur = ggml_mul(ctx0, cur, it->second.signs);
                 }
             }
+        }
+
+        if (ggml_tensor * s = get_weight_scale(tok_embd)) {
+            cur = ggml_mul(ctx0, cur, s);
         }
 
         // apply lora for embedding tokens if needed
@@ -4491,7 +4512,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
-        inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_pend = std::max<uint32_t>(cparams.ssm_replay_window, cparams.n_rs_seq + 1);
+        inp->state_output = mctx_cur->needs_state_output();
         inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
@@ -4505,7 +4527,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rep_cols_r = win(n_conv_r);
         inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
 
-        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        // The windowed scan consumes the old prefix before the current block overwrites its columns.
+        const bool append = cparams.ssm_replay_window && ubatch.n_seq_tokens <= cparams.n_rs_seq + 1;
+        if (append) {
+            const int64_t n_cols = ubatch.n_seq_tokens + (cparams.n_rs_seq ? n_conv_r : 0);
+            inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I64, n_cols, n_seqs);
+            ggml_set_input(inp->input_rows);
+            ggml_set_name(inp->input_rows, "ssm_input_rows");
+            inp->ssm_rows = n_cols == ubatch.n_seq_tokens ? inp->input_rows :
+                ggml_view_2d(ctx0, inp->input_rows, ubatch.n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
+        }
+        const bool mask = append || (cparams.ssm_replay_window && !cparams.n_rs_seq);
+        const int64_t n_cols = ubatch.tree && ubatch.n_tokens > 1 ? 2 + ubatch.n_tokens : (mask ? 2 : 1);
+        inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, n_cols);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
     }
@@ -4651,6 +4685,16 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
+    if (ubatch.tree) {
+        inp_rs->tree_conv_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens*hparams.ssm_d_conv);
+        ggml_set_input(inp_rs->tree_conv_rows);
+        if (!inp_rs->has_rep) {
+            inp_rs->tree_parents = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            inp_rs->tree_snapshot_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_input(inp_rs->tree_parents);
+            ggml_set_input(inp_rs->tree_snapshot_rows);
+        }
+    }
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -4921,6 +4965,10 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (ubatch.tree_history) {
+            res->t_tree_history = llama_tree_history_candidates(ctx0, res->t_logits);
+            ggml_build_forward_expand(gf, res->t_tree_history);
+        }
     }
 }
 

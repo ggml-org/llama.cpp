@@ -305,6 +305,42 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_PRQ2] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PRQ2_G32] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq2_g32_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PRQ2_G16] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq2_g16_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PRQ1] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PRQ3] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq3_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_PRQ3_G16] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_prq3_g16_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q2_K] = {
         .from_float               = quantize_row_q2_K,
         .vec_dot                  = ggml_vec_dot_q2_K_q8_K,
@@ -2237,6 +2273,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_ssm_conv(params, tensor);
             } break;
         case GGML_OP_SSM_SCAN:
+        case GGML_OP_SSM_SCAN_TREE:
             {
                 ggml_compute_forward_ssm_scan(params, tensor);
             } break;
@@ -2550,7 +2587,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             break;
         case GGML_OP_SILU_BACK:
         case GGML_OP_SIGMOID_BACK:
-        case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
@@ -2566,9 +2602,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+        case GGML_OP_MUL:
             {
-                // waking the other threads costs more than a small lookup, e.g. when this is the only CPU node of an offloaded model
-                n_tasks = ggml_nelements(node) >= 262144 ? n_threads : 1;
+                // A small embedding lookup and its optional scalar weight scale can share one CPU worker.
+                const bool lookup = node->op == GGML_OP_GET_ROWS ||
+                    (node->src[0]->op == GGML_OP_GET_ROWS && ggml_is_scalar(node->src[1]));
+                n_tasks = lookup && ggml_nelements(node) < 262144 ? 1 : n_threads;
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:
@@ -2626,6 +2665,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
+        case GGML_OP_SSM_SCAN_TREE:
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 n_tasks = n_threads;
@@ -3220,6 +3260,12 @@ struct ggml_cplan ggml_graph_plan(
                         }
                     } break;
 
+                case GGML_OP_SSM_SCAN:
+                    if (node->src[9]) {
+                        // Replay keeps one head per worker to share the decay across its channels.
+                        const int64_t cols = node->src[9]->ne[1] > 2 ? node->src[1]->ne[2] : 1;
+                        cur = sizeof(float)*node->src[0]->ne[0]*node->src[0]->ne[1]*cols*n_tasks;
+                    } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {
                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);

@@ -365,6 +365,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
 
+    const bool spec_type_draft_litetree = std::find(params.speculative.types.begin(),
+                                             params.speculative.types.end(),
+                                             COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE) != params.speculative.types.end();
+
     const bool spec_type_draft_eagle3 = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
@@ -389,7 +393,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.offline         = params.offline;
     opts.download_mtp    = spec_type_draft_mtp;
     opts.download_eagle3 = spec_type_draft_eagle3;
-    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr;
+    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || spec_type_draft_litetree;
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
@@ -584,15 +588,6 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
-    // infer the speculative type from the draft GGUF metadata when none is requested
-    // note: reads only the first split - sharded drafts need an explicit --spec-type
-    if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-        const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
-        if (!types_gguf.empty()) {
-            params.speculative.types = types_gguf;
-        }
-    }
-
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
@@ -734,6 +729,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    // Resolve the draft after downloads, before sizing the target's recurrent rollback buffer.
+    common_speculative_resolve_draft(params.speculative, params.speculative.draft.mparams.path);
 }
 
 //
@@ -978,6 +976,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // handle model and download
         common_models_handler handler = common_models_handler_init(params, ctx_arg.ex);
         common_models_handler_apply(handler, params);
+        if (ctx_arg.ex == LLAMA_EXAMPLE_SPECULATIVE && params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_LITETREE)) {
+            throw std::invalid_argument("LiteTree verification requires llama-server or llama-cli");
+        }
 
         // model is required (except for server)
         // TODO @ngxson : maybe show a list of available models in CLI in this case
@@ -2552,6 +2553,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--use-replayssm"},
+        "enable ReplaySSM for Mamba2 layers (experimental, default: disabled)",
+        [](common_params & params) {
+            params.use_replayssm = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--replayssm-buffer-len"}, "N",
+        string_format("ReplaySSM window, 1..32; requires --use-replayssm (default: %d)", params.replayssm_buffer_len),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 32) {
+                throw std::invalid_argument("ReplaySSM window must be between 1 and 32");
+            }
+            params.replayssm_buffer_len = (uint8_t) value;
+        }
+    ));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
@@ -4366,6 +4384,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4385,6 +4404,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    add_opt(common_arg(
+        {"--ans"}, "[on|off]",
+        "enable or disable adaptive node selection (default: enabled with --ans-widths)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ans_enabled = parse_bool_value(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS"));
+    add_opt(common_arg(
+        {"--ans-calibration"}, "FNAME",
+        "file carrying calibration data for adaptive node selection (default: none, learned while serving)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ans_calibration_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS_CALIBRATION"));
+    add_opt(common_arg(
+        {"--ans-widths"}, "W1,W2,...",
+        "adaptive node selection: the verify widths (draft tokens + 1) it may choose, e.g. 5,8 (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ans_widths = string_split<int>(value, ',');
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_ANS_WIDTHS"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",
@@ -4500,6 +4540,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            common_speculative_resolve_draft(params.speculative);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(

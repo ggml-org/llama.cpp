@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::array<ggml_type, 30> all_types = {
+const std::array<ggml_type, 36> all_types = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
@@ -32,6 +32,8 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16,
+    GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -44,7 +46,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
 };
 
-const std::array<ggml_type, 12> base_types = {
+const std::array<ggml_type, 18> base_types = {
     GGML_TYPE_F32, GGML_TYPE_F16,
     GGML_TYPE_Q8_0, // for I8MM tests
     GGML_TYPE_Q1_0,
@@ -53,6 +55,8 @@ const std::array<ggml_type, 12> base_types = {
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16,
+    GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_IQ2_XXS
 };
@@ -83,6 +87,19 @@ int test_parallel_workers(int default_workers) {
     }
 
     return default_workers;
+}
+
+// the signed E4M3 scales at the start of a PRQ block, 0 for other types
+size_t prq_n_scales(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_PRQ2:     return 1;
+        case GGML_TYPE_PRQ2_G32: return 4;
+        case GGML_TYPE_PRQ2_G16: return 8;
+        case GGML_TYPE_PRQ1:     return 1;
+        case GGML_TYPE_PRQ3:     return 1;
+        case GGML_TYPE_PRQ3_G16: return 8;
+        default:                 return 0;
+    }
 }
 
 void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
@@ -122,6 +139,18 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
 
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
+    } else if (prq_n_scales(tensor->type) > 0) {
+        // Use random packed seeds and signed E4M3 scales with magnitudes in [1/8, 1/2).
+        std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
+        for (size_t i = 0; i < dataq.size(); i++) {
+            uint32_t bits;
+            memcpy(&bits, &data[i], sizeof(bits));
+            dataq[i] = (uint8_t) (bits >> 8);
+            if (i % ggml_type_size(tensor->type) < prq_n_scales(tensor->type)) {
+                dataq[i] = (dataq[i] & 0x80) | 0x20 | (dataq[i] & 0x0F);
+            }
+        }
+        ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
 
@@ -1085,6 +1114,7 @@ test_group test_op_group(ggml_op op) {
             return TEST_GROUP_ATTENTION;
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
+        case GGML_OP_SSM_SCAN_TREE:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:

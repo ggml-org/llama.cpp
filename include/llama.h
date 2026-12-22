@@ -159,6 +159,12 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2          = 43, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2_G32      = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ2_G16      = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ1          = 46, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ3          = 47, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PRQ3_G16      = 48, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
@@ -236,6 +242,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_LITETREE = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -366,6 +373,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool prefer_lilicorr; // select LiLiCorr for a DFlash model with both LiLiCorr and LiteTree heads
     };
 
     struct llama_sampler_seq_config {
@@ -431,6 +439,9 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+
+        bool use_replayssm;         // replay Mamba-2 inputs [EXPERIMENTAL]
+        uint8_t ssm_replay_window;  // 0 = rollback only, 1..32 = also buffer inputs across rounds
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -809,6 +820,14 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Keep the path ending at leaf (batch row index). pos_next is the position after its last token.
+    // For ordinary linear decoding, pass leaf = -1 to remove the suffix starting at pos_next.
+    LLAMA_API bool llama_memory_seq_commit_path(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos_next,
+                         int32_t   leaf);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -1118,6 +1137,18 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
+
+    // Optional parent links for speculative decoding. Set row 0 to -1 first, then set
+    // each subsequent row to an earlier row. Leave all parents unset for ordinary decoding.
+    // Use a single sequence, one output per token and consecutive positions after the prefix.
+    // Explicit trees must fit in one ubatch and one unsigned int mask (one bit per row, including the root).
+    // Nemotron-H also needs one recurrent snapshot per non-root row. After a successful llama_process() call,
+    // call llama_memory_seq_commit_path() before decoding again, or clear the entire
+    // sequence to discard the round.
+    LLAMA_API bool llama_batch_ext_set_parent(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                               int32_t   parent);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 

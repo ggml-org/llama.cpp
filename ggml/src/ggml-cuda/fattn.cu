@@ -877,11 +877,61 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 }
 
 // Best FlashAttention kernel for a specific GPU:
+static bool ggml_cuda_fattn_mma_use_packed_kv(int cc, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (cc != GGML_CUDA_CC_GB10 || ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 ||
+        K->type != V->type || !((GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0) ||
+                                (GGML_CUDA_FA_F8_E4M3_F8_E4M3 && K->type == GGML_TYPE_F8_E4M3))) {
+        return false;
+    }
+    if (Q->type != GGML_TYPE_F32 || Q->ne[0] != 128 || (Q->ne[1] < 5 || Q->ne[1] > 8) || Q->ne[2] != 32 || Q->ne[3] != 1 ||
+        K->ne[0] != 128 || K->ne[1] < 32768 || K->ne[1] % FATTN_KQ_STRIDE != 0 || K->ne[2] != 2 || K->ne[3] != 1 ||
+        !ggml_are_same_shape(K, V) || !mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != K->ne[1] ||
+        mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || dst->src[4] || dst->src[5] ||
+        ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+
+    float max_bias, logit_softcap;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f || Q->view_offs % 16 != 0 || mask->view_offs % 16 != 0 ||
+        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) != 8) {
+        return false;
+    }
+    const size_t q_row = ggml_row_size(Q->type, Q->ne[0]);
+    if (Q->nb[0] != sizeof(float) || Q->nb[2] != q_row || Q->nb[1] != Q->ne[2]*q_row ||
+        Q->nb[3] != Q->ne[1]*Q->nb[1] || !ggml_is_contiguous(mask)) {
+        return false;
+    }
+    // K and V are [head dimension, context, KV heads, sequence], viewed from interleaved KV heads.
+    // Check view offsets independently of data pointers so planning and execution choose the same allocation.
+    for (const ggml_tensor * t : {K, V}) {
+        const size_t row = ggml_row_size(t->type, t->ne[0]);
+        const size_t align = t->type == GGML_TYPE_Q8_0 ? alignof(block_q8_0) : 8;
+        if (t->view_offs % align != 0 || t->nb[0] != ggml_type_size(t->type) ||
+            t->nb[2] != row || t->nb[1] != t->ne[2]*row || t->nb[3] % ggml_type_size(t->type) != 0) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(cc); GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_MMA_PACKED_KV = 401,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1100,7 +1150,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-        return BEST_FATTN_KERNEL_MMA_F16;
+        return ggml_cuda_fattn_mma_use_packed_kv(cc, dst) ? BEST_FATTN_KERNEL_MMA_PACKED_KV : BEST_FATTN_KERNEL_MMA_F16;
     }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
@@ -1211,6 +1261,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_MMA_PACKED_KV:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1232,6 +1283,19 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_MMA_PACKED_KV:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (dst->src[1]->type == GGML_TYPE_Q8_0) {
+                if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                    break;
+                }
+            } else if constexpr (GGML_CUDA_FA_F8_E4M3_F8_E4M3) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3>(ctx, dst);
+                break;
+            }
+#endif
+            GGML_ABORT("unsupported packed KV attention");
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;

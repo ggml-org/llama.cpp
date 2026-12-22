@@ -560,6 +560,120 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+// weight i of a PRQ block with bits seed bits per weight and ns scales, decoded from scratch
+static float prq_value_ref(const uint8_t * block, int bits, int ns, int i) {
+    static const float e2m1[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
+    const uint8_t d = block[i*ns/128];
+    const float scale = std::copysign(F8_E4M3_VALUES[d & 0x7F], d & 0x80 ? -1.0f : 1.0f);
+    const uint8_t * qs = block + ns;
+    // the E2M1 codes of the weights of the seed of weight i, the first in the lowest nibble
+    uint64_t word;
+    int j;
+    if (bits == 1) {
+        const uint32_t seed = qs[2*(i/16)] | (qs[2*(i/16) + 1] << 8);
+        word = (1664525u*seed + 1013904223u) | ((uint64_t) (1103515245u*seed + 12345u) << 32);
+        j = i % 16;
+    } else if (bits == 3) {
+        const uint32_t pair = qs[3*(i/8)] | (qs[3*(i/8) + 1] << 8) | (qs[3*(i/8) + 2] << 16);
+        const uint32_t seed = (i/4) % 2 ? pair >> 12 : pair & 0xFFF;
+        word = 1664525u*seed + 1013904223u;
+        j = i % 4;
+    } else {
+        const uint32_t seed = qs[2*(i/8)] | (qs[2*(i/8) + 1] << 8);
+        word = 1664525u*seed + 1013904223u;
+        j = i % 8;
+    }
+    return e2m1[(word >> 4*j) & 0xF] * scale;
+}
+
+// PRQ has no quantizer, so test it on raw blocks
+static int test_prq(ggml_type type, int bits, int ns, bool verbose) {
+    const auto * traits = ggml_get_type_traits(type);
+    const auto * traits_cpu = ggml_get_type_traits_cpu(type);
+    const char * name = traits->type_name;
+    const size_t bs = traits->type_size;
+    int num_failed = 0;
+
+    // PRQ is a read-only format. Addition may use a PRQ source but must not write packed rows.
+    ggml_context * ctx = ggml_init({ 4*ggml_tensor_overhead(), nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_1d(ctx, type, 128);
+    ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+    ggml_backend_dev_t cpu = ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0);
+    num_failed += ggml_backend_dev_supports_op(cpu, ggml_add(ctx, w, a));
+    num_failed += !ggml_backend_dev_supports_op(cpu, ggml_add_cast(ctx, w, a, GGML_TYPE_F32));
+    ggml_free(ctx);
+
+    // each finite scale code in a shuffled order at each scale position, with pseudo-random seeds
+    const int nb = 254;
+    std::vector<uint8_t> blocks(nb*bs);
+    uint32_t h = 1;
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int j = 0; j < ns; ++j) {
+            const int code = (97*ib + j + 50) % nb;
+            blocks[ib*bs + j] = (uint8_t) (code < 127 ? code : code + 1);
+        }
+        for (size_t j = ns; j < bs; ++j) {
+            h = 1103515245u*h + 12345u;
+            blocks[ib*bs + j] = (uint8_t) (h >> 24);
+        }
+    }
+
+    std::vector<float> decoded(nb*128);
+    traits->to_float(blocks.data(), decoded.data(), decoded.size());
+    {
+        int failures = 0;
+        for (int i = 0; i < nb*128; ++i) {
+            failures += decoded[i] != prq_value_ref(blocks.data() + (i/128)*bs, bits, ns, i%128);
+        }
+        num_failed += failures != 0;
+        if (verbose || failures) {
+            printf("%-8s dequantize vs reference:    %s (%d failures)\n", name, RESULT_STR[failures != 0], failures);
+        }
+    }
+
+    // the dot product must match the exact dot product of the dequantized operands
+    for (int n : {128, 256, 384, 4096, nb*128}) {
+        std::vector<float> act(n);
+        generate_data(0.5f, n, act.data());
+        std::vector<uint8_t> q8(ggml_row_size(GGML_TYPE_Q8_0, n));
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(act.data(), q8.data(), n);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q8.data(), act.data(), n);
+
+        double ref = 0.0;
+        double mag = 0.0;
+        for (int i = 0; i < n; ++i) {
+            ref += (double) decoded[i] * act[i];
+            mag += std::fabs((double) decoded[i] * act[i]);
+        }
+        float result = NAN;
+        traits_cpu->vec_dot(n, &result, 0, blocks.data(), 0, q8.data(), 0, 1);
+        const bool failed = !(std::fabs(result - ref) <= 1e-5 * mag);
+        num_failed += failed;
+        if (verbose || failed) {
+            printf("%-8s dot n=%-5d                 %s (ref=%f got=%f)\n", name, n, RESULT_STR[failed], ref, result);
+        }
+    }
+
+    {
+        std::vector<uint8_t> row(2*bs, 0);
+        bool failed = !ggml_validate_row_data(type, row.data(), row.size()) ||
+                       ggml_validate_row_data(type, row.data(), row.size() - 1);
+        for (int j = 0; j < ns; ++j) {
+            for (uint8_t nan : {0x7F, 0xFF}) {
+                row[bs + j] = nan;
+                failed |= ggml_validate_row_data(type, row.data(), row.size());
+                row[bs + j] = 0;
+            }
+        }
+        num_failed += failed;
+        if (verbose || failed) {
+            printf("%-8s row validation:             %s\n", name, RESULT_STR[failed]);
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -581,6 +695,12 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ2,     2, 1, verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ2_G32, 2, 4, verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ2_G16, 2, 8, verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ1,     1, 1, verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ3,     3, 1, verbose);
+    num_failed += test_prq(GGML_TYPE_PRQ3_G16, 3, 8, verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);

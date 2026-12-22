@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <random>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,36 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+
+struct common_draft_tree;
+
+enum common_sampler_accept_policy {
+    COMMON_SAMPLER_ACCEPT_MATCH,
+    // The remaining policies operate on a single chain of proposals or saved decisions.
+    COMMON_SAMPLER_ACCEPT_REJECTION,
+    COMMON_SAMPLER_ACCEPT_REPLAY,
+    COMMON_SAMPLER_ACCEPT_SYNTHETIC,
+    COMMON_SAMPLER_ACCEPT_SYNTHETIC_REPLAY,
+};
+
+struct common_sampler_accept_params {
+    bool grammar_first = false;
+    common_sampler_accept_policy policy = COMMON_SAMPLER_ACCEPT_MATCH;
+    const std::vector<double> * synth_probs = nullptr;
+    std::mt19937 * synth_rng = nullptr;
+    bool hedge = false;
+    uint64_t sampling_pos = 0;
+    std::vector<int32_t> * path = nullptr; // optional output, one verifier node per draw
+};
+
+// Walk one proposal, advancing the sampler once per output token.
+llama_tokens common_sampler_sample_and_accept_n(common_sampler * gsmpl, llama_context * ctx,
+        const common_draft_tree & draft, const std::vector<int32_t> & rows, const common_sampler_accept_params & params);
+
+// A position-keyed categorical draw lets a tree proposer reuse the verifier's random priorities.
+bool common_sampler_can_hedge_tree(const common_sampler * smpl);
+llama_token common_sampler_sample_tree(common_sampler * smpl, llama_context * ctx, int row, uint64_t position);
+float common_tree_gumbel(uint32_t seed, uint64_t position, llama_token token);
 
 // generalized version of common_sampler_sample
 //

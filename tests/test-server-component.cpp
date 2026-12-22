@@ -12,12 +12,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <mutex>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1025,6 +1028,78 @@ static void test_server_pipe(testing & t) {
 // server_response
 //
 
+static void test_server_queue_yield(testing & t) {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<int> ids;
+    bool retry = false;
+    bool all_on_worker = true;
+    const auto caller = std::this_thread::get_id();
+    server_queue q;
+
+    auto task = [](int id) {
+        server_task result(SERVER_TASK_TYPE_METRICS);
+        result.id = id;
+        return result;
+    };
+    q.on_new_task([&](server_task && item, bool yielding) {
+        std::lock_guard<std::mutex> lock(mutex);
+        all_on_worker &= yielding && std::this_thread::get_id() != caller;
+        ids.push_back(item.id);
+        changed.notify_one();
+        if (item.id == 8) {
+            throw std::runtime_error("worker exception");
+        }
+        return item.id != 6 || retry;
+    });
+    auto await = [&](size_t count) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!changed.wait_for(lock, std::chrono::seconds(5), [&] { return ids.size() >= count; })) {
+            throw std::runtime_error("task was not serviced during the active yield");
+        }
+    };
+
+    q.on_update_slots([&] {
+        q.yield_to_queue([] {}); // no task or worker acknowledgement required
+        q.post(task(2));
+        q.post(task(1), true);
+        q.yield_to_queue([&] { await(2); });
+        q.yield_to_queue([&] {
+            std::thread producer([&] {
+                std::vector<server_task> batch;
+                batch.push_back(task(3));
+                batch.push_back(task(4));
+                q.post(std::move(batch));
+            });
+            producer.join();
+            await(4);
+        });
+        q.defer(task(5));
+        q.yield_to_queue([&] { q.pop_deferred_tasks(-1); await(5); });
+        q.yield_to_queue([&] { q.post(task(6)); q.post(task(7)); await(7); });
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            retry = true;
+        }
+        q.yield_to_queue([&] { await(8); });
+        bool threw = false;
+        try {
+            q.yield_to_queue([&] { q.post(task(8)); await(9); });
+        } catch (const std::runtime_error & e) {
+            threw = std::string(e.what()) == "worker exception";
+        }
+        t.assert_true("worker exception propagated on main thread", threw);
+        q.yield_to_queue([&] { q.post(task(9)); await(10); });
+        q.yield_to_queue([&] { q.terminate(); });
+    });
+    q.start_loop();
+
+    t.assert_true("yielded callbacks execute on worker", all_on_worker);
+    t.assert_true("post, priority, batch, defer, decline, exception and recovery order",
+                  ids == std::vector<int>({1, 2, 3, 4, 5, 6, 7, 6, 8, 9}));
+}
+
+
 static void test_server_response_terminate(testing & t) {
     auto is_unavailable = [](const server_task_result_ptr & res) {
         const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
@@ -1903,6 +1978,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

@@ -1221,6 +1221,161 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined __AVX2__
+// the words of E2M1 codes of weights 64*k .. 64*k + 63 of a PRQ block with bits seed bits per weight
+static inline __m256i prq_words_avx2(const uint8_t * GGML_RESTRICT qs, int k, int bits) {
+    const __m256i lcg_a = _mm256_set1_epi32((int) PRQ_LCG_A);
+    const __m256i lcg_c = _mm256_set1_epi32((int) PRQ_LCG_C);
+    if (bits == 1) {
+        // the words 2*i and 2*i + 1 come from seed i
+        const __m128i seeds = _mm_loadl_epi64((const __m128i *) (qs + 8*k));
+        const __m256i a = _mm256_setr_epi32((int) PRQ_LCG_A, (int) PRQ1_LCG_A, (int) PRQ_LCG_A, (int) PRQ1_LCG_A,
+                                            (int) PRQ_LCG_A, (int) PRQ1_LCG_A, (int) PRQ_LCG_A, (int) PRQ1_LCG_A);
+        const __m256i c = _mm256_setr_epi32((int) PRQ_LCG_C, (int) PRQ1_LCG_C, (int) PRQ_LCG_C, (int) PRQ1_LCG_C,
+                                            (int) PRQ_LCG_C, (int) PRQ1_LCG_C, (int) PRQ_LCG_C, (int) PRQ1_LCG_C);
+        return _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_unpacklo_epi16(seeds, seeds)), a), c);
+    }
+    if (bits == 3) {
+        // word i comes from the 12-bit seeds 2*i and 2*i + 1 in bytes 3*i .. 3*i + 2, lane 1 starts at byte 8
+        const __m256i shuffle = _mm256_setr_epi8(0, 1,  2, -1, 3, 4,  5, -1,  6,  7,  8, -1,  9, 10, 11, -1,
+                                                 4, 5,  6, -1, 7, 8,  9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
+        const __m256i seeds = _mm256_shuffle_epi8(MM256_SET_M128I(_mm_loadu_si128((const __m128i *) (qs + 24*k + 8)),
+                                                                  _mm_loadu_si128((const __m128i *) (qs + 24*k))), shuffle);
+        const __m256i w0 = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_and_si256(seeds, _mm256_set1_epi32(0xFFF)), lcg_a), lcg_c);
+        const __m256i w1 = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_srli_epi32(seeds, 12), lcg_a), lcg_c);
+        return _mm256_blend_epi16(w0, _mm256_slli_epi32(w1, 16), 0xAA);
+    }
+    return _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (qs + 16*k))), lcg_a), lcg_c);
+}
+
+// PRQ: block of 128 elements = ns scales and the seeds of bits per weight = 4 q8_0 blocks
+static inline void ggml_vec_dot_prq_q8_0_impl(int n, float * GGML_RESTRICT s, const uint8_t * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, int bits, int ns) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const int nb = n / QK_PRQ;
+
+    const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    const __m256i m4b    = _mm256_set1_epi8(0x0f);
+    const __m256i mone   = _mm256_set1_epi16(1);
+
+    __m256 accum = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * GGML_RESTRICT d  = x + ib*(ns + bits*QK_PRQ/8);
+        const uint8_t * GGML_RESTRICT qs = d + ns;
+
+        for (int k = 0; k < 2; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = y + 4*ib + 2*k;
+
+            const __m256i w  = prq_words_avx2(qs, k, bits);
+            const __m256i lo = _mm256_shuffle_epi8(values, _mm256_and_si256(w, m4b));
+            const __m256i hi = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srli_epi16(w, 4), m4b));
+            // lane 0 holds the words of seeds 0..3 and lane 1 of seeds 4..7, so v0 has seeds 0, 1, 4, 5 and v1 seeds 2, 3, 6, 7
+            const __m256i v0 = _mm256_unpacklo_epi8(lo, hi);
+            const __m256i v1 = _mm256_unpackhi_epi8(lo, hi);
+            const __m256i q8_0 = _mm256_loadu_si256((const __m256i *) yb[0].qs);
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i *) yb[1].qs);
+            // lane 0 has the products with yb[0], lane 1 with yb[1], p0 for their weights 0..15 and p1 for 16..31
+            const __m256i p0 = mul_add_epi8(v0, _mm256_permute2x128_si256(q8_0, q8_1, 0x20));
+            const __m256i p1 = mul_add_epi8(v1, _mm256_permute2x128_si256(q8_0, q8_1, 0x31));
+            const float dy0 = GGML_CPU_FP16_TO_FP32(yb[0].d);
+            const float dy1 = GGML_CPU_FP16_TO_FP32(yb[1].d);
+            if (ns <= QK_PRQ/QK8_0) {
+                const __m256i p = _mm256_madd_epi16(_mm256_add_epi16(p0, p1), mone);
+                const __m256 scales = _mm256_set_m128(_mm_set1_ps(ggml_table_f32_f8_e4m3[d[(2*k + 1)*ns/4]]*dy1), _mm_set1_ps(ggml_table_f32_f8_e4m3[d[2*k*ns/4]]*dy0));
+                accum = _mm256_fmadd_ps(scales, _mm256_cvtepi32_ps(p), accum);
+            } else {
+                const __m256 scales0 = _mm256_set_m128(_mm_set1_ps(ggml_table_f32_f8_e4m3[d[4*k + 2]]*dy1), _mm_set1_ps(ggml_table_f32_f8_e4m3[d[4*k + 0]]*dy0));
+                const __m256 scales1 = _mm256_set_m128(_mm_set1_ps(ggml_table_f32_f8_e4m3[d[4*k + 3]]*dy1), _mm_set1_ps(ggml_table_f32_f8_e4m3[d[4*k + 1]]*dy0));
+                accum = _mm256_fmadd_ps(scales0, _mm256_cvtepi32_ps(_mm256_madd_epi16(p0, mone)), accum);
+                accum = _mm256_fmadd_ps(scales1, _mm256_cvtepi32_ps(_mm256_madd_epi16(p1, mone)), accum);
+            }
+        }
+    }
+
+    *s = 0.5f * hsum_float_8(accum);
+}
+#endif
+
+void ggml_vec_dot_prq2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, 1);
+#else
+    ggml_vec_dot_prq2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq2_g32_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/32);
+#else
+    ggml_vec_dot_prq2_g32_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq2_g16_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/16);
+#else
+    ggml_vec_dot_prq2_g16_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 1, 1);
+#else
+    ggml_vec_dot_prq1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, 1);
+#else
+    ggml_vec_dot_prq3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq3_g16_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __AVX2__
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, QK_PRQ/16);
+#else
+    ggml_vec_dot_prq3_g16_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

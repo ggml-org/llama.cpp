@@ -2580,7 +2580,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // the token embedding scale is applied after get_rows and to a tied output
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && tn.tensor != LLM_TENSOR_TOKEN_EMBD) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -2612,6 +2613,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+            }
+            if (tn.tensor == LLM_TENSOR_TOKEN_EMBD && !ggml_is_scalar(s)) {
+                throw std::runtime_error(format("token embedding scale %s must be scalar", s->name));
             }
             if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
                     !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
@@ -3108,7 +3112,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 cparams.n_seq_max,
                 cparams.n_rs_seq,
                 false,
-                nullptr);
+                nullptr,
+                cparams.ssm_replay_window);
     }
 
     memory_layers layers = get_memory_layers(params, cparams);
@@ -3190,7 +3195,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(layers.attn),
-        /* filter_recr       */ std::move(layers.recr));
+        /* filter_recr       */ std::move(layers.recr),
+        /* attn_mmap_dir     */ nullptr,
+        /* filter_attn_mmap  */ nullptr,
+        /* replay_window     */ cparams.ssm_replay_window);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
@@ -3312,6 +3320,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.prefer_lilicorr             =*/ false,
     };
 
     return result;
@@ -3372,6 +3381,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DFLASH2:  return LLAMA_DFLASH_VARIANT_DFLASH2;
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
+        case llama_model_dflash::VARIANT_LITETREE: return LLAMA_DFLASH_VARIANT_LITETREE;
     }
 
     return LLAMA_DFLASH_VARIANT_NONE;

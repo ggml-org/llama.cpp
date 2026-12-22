@@ -1719,6 +1719,53 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+struct test_ssm_conv_tree : public test_case {
+    static constexpr int channels = 10240;
+    const int nodes;
+    const bool share_windows;
+
+    test_ssm_conv_tree(int nodes, bool share_windows) : nodes(nodes), share_windows(share_windows) {}
+
+    std::string vars() override { return VARS_TO_STR2(nodes, share_windows); }
+    std::string op_desc(ggml_tensor *) override { return "SSM_CONV_TREE"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * history = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, 3 + nodes);
+        ggml_tensor * rows    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*nodes);
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+        ggml_tensor * bias    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+        ggml_tensor * window  = ggml_reshape_3d(ctx, ggml_get_rows(ctx, history, rows), channels, 4, nodes);
+        window = ggml_cont(ctx, ggml_permute(ctx, window, 1, 0, 2, 3));
+        ggml_tensor * out = ggml_silu(ctx, ggml_add(ctx, ggml_ssm_conv(ctx, window, weights), bias));
+        if (share_windows) {
+            out = ggml_add(ctx, out, ggml_reshape_3d(ctx, ggml_sum_rows(ctx, window), channels, 1, nodes));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> rows(4*nodes);
+                for (int node = 0; node < nodes; ++node) {
+                    int ancestor = node;
+                    for (int tap = 3; tap >= 0; --tap) {
+                        rows[4*node + tap] = 3 + ancestor;
+                        ancestor = ancestor > 0 ? (ancestor - 1)/2 : ancestor - 1;
+                    }
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
     const ggml_type type;
@@ -1873,7 +1920,7 @@ struct test_ssm_scan_rollback : public test_case {
         ggml_tensor * C   = ggml_new_tensor_4d(ctx, type, d_state,  n_group,      n_seq_tokens, n_seqs);
         ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  n_seqs);
 
-        ggml_tensor * full = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
+        ggml_tensor * full = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, ids, K, nullptr, nullptr, nullptr, nullptr, false);
 
         const int64_t y_elems     = head_dim * n_head * n_seq_tokens * n_seqs;
         const int64_t state_elems = d_state  * head_dim * n_head      * n_seqs;
@@ -1887,7 +1934,7 @@ struct test_ssm_scan_rollback : public test_case {
             ggml_tensor * B_prefix  = ggml_cont(ctx, ggml_view_4d(ctx, B,  d_state,  n_group, prefix_tokens, n_seqs, B->nb[1],  B->nb[2],  B->nb[3],  0));
             ggml_tensor * C_prefix  = ggml_cont(ctx, ggml_view_4d(ctx, C,  d_state,  n_group, prefix_tokens, n_seqs, C->nb[1],  C->nb[2],  C->nb[3],  0));
 
-            ggml_tensor * prefix = ggml_ssm_scan(ctx, s, x_prefix, dt_prefix, A, B_prefix, C_prefix, ids, /*K=*/1);
+            ggml_tensor * prefix = ggml_ssm_scan_ext(ctx, s, x_prefix, dt_prefix, A, B_prefix, C_prefix, ids, /*K=*/1, nullptr, nullptr, nullptr, nullptr, false);
 
             ggml_tensor * full_state   = ggml_view_1d(ctx, full,   state_elems, (y_elems + slot*state_elems)*ggml_element_size(full));
             ggml_tensor * prefix_state = ggml_view_1d(ctx, prefix, state_elems, (head_dim*n_head*prefix_tokens*n_seqs)*ggml_element_size(prefix));
@@ -1921,6 +1968,77 @@ struct test_ssm_scan_rollback : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// Compare replay against the ordinary scan from each sequence's accepted snapshot.
+struct test_ssm_scan_replay : public test_ssm_scan_rollback {
+    const int64_t n_pend = 4;
+    const int32_t counts[4] = { 2, 4, 0, 1 }; // prefix lengths, then the optional mixed flush mask
+    const bool mixed;
+    const bool keep;
+    const bool reference;
+    ggml_tensor * n_rep;
+
+    test_ssm_scan_replay(bool keep, bool reference, int64_t K = 1, bool mixed = false)
+        : test_ssm_scan_rollback(GGML_TYPE_F32, 128, 32, 4, 2, keep ? 4 : 1, 2, K), mixed(mixed), keep(keep), reference(reference) {}
+
+    std::string vars() override {
+        if (mixed || K == 0) {
+            return VARS_TO_STR4(n_seq_tokens, n_seqs, K, mixed);
+        }
+        return VARS_TO_STR8(d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, n_pend, keep);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return reference ? "SSM_SCAN_REPLAY" : "SSM_SCAN"; }
+    test_group group(ggml_tensor *) override { return TEST_GROUP_FUSION; }
+    bool run_whole_graph() override { return reference; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return reference ? test_ssm_scan_rollback::err(a, b, n) : test_case::err(a, b, n);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan_rollback::initialize_tensors(ctx);
+        ggml_backend_tensor_set(n_rep, counts, 0, ggml_nbytes(n_rep));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * s   = ggml_new_tensor_4d(ctx, type, d_state, head_dim, n_head, n_seqs);
+        auto * A   = ggml_new_tensor_2d(ctx, type, 1, n_head);
+        auto * px  = ggml_new_tensor_4d(ctx, type, head_dim, n_head, n_pend, n_seqs);
+        auto * pdt = ggml_new_tensor_3d(ctx, type, n_head, n_pend, n_seqs);
+        auto * pB  = ggml_new_tensor_4d(ctx, type, d_state, n_group, n_pend, n_seqs);
+        auto * x   = ggml_new_tensor_4d(ctx, type, head_dim, n_head, n_seq_tokens, n_seqs);
+        auto * dt  = ggml_new_tensor_3d(ctx, type, n_head, n_seq_tokens, n_seqs);
+        auto * B   = ggml_new_tensor_4d(ctx, type, d_state, n_group, n_seq_tokens, n_seqs);
+        auto * C   = ggml_dup_tensor(ctx, B);
+        n_rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seqs, mixed ? 2 : 1);
+
+        auto * replay = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, nullptr, K, px, pdt, pB, n_rep, keep);
+        if (!reference) {
+            return replay;
+        }
+
+        auto * ids = ggml_cast(ctx, ggml_arange(ctx, 0.0f, (float) n_seqs, 1.0f), GGML_TYPE_I32);
+        auto * prev = ggml_ssm_scan_ext(ctx, s, px, pdt, A, pB, pB, ids, n_pend, nullptr, nullptr, nullptr, nullptr, false);
+        const auto snapshot = [&](int i) {
+            const int64_t row = (n_pend - counts[i])*n_seqs + i;
+            return ggml_view_1d(ctx, prev, d_state*head_dim*n_head, ggml_nbytes(px) + row*s->nb[3]);
+        };
+        auto * state = ggml_concat(ctx, snapshot(0), snapshot(1), 0);
+        auto * start = ggml_reshape_4d(ctx, state, d_state, head_dim, n_head, n_seqs);
+        auto * scan = ggml_ssm_scan_ext(ctx, start, x, dt, A, B, C, ids, 1, nullptr, nullptr, nullptr, nullptr, false);
+        auto * y = ggml_view_1d(ctx, scan, ggml_nelements(x), 0);
+        if (K == 0) {
+            return ggml_sub(ctx, replay, y);
+        }
+        if (mixed) {
+            // Only sequence 1 folds its pending rows. Sequence 0 must retain the original checkpoint.
+            state = ggml_concat(ctx, ggml_view_1d(ctx, s, d_state*head_dim*n_head, 0), snapshot(1), 0);
+        }
+        auto * expected = keep ? ggml_concat(ctx, y, state, 0) : scan;
+        return ggml_sub(ctx, replay, expected);
     }
 };
 
@@ -1966,7 +2084,7 @@ struct test_ssm_scan_cache_fusion : public test_case {
         ggml_set_name(A,   "A");
         ggml_set_name(ids, "ids");
 
-        ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
+        ggml_tensor * out = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, ids, K, nullptr, nullptr, nullptr, nullptr, false);
         ggml_set_name(out, "ssm_out");
 
         // snapshot tail view [D, n_seqs, n_written]
@@ -3999,7 +4117,7 @@ struct test_mul_mat_fusion : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // 4-bit activations on Blackwell, see test_mul_mat
-        if (type == GGML_TYPE_NVFP4 && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
+        if ((type == GGML_TYPE_NVFP4 || prq_n_scales(type) > 0) && !graph_mul_mat_hi_prec_act(gf, use_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
         }
@@ -4595,6 +4713,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_scan_rollback(GGML_TYPE_F32, 96, 64, 16, 8, 8, 2, /*K=*/3)); // Mamba-2 rollback overflow
     test_cases.emplace_back(new test_ssm_scan_rollback(GGML_TYPE_F32, 128, 64, 16, 2, 8, 2, /*K=*/3));        // Nemotron-3-Puzzle
 
+    for (bool keep : { false, true }) {
+        test_cases.emplace_back(new test_ssm_scan_replay(keep, /*reference=*/false));
+        test_cases.emplace_back(new test_ssm_scan_replay(keep, /*reference=*/true));
+    }
+    test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/0));
+    test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/1, /*mixed=*/true));
+
     // ssm_scan + cache cpy fusion
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 4));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 4)); // n_seq_tokens < K
@@ -4921,6 +5046,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
 
+    for (int nodes : {4, 5, 6, 7, 8}) {
+        test_cases.emplace_back(new test_ssm_conv_tree(nodes, false));
+    }
+    test_cases.emplace_back(new test_ssm_conv_tree(8, true));
+
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
@@ -4928,6 +5058,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8, false, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 8, false, true));
+    test_cases.emplace_back(new test_moe_reduce(1024, 22, 7));
+
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));

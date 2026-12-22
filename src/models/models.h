@@ -82,20 +82,6 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        s,
             int                  il);
 
-    // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
-    // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
-    // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
-    // blk picks one, and hist_rows are the rows of the ubatch cells (build_rs) shared by the blocks, nullptr gathers them
-    ggml_tensor * build_conv_state_replay(
-            llm_graph_input_rs * inp,
-            ggml_tensor *        conv_states_all,
-            ggml_tensor *        x,
-            int64_t              n_conv,
-            int64_t              channels,
-            int                  il,
-            ggml_tensor *        hist_rows = nullptr,
-            int64_t              blk       = 0);
-
     ggml_tensor * build_recurrent_attn_replay(
             llm_graph_input_rs * inp,
             ggml_tensor *        ssm_states_all,
@@ -1674,6 +1660,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_LITETREE,
     };
 
     enum backbone_type {
@@ -1693,6 +1680,14 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
+    void load_tensors_litetree();
+    static constexpr int litetree_depth = 7;
+    struct litetree_weights_t {
+        ggml_tensor * value, * parent, * wh, * wm, * mlp0, * mp, * g, * gh, * mk, * b0, * mlp2, * b2;
+    } litetree_weights{};
+    struct {
+        ggml_tensor * token_bias, * rank_bias, * offsets, * scale, * outside, * same, * alpha;
+    } litetree_calibration{};
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
@@ -1740,6 +1735,13 @@ struct llama_model_dflash : public llama_model_base {
 
     struct graph_lilicorr : public graph_base {
         graph_lilicorr(const llm_graph_params & params);
+    };
+
+    struct graph_litetree : public graph_base {
+        graph_litetree(const llm_graph_params & params);
+
+    private:
+        void build_shortlist(ggml_tensor * hidden);
     };
 
     struct graph_dsv4 : public llama_model_deepseek4::graph {

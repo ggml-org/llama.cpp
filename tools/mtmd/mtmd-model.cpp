@@ -4113,6 +4113,28 @@ struct mtmd_model_loader {
                     model.mm_0_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 0, "weight"));
                     model.mm_1_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 1, "weight"));
                     model.mm_3_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 3, "weight"));
+                    auto load_scales = [&](ggml_tensor * w) {
+                        if (!w || w->type != GGML_TYPE_F8_E4M3) {
+                            return;
+                        }
+                        const std::string name = w->name;
+                        const std::string prefix = name.substr(0, name.rfind('.'));
+                        ggml_tensor * scale = get_tensor(prefix + ".scale");
+                        ggml_tensor * input_scale = get_tensor(prefix + ".input_scale", false);
+                        if (scale->type != GGML_TYPE_F32 || !ggml_is_scalar(scale) ||
+                            (input_scale && (input_scale->type != GGML_TYPE_F32 || !ggml_is_scalar(input_scale)))) {
+                            throw std::runtime_error(mtmd_format("expected scalar F32 scales for %s", w->name));
+                        }
+                        model.fp8_scales.emplace(w, mtmd_model::matmul_scales{scale, input_scale});
+                    };
+                    for (const auto & layer : model.layers) {
+                        load_scales(layer.qkv_w);
+                        load_scales(layer.o_w);
+                        load_scales(layer.ff_up_w);
+                        load_scales(layer.ff_down_w);
+                    }
+                    load_scales(model.mm_1_w);
+                    load_scales(model.mm_3_w);
                 } break;
             case PROJECTOR_TYPE_GLMA:
                 {

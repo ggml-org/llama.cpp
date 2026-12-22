@@ -41,6 +41,12 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ2:      name = LLAMA_FTYPE_PREFIX "PRQ2"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ2_G32:  name = LLAMA_FTYPE_PREFIX "PRQ2_G32"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ2_G16:  name = LLAMA_FTYPE_PREFIX "PRQ2_G16"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ1:      name = LLAMA_FTYPE_PREFIX "PRQ1"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ3:      name = LLAMA_FTYPE_PREFIX "PRQ3"; break;
+        case LLAMA_FTYPE_MOSTLY_PRQ3_G16:  name = LLAMA_FTYPE_PREFIX "PRQ3_G16"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -874,6 +880,12 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_PRQ2:    ftype = LLAMA_FTYPE_MOSTLY_PRQ2;    break;
+            case GGML_TYPE_PRQ2_G32: ftype = LLAMA_FTYPE_MOSTLY_PRQ2_G32; break;
+            case GGML_TYPE_PRQ2_G16: ftype = LLAMA_FTYPE_MOSTLY_PRQ2_G16; break;
+            case GGML_TYPE_PRQ1:    ftype = LLAMA_FTYPE_MOSTLY_PRQ1;    break;
+            case GGML_TYPE_PRQ3:    ftype = LLAMA_FTYPE_MOSTLY_PRQ3;    break;
+            case GGML_TYPE_PRQ3_G16: ftype = LLAMA_FTYPE_MOSTLY_PRQ3_G16; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1126,7 +1138,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * B   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
                 ggml_tensor * C   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_seq_tokens, n_seqs);
                 ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
-                op_tensor = ggml_ssm_scan(ctx, s, x, dt, w, B, C, ids, /*K=*/1);
+                op_tensor = ggml_ssm_scan_ext(ctx, s, x, dt, w, B, C, ids, /*K=*/1, nullptr, nullptr, nullptr, nullptr, false);
             } break;
         case GGML_OP_RWKV_WKV6:
             {

@@ -3,6 +3,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "quantize-unpack.cuh"
+#include "quantize-types.cuh"
 
 #include <cstdint>
 
@@ -258,6 +259,57 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     return sum;
 }
+
+#define VDR_PRQ_Q8_1_MMVQ 2
+#define VDR_PRQ_Q8_1_MMQ  4
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_GB10 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Each PRMT selects four coefficients. Its sign-replication mode produces zero for
+// the opposite sign. The negative table holds signed 7-bit values, doubled into
+// signed bytes without carry between lanes.
+static __device__ __forceinline__ int get_int4_prq_doubled(uint32_t word) {
+    uint32_t positive, negative;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(positive) : "r"(0x06040200u), "r"(0x18100c08u), "r"(word));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(negative) : "r"(0x7d7e7f00u), "r"(0x74787a7cu), "r"(word ^ 0x8888u));
+    return positive + (negative << 1);
+}
+static __device__ __forceinline__ int2 get_int2_prq_mmvq(uint32_t word) {
+    return make_int2(get_int4_prq_doubled(word), get_int4_prq_doubled(word >> 16));
+}
+static constexpr float PRQ_MMVQ_CODE_SCALE = 0.25f;
+#else
+static __device__ __forceinline__ int2 get_int2_prq_mmvq(uint32_t word) {
+    return get_int2_prq(word);
+}
+static constexpr float PRQ_MMVQ_CODE_SCALE = 0.5f;
+#endif
+
+template <ggml_type type>
+static __device__ __forceinline__ float vec_dot_prq_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    constexpr int ns = ggml_cuda_prq_n_scales(type);
+
+    const uint8_t * x = (const uint8_t *) vbq + (size_t) kbx*ggml_cuda_type_traits<type>::bs;
+    const int kq = iqs/2; // the q8_1 block of 32 weights
+    const block_q8_1 * bq8 = bq8_1 + kq;
+
+    int sumi[2] = {0, 0};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t word = ggml_cuda_prq_word<type>(x + ns, 4*kq + l);
+        const int2 v = get_int2_prq_mmvq(word);
+        sumi[l/2] = ggml_cuda_dp4a(v.x, get_int_b4(bq8->qs, 2*l + 0), sumi[l/2]);
+        sumi[l/2] = ggml_cuda_dp4a(v.y, get_int_b4(bq8->qs, 2*l + 1), sumi[l/2]);
+    }
+
+    const float d8 = __low2float(bq8->ds);
+    if constexpr (ns <= QK_PRQ/QK8_1) {
+        return PRQ_MMVQ_CODE_SCALE*d8*ggml_cuda_f8_e4m3_to_fp32(x[kq*ns/4])*(sumi[0] + sumi[1]);
+    } else {
+        return PRQ_MMVQ_CODE_SCALE*d8*(ggml_cuda_f8_e4m3_to_fp32(x[2*kq])*sumi[0] + ggml_cuda_f8_e4m3_to_fp32(x[2*kq + 1])*sumi[1]);
+    }
+}
+
 #define VDR_Q2_K_Q8_1_MMVQ 2
 
 // contiguous v/x values
@@ -1039,8 +1091,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
 
-    const int       qs_packed = get_int_b2(bq2->qs, iqs/2);
-    const uint8_t * qs        = (const uint8_t *) &qs_packed;
+    const uint8_t * qs = bq2->qs + 4*(iqs/2);
 
     const int qh = bq2->qh[iqs/2];
 
@@ -1124,8 +1175,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
 
-    const int2      qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-    const uint8_t * qs        = (const uint8_t *) &qs_packed;
+    const uint8_t * qs = bq3->qs + 4*iqs;
 
     const int qh = bq3->qh[iqs/2];
 
@@ -1164,8 +1214,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     const block_iq1_s * bq1 = (const block_iq1_s *) vbq + kbx;
 
-    const int       qs_packed = get_int_b2(bq1->qs, iqs);
-    const uint8_t * qs        = (const uint8_t *) &qs_packed;
+    const uint8_t * qs = bq1->qs + 4*iqs;
 
     const int qh = bq1->qh[iqs];
 

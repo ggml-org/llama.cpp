@@ -2175,6 +2175,13 @@ void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
     this->ctx_dft = ctx_dft;
 }
 
+bool common_memory::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) const {
+    if (!llama_memory_seq_commit_path(ctx_tgt, seq_id, pos_next, leaf)) {
+        return false;
+    }
+    return !ctx_dft || llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos_next, -1);
+}
+
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
     if (ctx_dft) {
@@ -2243,6 +2250,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.prefer_lilicorr             = params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR);
 
     return mparams;
 }
@@ -2266,6 +2274,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    cparams.use_replayssm     = params.use_replayssm;
+    cparams.ssm_replay_window = params.use_replayssm ? params.replayssm_buffer_len : 0;
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -2769,6 +2779,15 @@ bool common_batch::set_output(int32_t idx, bool value) {
     return true;
 }
 
+bool common_batch::set_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= size() ||
+            (idx == 0 ? parent != -1 : !has_parents() || parent < 0 || parent >= idx)) {
+        return false;
+    }
+    tokens[idx].parent = parent;
+    return true;
+}
+
 bool common_batch::set_embd(int32_t idx, llama_embd embd) {
     if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
         return false;
@@ -2815,6 +2834,7 @@ int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
+    GGML_ASSERT(!has_parents() || (off == 0 && n == size()));
 
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
@@ -2854,6 +2874,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.output) {
             llama_batch_ext_set_output_logits(res, idx, true);
+        }
+        if (t.parent != -2 && !llama_batch_ext_set_parent(res, idx, t.parent)) {
+            GGML_ABORT("%s: failed to set the parent of the entry at index %d\n", __func__, i);
         }
         if (t.state.data) {
             llama_batch_ext_set_embd_state(res, idx, t.state); // contexts without a state input ignore it

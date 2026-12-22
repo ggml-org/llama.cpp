@@ -1204,6 +1204,14 @@ class TensorNameMap:
             "layers.{bid}.mixer.impl.mixer.in_proj",        # metis16
         ),
 
+        MODEL_TENSOR.SSM_IN_Z: (
+            "backbone.layers.{bid}.mixer.z_proj",           # nemotron-h
+        ),
+
+        MODEL_TENSOR.SSM_IN_XBCDT: (
+            "backbone.layers.{bid}.mixer.xbcdt_proj",       # nemotron-h, merged x/B/C/dt_proj in conversion code
+        ),
+
         MODEL_TENSOR.SSM_CONV1D: (
             "model.layers.{bid}.conv1d",               # mamba-hf
             "backbone.layers.{bid}.mixer.conv1d",      # mamba

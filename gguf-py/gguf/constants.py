@@ -986,6 +986,8 @@ class MODEL_TENSOR(IntEnum):
     LAUREL_R             = auto() # gemma3n
     LAUREL_POST_NORM     = auto() # gemma3n
     SSM_IN               = auto()
+    SSM_IN_Z             = auto()
+    SSM_IN_XBCDT         = auto()
     SSM_CONV1D           = auto()
     SSM_X                = auto()
     SSM_DT               = auto()
@@ -2032,6 +2034,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LAUREL_R:                  "blk.{bid}.laurel_r",             # gemma3n
     MODEL_TENSOR.LAUREL_POST_NORM:          "blk.{bid}.laurel_post_norm",     # gemma3n
     MODEL_TENSOR.SSM_IN:                    "blk.{bid}.ssm_in",
+    MODEL_TENSOR.SSM_IN_Z:                  "blk.{bid}.ssm_in_z",
+    MODEL_TENSOR.SSM_IN_XBCDT:              "blk.{bid}.ssm_in_xbcdt",
     MODEL_TENSOR.SSM_CONV1D:                "blk.{bid}.ssm_conv1d",
     MODEL_TENSOR.SSM_X:                     "blk.{bid}.ssm_x",
     MODEL_TENSOR.SSM_DT:                    "blk.{bid}.ssm_dt",
@@ -5681,6 +5685,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT,
         MODEL_TENSOR.ATTN_NORM,
         MODEL_TENSOR.SSM_IN,
+        MODEL_TENSOR.SSM_IN_Z,
+        MODEL_TENSOR.SSM_IN_XBCDT,
         MODEL_TENSOR.SSM_CONV1D,
         MODEL_TENSOR.SSM_DT,
         MODEL_TENSOR.SSM_A,
@@ -7861,6 +7867,12 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    PRQ2    = 44
+    PRQ2_G32 = 45
+    PRQ2_G16 = 46
+    PRQ1    = 47
+    PRQ3    = 48
+    PRQ3_G16 = 49
     PTQ1_0  = 143
 
 
@@ -7919,6 +7931,12 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
+    MOSTLY_PRQ2          = 43  # except 1d tensors
+    MOSTLY_PRQ2_G32      = 44  # except 1d tensors
+    MOSTLY_PRQ2_G16      = 45  # except 1d tensors
+    MOSTLY_PRQ1          = 46  # except 1d tensors
+    MOSTLY_PRQ3          = 47  # except 1d tensors
+    MOSTLY_PRQ3_G16      = 48  # except 1d tensors
     MOSTLY_PTQ1_0        = 143  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
@@ -8121,6 +8139,12 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.PRQ2:    (128, 1 + 32),
+    GGMLQuantizationType.PRQ2_G32: (128, 4 + 32),
+    GGMLQuantizationType.PRQ2_G16: (128, 8 + 32),
+    GGMLQuantizationType.PRQ1:    (128, 1 + 16),
+    GGMLQuantizationType.PRQ3:    (128, 1 + 48),
+    GGMLQuantizationType.PRQ3_G16: (128, 8 + 48),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
 }
 

@@ -3,6 +3,11 @@
 
 #define CUDA_DEQUANTIZE_BLOCK_SIZE 256
 
+// The Windows ARM64 CUDA 13.4.12 headers do not yet declare the FP8-to-BF16 intrinsics.
+#if CUDART_VERSION >= 13040 && !(defined(_M_ARM64) && CUDART_VERSION == 13040 && __CUDACC_VER_BUILD__ <= 12)
+#define GGML_CUDA_HAS_FP8_TO_BF16
+#endif
+
 template<typename T>
 using to_t_cuda_t = void (*)(const void * x, T * y, int64_t k, cudaStream_t stream);
 
@@ -45,7 +50,7 @@ template<typename dst_t, typename src_t>
         return { ggml_cuda_fp32_to_f8_e4m3(ggml_cuda_cast<float>(x)) };
     } else if constexpr (std::is_same_v<src_t, ggml_fp8_e4m3_t>) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#if CUDART_VERSION >= 13040
+#ifdef GGML_CUDA_HAS_FP8_TO_BF16
         if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
             return static_cast<nv_bfloat16>(__nv_cvt_fp8_to_bf16raw(x.bits, __NV_E4M3));
         }
@@ -57,7 +62,7 @@ template<typename dst_t, typename src_t>
         return ggml_cuda_cast<dst_t>(ggml_cuda_f8_e4m3_to_fp32(x.bits));
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     } else if constexpr (std::is_same_v<src_t, __nv_fp8x2_e4m3> && std::is_same_v<dst_t, nv_bfloat162>) {
-#if CUDART_VERSION >= 13040
+#ifdef GGML_CUDA_HAS_FP8_TO_BF16
         return static_cast<nv_bfloat162>(__nv_cvt_fp8x2_to_bf162raw(x.__x, __NV_E4M3));
 #else
         return make_bfloat162(
@@ -65,7 +70,7 @@ template<typename dst_t, typename src_t>
             ggml_cuda_cast<nv_bfloat16>(ggml_cuda_f8_e4m3_to_fp32(x.__x >> 8)));
 #endif
     } else if constexpr (std::is_same_v<src_t, __nv_fp8x2_e4m3> && std::is_same_v<dst_t, float2>) {
-#if CUDART_VERSION >= 13040
+#ifdef GGML_CUDA_HAS_FP8_TO_BF16
         return ggml_cuda_cast<float2>(ggml_cuda_cast<nv_bfloat162>(x));
 #else
         return __half22float2(static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(x.__x, __NV_E4M3)));

@@ -3,6 +3,7 @@
 #include "llama-cpp.h"
 #include "common.h"
 #include "sampling.h"
+#include "speculative.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -418,6 +419,92 @@ static void test_greedy_filtered_common(const test_params & params) {
         check(sp, false);
     }
 }
+
+static void test_tree_greedy_candidates(const test_params & params) {
+    std::vector<llama_sampler_seq_config> configs;
+    test_context data(params, configs);
+    if (data.n_vocab < 32) {
+        std::fprintf(stderr, "Skipping tree candidate fixture: vocabulary has fewer than 32 IDs\n");
+        return;
+    }
+    GGML_ASSERT(data.decode({{0, "Some"}}));
+    const int row = data.idx_for_seq(0);
+    float * logits = llama_get_logits_ith(data.ctx.get(), row);
+    GGML_ASSERT(logits);
+
+    // This test owns its context. Replace its synchronized host output row to
+    // construct exact rank ties, mask collisions and externally boosted tokens.
+    auto compare = [&](common_sampler * reference, common_sampler * tree, int position) {
+        const auto expected = common_sampler_sample(reference, data.ctx.get(), row);
+        common_sampler_accept(reference, expected, true);
+        const llama_tokens draft;
+        const std::vector<int32_t> parents = {-1};
+        common_sampler_accept_params options;
+        options.sampling_pos = position;
+        const auto accepted = common_sampler_sample_and_accept_n(tree, data.ctx.get(), {draft, nullptr, &parents}, {row}, options);
+        GGML_ASSERT(accepted.size() == 1 && accepted.front() == expected);
+        const auto & a = *common_sampler_get_candidates(reference, false);
+        const auto & b = *common_sampler_get_candidates(tree, false);
+        GGML_ASSERT(a.size == b.size && a.selected == b.selected && a.sorted == b.sorted);
+        for (size_t j = 0; j < a.size; ++j) {
+            GGML_ASSERT(a.data[j].id == b.data[j].id);
+            GGML_ASSERT(std::memcmp(&a.data[j].logit, &b.data[j].logit, sizeof(float)) == 0);
+            GGML_ASSERT(std::memcmp(&a.data[j].p, &b.data[j].p, sizeof(float)) == 0);
+        }
+        GGML_ASSERT(common_sampler_last(reference) == common_sampler_last(tree));
+        return expected;
+    };
+    for (int mode = 0; mode < 5; ++mode) {
+        common_params_sampling sp;
+        sp.seed = 7123;
+        sp.temp = 0.0f;
+        sp.top_k = 8;
+        sp.top_p = 0.83f;
+        sp.typ_p = 0.93f;
+        sp.logit_bias = {{1, -INFINITY}, {1, -INFINITY}, {3, -INFINITY}};
+        if (mode == 1) {
+            sp.xtc_probability = 0.5f;
+            sp.xtc_threshold = 0.05f;
+        } else if (mode == 2) {
+            sp.n_probs = 8;
+        } else if (mode == 3) {
+            sp.logit_bias.push_back({30, 100.0f});
+        }
+        common_sampler_ptr reference(common_sampler_init(params.model.get(), sp));
+        common_sampler_ptr tree(common_sampler_init(params.model.get(), sp));
+        if (mode == 4) {
+            // A caller can replace the exposed chain entirely. Its first node now
+            // promotes a token outside the top-k subset of every original row.
+            const llama_logit_bias promote = {30, 100.0f};
+            for (auto * sampler : {reference.get(), tree.get()}) {
+                auto * chain = common_sampler_get(sampler);
+                while (llama_sampler_chain_n(chain) > 0) {
+                    llama_sampler_free(llama_sampler_chain_remove(chain, 0));
+                }
+                llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(data.n_vocab, 1, &promote));
+                llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+            }
+            common_sampler_ptr copied(common_sampler_clone(tree.get()));
+            common_sampler_copy(tree.get(), copied.get());
+            tree = std::move(copied);
+        }
+        for (int step = 0; step < 12; ++step) {
+            for (int i = 0; i < data.n_vocab; ++i) {
+                logits[i] = -static_cast<float>(i) / 32.0f;
+            }
+            if (step % 3 == 1) {
+                // Tie inside the kept ranks and tie at the k/k+1 boundary after masking.
+                logits[2] = logits[0];
+                logits[10] = logits[9];
+            } else if (step % 3 == 2) {
+                logits[0] = std::nextafter(logits[2], 1.0f);
+            }
+            const auto token = compare(reference.get(), tree.get(), step);
+            GGML_ASSERT(mode != 4 || token == 30);
+        }
+    }
+}
+
 
 static void test_greedy_filtered(const test_params & params) {
     for (int k : {1, 8}) {
@@ -2072,6 +2159,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_greedy",                 test_greedy,                 true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },
     { "test_greedy_filtered_common", test_greedy_filtered_common, true },
+    { "test_tree_greedy_candidates", test_tree_greedy_candidates, true },
     { "test_temp",                   test_temp,                   true },
     { "test_temp_ext",               test_temp_ext,               true },
     { "test_top_k",                  test_top_k,                  true },

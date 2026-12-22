@@ -132,7 +132,7 @@ struct test_ssm_scan : public test_case {
         ggml_tensor * A   = ggml_view_2d(ctx, A_all, A_ne0, n_head, A_ne0 * f, off * f);
         ggml_tensor * ids = ggml_view_1d(ctx, ids_all, n_seqs, off * sizeof(int32_t));
 
-        ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
+        ggml_tensor * out = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, ids, K, nullptr, nullptr, nullptr, nullptr, false);
         return out;
     }
 
@@ -163,6 +163,131 @@ struct test_ssm_scan : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// GGML_OP_SSM_SCAN_TREE
+struct test_ssm_scan_tree : public test_case {
+    static constexpr std::array<int32_t, 8> parents = {{ -1, 0, 1, 0, 3, 2, 3, 5 }};
+    static constexpr int head_dim = 16, n_head = 4, n_group = 2;
+    static constexpr int channels = head_dim * n_head;
+    const int d_state;
+    std::vector<float> expected;
+
+    explicit test_ssm_scan_tree(int d_state) : d_state(d_state) {}
+    std::string vars() override { return VAR_TO_STR(d_state); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t nodes = parents.size();
+        auto * s   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, head_dim, n_head, 1);
+        auto * x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_head, nodes, 1);
+        auto * dt  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, nodes, 1);
+        auto * A   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head);
+        auto * B   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, nodes, 1);
+        auto * C   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, nodes, 1);
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        auto * p   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nodes);
+        return ggml_set_name(ggml_ssm_scan_tree(ctx, s, x, dt, A, B, C, ids, p), "tree_scan");
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        auto * out = ggml_get_tensor(ctx, "tree_scan");
+        init_tensor_uniform(out->src[0], 0, 0);  // s
+        init_tensor_uniform(out->src[2], 32, 32); // softplus(32) = 32
+        init_tensor_uniform(out->src[3], 0, 0);  // A: retain the parent state
+        init_tensor_uniform(out->src[4], 1, 1);  // B
+        init_tensor_uniform(out->src[5], 1.0f / d_state, 1.0f / d_state); // C: mean of state components
+        const int32_t id = 0;
+        ggml_backend_tensor_set(out->src[6], &id, 0, sizeof(id));
+        ggml_backend_tensor_set(out->src[7], parents.data(), 0, sizeof(parents));
+
+        // Each node adds a distinct power of two. An ordinary scan on its path
+        // sums those powers, so the exact result identifies every contributing ancestor.
+        std::vector<float> x(channels * parents.size());
+        expected.resize(ggml_nelements(out));
+        for (int node = 0; node < (int) parents.size(); ++node) {
+            int path = 0;
+            for (int p = node; p >= 0; p = parents[p]) { path += 1 << p; }
+            const size_t snapshot = x.size() + (parents.size() - 1 - node) * channels * d_state;
+            for (int ch = 0; ch < channels; ++ch) {
+                x[node * channels + ch] = float((1 << node) * (ch + 1)) / 32;
+                const float value = float(path * (ch + 1));
+                expected[node * channels + ch] = value;
+                std::fill_n(expected.begin() + snapshot + ch * d_state, d_state, value);
+            }
+        }
+        ggml_backend_tensor_set(out->src[1], x.data(), 0, x.size() * sizeof(float));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (n != expected.size()) { return test_case::err(a, b, n); } // sentinels
+        return std::equal(expected.begin(), expected.end(), a) && std::equal(expected.begin(), expected.end(), b) ? 0.0 : 1.0;
+    }
+};
+
+// The checkpoint contains the accepted prefix only. Each proposed node must
+// see its own ancestors even if a sibling appeared earlier in the same batch.
+struct test_ssm_scan_tree_replay : public test_ssm_scan_tree {
+    const bool update;
+    const bool wide;
+    const int64_t K;
+
+    test_ssm_scan_tree_replay(bool update, bool wide, int64_t K)
+        : test_ssm_scan_tree(128), update(update), wide(wide), K(K) {}
+
+    std::string vars() override { return VARS_TO_STR3(update, wide, K); }
+    std::string op_desc(ggml_tensor *) override { return "SSM_SCAN_TREE_REPLAY"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t nodes  = parents.size();
+        const int64_t dim    = wide ? 64 : head_dim;
+        const int64_t heads  = wide ? 128 : n_head;
+        const int64_t groups = wide ? 8 : n_group;
+        auto * s   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, dim, heads, 1);
+        auto * x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, heads, nodes, 1);
+        auto * dt  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, heads, nodes, 1);
+        auto * A   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, heads);
+        auto * B   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, groups, nodes, 1);
+        auto * C   = ggml_dup_tensor(ctx, B);
+        auto * rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 2 + nodes);
+        return ggml_set_name(ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, nullptr, K, ggml_dup_tensor(ctx, x),
+                    ggml_dup_tensor(ctx, dt), ggml_dup_tensor(ctx, B), rep, true), "replay_tree");
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        auto * out = ggml_get_tensor(ctx, "replay_tree");
+        const int64_t inner = ggml_nelements(out->src[1]) / parents.size();
+        init_tensor_uniform(out->src[0], 0, 0);
+        init_tensor_uniform(out->src[2], 32, 32);
+        init_tensor_uniform(out->src[3], 0, 0);
+        init_tensor_uniform(out->src[4], 1, 1);
+        init_tensor_uniform(out->src[5], 1.0f / d_state, 1.0f / d_state);
+        init_tensor_uniform(out->src[6], 1.0f / 32, 1.0f / 32);
+        init_tensor_uniform(out->src[7], 32, 32);
+        init_tensor_uniform(out->src[8], 1, 1);
+        std::array<int32_t, 2 + parents.size()> rep = {{ 2, update ? 1 : 0 }};
+        std::copy(parents.begin(), parents.end(), rep.begin() + 2);
+        ggml_backend_tensor_set(out->src[9], rep.data(), 0, sizeof(rep));
+
+        // Both pending rows contribute one. Only a flush may update the checkpoint.
+        expected.assign(ggml_nelements(out), update ? 2.0f : 0.0f);
+        std::vector<float> x(ggml_nelements(out->src[1]));
+        for (int i = 0; i < (int) parents.size(); ++i) {
+            int path = 0;
+            for (int p = i; p >= 0; p = parents[p]) {
+                path += 1 << p;
+            }
+            for (int64_t ch = 0; ch < inner; ++ch) {
+                // Keep 128*(2 + 255*value) below 2^24 even for a scalar FP32 reduction.
+                // An odd period distinguishes channels in adjacent heads and groups.
+                const int value = 1 + ch % 509;
+                x[i*inner + ch] = float((1 << i)*value) / 32;
+                expected[i*inner + ch] = float(2 + path*value);
+            }
+        }
+        ggml_backend_tensor_set(out->src[1], x.data(), 0, x.size()*sizeof(float));
     }
 };
 
@@ -546,6 +671,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 rollback snapshots match prefix states
+    test_cases.emplace_back(new test_ssm_scan_tree(64));
+    test_cases.emplace_back(new test_ssm_scan_tree(128));
+    for (bool wide : {false, true}) {
+        test_cases.emplace_back(new test_ssm_scan_tree_replay(true,  wide, 1));
+        test_cases.emplace_back(new test_ssm_scan_tree_replay(false, wide, 1));
+        test_cases.emplace_back(new test_ssm_scan_tree_replay(false, wide, 0));
+    }
+
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 32, 4)); // Mamba-2
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 256, 64,  8, 2, 32, 4)); // Falcon-H1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 8, 2)); // Mamba-2

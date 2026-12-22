@@ -171,6 +171,14 @@ enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
 };
 
+// the producer of src1: src1 itself or the source of a view/reshape of all of it
+static inline const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
+    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
+        return src1->view_src;
+    }
+    return src1;
+}
+
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
     if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {

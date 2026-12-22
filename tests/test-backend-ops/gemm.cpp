@@ -88,7 +88,7 @@ struct test_mul_mat : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -236,6 +236,25 @@ struct test_mul_mat : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// A one-hot input selects one coefficient from each successive group of eight weights.
+struct test_mul_mat_grid_index : public test_mul_mat {
+    test_mul_mat_grid_index(ggml_type type_a, int n)
+        : test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",grid_index=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        GGML_ASSERT(b && ggml_is_contiguous(b));
+        std::vector<float> input(ggml_nelements(b), 0.0f);
+        for (int64_t col = 0; col < n; ++col) {
+            input[col*k + 8*col] = 1.0f;
+        }
+        ggml_backend_tensor_set(b, input.data(), 0, ggml_nbytes(b));
     }
 };
 
@@ -485,7 +504,7 @@ struct test_mul_mat_id : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4 || prq_n_scales(type_a) > 0) &&
                 !graph_mul_mat_hi_prec_act(gf, GGML_OP_MUL_MAT_ID) &&
                 backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             return 2e-2;
@@ -582,6 +601,37 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Routed PRQ down projection with a squared ReLU input and an optionally shared intermediate.
+struct test_mul_mat_id_relu_sqr : public test_mul_mat_id {
+    const int shared; // 1: ReLU, 2: square
+    const bool with_input_scale;
+
+    test_mul_mat_id_relu_sqr(int n_mats, int n_tokens, int shared = 0, bool skip = false, bool with_input_scale = false)
+        : test_mul_mat_id(GGML_TYPE_PRQ2, GGML_TYPE_F32, n_mats, 22, false, 256, n_tokens, 256,
+                          0, false, skip, 1), shared(shared), with_input_scale(with_input_scale) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",relu_sqr=1," + VAR_TO_STR(shared) + "," + VAR_TO_STR(with_input_scale);
+    }
+
+    // Keep this variant with the routed GEMM fixture it exercises.
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_RELU_SQR"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * relu = ggml_relu(ctx, out->src[1]);
+        ggml_tensor * sqr = ggml_sqr(ctx, relu);
+        out->src[1] = sqr;
+        if (with_input_scale) {
+            out->src[4] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+        }
+        return shared ? ggml_add(ctx, out, shared == 1 ? relu : sqr) : out;
+    }
+};
+
 // MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
     const ggml_type type_dst;
@@ -644,6 +694,27 @@ struct test_mul_mat_id_wide_range : public test_mul_mat_id {
     void initialize_tensors(ggml_context * ctx) override {
         test_mul_mat_id::initialize_tensors(ctx);
         init_tensor_uniform(ggml_get_tensor(ctx, "as"), -1e5f, 1e5f);
+    }
+};
+
+// Check the first row of a skipped expert separately, so a write from its neighbour cannot be hidden by the matrix NMSE.
+struct test_mul_mat_id_tail : public test_mul_mat_id {
+    test_mul_mat_id_tail(int n) : test_mul_mat_id(GGML_TYPE_PRQ2, GGML_TYPE_F32, 7, 3, true, 35, n, 768, 0, true, true, 1) {}
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        return ggml_cont(ctx, ggml_view_2d(ctx, out, 1, n, out->nb[2], out->nb[1]));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        ggml_tensor * ids = ggml_get_tensor(ctx, "view_of_ids");
+        const int32_t row[] = {2, -1, 2};
+        for (int i = 0; i < n; ++i) {
+            ggml_backend_tensor_set(ids, row, i*ids->nb[1], sizeof(row));
+        }
     }
 };
 
@@ -1084,6 +1155,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+
+    for (ggml_type type_a : {GGML_TYPE_PRQ2, GGML_TYPE_PRQ2_G32, GGML_TYPE_PRQ2_G16, GGML_TYPE_PRQ1, GGML_TYPE_PRQ3, GGML_TYPE_PRQ3_G16}) {
+        test_cases.emplace_back(new test_mul_mat_w4a8(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_w4a4(type_a, GGML_TYPE_F32, 64, 16, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a8(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+        test_cases.emplace_back(new test_mul_mat_id_w4a4(type_a, GGML_TYPE_F32, 8, 2, false, 32, 32, 640));
+    }
 
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -1676,6 +1754,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 43, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 43, 4096, {1, 1}, {1, 1}));
 
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S}) {
+        for (int n : {1, 8, 32}) {
+            test_cases.emplace_back(new test_mul_mat_grid_index(type_a, n));
+        }
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,  128, { 8,  1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  83, 2,  128, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,   64, { 8,  1}, {4, 1}));
@@ -1912,6 +1996,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(22, 8));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(320, 8, 0, true, true)); // strided top-k with both scale tensors
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 8, 1));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 8, 2));
+    test_cases.emplace_back(new test_mul_mat_id_relu_sqr(32, 7));
+
+    // An incomplete CUDA MMVQ row tile must not write into the next expert's output or a skipped slot.
+    for (int n : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat_id_tail(n));
+    }
+
     // skipped slots at 2 to 32 tokens with K = 2 units of 256 values, e.g. for the CUDA few-row MMQ, and with all slots skipped
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
                              GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {

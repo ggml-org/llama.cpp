@@ -260,6 +260,12 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_PRQ2    = 44,
+        GGML_TYPE_PRQ2_G32 = 45,
+        GGML_TYPE_PRQ2_G16 = 46,
+        GGML_TYPE_PRQ1    = 47,
+        GGML_TYPE_PRQ3    = 48,
+        GGML_TYPE_PRQ3_G16 = 49,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -318,6 +324,12 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2    = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2_G32 = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ2_G16 = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ1    = 33, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ3    = 34, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PRQ3_G16 = 35, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
@@ -436,6 +448,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_SSM_SCAN_TREE,
 
         GGML_OP_COUNT,
     };
@@ -2372,7 +2386,15 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
-    GGML_API struct ggml_tensor * ggml_ssm_scan(
+    // Mamba-2 replay: pass all four pending tensors, ids = NULL and s in sequence order.
+    // K = 0 returns y alone. K = 1 returns one state per sequence. An optional second column
+    // of n_rep selects which states to update (zero preserves the input state).
+    // For a single tree, append each node's parent index after the count and update mask.
+    // With two columns, !keep and multiple input tokens indicate ordinary prefill. All rows must update.
+    // Replay n_rep[i] rows per sequence from pend_x, pend_dt and pend_B (same shapes as x, dt and B with n_pend tokens).
+    // The output packs y, then the state after replay if keep is true, otherwise the final state.
+    // Without replay, pass ids, K snapshots, NULL pending tensors and keep = false.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
             struct ggml_tensor  * x,
@@ -2381,7 +2403,31 @@ extern "C" {
             struct ggml_tensor  * B,
             struct ggml_tensor  * C,
             struct ggml_tensor  * ids,
-            int64_t               K);
+            int64_t               K,
+            struct ggml_tensor  * pend_x,
+            struct ggml_tensor  * pend_dt,
+            struct ggml_tensor  * pend_B,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
+    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_ssm_scan(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * A,
+            struct ggml_tensor  * B,
+            struct ggml_tensor  * C,
+            struct ggml_tensor  * ids,
+            int64_t               K),
+        "use ggml_ssm_scan_ext instead");
+
+    // Mamba-2 scan over a topologically ordered tree on one sequence. Each node
+    // has a snapshot in reverse node order, as in the ordinary rollback scan.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_tree(
+            struct ggml_context * ctx, struct ggml_tensor * s, struct ggml_tensor * x,
+            struct ggml_tensor * dt, struct ggml_tensor * A, struct ggml_tensor * B,
+            struct ggml_tensor * C, struct ggml_tensor * ids, struct ggml_tensor * parents);
 
     // partition into non-overlapping windows with padding if needed
     // example:

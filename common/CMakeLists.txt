@@ -110,7 +110,11 @@ add_library(${TARGET}
     sampling.cpp
     sampling.h
     speculative.cpp
+    speculative-prune.cpp
+    speculative-prune.h
     speculative.h
+    litetree-head.cpp
+    litetree-head.h
     subproc.cpp
     subproc.h
     trie.cpp

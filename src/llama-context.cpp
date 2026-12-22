@@ -6,7 +6,9 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -368,6 +370,24 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    cparams.ssm_replay_window = 0;
+    if (params.use_replayssm && hparams.ssm_n_group > 0) {
+        const bool mamba2 = llm_arch_uses_mamba2(model.arch);
+        if (params.ssm_replay_window > 32) {
+            throw std::runtime_error("ssm_replay_window must be between 0 and 32");
+        }
+        if (mamba2 && cparams.n_rs_seq > 0) {
+            // split_equal must keep the verification block and its anchor in a single ubatch.
+            if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
+                throw std::runtime_error("Mamba-2 replay requires n_ubatch > n_rs_seq + 1");
+            }
+            cparams.rs_replay = true;
+        }
+        if (mamba2) {
+            cparams.ssm_replay_window = params.ssm_replay_window;
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -860,6 +880,11 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     }
 
     return (int) users.size();
+}
+
+ggml_backend_sched_ptr llama_context::create_scheduler(size_t max_nodes, bool parallel, bool op_offload) {
+    return ggml_backend_sched_ptr(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, parallel, op_offload));
 }
 
 void llama_context::sched_new(const sched_params & params) {
@@ -1727,6 +1752,13 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+void llama_context::set_draft_shortlist(int32_t top_k) {
+    if (cparams.draft_shortlist != top_k) {
+        cparams.draft_shortlist = top_k;
+        sched_need_reserve = true;
+    }
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -2227,6 +2259,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    tree_history_ready = false;
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2494,7 +2527,104 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch) {
+    if (!batch.has_parents()) {
+        return decode(batch, nullptr);
+    }
+
+    const size_t n = batch.tokens.size();
+    if (n > llama_tree_batch::max_nodes || n > cparams.n_ubatch || !cparams.causal_attn ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return -1;
+    }
+
+    // The mask uses physical cache positions. Position-dependent windows and biases need logical depths.
+    const auto & hp = model.hparams;
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        // Replay keeps up to eight parent states on chip. Ordinary tree verification uses the snapshot planes.
+        if (hybrid->get_mem_recr()->mamba_capacity && n > 8) {
+            return -1;
+        }
+        if ((model.arch != LLM_ARCH_NEMOTRON_H && model.arch != LLM_ARCH_NEMOTRON_H_MOE) || n - 1 > cparams.n_rs_seq) {
+            return -1;
+        }
+    } else if (!dynamic_cast<llama_kv_cache *>(memory.get()) || !hp.causal_attn || hp.n_pos_per_embd() != 1 ||
+            hp.n_swa || hp.use_alibi || hp.n_rel_attn_bkts || hp.f_attn_temp_scale != 0.0f || cparams.ctx_other) {
+        return -1;
+    }
+    const auto & first = batch.tokens.front();
+    if (first.seq_ids.size() != 1) {
+        return -1;
+    }
+    auto tree = std::make_shared<llama_tree_batch>();
+    tree->n_nodes = (int) n;
+    tree->seq_id = *first.seq_ids.begin();
+    tree->root = first.pos[0];
+    if (tree->seq_id < 0 || (uint32_t) tree->seq_id >= cparams.n_seq_max || tree->root < 0 ||
+        tree->root > INT32_MAX - (int) n || tree->root - 1 != memory->seq_pos_max(tree->seq_id)) {
+        return -1;
+    }
+    for (int i = 0; i < tree->n_nodes; ++i) {
+        const auto & token = batch.tokens[i];
+        const int p = token.parent;
+        if (!token.output || token.id == LLAMA_TOKEN_NULL || token.has_embd ||
+            token.seq_ids != first.seq_ids || token.pos[0] != tree->root + i ||
+            (i > 0 && (p < 0 || p >= i))) {
+            return -1;
+        }
+        tree->parent[i] = p;
+        tree->depth[i] = i == 0 ? 0 : tree->depth[p] + 1;
+        tree->ancestors[i] = (i == 0 ? 0u : tree->ancestors[p]) | (1u << i);
+    }
+    const int ret = decode(batch, tree);
+    if (ret == 0) {
+        pending_tree = tree;
+    }
+    return ret;
+}
+
+const llama_tree_history_row * llama_context::get_tree_history() {
+    if (!tree_history_ready) {
+        return nullptr;
+    }
+    synchronize();
+    output_reorder();
+    return tree_history_rows.data();
+}
+
+bool llama_context::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    if (seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max || pos_next < 0) {
+        return false;
+    }
+    if (!pending_tree) {
+        return leaf == -1 && llama_memory_seq_rm(memory.get(), seq_id, pos_next, -1);
+    }
+    const auto & tree = *pending_tree;
+    if (seq_id != tree.seq_id || leaf < 0 || leaf >= tree.n_nodes || pos_next != tree.root + tree.depth[leaf] + 1) {
+        return false;
+    }
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    if (hybrid && hybrid->get_mem_recr()->mamba_capacity && tree.depth[leaf] != leaf) {
+        synchronize(); // finish staging the rows before compacting them outside the graph
+    }
+    if (!(hybrid ? hybrid->commit_tree(tree, leaf) : kv && kv->commit_tree(tree, leaf))) {
+        return false;
+    }
+    pending_tree.reset();
+    return true;
+}
+
+int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_ptr<const llama_tree_batch> & tree) {
+    tree_history_ready = false;
+    if (pending_tree) {
+        if (memory->seq_pos_max(pending_tree->seq_id) >= 0) {
+            LLAMA_LOG_ERROR("%s: commit the previous tree before decoding again\n", __func__);
+            return -1;
+        }
+        // Clearing the entire sequence also discards an unfinished verification round.
+        pending_tree.reset();
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2727,8 +2857,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    bool copied_tree_history = false;
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        auto ubatch = mctx->get_ubatch();
+        ubatch.tree_history = tree && tree_history_enabled && n_vocab >= LLAMA_TREE_HISTORY_WIDTH && n_vocab <= (1u << 24);
+        // A root and two children are enough to branch. Use the same graph for chains of the same size.
+        if (tree && tree->n_nodes > 2) {
+            GGML_ASSERT(ubatch.n_tokens == (uint32_t) tree->n_nodes && ubatch.n_seqs_unq == 1);
+            ubatch.tree = tree;
+        }
 
         // count the outputs in this ubatch
         {
@@ -2795,6 +2932,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+        if (auto * compact = res->get_tree_history()) {
+            static_assert(sizeof(llama_tree_history_row) == 3 * LLAMA_TREE_HISTORY_WIDTH * sizeof(float), "packed history layout");
+            GGML_ASSERT(n_outputs_prev + n_outputs <= int64_t(tree_history_rows.size()));
+            GGML_ASSERT(ggml_nbytes(compact) == n_outputs * sizeof(llama_tree_history_row));
+            auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), compact);
+            ggml_backend_tensor_get_async(backend, compact, tree_history_rows.data() + n_outputs_prev, 0, ggml_nbytes(compact));
+            copied_tree_history = true;
+        }
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -2942,6 +3088,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    tree_history_ready = copied_tree_history;
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
 
@@ -3210,6 +3357,9 @@ void llama_context::output_reorder() {
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
+        if (tree_history_ready) {
+            std::swap(tree_history_rows[i0], tree_history_rows[i1]);
+        }
 
         if (logits.size > 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
@@ -3304,6 +3454,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // Three pending tensors per Mamba-2 layer, each with clear, gather and store views.
+    if (cparams.ssm_replay_window || (cparams.rs_replay && llm_arch_uses_mamba2(model.arch))) {
+        res += 48u*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -4923,6 +5078,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.use_replayssm               =*/ false,
+        /*.ssm_replay_window           =*/ 16,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -5385,6 +5542,10 @@ bool llama_memory_seq_rm(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_seq_commit_path(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    return ctx && ctx->seq_commit_path(seq_id, pos_next, leaf);
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,
@@ -5568,6 +5729,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
 ///
 
+void llama_set_tree_history(llama_context * ctx, bool enabled) {
+    ctx->set_tree_history(enabled);
+}
+
+const llama_tree_history_row * llama_get_tree_history(llama_context * ctx) {
+    return ctx->get_tree_history();
+}
+
 int32_t llama_encode(
         llama_context * ctx,
           llama_batch   batch) {
@@ -5658,7 +5827,7 @@ void llama_opt_epoch(
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
-        case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
+        case LLAMA_PROCESS_TYPE_ENCODE: return batch->has_parents() ? -1 : ctx->encode(*batch);
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
     }
     return -1;

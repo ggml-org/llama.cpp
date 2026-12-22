@@ -41,7 +41,16 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
-    if (has_markov) {
+    const bool has_litetree = ml.get_tensor_meta("litetree.Wh.weight") != nullptr;
+    if (has_litetree) {
+        if (has_markov || has_selector || hparams.dflash_block_size != litetree_depth + 1) {
+            throw std::runtime_error("LiteTree requires an eight-row DFlash block without a Markov or selector head");
+        }
+        variant = has_lilicorr && params.prefer_lilicorr ? VARIANT_LILICORR : VARIANT_LITETREE;
+        if (has_lilicorr) {
+            load_hparams_lilicorr(ml);
+        }
+    } else if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
         if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
@@ -101,6 +110,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
+    if (has_litetree && backbone != BACKBONE_BASE) {
+        throw std::runtime_error("this DFlash backbone does not expose a LiteTree candidate block");
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -123,7 +136,16 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
-        case VARIANT_LILICORR: load_tensors_lilicorr();            break;
+        case VARIANT_LILICORR:
+        case VARIANT_LITETREE:
+            if (hparams.lilicorr_hidden_size > 0) {
+                load_tensors_lilicorr();
+            }
+            if (ml->get_tensor_meta("litetree.Wh.weight")) {
+                load_tensors_litetree();
+            }
+            load_tensors_dflash2_conv();
+            break;
         case VARIANT_DFLASH:                                       break;
     }
 
@@ -514,11 +536,18 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
-        ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
-    if (model.tok_norm && !model.dspark_mask_embd) {
-        inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * inpL;
+    if (model.dspark_mask_embd) {
+        inpL = build_dspark_inp_block(*this, model, inp_tokens);
+    } else {
+        ggml_tensor * tok_embd = get_tok_embd(*this, model);
+        inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+        if (ggml_tensor * s = get_weight_scale(tok_embd)) {
+            inpL = ggml_mul(ctx0, inpL, s);
+        }
+        if (model.tok_norm) {
+            inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+        }
     }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
@@ -726,6 +755,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);
                 case VARIANT_LILICORR: return std::make_unique<graph_lilicorr>(params);
+                case VARIANT_LITETREE: return std::make_unique<graph_litetree>(params);
             }
             GGML_ABORT("invalid DFlash variant");
         default:

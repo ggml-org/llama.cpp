@@ -417,6 +417,25 @@ static void dequantize_row_mxfp4_cuda(const void * vx, dst_t * y, const int64_t 
     dequantize_block_mxfp4<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+template<ggml_type type, typename dst_t>
+static __global__ void dequantize_block_prq(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb_prq) {
+    const int64_t i = blockIdx.x;
+
+    // k can end in the middle of the QK_K values of a CUDA block
+    if ((QK_K/QK_PRQ)*i + threadIdx.x/(QK_PRQ/8) >= nb_prq) {
+        return;
+    }
+
+    dequantize_prq<type>(vx, i, yy + i*QK_K, threadIdx.x);
+}
+
+template<ggml_type type, typename dst_t>
+static void dequantize_row_prq_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nb_prq = k / QK_PRQ;
+    const int nb = (k + QK_K - 1) / QK_K;
+    dequantize_block_prq<type><<<nb, 32, 0, stream>>>(vx, y, nb_prq);
+}
+
 template <typename dst_t>
 static __global__ void dequantize_block_nvfp4(
         const void * __restrict__ vx,
@@ -582,6 +601,18 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_PRQ2:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2>;
+        case GGML_TYPE_PRQ2_G32:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G32>;
+        case GGML_TYPE_PRQ2_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G16>;
+        case GGML_TYPE_PRQ1:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ1>;
+        case GGML_TYPE_PRQ3:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3>;
+        case GGML_TYPE_PRQ3_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3_G16>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -648,6 +679,18 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_PRQ2:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2>;
+        case GGML_TYPE_PRQ2_G32:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G32>;
+        case GGML_TYPE_PRQ2_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G16>;
+        case GGML_TYPE_PRQ1:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ1>;
+        case GGML_TYPE_PRQ3:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3>;
+        case GGML_TYPE_PRQ3_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3_G16>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F32:
@@ -711,6 +754,18 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_mxfp4_cuda;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
+        case GGML_TYPE_PRQ2:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2>;
+        case GGML_TYPE_PRQ2_G32:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G32>;
+        case GGML_TYPE_PRQ2_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ2_G16>;
+        case GGML_TYPE_PRQ1:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ1>;
+        case GGML_TYPE_PRQ3:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3>;
+        case GGML_TYPE_PRQ3_G16:
+            return dequantize_row_prq_cuda<GGML_TYPE_PRQ3_G16>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_F16:

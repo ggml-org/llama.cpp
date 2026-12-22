@@ -709,6 +709,8 @@ enum llm_tensor {
     LLM_TENSOR_LAUREL_R,             // gemma3n
     LLM_TENSOR_LAUREL_POST_NORM,     // gemma3n
     LLM_TENSOR_SSM_IN,
+    LLM_TENSOR_SSM_IN_Z,
+    LLM_TENSOR_SSM_IN_XBCDT,
     LLM_TENSOR_SSM_CONV1D,
     LLM_TENSOR_SSM_X,
     LLM_TENSOR_SSM_DT,
@@ -977,6 +979,21 @@ enum llm_tensor {
     LLM_TENSOR_LILICORR_OUT_HEAD,
     LLM_TENSOR_LILICORR_IN_HEAD,
     LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD,
+    LLM_TENSOR_LITETREE_EMBEDDING,
+    LLM_TENSOR_LITETREE_WH,
+    LLM_TENSOR_LITETREE_WM,
+    LLM_TENSOR_LITETREE_M,
+    LLM_TENSOR_LITETREE_G,
+    LLM_TENSOR_LITETREE_GH,
+    LLM_TENSOR_LITETREE_MK_IN,
+    LLM_TENSOR_LITETREE_MLP_0,
+    LLM_TENSOR_LITETREE_MLP_2,
+    LLM_TENSOR_LITETREE_Q,
+    LLM_TENSOR_LITETREE_T,
+    LLM_TENSOR_LITETREE_LOG_A,
+    LLM_TENSOR_LITETREE_BN,
+    LLM_TENSOR_LITETREE_EQ,
+    LLM_TENSOR_LITETREE_ALPHA,
     LLM_TENSOR_CCA_CONV_GRP,
     LLM_TENSOR_CCA_TEMP,
     LLM_TENSOR_RES_SCALE_IN,
@@ -1068,6 +1085,11 @@ const char * llm_arch_name(llm_arch arch);
 llm_arch llm_arch_from_string(const std::string & name);
 
 const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
+
+constexpr bool llm_arch_uses_mamba2(llm_arch arch) {
+    return arch == LLM_ARCH_MAMBA2 || arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_GRANITE_HYBRID ||
+           arch == LLM_ARCH_METIS16 || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE;
+}
 
 bool llm_arch_is_recurrent      (const llm_arch & arch);
 bool llm_arch_is_hybrid         (const llm_arch & arch);

@@ -13,9 +13,9 @@
 #include <string_view>
 #include <vector>
 
-extern const std::array<ggml_type, 30> all_types;
+extern const std::array<ggml_type, 36> all_types;
 
-extern const std::array<ggml_type, 12> base_types;
+extern const std::array<ggml_type, 18> base_types;
 
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1
@@ -25,6 +25,8 @@ unsigned test_hardware_concurrency();
 #endif
 
 int test_parallel_workers(int default_workers);
+
+size_t prq_n_scales(ggml_type type);
 
 void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
@@ -294,7 +296,7 @@ const char * test_group_name(test_group group);
 
 // when adding a ggml op: list it here if its tests belong in a group other than TEST_GROUP_OTHER,
 // then update the count
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
 
 test_group test_op_group(ggml_op op);
 

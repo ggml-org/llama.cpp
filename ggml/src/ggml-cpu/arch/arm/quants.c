@@ -922,6 +922,150 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined __ARM_NEON
+// the words of E2M1 codes of weights 32*k .. 32*k + 31 of a PRQ block with bits seed bits per weight
+static inline uint8x16_t prq_words_neon(const uint8_t * GGML_RESTRICT qs, int k, int bits) {
+    const uint32x4_t lcg_a = vdupq_n_u32(PRQ_LCG_A);
+    const uint32x4_t lcg_c = vdupq_n_u32(PRQ_LCG_C);
+    if (bits == 1) {
+        // the words 2*i and 2*i + 1 come from seed i
+        static const uint32_t a[4] = { PRQ_LCG_A, PRQ1_LCG_A, PRQ_LCG_A, PRQ1_LCG_A };
+        static const uint32_t c[4] = { PRQ_LCG_C, PRQ1_LCG_C, PRQ_LCG_C, PRQ1_LCG_C };
+        uint32_t seeds;
+        memcpy(&seeds, qs + 4*k, sizeof(seeds));
+        const uint16x4_t s = vreinterpret_u16_u32(vdup_n_u32(seeds));
+        return vreinterpretq_u8_u32(vmlaq_u32(vld1q_u32(c), vmovl_u16(vzip_u16(s, s).val[0]), vld1q_u32(a)));
+    }
+    if (bits == 3) {
+        // word i comes from the 12-bit seeds 2*i and 2*i + 1 in bytes 3*i .. 3*i + 2, the second load starts at byte 4
+        static const uint8_t idx[16] = { 0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 12, 255, 13, 14, 15, 255 };
+        const uint32x4_t seeds = vreinterpretq_u32_u8(ggml_vqtbl1q_u8(vcombine_u8(vld1_u8(qs + 12*k), vld1_u8(qs + 12*k + 4)), vld1q_u8(idx)));
+        const uint32x4_t w0 = vmlaq_u32(lcg_c, vandq_u32(seeds, vdupq_n_u32(0xFFF)), lcg_a);
+        const uint32x4_t w1 = vmlaq_u32(lcg_c, vshrq_n_u32(seeds, 12), lcg_a);
+        return vreinterpretq_u8_u32(vsliq_n_u32(w0, w1, 16));
+    }
+    return vreinterpretq_u8_u32(vmlaq_u32(lcg_c, vmovl_u16(vreinterpret_u16_u8(vld1_u8(qs + 8*k))), lcg_a));
+}
+
+// PRQ: block of 128 elements = ns scales and the seeds of bits per weight = 4 q8_0 blocks
+static inline void ggml_vec_dot_prq_q8_0_impl(int n, float * GGML_RESTRICT s, const uint8_t * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y, int bits, int ns) {
+    assert(n % QK_PRQ == 0);
+    static_assert(QK_PRQ == 4*QK8_0, "QK_PRQ must be 4 q8_0 blocks");
+
+    const int nb = n / QK_PRQ;
+
+    const int8x16_t  values = vld1q_s8(kvalues_fp4);
+    const uint8x16_t m4b    = vdupq_n_u8(0x0f);
+
+    float32x4_t sumv = vdupq_n_f32(0.0f);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t * GGML_RESTRICT d  = x + ib*(ns + bits*QK_PRQ/8);
+        const uint8_t * GGML_RESTRICT qs = d + ns;
+
+        for (int k = 0; k < QK_PRQ/QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = y + 4*ib + k;
+
+            const uint8x16_t w = prq_words_neon(qs, k, bits);
+            // zipping the low and high nibble codes restores the weight order, two words per vector
+            const int8x16x2_t v = vzipq_s8(ggml_vqtbl1q_s8(values, vandq_u8(w, m4b)), ggml_vqtbl1q_s8(values, vshrq_n_u8(w, 4)));
+            const ggml_int8x16x2_t q8 = ggml_vld1q_s8_x2(yb->qs);
+            const float dy = GGML_CPU_FP16_TO_FP32(yb->d);
+
+            if (ns <= QK_PRQ/QK8_0) {
+                const int32x4_t p = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), v.val[0], q8.val[0]), v.val[1], q8.val[1]);
+                sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p), ggml_table_f32_f8_e4m3[d[k*ns/4]]*dy);
+            } else {
+                const int32x4_t p0 = ggml_vdotq_s32(vdupq_n_s32(0), v.val[0], q8.val[0]);
+                const int32x4_t p1 = ggml_vdotq_s32(vdupq_n_s32(0), v.val[1], q8.val[1]);
+                sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p0), ggml_table_f32_f8_e4m3[d[2*k + 0]]*dy);
+                sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), ggml_table_f32_f8_e4m3[d[2*k + 1]]*dy);
+            }
+        }
+    }
+
+    *s = 0.5f * vaddvq_f32(sumv);
+}
+#endif
+
+void ggml_vec_dot_prq2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, 1);
+#else
+    ggml_vec_dot_prq2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq2_g32_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/32);
+#else
+    ggml_vec_dot_prq2_g32_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq2_g16_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 2, QK_PRQ/16);
+#else
+    ggml_vec_dot_prq2_g16_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 1, 1);
+#else
+    ggml_vec_dot_prq1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, 1);
+#else
+    ggml_vec_dot_prq3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_prq3_g16_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined __ARM_NEON
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_prq_q8_0_impl(n, s, vx, vy, 3, QK_PRQ/16);
+#else
+    ggml_vec_dot_prq3_g16_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 #if defined(__ARM_FEATURE_SVE)
 static inline svbool_t load_as_svbool(const uint8_t * p, uint64_t vector_length) {
 #if defined(__GNUC__) || defined(__clang__)

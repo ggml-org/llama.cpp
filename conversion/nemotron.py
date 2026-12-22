@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Callable, Iterable, Sequence, TYPE_CHECKING
 
@@ -10,7 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, ModelType, TextModel, get_model_architecture, gguf, logger
+from .base import LazyTorchTensor, MmprojModel, ModelBase, ModelType, TextModel, get_model_architecture, gguf, logger
 
 from .granite import GraniteHybridModel
 from .qwen import DFlashModel
@@ -257,6 +258,10 @@ class NemotronNanoV2VLModel(MmprojModel):
 
 @ModelBase.register("NemotronH_Omni_Reasoning_V3")
 class NemotronOmniVLModel(NemotronNanoV2VLModel):
+    _extra_fp8_scale_types = frozenset({
+        gguf.MODEL_TENSOR.V_ENC_ATTN_QKV, gguf.MODEL_TENSOR.V_ENC_ATTN_O,
+        gguf.MODEL_TENSOR.V_ENC_FFN_UP, gguf.MODEL_TENSOR.V_ENC_FFN_DOWN, gguf.MODEL_TENSOR.V_MMPROJ_MLP,
+    })
     _omni_tensor_prefixes = (
         "vision_model.embeddings.",
         "vision_model.encoder.layer.",
@@ -607,8 +612,13 @@ class NemotronHModel(GraniteHybridModel):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        config_path = self.dir_model / "tokenizer_config.json"
+        if config_path.is_file() and json.loads(config_path.read_text(encoding="utf-8")).get("tokenizer_class") == "TokenizersBackend":
+            # Transformers 4.x names this generic tokenizer PreTrainedTokenizerFast.
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model, local_files_only=True)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
         assert tokenizer is not None
 
         # Pad vocab size (from Mamba2Model/GraniteHybridModel)
@@ -750,7 +760,37 @@ class NemotronHModel(GraniteHybridModel):
 
         yield from super().modify_tensors(data_torch, name, bid)
 
+    def _merge_ssm_in_slices(self):
+        # an input projection stored as z_proj, x_proj, B_proj, C_proj and dt_proj: z_proj can have another type, merge the rest
+        remap: dict[str, str] = {}
+        for bid in self._ssm_layers:
+            prefix = f"backbone.layers.{bid}.mixer."
+            if prefix + "z_proj.weight" not in self.model_tensors:
+                continue
+            parts = [prefix + p for p in ("x_proj", "B_proj", "C_proj", "dt_proj")]
+            for suffix in (".weight", ".weight_scale", ".weight_scale_2", ".input_scale"):
+                names = [p + suffix for p in parts]
+                present = [n in self.model_tensors for n in names]
+                if not any(present) and suffix != ".weight":
+                    continue
+                if not all(present):
+                    raise ValueError(f"Layer {bid}: the input projection slices must all have {suffix[1:]}")
+                loaders = [self.model_tensors.pop(n) for n in names]
+                if suffix in (".weight", ".weight_scale"):
+                    self.model_tensors[prefix + "xbcdt_proj" + suffix] = lambda loaders=loaders: torch.cat([load() for load in loaders], dim=0)
+                else:
+                    # one scale for the merged projection
+                    if len({float(LazyTorchTensor.to_eager(load()).item()) for load in loaders}) != 1:
+                        raise ValueError(f"Layer {bid}: the input projection slices have different {suffix[1:]}")
+                    self.model_tensors[prefix + "xbcdt_proj" + suffix] = loaders[0]
+                remap.update((n, prefix + "xbcdt_proj" + suffix) for n in names)
+        # the quantized_layers entries of the slices apply to the merged projection
+        for source, name in self._source_tensor_names.items():
+            if name in remap:
+                self._source_tensor_names[source] = remap[name]
+
     def prepare_tensors(self):
+        self._merge_ssm_in_slices()
         super().prepare_tensors()
 
         if self._experts is not None:
@@ -775,15 +815,19 @@ class NemotronHPuzzleModel(NemotronHModel):
 
     def __init__(self, dir_model: "Path", *args, **kwargs):
         hparams = dict(kwargs.pop("hparams", None) or ModelBase.load_hparams(dir_model, self.is_mistral_format))
+        # a VLM config nests the text config, edit it in place
+        text_hparams = hparams.get("text_config") or hparams
 
-        self.block_configs: list[dict] = hparams["block_configs"]
+        self.block_configs: list[dict] = text_hparams["block_configs"]
         self.n_layer_trunk = len(self.block_configs)
 
         # block_configs carries the per-block MoE shape, and is the authority on the
         # block pattern too: the layers_block_type the HF config wrapper computes is
         # not sized to it.
-        hparams["num_hidden_layers"] = self.n_layer_trunk
-        hparams["layers_block_type"] = [bc["block_type"] for bc in self.block_configs]
+        text_hparams["num_hidden_layers"] = self.n_layer_trunk
+        text_hparams["layers_block_type"] = [bc["block_type"] for bc in self.block_configs]
+        if "n_routed_experts" not in text_hparams:
+            text_hparams["n_routed_experts"] = max(bc.get("n_routed_experts", 0) for bc in self.block_configs)
 
         self.model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
 
