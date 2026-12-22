@@ -13,7 +13,7 @@
 
 #include <type_traits>
 
-// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and (on Ampere and newer) cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
 using namespace ggml_cuda_mma;
@@ -110,7 +110,7 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
     return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
 }
 
-#if defined(CP_ASYNC_AVAILABLE)
+#if defined(TURING_MMA_AVAILABLE)
 
 // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
 struct mmq_few_y_frag {
@@ -728,7 +728,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
     GGML_UNUSED_VARS(ncols_dst, stride_channel_dst, pair, y_scale, scale_x);
 }
 
-#endif // defined(CP_ASYNC_AVAILABLE)
+#endif // defined(TURING_MMA_AVAILABLE)
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
@@ -740,7 +740,7 @@ static __global__ void mul_mat_q_few(
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
         const ggml_type type_dst) {
-#if defined(CP_ASYNC_AVAILABLE)
+#if defined(TURING_MMA_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
@@ -754,8 +754,14 @@ static __global__ void mul_mat_q_few(
 
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
+#ifdef CP_ASYNC_AVAILABLE
     constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4);
     constexpr int  nstages      = mmq_few_nstages(type);
+#else
+    // Turing copies one unit synchronously and reuses the same shared memory on every iteration.
+    constexpr int  nunits_stage = 1;
+    constexpr int  nstages      = 1;
+#endif
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
     constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
@@ -796,7 +802,14 @@ static __global__ void mul_mat_q_few(
     // No bounds check for the units, the gate makes nunits a multiple of nunits_stage.
     // The extra bytes of unaligned data are inside the allocation, which ggml aligns and pads to 128 bytes.
     auto load_stage = [&](const int stage, const int iu0) {
-        const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
+        auto copy = [&](const int offset, const char * src) {
+            char * dst = ring + stage*nbytes_stage + offset;
+#ifdef CP_ASYNC_AVAILABLE
+            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(dst), src);
+#else
+            *reinterpret_cast<int4 *>(dst) = *reinterpret_cast<const int4 *>(src);
+#endif
+        };
 #pragma unroll
         for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
             const int c  = c0 + threadIdx.x;
@@ -808,10 +821,10 @@ static __global__ void mul_mat_q_few(
                 if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
                     if (16*ic < off + nunits_stage*unit_size) {
-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+                        copy(i*sram_stride + 16*ic, src - off + 16*ic);
                     }
                 } else {
-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    copy(i*sram_stride + 16*ic, src + 16*ic);
                 }
             }
         }
@@ -855,7 +868,9 @@ static __global__ void mul_mat_q_few(
         if (iu0 < nunits) {
             load_stage(stage, iu0);
         }
+#ifdef CP_ASYNC_AVAILABLE
         cp_async_commit_group();
+#endif
     }
     if (x_is_constant) {
         ggml_cuda_pdl_sync();
@@ -884,11 +899,15 @@ static __global__ void mul_mat_q_few(
         if (iu_load < nunits) {
             load_stage((iter + nstages - 1) % nstages, iu_load);
         }
+#ifdef CP_ASYNC_AVAILABLE
         cp_async_commit_group();
+#endif
 
         const bool has_next = iu0 + iu_step < nunits;
 
+#ifdef CP_ASYNC_AVAILABLE
         cp_async_wait_group<nstages - 1>();
+#endif
         ggml_cuda_syncwarp();
 
         const char * xs = ring + (iter % nstages)*nbytes_stage;
@@ -916,7 +935,9 @@ static __global__ void mul_mat_q_few(
 
         ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
     }
+#ifdef CP_ASYNC_AVAILABLE
     cp_async_wait_all();
+#endif
 
     ggml_cuda_pdl_lc();
 
@@ -974,7 +995,7 @@ static __global__ void mul_mat_q_few(
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst);
     NO_DEVICE_CODE;
-#endif // defined(CP_ASYNC_AVAILABLE)
+#endif // defined(TURING_MMA_AVAILABLE)
 }
 
 // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
@@ -1341,7 +1362,9 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4) == 0);
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+    const int nbytes_shared = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING
+        ? MMQ_FEW_NWARPS*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1)
+        : mmq_few_nbytes_shared(type, ncg, nmt, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
@@ -1643,6 +1666,11 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
     }
 
+    if (cc == GGML_CUDA_CC_TURING && turing_mma_available(cc) && !has_ids && ne00 >= 16*QK_K &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
+        return MMQ_FEW_NCOLS;
+    }
+
     // NVIDIA Ampere to Blackwell
     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return 0;
@@ -1723,6 +1751,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4)
         ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
+    if (cc == GGML_CUDA_CC_TURING && ncols != MMQ_FEW_NCOLS) {
+        return false;
+    }
     if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
         return false;
     }
