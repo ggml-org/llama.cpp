@@ -1672,6 +1672,10 @@ json oaicompat_chat_params_parse(
         && !inputs.messages.back().tool_calls.empty()) {
         throw std::invalid_argument("Cannot continue an assistant message that contains tool calls.");
     }
+    // the pure content parser does not know the reasoning and channel tags that go before the prefill
+    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && opt.force_pure_content) {
+        throw std::invalid_argument("Assistant prefill is not supported with --skip-chat-parsing.");
+    }
     inputs.reasoning_format = opt.reasoning_format;
     if (body.contains("reasoning_format")) {
         inputs.reasoning_format = common_reasoning_format_from_name(body.at("reasoning_format").get<std::string>());
