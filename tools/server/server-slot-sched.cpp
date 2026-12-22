@@ -1042,9 +1042,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
-    // [glimmer-sticky-slots] env-gated (GLIMMER_STICKY_SLOTS=1, default off): when no idle slot
-    // matches the task prefix but a busy slot does, defer the task instead of starting a full
-    // re-prefill on a fresh slot - it queues until that slot frees, then reuses its cached prefix.
+    // GLIMMER_STICKY_SLOTS=1 (default off): when no idle slot matches the task prefix but a busy
+    // slot does, defer the task to reuse that slot's cached prefix instead of re-prefilling.
+
     static const bool sticky_slots =
         std::getenv("GLIMMER_STICKY_SLOTS") && std::atoi(std::getenv("GLIMMER_STICKY_SLOTS")) != 0;
     if (ret == nullptr && sticky_slots && prompt_cache != nullptr) {

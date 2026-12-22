@@ -345,9 +345,8 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
     const cudaStream_t stream = ctx.stream();
     const int n_rows    = qkv.n_rows;
     const int n_batches = K->ne[1]/SO_NB;
-    // Long-context: 8 query rows per block halve K/V loads/unpack when the old schedule filled 160
-    // blocks (n_chunks kept from SO_W=4; per-row arithmetic unchanged -> bit-identical). Short and
-    // SWA regimes keep W=4 where W=8 would use only half the SMs.
+    // Long context: W=8 halves K/V loads vs the old schedule; short and SWA keep W=4.
+
     static const bool w8_enabled = [] { const char * e = getenv("GLIMMER_ATTN_W8"); return e && atoi(e) != 0; }();
     const int  ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
     const bool attn_w8 = w8_enabled && n_rows % 8 == 0 && n_batches >= 120 && ref_groups*n_batches >= 480;

@@ -1,10 +1,9 @@
 #pragma once
 
-// Kernels for GGML_TYPE_Q4_U (layout: see ggml.h), self-contained so that the lab programs can include them.
-// The weight nibbles are stored as A fragments of the INT4 m16n8k64 MMA. Activations become integers of 4*P bits (12 or 16)
-// with one scale per 256 values and are split into P nibble planes, which are the B fragments. All int32 sums are exact: |sum| <= 256*8*32768.
-// Rounding noise: at 12 bits its variance is at most 8*(127/2047)^2 = 3% of that of q8_0 activations (a scale per 32 values, 8 bits),
-// whatever the activations are, because the largest value of a unit is also the largest of one of its 8 blocks.
+// Kernels for GGML_TYPE_Q4_U (layout: see ggml.h), self-contained for lab programs.
+// Weights are A fragments of the INT4 m16n8k64 MMA; activations become integers of 4*P bits
+// with one scale per 256 values, split into P nibble planes (B fragments). All int32 sums are exact.
+
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
