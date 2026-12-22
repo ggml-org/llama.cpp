@@ -106,6 +106,29 @@ Check the per-tensor types and warnings instead of assuming every tensor in the 
 The existing `TQ1_0` CLI option and tensor ID 34 retain their original meaning.
 Support for the tensor encoding alone does not add any model-specific graph operations or transforms required by a checkpoint.
 
+## Fractional INT4 weights (Q4_F)
+
+`Q4_F` stores 256 weights in a 132-byte block: two fp16 values (scale and fractional offset) followed by 128 packed bytes.
+Each packed byte holds an adjacent pair of unsigned 4-bit codes, with the even column in the low nibble and the odd column in the high nibble.
+Weights dequantize as `(q + o) * d` in fp32, and CPU dot products use Q8_K activations. The format has an effective precision of 4.125 bits per weight.
+
+Muse-Glimmer `fractional_q4` checkpoints store these codes, scales and offsets as separate tensors.
+The converter repacks them losslessly: `--outtype auto` and `--outtype q4_f` both preserve the original Q4_F bits, while explicit float or other quantized outtypes dequantize and re-encode the weights.
+
+```bash
+python convert_hf_to_gguf.py --outtype auto --outfile muse-glimmer-Q4_F.gguf /path/to/fractional-q4-checkpoint
+```
+
+To quantize a regular float model to Q4_F, use `llama-quantize`. A tensor row must contain a multiple of 256 values to use Q4_F.
+The quantizer falls back to Q4_0 when a row does not fit Q4_F but is divisible by 32, or F16 when it is not divisible by 32, and reports the fallback.
+
+```bash
+./build/bin/llama-quantize --pure input-model-f16.gguf output-model-Q4_F.gguf Q4_F 8
+```
+
+Without `--pure`, the usual tensor-selection policy can keep other types for embeddings and output tensors.
+Check the per-tensor types and fallback warnings instead of assuming every tensor in the output uses Q4_F.
+
 ## (Optional) Convert the multimodal components
 
 llama.cpp will convert the LLM portion of the source model, which is enough for conversational applications. If the model accepts multimodal inputs and you wish to take advantage of them, you need to create a separate GGUF file. This file is generically known as `mmproj`, for "multimedia projector"; however, it may contain various components such as vision or audio encoders in addition to projections.

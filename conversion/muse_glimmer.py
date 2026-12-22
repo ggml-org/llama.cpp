@@ -78,6 +78,32 @@ class MuseGlimmerModel(TextModel):
 
         yield from super().modify_tensors(data_torch, name, bid)
 
+    def modify_fractional_q4_tensors(
+        self, name: str, weight_packed: Tensor, weight_scale: Tensor, weight_offset: Tensor, bid: int | None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        if ".self_attn.q_proj." in name:
+            n_heads = int(self.hparams["num_attention_heads"])
+        elif ".self_attn.k_proj." in name:
+            n_heads = int(self.hparams["num_key_value_heads"])
+        else:
+            return weight_packed, weight_scale, weight_offset
+
+        return (
+            _unpermute_for_rope(weight_packed, n_heads),
+            _unpermute_for_rope(weight_scale, n_heads),
+            _unpermute_for_rope(weight_offset, n_heads),
+        )
+
+    def fractional_q4_extra_tensors(self, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if bid is None or not name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
+            return ()
+        head_dim = int(self.hparams["head_dim"])
+        q_scale = float(self.hparams["qk_scale_factor"])
+        return (
+            (self.map_tensor_name(f"model.layers.{bid}.self_attn.q_norm.weight"), torch.full((head_dim,), q_scale, dtype=torch.float32)),
+            (self.map_tensor_name(f"model.layers.{bid}.self_attn.k_norm.weight"), torch.ones((head_dim,), dtype=torch.float32)),
+        )
+
 
 @ModelBase.register("MuseGlimmerForConditionalGeneration")
 @ModelBase.example("meta-models/Muse-Glimmer-30B")
