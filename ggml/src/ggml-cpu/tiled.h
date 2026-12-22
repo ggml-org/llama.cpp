@@ -105,23 +105,23 @@ template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
 void ggml_tiled_run_microtile(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                          int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
-// Optional repack, if profitable for the kernel.
-// Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
-void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
-
 // Optional repack, if profitable for the kernel
 // Repack the entire src0 panel in place, called by the driver immediately after dequant
 template <int SUBBLK>
 void ggml_tiled_repack_src0(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
 
+// Optional repack, if profitable for the kernel.
+// Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
+void ggml_tiled_repack_src1(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
+
 template <int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
 void ggml_tiled_run_microtile_generic(const ggml_tiled_tile_src0 & src0, const ggml_tiled_tile_src1 & src1,
                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 
-void ggml_tiled_repack_src1_generic(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
-
 template <int SUBBLK>
 void ggml_tiled_repack_src0_generic(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr);
+
+void ggml_tiled_repack_src1_generic(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 
 void ggml_tiled_unpack_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
