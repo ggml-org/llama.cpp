@@ -3,32 +3,28 @@
 > [!NOTE]
 > FreeRKNPU converts F32 activations to F16. Small values can round to zero, so results may differ from CPU inference. F32 output does not guarantee F32 accumulation.
 
-## Background
-
-FreeRKNPU is a llama.cpp backend targeting Rockchip RK3588 and RK3588S NPUs through the external open-source [freerknpu](https://github.com/allbilly/freerknpu) runtime, with no proprietary RKNN SDK or runtime required. It shares host memory with the CPU and schedules unsupported operations on the CPU automatically.
+FreeRKNPU offloads matrix multiplication to the Rockchip RK3588 and RK3588S NPUs through the open-source [FreeRKNPU runtime](https://github.com/allbilly/freerknpu). It shares host memory with the CPU and requires no proprietary RKNN SDK or runtime.
 
 ## Software & Hardware Support
 
-| Hardware                | Status    | Verified                                                       |
-| ----------------------- | --------- | -------------------------------------------------------------- |
-| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, vendor `rknpu` (`6.1.99-rockchip-rk3588`)         |
-| Rockchip RK3588/RK3588S | Supported | Orange Pi 5, mainline `rocket` (`6.18.67-current-rockchip64`) |
+| Driver | Orange Pi 5 (RK3588S) kernel | Default for single rows (`M=1`) |
+| --- | --- | --- |
+| Vendor `rknpu` | `6.1.99-rockchip-rk3588` | NPU |
+| Mainline `rocket` | `6.18.70-current-rockchip64` | CPU |
 
-Mainline `rocket` requires Linux 6.18 or newer. [Hardware CI #76](https://github.com/allbilly/freerknpu/actions/runs/51067969187) tested both drivers before the single-row scheduling change described below.
+Mainline `rocket` requires Linux 6.18 or newer.
 
-GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable or another process holds an exclusive lock.
+GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable.
 
 ## Supported Data Types and Operations
 
-FreeRKNPU offloads unscaled, default-precision 2D contiguous `MUL_MAT` (check [../ops.md](../ops.md) and [../ops/FreeRKNPU.csv](../ops/FreeRKNPU.csv)).
+FreeRKNPU offloads unscaled `MUL_MAT` operations with contiguous 2D tensors and default precision. See the [operation support table](../ops.md) and [individual test cases](../ops/FreeRKNPU.csv).
 
 | Operation | Activations | Weights     | Output      | Shapes                         |
 | --------- | ----------- | ----------- | ----------- | ------------------------------ |
 | `MUL_MAT` | F32 `[M,K]` | F16 `[N,K]` | F32 `[M,N]` | `M=1..512`, `N=1..UINT32_MAX`, `K=1..4096` |
 
-The table shows the default runtime limits. `freerknpu_prefers_matmul()` checks these limits and the driver's scheduling preference. On `rocket`, single-row operations (`M=1`, typical of token generation) stay on the CPU by default. Both drivers can offload larger supported operations. The vendor driver also offloads supported single-row operations.
-
-The library handles tiling and alignment padding. FreeRKNPU prepares weights on first use in buffers marked `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`. On Linux, read-only model mappings can reuse prepared weights directly. Keep the file and mapping permissions unchanged for the lifetime of the buffer.
+The table shows the default runtime limits. The runtime handles tiling and padding. Both drivers offload supported multi-row operations, typical of prompt processing. For single-token generation, `freerknpu_prefers_matmul()` selects the single-row policy shown above. Unsupported operations stay on the CPU.
 
 ## CMake Options
 
@@ -43,15 +39,6 @@ The library handles tiling and alignment padding. FreeRKNPU prepares weights on 
 | `FREERKNPU_DRIVER`   | `auto`        | Driver selection: `auto` (`rknpu` then `rocket`), `rknpu`, `rknpu-exclusive`, or `rocket`   |
 | `FREERKNPU_FORCE_MATMUL` | `0` | For supported `M=1` operations, use `cpu` for CPU, `1` for NPU, or `0` for the driver default. Larger shapes are unaffected. |
 
-## Performance Tunables
-
-| Option / Tool            | Default | Description                                                                          |
-| ------------------------ | ------- | ------------------------------------------------------------------------------------ |
-| `--flash-attn` / `-fa`   | `auto`  | Pass `-fa on` (or `-fa 1` in `llama-bench`) when using `-dev FreeRKNPU -ngl 99`      |
-| `taskset -c 4-7`         | N/A     | Pin threads to the four Cortex-A76 cores on RK3588 to avoid Cortex-A55 decode jitter |
-
-With `-dev FreeRKNPU -ngl 99`, `llama.cpp` turns `-fa auto` off because `FLASH_ATTN_EXT` runs on the CPU rather than on `FreeRKNPU`. Passing `-fa on` (or omitting `-dev FreeRKNPU -ngl 99` so `FreeRKNPU` acts as an `ACCEL` device with `-ngl 0`) keeps Flash Attention enabled for significantly faster prefill.
-
 ## 1. Install FreeRKNPU Runtime
 
 The backend requires a compatible `freerknpu` 0.3.x CMake package, starting at 0.3.0. On Debian or Ubuntu, install the DRM headers first:
@@ -60,7 +47,7 @@ The backend requires a compatible `freerknpu` 0.3.x CMake package, starting at 0
 sudo apt-get update && sudo apt-get install -y libdrm-dev
 ```
 
-Build and install a matching [freerknpu](https://github.com/allbilly/freerknpu) checkout from its parent directory:
+Clone, build and install FreeRKNPU `v0.3.0`:
 
 ```sh
 git clone --branch v0.3.0 --depth 1 https://github.com/allbilly/freerknpu.git
@@ -77,6 +64,8 @@ freerknpu/build/test-matmul rknpu
 
 ## 2. Build llama.cpp
 
+From the root of the llama.cpp repository, run:
+
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON \
@@ -84,7 +73,11 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --config Release -j "$(nproc)"
 ```
 
-For dynamically loaded backends, add `-DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON`. If `libfreerknpu.so` is installed outside the default loader path, add its `lib` directory to `LD_LIBRARY_PATH`.
+For dynamically loaded backends, add `-DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON` to the configure command. If the loader cannot find `libfreerknpu.so`, run:
+
+```sh
+export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
 ## 3. Run and Verify
 
@@ -96,14 +89,14 @@ FREERKNPU_FORCE_MATMUL=1 build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
 
 A passing run prints `Backend FreeRKNPU: OK`.
 
-To regenerate the support table, query only `MUL_MAT`. Support mode checks the output node of each test. For composite operations such as `CONV_1D_DW`, a final reshape can pass even though the backend cannot run the convolution.
+To regenerate the support table, filter for `MUL_MAT`. Composite tests can report support for just their final reshape.
 
 ```sh
 FREERKNPU_FORCE_MATMUL=1 build/bin/test-backend-ops support -b FreeRKNPU -o MUL_MAT --output csv > docs/ops/FreeRKNPU.csv
 ./scripts/create_ops_docs.py
 ```
 
-Benchmark an F16 model on the A76 cores:
+Benchmark an F16 model on the four Cortex-A76 cores (`taskset -c 4-7`). Flash Attention runs on the CPU. Enable it explicitly with `-fa on` (`-fa 1` in `llama-bench`) because automatic selection can disable it when offloading layers.
 
 ```sh
 taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
@@ -113,7 +106,7 @@ taskset -c 4-7 build/bin/llama-bench -m SmolLM2-135M-Instruct-F16.gguf \
 ## Limitations
 
 - Operations that request a specific activation or accumulator precision stay on the CPU.
-- Only F16 weights are offloaded (`Q8_0` and other quantized models fall back to the CPU).
+- Matrix multiplications with quantized weights stay on the CPU.
 - Nonfinite activations, activation magnitudes above 65504, or runtime errors fail graph execution without retrying on the CPU.
-- If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy and compares it before reuse to detect host writes. Other buffer types and usages use `freerknpu_matmul` without caching.
+- FreeRKNPU caches prepared model weights. Keep the mapped file and its permissions unchanged while the model is loaded. If the backend cannot verify a read-only file mapping, it keeps an extra F16 copy of cached weights to detect changes.
 - `FREERKNPU_DRIVER=rknpu-exclusive` holds an advisory lock for the session. Other FreeRKNPU processes can open the device but must wait to submit work in shared mode. A competing exclusive lock request fails.
