@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -435,6 +436,9 @@ public:
     static void clear_nonov_weight_cache();
 
     const ggml_tensor * get_tensor_used_op(const ggml_tensor * tensor) const;
+    // Same answer as get_tensor_used_op. A static (NPU) decoder answers from an index of the graph that is built with the
+    // graph (constructor, update_io) and only read afterwards; every other decoder scans the graph, as before.
+    const ggml_tensor * get_tensor_used_op_cached(const ggml_tensor * tensor) const;
 
     // True if the KV cache is a model input of shape [1, ctx, n_heads_kv, head_size] instead of
     // [1, 1, ctx, n_heads_kv * head_size]. Used for stateless GPU graphs when the cache holds one sequence, one token
@@ -850,6 +854,9 @@ private:
     void validate_cgraph() const;
 
     ggml_cgraph * m_cgraph = nullptr;
+    // static decoders only: the first node of m_cgraph that has a tensor as a source
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
+    void build_first_user();
     std::map<std::string, ggml_tensor *> m_inputs;
 
     std::map<std::string, ov::frontend::ggml::ModelInputInfo> m_model_inputs;

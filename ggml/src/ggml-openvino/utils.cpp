@@ -109,7 +109,7 @@ std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOv
     const int n_kv = compute_params.attention_size;
     if (ggml_decoder->is_static() && ggml_openvino_npu_kv_head_major_enabled() && ctx_per_seq > 0) {
         // The static graphs take the whole head-major storage, whose capacity is the attention window.
-        const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
+        const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
         if (!GgmlOvDecoder::is_kvcache(ggml_tensor, op) || !ggml_decoder->is_kvcache_token_rows(ggml_tensor)) {
             return std::nullopt;
         }
@@ -136,7 +136,7 @@ std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOv
         return std::nullopt;
     }
     // The consumer lookup scans the whole graph, so it runs after the cheap checks.
-    const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
+    const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
     if (!GgmlOvDecoder::is_kvcache(ggml_tensor, op) || !ggml_decoder->is_kvcache_token_rows(ggml_tensor)) {
         return std::nullopt;
     }
@@ -718,7 +718,7 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
     }
 
     if (ggml_decoder->is_static() &&
-        GgmlOvDecoder::is_kvcache(ggml_tensor, ggml_decoder->get_tensor_used_op(ggml_tensor))) {
+        GgmlOvDecoder::is_kvcache(ggml_tensor, ggml_decoder->get_tensor_used_op_cached(ggml_tensor))) {
         const auto type = ggml_decoder->get_ov_type(ggml_tensor);
         const auto shape = ggml_decoder->get_shape(ggml_tensor);
         if (void * storage = ggml_openvino_kv_storage(ggml_tensor->data, ov::shape_size(shape) * type.size())) {
@@ -841,7 +841,7 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         return get_ov_input_tensor(ggml_decoder, param_name);
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
-    const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
+    const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) || GgmlOvDecoder::is_inp_pos(ggml_tensor, op) ||
@@ -993,7 +993,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         return get_ov_input_tensor(ggml_decoder, param_name);
     }
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(param_name);
-    const auto * op = ggml_decoder->get_tensor_used_op(ggml_tensor);
+    const auto * op = ggml_decoder->get_tensor_used_op_cached(ggml_tensor);
 
     if (!ggml_decoder->get_model_params().is_cacheless_attn &&
         GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {

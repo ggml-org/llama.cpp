@@ -65,6 +65,7 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
         }
     }
 
+    build_first_user();
     validate_cgraph();
 
     m_token_dim_ambiguous = m_compute_params.input_len == 1 && m_model_params.has_single_kv_head();
@@ -84,6 +85,7 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
 
 void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     m_cgraph = cgraph;
+    build_first_user();
     m_model_inputs.clear();
     m_model_outputs.clear();
     m_node_info_list.clear();
@@ -2532,6 +2534,39 @@ void GgmlOvDecoder::compute_model_outputs() {
             m_model_output_names.insert(cur_node_name);
         }
     }
+}
+
+void GgmlOvDecoder::build_first_user() {
+    m_first_user.clear();
+    if (!m_is_static) {
+        return;
+    }
+    for (int i = 0; i < m_cgraph->n_nodes; i++) {
+        const auto * node = m_cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (node->src[j] != nullptr) {
+                m_first_user.emplace(node->src[j], node);
+            }
+        }
+    }
+}
+
+const ggml_tensor * GgmlOvDecoder::get_tensor_used_op_cached(const ggml_tensor * tensor) const {
+    if (!m_is_static || tensor == nullptr) {
+        return get_tensor_used_op(tensor);
+    }
+    // A tensor that is not in the index, or an entry that no longer has the tensor as a source (the graph changed without
+    // update_io), is looked up by a scan of the graph.
+    const ggml_tensor * found = nullptr;
+    if (const auto it = m_first_user.find(tensor); it != m_first_user.end()) {
+        for (int j = 0; j < GGML_MAX_SRC && found == nullptr; j++) {
+            found = it->second->src[j] == tensor ? it->second : nullptr;
+        }
+    }
+    if (found == nullptr) {
+        return get_tensor_used_op(tensor);
+    }
+    return found;
 }
 
 const ggml_tensor * GgmlOvDecoder::get_tensor_used_op(const ggml_tensor * tensor) const {
