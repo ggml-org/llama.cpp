@@ -1,6 +1,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
@@ -117,6 +118,18 @@ static void mock_buf_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor 
     memcpy(data, static_cast<const uint8_t *>(tensor->data) + offset, size);
 }
 
+static const char * mock_buft_get_name(ggml_backend_buffer_type_t buft);
+
+// copies the stored bytes, as a device-to-device copy of a real backend does
+static bool mock_buf_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_UNUSED(buffer);
+    if (src->buffer == nullptr || src->buffer->buft->iface.get_name != mock_buft_get_name) {
+        return false;
+    }
+    memcpy(dst->data, src->data, ggml_nbytes(src));
+    return true;
+}
+
 static void mock_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<mock_repack_buffer_ctx *>(buffer->context);
     memset(ctx->data.data(), value, ctx->data.size());
@@ -135,7 +148,7 @@ static const ggml_backend_buffer_i mock_buf_iface = {
     /* .get_tensor    = */ mock_buf_get_tensor,
     /* .set_tensor_2d = */ nullptr,
     /* .get_tensor_2d = */ nullptr,
-    /* .cpy_tensor    = */ nullptr,
+    /* .cpy_tensor    = */ mock_buf_cpy_tensor,
     /* .clear         = */ mock_buf_clear,
     /* .reset         = */ nullptr,
     /* .set_tensor_n  = */ nullptr,
@@ -386,6 +399,13 @@ static enum ggml_status mock_backend_graph_compute(ggml_backend_t backend, ggml_
     return GGML_STATUS_SUCCESS;
 }
 
+static ggml_backend_buffer_type_t g_mock_default_buft = nullptr;
+
+static ggml_backend_buffer_type_t mock_dev_get_buffer_type(ggml_backend_dev_t dev) {
+    GGML_UNUSED(dev);
+    return g_mock_default_buft;
+}
+
 static bool test_non_repack_defaults() {
     ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
     if (ggml_backend_buft_repack_caps(cpu_buft) != GGML_BACKEND_REPACK_CAP_NONE) {
@@ -460,6 +480,9 @@ static bool test_mock_gpu_repack_contract() {
     ggml_backend_buffer_type repack_buft  = { mock_buft_iface, &mock_dev, &repack_buft_ctx };
     ggml_backend_buffer_type default_buft = { mock_buft_iface, &mock_dev, &default_buft_ctx };
     ggml_backend_buffer_type limited_buft = { mock_buft_iface, &mock_dev, &limited_buft_ctx };
+
+    g_mock_default_buft = &default_buft;
+    mock_dev.iface.get_buffer_type = mock_dev_get_buffer_type;
 
     // 1. Capability & info queries
     if (!ggml_backend_buft_is_repack(&repack_buft) || ggml_backend_buft_repack_caps(&repack_buft) != full_caps) {
@@ -703,6 +726,93 @@ static bool test_mock_gpu_repack_contract() {
         return false;
     }
 
+    // 8. Regression: unpack from a backend on another device must convert through get_tensor;
+    //    tensor_copy would use the canonical buffer's cpy_tensor and copy the repacked bytes
+    ggml_backend_device other_dev = {};
+    other_dev.reg = &mock_reg;
+    mock_backend_stats other_stats;
+    ggml_backend other_backend = mock_backend;
+    other_backend.device  = &other_dev;
+    other_backend.context = &other_stats;
+
+    if (ggml_backend_tensor_repack_async(&mock_backend, src_2d, dst_2d) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL: repack_async before the cross-device unpack failed\n");
+        return false;
+    }
+    memset(def_2d->data, 0, ggml_nbytes(def_2d));
+    if (ggml_backend_tensor_unpack_async(&other_backend, dst_2d, def_2d) != GGML_STATUS_SUCCESS ||
+        memcmp(def_2d->data, ref_2d.data(), ref_2d.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: cross-device unpack into a device buffer copied the repacked bytes\n");
+        return false;
+    }
+    if (other_stats.unpack_calls != 0) {
+        fprintf(stderr, "FAIL: cross-device unpack dispatched into the repack hooks\n");
+        return false;
+    }
+
+    // 9. a non-default, non-host buffer type of the device is not assumed to hold plain bytes
+    ggml_context_ptr ctx_lim2(ggml_init(p));
+    ggml_tensor * lim_2d = ggml_new_tensor_2d(ctx_lim2.get(), GGML_TYPE_F32, 8, 4);
+    mock_buft_ctx other_buft_ctx = { "MOCK_GPU_OTHER", GGML_BACKEND_REPACK_CAP_NONE, true };
+    ggml_backend_buffer_type other_buft = { mock_buft_iface, &mock_dev, &other_buft_ctx };
+    ggml_backend_buffer_ptr other_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_lim2.get(), &other_buft));
+    if (ggml_backend_tensor_repack_async(&mock_backend, src_2d, lim_2d) != GGML_STATUS_FAILED ||
+        ggml_backend_tensor_unpack_async(&mock_backend, lim_2d, out_2d) != GGML_STATUS_FAILED) {
+        fprintf(stderr, "FAIL: non-default buffer type should be rejected by the raw fallbacks\n");
+        return false;
+    }
+
+    g_mock_default_buft = nullptr;
+    return true;
+}
+
+// the CPU backend's extra buffer types (CPU_REPACK) keep their own layout without exporting the
+// repack interface: the fallbacks must fail instead of reading or writing them as plain bytes
+static bool test_cpu_extra_buft_rejected() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev == nullptr) {
+        fprintf(stderr, "FAIL: no CPU device\n");
+        return false;
+    }
+    auto get_extra = (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    ggml_backend_buffer_type_t repack_buft = nullptr;
+    for (ggml_backend_buffer_type_t * b = get_extra ? get_extra(dev) : nullptr; b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+            repack_buft = *b;
+        }
+    }
+    if (repack_buft == nullptr) {
+        printf("test-backend-repack: no CPU_REPACK buffer type, skipping CPU extra buffer test\n");
+        return true;
+    }
+
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+
+    ggml_init_params p = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context_ptr ctx_rep(ggml_init(p));
+    ggml_context_ptr ctx_host(ggml_init(p));
+    ggml_tensor * w     = ggml_new_tensor_3d(ctx_rep.get(),  GGML_TYPE_Q4_0, 256, 8, 4);
+    ggml_tensor * full  = ggml_new_tensor_3d(ctx_host.get(), GGML_TYPE_Q4_0, 256, 8, 4);
+    ggml_tensor * slice = ggml_new_tensor_3d(ctx_host.get(), GGML_TYPE_Q4_0, 256, 8, 1);
+    ggml_backend_buffer_ptr host_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_host.get(), ggml_backend_cpu_buffer_type()));
+    ggml_backend_buffer_ptr rep_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_rep.get(), repack_buft));
+
+    memset(full->data, 0x11, ggml_nbytes(full));
+    memset(slice->data, 0x22, ggml_nbytes(slice));
+    ggml_backend_tensor_set(w, full->data, 0, ggml_nbytes(w));
+
+    if (ggml_backend_buft_is_repack(repack_buft)) {
+        printf("test-backend-repack: CPU_REPACK exports the repack interface, skipping CPU extra buffer test\n");
+        return true;
+    }
+    if (ggml_backend_tensor_unpack_async(backend.get(), w, full) != GGML_STATUS_FAILED ||
+        ggml_backend_tensor_unpack_slices_async(backend.get(), w, slice, 1, 1) != GGML_STATUS_FAILED ||
+        ggml_backend_tensor_repack_slices_async(backend.get(), slice, w, 1, 1) != GGML_STATUS_FAILED ||
+        ggml_backend_tensor_repack_async(backend.get(), full, w) != GGML_STATUS_FAILED) {
+        fprintf(stderr, "FAIL: repack/unpack on CPU_REPACK should fail\n");
+        return false;
+    }
     return true;
 }
 
@@ -789,6 +899,8 @@ static bool test_deferred_only_fallback() {
 } // namespace
 
 int main() {
+    ggml_backend_load_all();
+
     if (!test_non_repack_defaults()) {
         return 1;
     }
@@ -796,6 +908,9 @@ int main() {
         return 1;
     }
     if (!test_deferred_only_fallback()) {
+        return 1;
+    }
+    if (!test_cpu_extra_buft_rejected()) {
         return 1;
     }
     printf("test-backend-repack: all tests passed\n");

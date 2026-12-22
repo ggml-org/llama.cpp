@@ -276,7 +276,12 @@ extern "C" {
     //        `ggml_backend_buffer_repack_finalize_async` or
     //        `ggml_backend_tensor_repack_finalize_async`.
     //      - Repacked tensors passed to repack/unpack/finalize must not be views
-    //        (`view_src == NULL`) and must not alias `src == dst`.
+    //        (`view_src == NULL`) and must not alias `src == dst`; views fail with
+    //        GGML_STATUS_FAILED.
+    //      - The canonical side of repack/unpack must be contiguous and live in a host
+    //        buffer or in its device's default buffer type. Other buffer types (e.g.
+    //        CPU_REPACK) may use their own layout and are rejected with
+    //        GGML_STATUS_FAILED unless they export this interface.
     //   5. Zero-fill semantics: when `GGML_BACKEND_REPACK_CAP_ZERO_IS_ZERO` is set,
     //      zeroing a tensor or slice with `0x00` bytes represents numeric zeros in
     //      the repacked layout.
