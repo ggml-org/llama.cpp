@@ -226,7 +226,6 @@ kernel void kernel_roll_f32(
     const int64_t i2 = tgpig.y;
     const int64_t i1 = tgpig.x;
 
-    device const float * src0_ptr = (device const float *) src0;
     device       float * dst_ptr  = (device       float *) dst;
 
     for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
@@ -241,10 +240,10 @@ kernel void kernel_roll_f32(
         if (i02 < 0) { i02 += args.ne02; } else if (i02 >= args.ne02) { i02 -= args.ne02; }
         if (i03 < 0) { i03 += args.ne03; } else if (i03 >= args.ne03) { i03 -= args.ne03; }
 
-        int64_t src_idx = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00 + i00;
+        uint64_t src_offset = i00*args.nb00 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03;
         int64_t dst_idx = i3 *args.ne2 *args.ne1 *args.ne0  + i2 *args.ne1 *args.ne0  + i1 *args.ne0  + i0;
 
-        dst_ptr[dst_idx] = src0_ptr[src_idx];
+        dst_ptr[dst_idx] = *(device const float *)(src0 + src_offset);
     }
 }
 
