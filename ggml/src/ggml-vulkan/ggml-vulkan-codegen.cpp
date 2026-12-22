@@ -92,7 +92,7 @@ static const char * glu_activation_function(ggml_glu_op op) {
 
 // Types the generated code can read and write.
 static bool supported_type(ggml_type type) {
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 // The push constants are the anchor's, followed by an element offset (uint) for each tensor.
@@ -687,7 +687,8 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     const ggml_tensor * anchor = cgraph->nodes[anchor_idx];
     // An empty anchor is never dispatched, and the shape math would divide by zero. In planning mode,
     // the layout isn't checked (see step_layout).
-    if (anchor->type != GGML_TYPE_F32 || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
+    const bool type_ok = anchor->type == GGML_TYPE_F32 || (anchor->type == GGML_TYPE_BF16 && anchor->op == GGML_OP_RMS_NORM);
+    if (!type_ok || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
         return false;
     }
     ep.plan = rules.plan;
@@ -769,8 +770,24 @@ const char * ggml_vk_codegen_name(const ggml_tensor * anchor, const vk_epilogue 
 // Code generation
 //
 
+// The GLSL type of an element in a buffer. BF16 is read and written as bits.
 static const char * glsl_type(ggml_type type) {
-    return type == GGML_TYPE_F16 ? "float16_t" : "float";
+    switch (type) {
+        case GGML_TYPE_F32:  return "float";
+        case GGML_TYPE_F16:  return "float16_t";
+        case GGML_TYPE_BF16: return "uint16_t";
+        default:             return "int";
+    }
+}
+
+// GLSL expression that converts a buffer element of the given type to float.
+static std::string to_float(ggml_type type, const std::string & v) {
+    return type == GGML_TYPE_BF16 ? "bf16_to_fp32(uint32_t(" + v + "))" : "float(" + v + ")";
+}
+
+// GLSL expression that converts a float to a buffer element of the given type.
+static std::string from_float(ggml_type type, const std::string & v) {
+    return std::string(glsl_type(type)) + (type == GGML_TYPE_BF16 ? "(fp32_to_bf16(" + v + "))" : "(" + v + ")");
 }
 
 // GLSL expression for an element of entry i of vk_epilogue::tensors, read or written through the
@@ -884,7 +901,8 @@ static std::string load_index(const vk_epilogue & ep, int tensor, const std::str
 }
 
 static std::string load(const vk_epilogue & ep, int tensor, const int64_t ne[GGML_MAX_DIMS]) {
-    return "float(" + element(ep, tensor, element_offset(ne, ep.tensors[tensor].tensor)) + ")";
+    const ggml_tensor * t = ep.tensors[tensor].tensor;
+    return to_float(t->type, element(ep, tensor, element_offset(ne, t)));
 }
 
 // Emits the GLSL of one step, which updates x, the element at flat index idx of the step's result.
@@ -943,8 +961,8 @@ static void emit_step(std::ostringstream & c, const vk_epilogue & ep, const vk_e
                  in << "    const int id = " << load_index(ep, s.index, coordinate(1, s.ne) + " * " + u32(element_stride(ids, 0)) + " + " +
                                                                   coordinate(2, s.ne) + " * " + u32(element_stride(ids, 1))) << ";\n" <<
                  in << "    if (id >= 0) {\n" <<
-                 in << "        x = x + float(" << element(ep, s.operand, coordinate(0, s.ne) + " * " + u32(element_stride(bias, 0)) +
-                                                           " + uint(id) * " + u32(element_stride(bias, 1))) << ");\n" <<
+                 in << "        x = x + " << to_float(bias->type, element(ep, s.operand, coordinate(0, s.ne) + " * " + u32(element_stride(bias, 0)) +
+                                                           " + uint(id) * " + u32(element_stride(bias, 1)))) << ";\n" <<
                  in << "    }\n" <<
                  in << "}\n";
             break;
@@ -986,19 +1004,19 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
         }
         const std::string c_x = coord[dim];
         coord[dim] = last->x_is_src1 ? "(" + c_x + " + " + u32(n_other) + ")" : c_x;
-        c << in << element(ep, out, offset_of(dst, coord)) << " = " << glsl_type(dst->type) << "(x);\n" <<
+        c << in << element(ep, out, offset_of(dst, coord)) << " = " << from_float(dst->type, "x") << ";\n" <<
              in << "for (uint k = 0u; k < " << u32((n_other + n - 1) / n) << "; ++k) {\n" <<
              in << "    const uint c = " << c_x << " + k * " << u32(n) << ";\n" <<
              in << "    if (c < " << u32(n_other) << ") {\n";
         coord[dim] = "c";
         const std::string src = element(ep, last->operand, offset_of(other, coord));
         coord[dim] = last->x_is_src1 ? "c" : "(c + " + u32(n) + ")";
-        c << in << "        " << element(ep, out, offset_of(dst, coord)) << " = " << glsl_type(dst->type) << "(" << src << ");\n" <<
+        c << in << "        " << element(ep, out, offset_of(dst, coord)) << " = " << src << ";\n" <<
              in << "    }\n" <<
              in << "}\n";
         return;
     }
-    c << in << element(ep, out, dst_offset) << " = " << glsl_type(dst->type) << "(x);\n";
+    c << in << element(ep, out, dst_offset) << " = " << from_float(dst->type, "x") << ";\n";
 }
 
 // Emits an if block that only runs for the elements of the trunk's result that view v contains.
@@ -1133,9 +1151,8 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
     // one binding per buffer, read only or written only (an output is never read)
     for (size_t b = 0; b < ep.buffers.size(); ++b) {
         const ggml_tensor * t = ep.buffers[b].tensor;
-        const char * type = t->type == GGML_TYPE_F16 ? "float16_t" : t->type == GGML_TYPE_F32 ? "float" : "int";
         c << "layout(binding = " << first_binding + b << ") " << (ep.buffers[b].written ? out_access : in_access) <<
-             " buffer epilogue_block" << b << " { " << type << " v[]; } epilogue_buffer" << b << ";\n";
+             " buffer epilogue_block" << b << " { " << glsl_type(t->type) << " v[]; } epilogue_buffer" << b << ";\n";
     }
     c << "\n";
     // The code is specific to the anchor's row size anyway. rms_norm uses this to compile its loop
@@ -1342,8 +1359,8 @@ void ggml_vk_codegen_dispatch_args(const ggml_backend_vk_context * ctx,
     args.push_constants.assign(epilogue_push_constant_size((uint32_t) anchor_pc_size, 0) / 4, 0);
     memcpy(args.push_constants.data(), anchor_pc, anchor_pc_size);
     for (const vk_epilogue_tensor & t : ep.tensors) {
-        // the element size of the binding: float16_t, or 4 bytes (float, int)
-        const size_t esize = t.tensor->type == GGML_TYPE_F16 ? 2 : 4;
+        // the element size of the binding: 2 bytes (F16, BF16), or 4 bytes (float, int)
+        const size_t esize = t.tensor->type == GGML_TYPE_F16 || t.tensor->type == GGML_TYPE_BF16 ? 2 : 4;
         args.push_constants.push_back((uint32_t) ((args.misalign[t.buffer] + t.offset) / esize));
     }
 }
@@ -1359,6 +1376,7 @@ struct vk_epilogue_anchor_info {
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
     const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
+    const bool bf16 = node->src[0] && node->src[0]->type == GGML_TYPE_BF16;
     // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
     // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
@@ -1382,7 +1400,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
         case GGML_OP_ROPE:
             return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
         case GGML_OP_RMS_NORM:
-            return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
+            return { f32 || bf16 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
         case GGML_OP_OUT_PROD:
