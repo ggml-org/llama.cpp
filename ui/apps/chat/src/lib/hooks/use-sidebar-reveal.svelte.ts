@@ -6,10 +6,11 @@ import {
 	SIDEBAR_REVEAL_MS,
 	SIDEBAR_REVEAL_RATIO,
 	SIDEBAR_REVEAL_SLOP_PX,
-	SIDEBAR_REVEAL_SWIPE_PX
+	SIDEBAR_REVEAL_SWIPE_PX,
+	THEME_COLOR_OWNERS
 } from '#lib/constants/index.ts';
 import { deviceStore, uiStore } from '#lib/stores/index.ts';
-import { hapticTap, remToPx } from '#lib/utils/index.ts';
+import { hapticTap, removeThemeColor, remToPx, syncThemeColor } from '#lib/utils/index.ts';
 import { untrack } from 'svelte';
 import { quartOut } from 'svelte/easing';
 import { Tween } from 'svelte/motion';
@@ -45,47 +46,19 @@ function ownsHorizontalDrag(target: EventTarget | null, root: Element): boolean 
 	return false;
 }
 
-const THEME_COLOR_SELECTOR = 'meta[name="theme-color"][data-sidebar-reveal]';
-
-let colorContext: CanvasRenderingContext2D | null = null;
-
-/** Resolves any CSS color (the computed oklab mix among them) to the plain rgb a theme-color takes. */
-function toRgb(color: string): string {
-	colorContext ??= document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-
-	if (!colorContext) return color;
-
-	colorContext.clearRect(0, 0, 1, 1);
-	colorContext.fillStyle = color;
-	colorContext.fillRect(0, 0, 1, 1);
-
-	const [r, g, b] = colorContext.getImageData(0, 0, 1, 1).data;
-
-	return `rgb(${r}, ${g}, ${b})`;
-}
-
 /**
  * iOS Safari and the installed app tint their bars from theme-color, not from the page. While the
  * sidebar is open a theme-color of its own, ahead of the app's ones, follows the page background;
  * once it is closed again it goes, and the app's own theme-color applies as before.
  */
-function syncThemeColor(progress: number) {
-	let meta = document.head.querySelector<HTMLMetaElement>(THEME_COLOR_SELECTOR);
-
+function syncRevealThemeColor(progress: number) {
 	if (progress === 0) {
-		meta?.remove();
+		removeThemeColor(THEME_COLOR_OWNERS.SIDEBAR_REVEAL);
 
 		return;
 	}
 
-	if (!meta) {
-		meta = document.createElement('meta');
-		meta.name = 'theme-color';
-		meta.dataset.sidebarReveal = '';
-		document.head.prepend(meta);
-	}
-
-	meta.content = toRgb(getComputedStyle(document.body).backgroundColor);
+	syncThemeColor(THEME_COLOR_OWNERS.SIDEBAR_REVEAL);
 }
 
 /**
@@ -140,7 +113,7 @@ export function useSidebarReveal() {
 		const value = progress.current;
 
 		document.documentElement.style.setProperty('--sidebar-reveal-progress', String(value));
-		syncThemeColor(value);
+		syncRevealThemeColor(value);
 	});
 
 	// Set once the page's slide back has ended, which the tween above can trail by a frame: the

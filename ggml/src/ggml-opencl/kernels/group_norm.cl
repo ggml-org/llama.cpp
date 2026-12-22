@@ -18,6 +18,32 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+inline float2 group_norm_stats(global const float * x, uint count, float eps) {
+    const uint tid = get_local_id(0);
+    const uint step = get_local_size(0);
+    const uint n4 = count / 4;
+    const bool has_tail = tid < count % 4;
+    const float x_tail = has_tail ? x[4 * n4 + tid] : 0.0f;
+
+    float sum = x_tail;
+    for (uint i = tid; i < n4; i += step) {
+        sum += dot(vload4(i, x), (float4)(1.0f));
+    }
+    const float mean = sub_group_reduce_add(sum) / count;
+
+    const float d_tail = has_tail ? x_tail - mean : 0.0f;
+    float sum_sq = d_tail * d_tail;
+    for (uint i = tid; i < n4; i += step) {
+        const float4 d = vload4(i, x) - mean;
+        sum_sq += dot(d, d);
+    }
+    const float var = sub_group_reduce_add(sum_sq) / count;
+
+    // For in-place output, finish all vector reads before the scalar writes.
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    return (float2)(mean, rsqrt(var + eps));
+}
+
 // Workgroup must be a subgroup
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
@@ -39,38 +65,11 @@ kernel void kernel_group_norm(
     src0 += get_group_id(1) * ne;
     dst  += get_group_id(1) * ne;
 
-    int start = get_group_id(0) * group_size;
-    int end   = start + group_size;
-
-    start += get_local_id(0);
-
-    if (end >= ne) {
-        end = ne;
-    }
-
-    float tmp = 0.0f;
-
-    for (int j = start; j < end; j += get_local_size(0)) {
-        tmp += src0[j];
-    }
-
-    tmp = sub_group_reduce_add(tmp);
-
-    const float mean = tmp / group_size;
-    tmp = 0.0f;
-
-    for (int j = start; j < end; j += get_local_size(0)) {
-        float xi = src0[j] - mean;
-        dst[j] = xi;
-        tmp += xi * xi;
-    }
-
-    tmp = sub_group_reduce_add(tmp);
-
-    const float variance = tmp / group_size;
-    const float scale = 1.0f/sqrt(variance + eps);
-    for (int j = start; j < end; j += get_local_size(0)) {
-        dst[j] *= scale;
+    const int base = get_group_id(0) * group_size;
+    const uint count = min(group_size, ne - base);
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps);
+    for (uint j = base + get_local_id(0); j < base + count; j += get_local_size(0)) {
+        dst[j] = (src0[j] - mean_scale.x) * mean_scale.y;
     }
 }
 
@@ -91,34 +90,15 @@ kernel void kernel_group_norm_mul_add(
         int group_size,
         float eps
 ) {
-    src0 = (global float *)((global char *)src0 + offset0);
-    src1 = (global float *)((global char *)src1 + offset1);
-    src2 = (global float *)((global char *)src2 + offset2);
-    dst  = (global float *)((global char *)dst  + offsetd);
+    src0 = (global float *)((global char *)src0 + offset0) + (ulong)get_group_id(1)*ne;
+    src1 = (global float *)((global char *)src1 + offset1) + (ulong)get_group_id(1)*ne;
+    src2 = (global float *)((global char *)src2 + offset2) + (ulong)get_group_id(1)*ne;
+    dst  = (global float *)((global char *)dst  + offsetd) + (ulong)get_group_id(1)*ne;
 
-    int start = get_group_id(0) * group_size;
-    int end = start + group_size;
-    if (end > ne) {
-        end = ne;
-    }
-
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-
-    for (int j = start + get_local_id(0); j < end; j += get_local_size(0)) {
-        float val = src0[j];
-        sum += val;
-        sum_sq += val*val;
-    }
-
-    sum = sub_group_reduce_add(sum);
-    sum_sq = sub_group_reduce_add(sum_sq);
-
-    const float mean = sum / group_size;
-    const float var = sum_sq / group_size - mean * mean;
-    const float scale = rsqrt(var + eps);
-
-    for (int j = start + get_local_id(0); j < end; j += get_local_size(0)) {
-        dst[j] = ((src0[j] - mean) * scale) * src1[j] + src2[j];
+    const int base = get_group_id(0) * group_size;
+    const uint count = min(group_size, ne - base);
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps);
+    for (uint j = base + get_local_id(0); j < base + count; j += get_local_size(0)) {
+        dst[j] = (src0[j] - mean_scale.x) * mean_scale.y * src1[j] + src2[j];
     }
 }

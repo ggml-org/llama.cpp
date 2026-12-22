@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
 
 // https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L26
@@ -174,6 +175,59 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd }, flags | TENSOR_NOT_REQUIRED);
         }
     }
+}
+
+llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
+        // The NextN/MTP draft head runs dense MLA (no DSA indexer), so the
+        // MTP context uses a plain attention KV cache holding only the
+        // nextn layer(s) - same pattern as the hybrid Qwen3.5 MTP context.
+        llama_kv_cache::layer_filter_cb filter =
+            [&](uint32_t il) { return il >= hparams.n_layer(); };
+
+        return new llama_kv_cache(
+                *this,
+                params.no_alloc,
+                hparams,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                hparams.n_swa,
+                hparams.swa_type,
+                nullptr,
+                filter,
+                nullptr,
+                nullptr);
+    }
+
+    // Main context: DSA cache for the trunk layers only - the nextn
+    // layer(s) are never attended by the trunk graph.
+    llama_kv_cache::layer_filter_cb filter_mla = nullptr;
+    if (hparams.n_layer_nextn > 0) {
+        filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
+    }
+    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_dsa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            filter_mla,
+            filter_lid,
+            nullptr,
+            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
 llama_rope_params llama_model_glm_dsa::get_rope_params_indexer(const llama_cparams & cparams, int il) const {

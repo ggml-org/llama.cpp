@@ -416,8 +416,16 @@ void main() {
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
 
+    // split-K: every k_num-th block, so the masked blocks at the end of a K/V row list are spread over all workgroups
+    uint32_t j_step = 1;
+    if (KV_INTERLEAVE && !USE_SPARSE && p.k_num > 1) {
+        start_j = split_k_index;
+        end_j = CEIL_DIV(KV, Bc);
+        j_step = p.k_num;
+    }
+
     [[dont_unroll]]
-    for (uint32_t j = start_j; j < end_j; ++j) {
+    for (uint32_t j = start_j; j < end_j; j += j_step) {
 
         coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mv = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
         if (MASK_ENABLE && !USE_SPARSE) {

@@ -4,6 +4,39 @@
 // cpy
 //------------------------------------------------------------------------------
 
+// Unflatten dst index once per work item and advance with carry to avoid
+// per-element 64-bit div/mod. Use 32-bit division when the index fits
+static inline uint4 cpy_dst_idx(ulong n, uint ne0, uint ne1, uint ne2) {
+    if (n <= 0xFFFFFFFFul) {
+        const uint m  = (uint)n;
+        const uint q0 = m / ne0;
+        const uint q1 = q0 / ne1;
+        const uint q2 = q1 / ne2;
+        return (uint4)(m - q0*ne0, q0 - q1*ne1, q1 - q2*ne2, q2);
+    }
+    const ulong q0 = n / ne0;
+    const ulong q1 = q0 / ne1;
+    const ulong q2 = q1 / ne2;
+    return (uint4)((uint)(n - q0*ne0), (uint)(q0 - q1*ne1), (uint)(q1 - q2*ne2), (uint)q2);
+}
+
+static inline void cpy_dst_next(private uint4 * i, uint step, uint ne0, uint ne1, uint ne2) {
+    uint c = i->s0 + step;
+    if (c < ne0) { i->s0 = c; return; }
+    uint q = c / ne0; i->s0 = c - q*ne0;
+    c = i->s1 + q;
+    if (c < ne1) { i->s1 = c; return; }
+    q = c / ne1; i->s1 = c - q*ne1;
+    c = i->s2 + q;
+    if (c < ne2) { i->s2 = c; return; }
+    q = c / ne2; i->s2 = c - q*ne2;
+    i->s3 += q;
+}
+
+static inline ulong cpy_dst_off(uint4 i, ulong nb0, ulong nb1, ulong nb2, ulong nb3) {
+    return (ulong)i.s0*nb0 + (ulong)i.s1*nb1 + (ulong)i.s2*nb2 + (ulong)i.s3*nb3;
+}
+
 kernel void kernel_cpy_f16_f16(
         global half * src0,
         ulong offset0,
@@ -33,16 +66,12 @@ kernel void kernel_cpy_f16_f16(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
+    uint4 di = cpy_dst_idx((((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global half * out = (global half *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -76,16 +105,12 @@ kernel void kernel_cpy_f16_f32(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
+    uint4 di = cpy_dst_idx((((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global float * out = (global float *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -118,16 +143,12 @@ kernel void kernel_cpy_f32_f16(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
+    uint4 di = cpy_dst_idx((((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global half * out = (global half *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -160,16 +181,12 @@ kernel void kernel_cpy_f32_f32(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
+    uint4 di = cpy_dst_idx((((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global float * out = (global float *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -216,16 +233,12 @@ kernel void kernel_cpy_f32_f32_pack(
     int i02 = t % ne02;
     int i03 = t / ne02;
 
+    uint4 di = cpy_dst_idx((ulong)row * ne00 + lane, ne0, ne1, ne2);
     for (int i00 = lane; i00 < ne00; i00 += tpr) {
-        const ulong n  = (ulong)row * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global float * out = (global float *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, tpr, ne0, ne1, ne2);
     }
 }
 #endif // GGML_CL_NO_CPY_PACK
@@ -259,16 +272,12 @@ kernel void kernel_cpy_i32_i32(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
+    uint4 di = cpy_dst_idx((((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const int * src = (global int *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
-        global int * out = (global int *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global int * out = (global int *)((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = src[0];
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -326,16 +335,12 @@ kernel void kernel_cpy_i32_f32(
     const ulong i02 = get_group_id(1);
     const ulong i03 = get_group_id(2);
 
+    uint4 di = cpy_dst_idx(((i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const int * src = (global const int *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
-        global float * out = (global float *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global float * out = (global float *) ((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = convert_float(src[0]);
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
 
@@ -369,15 +374,11 @@ kernel void kernel_cpy_f32_i32(
     const ulong i02 = get_group_id(1);
     const ulong i03 = get_group_id(2);
 
+    uint4 di = cpy_dst_idx(((i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0), ne0, ne1, ne2);
     for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
-        const ulong i0 = n % ne0;
-        const ulong i1 = n / ne0 % ne1;
-        const ulong i2 = n / ne0 / ne1 % ne2;
-        const ulong i3 = n / ne0 / ne1 / ne2;
-
         global const float * src = (global const float *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
-        global int * out = (global int *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        global int * out = (global int *) ((global char *) dst + cpy_dst_off(di, nb0, nb1, nb2, nb3));
         out[0] = convert_int_rtz(src[0]);
+        cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }

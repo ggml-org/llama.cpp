@@ -116,3 +116,74 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_tiled(
         dst[row] = total;
     }
 }
+
+// Same layout, launch and arguments as kernel_gemv_noshuffle_q4_k_f32_tiled, with the
+// arithmetic per 32-code sub-block instead of per code:
+//   sum((code*s - m)*y) = s*sum(code*y) - m*sum(y),
+// four codes at a time against one activation float4, and the 12 packed scale bytes read
+// as three words.
+#define T2_BYTE(j) ((((j) < 4 ? s0_ : (j) < 8 ? s1_ : s2_) >> (8 * ((j) & 3))) & 0xFFu)
+#define T2_SUB(IS_, WV_) {                                                                     \
+    uint sd_, sm_;                                                                          \
+    if ((IS_) < 4) { sd_ = T2_BYTE(IS_) & 0x3Fu; sm_ = T2_BYTE((IS_) + 4) & 0x3Fu; }           \
+    else { sd_ = (T2_BYTE((IS_) + 4) & 0x0Fu) | ((T2_BYTE((IS_) - 4) & 0xC0u) >> 2);          \
+           sm_ = ((T2_BYTE((IS_) + 4) >> 4) & 0x0Fu) | ((T2_BYTE(IS_) & 0xC0u) >> 2); }       \
+    const int ab_ = act_base + (IS_) * 8;                                                    \
+    float blk_ = 0.0f, ys_ = 0.0f;                                                          \
+    T2_WORD((WV_).s0, ab_ + 0) T2_WORD((WV_).s1, ab_ + 2)                                       \
+    T2_WORD((WV_).s2, ab_ + 4) T2_WORD((WV_).s3, ab_ + 6)                                       \
+    acc += dval * (float)sd_ * blk_ - dmval * (float)sm_ * ys_; }
+#define T2_WORD(XW_, PX_) {                                                                    \
+    const float4 a0_ = read_imagef(src1, (PX_));                                             \
+    const float4 a1_ = read_imagef(src1, (PX_) + 1);                                         \
+    const uint x_ = (XW_);                                                                    \
+    blk_ += dot(convert_float4((uint4)(x_, x_ >> 4, x_ >> 8, x_ >> 12) & 15u), a0_)        \
+          + dot(convert_float4((uint4)(x_ >> 16, x_ >> 20, x_ >> 24, x_ >> 28) & 15u), a1_);\
+    ys_ += (a0_.x + a0_.y) + (a0_.z + a0_.w) + (a1_.x + a1_.y) + (a1_.z + a1_.w); }
+
+#if defined(ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_gemv_noshuffle_q4_k_f32_tiled2(
+    __global uint4 * src0_q,
+    __global half  * src0_d,
+    __global half  * src0_dm,
+    __global uchar * src0_s,
+    read_only image1d_buffer_t src1,
+    global float * dst,
+    ulong offsetd,
+    int ne00,
+    int ne01
+) {
+    int grp = get_local_id(1);
+    int row = get_global_id(0);
+    int rt  = row / TILE_ROWS;
+    int rit = row % TILE_ROWS;
+    int nb  = ne00 / QK_K;
+
+    float acc = 0.0f;
+    for (int sb = grp; sb < nb; sb += NSUBGROUPS) {
+        const int tile_blk = rt * nb + sb;
+        const float dval  = (float)src0_d [tile_blk * TILE_ROWS + rit];
+        const float dmval = (float)src0_dm[tile_blk * TILE_ROWS + rit];
+        __global const uint * sw = (__global const uint *)(src0_s + (tile_blk * TILE_ROWS + rit) * 12);
+        const uint s0_ = sw[0], s1_ = sw[1], s2_ = sw[2];
+        __global const uint4 * qp = src0_q + (size_t)tile_blk * 8 * TILE_ROWS + rit;
+        const uint4 w0 = qp[0 * TILE_ROWS], w1 = qp[1 * TILE_ROWS], w2 = qp[2 * TILE_ROWS], w3 = qp[3 * TILE_ROWS];
+        const uint4 w4 = qp[4 * TILE_ROWS], w5 = qp[5 * TILE_ROWS], w6 = qp[6 * TILE_ROWS], w7 = qp[7 * TILE_ROWS];
+        const int act_base = sb * 64;
+        T2_SUB(0, w0) T2_SUB(1, w1) T2_SUB(2, w2) T2_SUB(3, w3)
+        T2_SUB(4, w4) T2_SUB(5, w5) T2_SUB(6, w6) T2_SUB(7, w7)
+    }
+
+    local float reduce_lm2[NSUBGROUPS * TILE_ROWS];
+    reduce_lm2[grp * TILE_ROWS + rit] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (grp == 0) {
+        float total = reduce_lm2[0 * TILE_ROWS + rit] + reduce_lm2[1 * TILE_ROWS + rit]
+                    + reduce_lm2[2 * TILE_ROWS + rit] + reduce_lm2[3 * TILE_ROWS + rit];
+        dst = (global float*)((global char*)dst + offsetd);
+        dst[row] = total;
+    }
+}
+

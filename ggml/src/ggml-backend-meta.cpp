@@ -962,6 +962,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
         return ret;
     }
 
+    if (tensor->op == GGML_OP_NONE) {
+        if (tensor->view_src != nullptr) {
+            GGML_ASSERT(view_src_ss != nullptr);
+            return *view_src_ss;
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+
     bool has_none_axis = false;
     bool all_axes_none_or_mirrored = true;
     ggml_backend_meta_split_state single_dev_ss = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
@@ -1003,215 +1011,206 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
 
     ggml_backend_meta_split_state split_state;
     switch (tensor->op) {
-        case GGML_OP_NONE: {
-            if (tensor->view_src != nullptr) {
-                // full-tensor view created with ggml_view_tensor, transparent for the split state
-                GGML_ASSERT(view_src_ss != nullptr);
-                split_state = *view_src_ss;
-            } else {
-                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-            }
+        case GGML_OP_DUP: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
         } break;
-            case GGML_OP_DUP: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_ADD:
-            case GGML_OP_ADD_ID: {
-                split_state = handle_bin_bcast(src_ss);
-            } break;
-            case GGML_OP_ACC: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SUB:
-            case GGML_OP_MUL:
-            case GGML_OP_DIV: {
-                split_state = handle_bin_bcast(src_ss);
-            } break;
-            case GGML_OP_SQR:
-            case GGML_OP_SQRT:
-            case GGML_OP_LOG:
-            case GGML_OP_SIN:
-            case GGML_OP_COS: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_SUM: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SUM_ROWS:
-            case GGML_OP_CUMSUM:
-            case GGML_OP_MEAN:
-            case GGML_OP_ARGMAX:
-            case GGML_OP_COUNT_EQUAL: {
-                split_state = handle_per_row(src_ss);
-            } break;
-            case GGML_OP_REPEAT:
-            case GGML_OP_REPEAT_BACK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_CONCAT: {
-                split_state = handle_concat(src_ss);
-            } break;
-            case GGML_OP_SILU_BACK:
-            case GGML_OP_SIGMOID_BACK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_NORM:
-            case GGML_OP_RMS_NORM:
-            case GGML_OP_RMS_NORM_BACK:
-            case GGML_OP_GROUP_NORM:
-            case GGML_OP_L2_NORM: {
-                split_state = handle_per_row(src_ss);
-            } break;
-            case GGML_OP_MUL_MAT:
-            case GGML_OP_MUL_MAT_ID: {
-                split_state = handle_mul_mat(src_ss);
-            } break;
-            case GGML_OP_OUT_PROD: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SCALE: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_SET: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_CPY: {
-                split_state = handle_cpy(src_ss);
-            } break;
-            case GGML_OP_CONT:
-            case GGML_OP_RESHAPE: {
-                split_state = handle_reshape(src_ss);
-            } break;
-            case GGML_OP_VIEW: {
-                split_state = handle_view(src_ss);
-            } break;
-            case GGML_OP_PERMUTE: {
-                split_state = handle_permute(src_ss);
-            } break;
-            case GGML_OP_TRANSPOSE: {
-                split_state = handle_transpose(src_ss);
-            } break;
-            case GGML_OP_GET_ROWS: {
-                split_state = handle_get_rows(src_ss);
-            } break;
-            case GGML_OP_GET_ROWS_BACK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SET_ROWS: {
-                split_state = handle_set_rows(src_ss);
-            } break;
-            case GGML_OP_DIAG: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SOFT_MAX:
-            case GGML_OP_SOFT_MAX_BACK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_ROPE: {
-                split_state = handle_rope(src_ss);
-            } break;
-            case GGML_OP_ROPE_BACK: {
-                split_state = handle_rope(src_ss);
-            } break;
-            case GGML_OP_CLAMP: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_CONV_TRANSPOSE_1D:
-            case GGML_OP_IM2COL:
-            case GGML_OP_IM2COL_BACK:
-            case GGML_OP_IM2COL_3D:
-            case GGML_OP_CONV_2D:
-            case GGML_OP_CONV_3D:
-            case GGML_OP_CONV_2D_DW:
-            case GGML_OP_CONV_TRANSPOSE_2D:
-            case GGML_OP_POOL_1D:
-            case GGML_OP_POOL_2D:
-            case GGML_OP_POOL_2D_BACK:
-            case GGML_OP_UPSCALE: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_PAD: {
-                split_state = handle_pad(src_ss);
-            } break;
-            case GGML_OP_PAD_REFLECT_1D:
-            case GGML_OP_ROLL: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_ARANGE: {
-                // no sources, every device computes the full range
-                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-            } break;
-            case GGML_OP_TIMESTEP_EMBEDDING: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_ARGSORT:
-            case GGML_OP_TOP_K: {
-                split_state = handle_per_row(src_ss);
-            } break;
-            case GGML_OP_LEAKY_RELU: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_TRI: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_FILL: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_FLASH_ATTN_EXT: {
-                split_state = handle_flash_attn_ext(src_ss);
-            } break;
-            case GGML_OP_FLASH_ATTN_BACK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_SSM_CONV: {
-                split_state = handle_ssm_conv(src_ss);
-            } break;
-            case GGML_OP_SSM_SCAN:
-            case GGML_OP_WIN_PART:
-            case GGML_OP_WIN_UNPART:
-            case GGML_OP_GET_REL_POS:
-            case GGML_OP_ADD_REL_POS:
-            case GGML_OP_RWKV_WKV6:
-            case GGML_OP_GATED_LINEAR_ATTN:
-            case GGML_OP_RWKV_WKV7:
-            case GGML_OP_SOLVE_TRI: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_GATED_DELTA_NET: {
-                split_state = handle_gated_delta_net(src_ss);
-            } break;
-            case GGML_OP_LIGHTNING_INDEXER: {
-                split_state = handle_lightning_indexer(src_ss);
-            } break;
-            case GGML_OP_DSV4_HC_COMB:
-            case GGML_OP_DSV4_HC_PRE:
-            case GGML_OP_DSV4_HC_POST:
-            case GGML_OP_TOP_K_MASK: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_UNARY: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            case GGML_OP_MAP_CUSTOM1:
-            case GGML_OP_MAP_CUSTOM2:
-            case GGML_OP_MAP_CUSTOM3:
-            case GGML_OP_CUSTOM: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_CROSS_ENTROPY_LOSS:
-            case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
-                split_state = handle_per_row(src_ss);
-            } break;
-            case GGML_OP_OPT_STEP_ADAMW:
-            case GGML_OP_OPT_STEP_SGD:
-            case GGML_OP_GLU: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ false);
-            } break;
-            default: {
-                GGML_ABORT("ggml op not implemented: %s", ggml_op_name(tensor->op));
-                split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
-            } break;
-        }
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID: {
+            split_state = handle_bin_bcast(src_ss);
+        } break;
+        case GGML_OP_ACC: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV: {
+            split_state = handle_bin_bcast(src_ss);
+        } break;
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_LOG:
+        case GGML_OP_SIN:
+        case GGML_OP_COS: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_SUM: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_CUMSUM:
+        case GGML_OP_MEAN:
+        case GGML_OP_ARGMAX:
+        case GGML_OP_COUNT_EQUAL: {
+            split_state = handle_per_row(src_ss);
+        } break;
+        case GGML_OP_REPEAT:
+        case GGML_OP_REPEAT_BACK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_CONCAT: {
+            split_state = handle_concat(src_ss);
+        } break;
+        case GGML_OP_SILU_BACK:
+        case GGML_OP_SIGMOID_BACK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_RMS_NORM_BACK:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_L2_NORM: {
+            split_state = handle_per_row(src_ss);
+        } break;
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID: {
+            split_state = handle_mul_mat(src_ss);
+        } break;
+        case GGML_OP_OUT_PROD: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SCALE: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_SET: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_CPY: {
+            split_state = handle_cpy(src_ss);
+        } break;
+        case GGML_OP_CONT:
+        case GGML_OP_RESHAPE: {
+            split_state = handle_reshape(src_ss);
+        } break;
+        case GGML_OP_VIEW: {
+            split_state = handle_view(src_ss);
+        } break;
+        case GGML_OP_PERMUTE: {
+            split_state = handle_permute(src_ss);
+        } break;
+        case GGML_OP_TRANSPOSE: {
+            split_state = handle_transpose(src_ss);
+        } break;
+        case GGML_OP_GET_ROWS: {
+            split_state = handle_get_rows(src_ss);
+        } break;
+        case GGML_OP_GET_ROWS_BACK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SET_ROWS: {
+            split_state = handle_set_rows(src_ss);
+        } break;
+        case GGML_OP_DIAG: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_SOFT_MAX_BACK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_ROPE: {
+            split_state = handle_rope(src_ss);
+        } break;
+        case GGML_OP_ROPE_BACK: {
+            split_state = handle_rope(src_ss);
+        } break;
+        case GGML_OP_CLAMP: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+        case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_BACK:
+        case GGML_OP_IM2COL_3D:
+        case GGML_OP_CONV_2D:
+        case GGML_OP_CONV_3D:
+        case GGML_OP_CONV_2D_DW:
+        case GGML_OP_CONV_TRANSPOSE_2D:
+        case GGML_OP_POOL_1D:
+        case GGML_OP_POOL_2D:
+        case GGML_OP_POOL_2D_BACK:
+        case GGML_OP_UPSCALE: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_PAD: {
+            split_state = handle_pad(src_ss);
+        } break;
+        case GGML_OP_PAD_REFLECT_1D:
+        case GGML_OP_ROLL: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_ARANGE: {
+            // no sources, every device computes the full range
+            split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        } break;
+        case GGML_OP_TIMESTEP_EMBEDDING: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K: {
+            split_state = handle_per_row(src_ss);
+        } break;
+        case GGML_OP_LEAKY_RELU: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_TRI: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_FILL: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_FLASH_ATTN_EXT: {
+            split_state = handle_flash_attn_ext(src_ss);
+        } break;
+        case GGML_OP_FLASH_ATTN_BACK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_SSM_CONV: {
+            split_state = handle_ssm_conv(src_ss);
+        } break;
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_WIN_PART:
+        case GGML_OP_WIN_UNPART:
+        case GGML_OP_GET_REL_POS:
+        case GGML_OP_ADD_REL_POS:
+        case GGML_OP_RWKV_WKV6:
+        case GGML_OP_GATED_LINEAR_ATTN:
+        case GGML_OP_RWKV_WKV7:
+        case GGML_OP_SOLVE_TRI: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_GATED_DELTA_NET: {
+            split_state = handle_gated_delta_net(src_ss);
+        } break;
+        case GGML_OP_LIGHTNING_INDEXER: {
+            split_state = handle_lightning_indexer(src_ss);
+        } break;
+        case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_TOP_K_MASK: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_UNARY: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+        } break;
+        case GGML_OP_CROSS_ENTROPY_LOSS:
+        case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
+            split_state = handle_per_row(src_ss);
+        } break;
+        case GGML_OP_OPT_STEP_ADAMW:
+        case GGML_OP_OPT_STEP_SGD:
+        case GGML_OP_GLU: {
+            split_state = handle_generic(src_ss, /*scalar_only =*/ false);
+        } break;
+        default: {
+            GGML_ABORT("ggml op not implemented: %s", ggml_op_name(tensor->op));
+            split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+        } break;
+    }
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         bool first_src_split_by_axis = true;
 
@@ -1343,6 +1342,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
         const bool is_leaf = (ggml_nelements(cur) == 0) ||
                 (ggml_backend_buffer_get_usage(cur->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && cur->view_src == nullptr);
 
+        // Scheduler alloc_dep views use src[] for dummy dependencies.
+        const int n_src = cur->op == GGML_OP_NONE ? 0 : GGML_MAX_SRC;
         if (!item.expanded && !is_leaf) {
             stack.back().expanded = true;
             if (cur->op == GGML_OP_NONE && cur->view_src != nullptr) {
@@ -1351,7 +1352,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
                     stack.push_back({cur->view_src, item.assume_sync, false});
                 }
             }
-            for (int i = GGML_MAX_SRC - 1; i >= 0; i--) {
+            for (int i = n_src - 1; i >= 0; i--) {
                 const ggml_tensor * src = cur->src[i];
                 if (src == nullptr || src == cur) {
                     continue;
@@ -1369,8 +1370,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
         std::vector<ggml_backend_meta_split_state> src_ss;
         const ggml_backend_meta_split_state * view_src_ss_ptr = nullptr;
         if (!is_leaf) {
-            src_ss.assign(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
-            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            src_ss.assign(n_src, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
+            for (int i = 0; i < n_src; i++) {
                 if (cur->src[i] == nullptr || cur->src[i] == cur) {
                     continue;
                 }
@@ -1398,7 +1399,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
         if (buf_ctx->debug > 0) {
             const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(cur->buffer);
             std::string srcs_info;
-            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            for (int i = 0; i < n_src; i++) {
                 if (cur->src[i] == nullptr || cur->src[i] == cur) {
                     continue;
                 }
@@ -1593,6 +1594,25 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
             if (ne_sum == 0) {
                 simple_tensors[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
+    }
+
+    if (tensor->extra != nullptr) {
+        // - ggml_tensor::extra can hold arbitrary data
+        // - the CUDA backend stores a pointer to a scratch tensor
+        // - this is NOT the case in general so casting ggml_tensor::extra is also not valid in general
+        // - however, because stc.simple_tensors only uses valid pointers as keys this is safe to do here
+        auto it = stc.simple_tensors.find((const ggml_tensor *) tensor->extra);
+        if (it != stc.simple_tensors.end()) {
+            const ggml_tensor * extra_meta = (const ggml_tensor *) tensor->extra;
+            for (size_t j = 0; j < n_simple_bufs; j++) {
+                if (simple_tensors[j]->extra == nullptr) {
+                    simple_tensors[j]->extra = it->second[j];
+                    if (extra_meta->extra == tensor && it->second[j]->extra == nullptr) {
+                        it->second[j]->extra = simple_tensors[j];
+                    }
+                }
             }
         }
     }
@@ -2553,13 +2573,30 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
                 //     its compute flag disabled and thus gets its data zeroed out.
-                // If the AllReduce is delayed then the nodes until that point also need to have their compute flag disabled.
+                // If the AllReduce is delayed then the dependent nodes until that point also need to have their compute flag disabled,
+                //     while unrelated nodes skipped over by get_i_delayed must keep their compute flag intact.
                 if (i_delayed > i) {
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
                         if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            std::set<const ggml_tensor *> disabled;
+                            disabled.insert(bcj.nodes[i]);
                             for (int ii = i + 1; ii <= i_delayed; ii++) {
-                                bcj.nodes[ii]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                ggml_tensor * node_ii = bcj.nodes[ii];
+                                if ((node_ii->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                    disabled.insert(node_ii);
+                                    continue;
+                                }
+                                bool depends = node_ii->view_src != nullptr && disabled.count(node_ii->view_src);
+                                for (int s = 0; !depends && s < GGML_MAX_SRC; s++) {
+                                    if (node_ii->src[s] != nullptr && disabled.count(node_ii->src[s])) {
+                                        depends = true;
+                                    }
+                                }
+                                if (depends) {
+                                    node_ii->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                    disabled.insert(node_ii);
+                                }
                             }
                         }
                     }
@@ -2820,6 +2857,29 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_graph_optimize(
+        ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if (n_backends == 0) {
+        return;
+    }
+
+    ggml_backend_t simple_0 = ggml_backend_meta_simple_backend(backend, 0);
+    auto graph_optimize_0 = simple_0->iface.graph_optimize;
+    if (graph_optimize_0 == nullptr) {
+        return;
+    }
+
+    for (size_t j = 1; j < n_backends; j++) {
+        if (ggml_backend_meta_simple_backend(backend, j)->iface.graph_optimize != graph_optimize_0) {
+            return;
+        }
+    }
+
+    graph_optimize_0(simple_0, cgraph, params);
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2836,7 +2896,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

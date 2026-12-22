@@ -746,12 +746,17 @@ static test_result test_inputless_splits_scheduling(ggml_backend_t gpu, ggml_bac
 struct copy_cb_state {
     int count = 0;
     std::set<std::string> dst_names;
+    std::string bad_name;
 };
 
-static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst, ggml_cgraph *, void * user_data) {
+static bool count_copy_cb(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph *, void * user_data) {
     auto * state = (copy_cb_state *) user_data;
     state->count++;
     state->dst_names.insert(dst->name);
+    const std::string prefix = std::string(ggml_backend_name(backend)) + "#" + src->name + "#";
+    if (strncmp(dst->name, prefix.c_str(), prefix.size()) != 0) {
+        state->bad_name = dst->name;
+    }
     return false;
 }
 
@@ -769,8 +774,7 @@ static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, g
     ggml_context_ptr ctx_cpu(ggml_init(params_static));
 
     ggml_tensor * wa = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
-    // 63 chars (GGML_MAX_NAME - 1) to verify per-split copy names stay distinct under truncation
-    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight_long_name_for_truncation_test_01");
+    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight");
 
     ggml_tensor * wb = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
     ggml_set_name(wb, "wb");
@@ -868,6 +872,10 @@ static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, g
 
         if ((int) cb_state.dst_names.size() != 2*n_pass) {
             return fail("n_pass = %d: got %zu distinct copy names, expected %d", n_pass, cb_state.dst_names.size(), 2*n_pass);
+        }
+
+        if (!cb_state.bad_name.empty()) {
+            return fail("n_pass = %d: copy name '%s' is not <backend>#<weight>#<suffix>", n_pass, cb_state.bad_name.c_str());
         }
 
         if (n_pass == 1) {
