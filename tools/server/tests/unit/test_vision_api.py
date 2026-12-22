@@ -281,6 +281,22 @@ def test_vision_embeddings_oai_content():
     assert data[0]["embedding"] != data[2]["embedding"]
 
 
+def test_vision_embeddings_spec_without_draft_model():
+    global server
+    server.server_embeddings = True
+    server.pooling = 'mean'
+    server.n_batch = 512
+    # with non-causal attention, the image embeddings are in the same batch as the text tokens
+    server.override_kv = "gemma3.attention.causal=bool:false"
+    server.spec_type = "ngram-mod"
+    server.start()
+    res = server.make_request("POST", "/v1/embeddings", data={
+        "input": {JSON_PROMPT_STRING_KEY: "What is this: <__media__>\n", JSON_MULTIMODAL_KEY: [get_img_url("IMG_BASE64_0")]},
+    })
+    assert res.status_code == 200
+    assert any(v != 0 for v in res.body["data"][0]["embedding"])
+
+
 @pytest.mark.parametrize("allow_private", [False, True])
 def test_vision_image_url_private_address(allow_private: bool):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
