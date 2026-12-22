@@ -53,10 +53,10 @@ struct tiled_tile_src0 {
     static constexpr int NB_MAX = TILED_TILE_K / 16; // max subblocks per 256-elem block
 
     alignas(64) uint8_t q[TILED_TILE_ROWS * TILED_TILE_K]; // unsigned quants, widened to uint8
-    float    d[TILED_TILE_ROWS];  // One d from each input block, widened to f32
-    float    dmin[TILED_TILE_ROWS]; // dmin from each input block (if applicable), widened to F32
-    int32_t   scales[TILED_TILE_ROWS * NB_MAX];  // per-subblock scale, stored as int32_t
-    int32_t   mins[TILED_TILE_ROWS * NB_MAX];    // per-subblock min, used when HAS_MIN
+    float   d[TILED_TILE_ROWS];            // One d from each input block, widened to f32
+    float   dmin[TILED_TILE_ROWS];         // dmin from each input block (if applicable), widened to F32
+    int32_t scales[TILED_TILE_ROWS * NB_MAX];  // per-subblock scale, stored as int32_t
+    int32_t mins[TILED_TILE_ROWS * NB_MAX];    // per-subblock min, used when HAS_MIN
 };
 
 // src1 tile: built from q8_K (wdata)
