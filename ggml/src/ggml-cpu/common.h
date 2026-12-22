@@ -4,10 +4,54 @@
 #include "traits.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ops.h"
 #include "simd-mappings.h"
+
+#include <limits.h>
 
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
+
+#define GGML_LI_TILE_Q      64
+#define GGML_LI_TILE_KV     32
+#define GGML_LI_MIN_KV_TILE 16
+#define GGML_LI_MIN_TILE_M   8
+
+static inline bool ggml_li_can_tile(int64_t n_embd, int64_t n_head, int64_t n_tokens, int64_t n_kv) {
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+    // RVV simd_gemm indexes the K tile with int arithmetic.
+    return n_embd > 0 && n_embd <= INT_MAX / GGML_LI_TILE_KV
+        && n_head > 0 && n_head <= GGML_LI_TILE_Q
+        && n_tokens > 0 && n_kv >= GGML_LI_MIN_KV_TILE
+        && (n_tokens >= GGML_LI_MIN_TILE_M || n_tokens * n_head >= GGML_LI_MIN_TILE_M);
+#else
+    GGML_UNUSED(n_embd);
+    GGML_UNUSED(n_head);
+    GGML_UNUSED(n_tokens);
+    GGML_UNUSED(n_kv);
+    return false;
+#endif // defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE)
+}
+
+static inline uint64_t ggml_li_tiled_work_floats(int64_t n_embd) {
+    return (uint64_t) (GGML_LI_TILE_KV + GGML_LI_TILE_Q + 1) * (uint64_t) n_embd +
+           (uint64_t) GGML_LI_TILE_Q * (uint64_t) GGML_LI_TILE_KV;
+}
+
+static inline bool ggml_li_tiled_work_bytes(int64_t n_embd, int n_tasks, size_t * out_bytes) {
+    if (n_embd <= 0 || n_embd > INT_MAX / GGML_LI_TILE_KV || n_tasks <= 0) {
+        return false;
+    }
+
+    const uint64_t floats = ggml_li_tiled_work_floats(n_embd);
+    const uint64_t padded_floats = floats + CACHE_LINE_SIZE_F32;
+    if (padded_floats > (uint64_t) (SIZE_MAX / sizeof(float)) / (uint64_t) n_tasks) {
+        return false;
+    }
+
+    *out_bytes = (size_t) floats * sizeof(float) * (size_t) n_tasks;
+    return true;
+}
 
 #ifdef __cplusplus
 
