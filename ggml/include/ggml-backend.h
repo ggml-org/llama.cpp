@@ -246,6 +246,124 @@ extern "C" {
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
 
     //
+    // Backend repacking contract
+    //
+    // Backends may expose one or more hardware-optimized weight buffer types via
+    // `ggml_backend_dev_get_extra_bufts` and describe their layout / async transform
+    // capabilities by exporting `"ggml_backend_repack_get_iface"` through
+    // `ggml_backend_reg_get_proc_address`.
+    //
+    // Invariants for repack buffer types:
+    //   1. Sizing: `ggml_backend_buft_get_alloc_size(buft, tensor)` returns the exact
+    //      storage size required for the repacked tensor (>= ggml_nbytes(tensor)) and
+    //      must match `ggml_backend_repack_info::alloc_bytes`.
+    //   2. 3D slice independence: when `GGML_BACKEND_REPACK_CAP_SLICE_NE2` is set,
+    //      3D tensors [K, N, E] (e.g. MoE experts) are repacked independently per
+    //      `ne[2]` slice with constant stride `slice_bytes`, enabling dynamic partial
+    //      slot updates (such as MoE cache fills) without repacking untouched slices.
+    //   3. Canonical readback: when `GGML_BACKEND_REPACK_CAP_UNPACK` is set,
+    //      `ggml_backend_tensor_get` and `ggml_backend_tensor_unpack(_slices)_async`
+    //      reconstruct canonical ggml layout bytes.
+    //   4. Two-phase / pipelined loading:
+    //      - Pipelined path: upload canonical bytes to a staging tensor and call
+    //        `ggml_backend_tensor_repack(_slices)_async` so hardware repacks directly
+    //        on `backend`'s queue/stream.
+    //      - Chunked path: write raw canonical bytes via `set_tensor` /
+    //        `set_tensor_async` (including non-zero chunk offsets) and commit with
+    //        `ggml_backend_buffer_repack_finalize_async` or
+    //        `ggml_backend_tensor_repack_finalize_async`.
+    //   5. Zero-fill semantics: when `GGML_BACKEND_REPACK_CAP_ZERO_IS_ZERO` is set,
+    //      zeroing a tensor or slice with `0x00` bytes represents numeric zeros in
+    //      the repacked layout.
+    //
+
+    enum ggml_backend_repack_caps {
+        GGML_BACKEND_REPACK_CAP_NONE              = 0,
+        // buffer type holds a backend-specific repacked weight layout
+        GGML_BACKEND_REPACK_CAP_REPACK            = 1 << 0,
+        // repacking/unpacking runs asynchronously on backend hardware (e.g. CUDA/Metal/Vulkan compute)
+        GGML_BACKEND_REPACK_CAP_HW_ASYNC          = 1 << 1,
+        // supports canonical unpack via get_tensor / unpack_async
+        GGML_BACKEND_REPACK_CAP_UNPACK            = 1 << 2,
+        // 3D tensors [K, N, E] are packed independently per ne[2] slice with fixed stride
+        GGML_BACKEND_REPACK_CAP_SLICE_NE2         = 1 << 3,
+        // accepts chunked raw set_tensor(_async) writes committed via finalize_async
+        GGML_BACKEND_REPACK_CAP_DEFERRED_FINALIZE = 1 << 4,
+        // all-zero bytes (0x00) represent numeric zeros in the repacked layout
+        GGML_BACKEND_REPACK_CAP_ZERO_IS_ZERO      = 1 << 5,
+    };
+
+    struct ggml_backend_repack_info {
+        // backend-defined non-zero layout identifier (0 = canonical / not repacked)
+        uint32_t layout_id;
+        // bitmask of enum ggml_backend_repack_caps applicable to this tensor
+        uint32_t caps;
+        // total bytes required for the repacked tensor (matches buft->get_alloc_size)
+        size_t alloc_bytes;
+        // bytes per ne[2] slice when SLICE_NE2 is set (0 otherwise)
+        size_t slice_bytes;
+        // optional human-readable layout name for diagnostics/logging (may be NULL)
+        const char * layout_name;
+    };
+
+    struct ggml_backend_repack_i {
+        // initialize to sizeof(struct ggml_backend_repack_i)
+        size_t struct_size;
+
+        // bitmask of enum ggml_backend_repack_caps supported by `buft` (0 if not a repack buft)
+        uint32_t (*buft_get_caps)(ggml_backend_buffer_type_t buft);
+
+        // query repacked layout details for `tensor` in `buft`;
+        // returns true and fills `*info` (with layout_id != 0) if `buft` repacks `tensor`
+        bool (*buft_get_info)(
+            ggml_backend_buffer_type_t        buft,
+            const struct ggml_tensor *        tensor,
+            struct ggml_backend_repack_info * info);
+
+        // (optional) asynchronously repack canonical `src` into repacked `dst` on `backend`.
+        // Pass slice_start == 0, n_slices == 0 for the full tensor; otherwise repacks `n_slices`
+        // canonical slices from `src` (ne[2] == n_slices) into dst[..., slice_start : slice_start + n_slices].
+        enum ggml_status (*repack_async)(
+            ggml_backend_t             backend,
+            const struct ggml_tensor * src,
+            struct ggml_tensor *       dst,
+            int64_t                    slice_start,
+            int64_t                    n_slices);
+
+        // (optional) asynchronously unpack repacked `src` into canonical `dst` on `backend`.
+        // Pass slice_start == 0, n_slices == 0 for the full tensor; otherwise unpacks
+        // src[..., slice_start : slice_start + n_slices] into `dst` (ne[2] == n_slices).
+        enum ggml_status (*unpack_async)(
+            ggml_backend_t             backend,
+            const struct ggml_tensor * src,
+            struct ggml_tensor *       dst,
+            int64_t                    slice_start,
+            int64_t                    n_slices);
+
+        // (optional) commit raw canonical bytes written via set_tensor(_async) into repacked layout.
+        // If `tensor == NULL`, finalizes all pending tensors in `buffer`.
+        enum ggml_status (*finalize_async)(
+            ggml_backend_t        backend,
+            ggml_backend_buffer_t buffer,
+            struct ggml_tensor *  tensor);
+    };
+
+    // Proc address name: "ggml_backend_repack_get_iface"
+    typedef const struct ggml_backend_repack_i * (*ggml_backend_repack_get_iface_t)(void);
+
+    GGML_API uint32_t         ggml_backend_buft_repack_caps            (ggml_backend_buffer_type_t buft);
+    GGML_API bool             ggml_backend_buft_is_repack              (ggml_backend_buffer_type_t buft);
+    GGML_API bool             ggml_backend_buft_get_repack_info        (ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, struct ggml_backend_repack_info * info);
+
+    GGML_API enum ggml_status ggml_backend_tensor_repack_async         (ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API enum ggml_status ggml_backend_tensor_repack_slices_async  (ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, int64_t slice_start, int64_t n_slices);
+    GGML_API enum ggml_status ggml_backend_tensor_unpack_async         (ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API enum ggml_status ggml_backend_tensor_unpack_slices_async  (ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, int64_t slice_start, int64_t n_slices);
+
+    GGML_API enum ggml_status ggml_backend_buffer_repack_finalize_async(ggml_backend_t backend, ggml_backend_buffer_t buffer);
+    GGML_API enum ggml_status ggml_backend_tensor_repack_finalize_async(ggml_backend_t backend, struct ggml_tensor * tensor);
+
+    //
     // Backend registry
     //
 
