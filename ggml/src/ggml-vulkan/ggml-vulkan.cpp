@@ -2295,9 +2295,9 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
-vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, const std::string & epilogue, size_t n_slots) {
+vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     vk_compiled_shader result;
-    ggml_vk_compile_shader_variant(size, data, epilogue.data(), epilogue.size(), n_slots,
+    ggml_vk_compile_shader_variant(size, data, optimize, epilogue.data(), epilogue.size(), n_slots,
         [](void * user, const uint32_t * words, size_t count, const char * error) {
             auto & out = *static_cast<vk_compiled_shader *>(user);
             if (error) {
@@ -2319,7 +2319,7 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
 }
 
 // Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
-static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data) {
+static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
     struct entry {
         std::once_flag once;
         vk_compiled_shader shader;
@@ -2329,9 +2329,9 @@ static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char 
     entry * e;
     {
         std::lock_guard<std::mutex> guard(mutex);
-        e = &cache[std::string(data, size)];
+        e = &cache[std::string(data, size) + (optimize ? '1' : '0')];
     }
-    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data); });
+    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize); });
     return e->shader;
 }
 
@@ -5350,7 +5350,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (has_claimed_task) {
         auto & task = claimed_task;
         const std::string recipe = ggml_vk_shader_recipe(device, task.shader_size, task.shader_data);
-        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data());
+        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
         if (shader.spirv.empty()) {
             GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
         }
@@ -5599,6 +5599,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         // Qualcomm's proprietary driver miscompiles unpack8()/pack32() on 8-bit vectors, see types.glsl
         const char * avoid_8bit = getenv("GGML_VK_AVOID_8BIT_VECTORS");
         device->avoid_8bit_vectors = avoid_8bit ? strcmp(avoid_8bit, "0") != 0 : device->driver_id == vk::DriverId::eQualcommProprietary;
+
+        // On the NVIDIA driver, spirv-opt makes almost no shader faster but takes most of the compile time.
+        // Other drivers were not measured, so they keep it.
+        // GGML_VK_SPIRV_OPT=0 or 1 overrides the default.
+        const char * spirv_opt_env = getenv("GGML_VK_SPIRV_OPT");
+        device->spirv_opt = spirv_opt_env ? atoi(spirv_opt_env) != 0 : device->driver_id != vk::DriverId::eNvidiaProprietary;
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
