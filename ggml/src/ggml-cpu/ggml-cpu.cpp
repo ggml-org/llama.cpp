@@ -1,7 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
-#include "tiled/tiled.h"
+#include "tiled.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"

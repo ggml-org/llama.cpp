@@ -14,7 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
-#include "tiled/tiled.h"
+#include "tiled.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
