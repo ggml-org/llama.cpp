@@ -155,7 +155,7 @@
 		"unist-util-visit": "5.1.0",
 		"uuid": "13.0.2",
 		"vaul-svelte": "1.0.0-next.7",
-		"vite": "8.3.6",
+		"vite": "8.3.7",
 		"vite-plugin-devtools-json": "1.1.2",
 		"vitest": "4.1.12",
 		"vitest-browser-svelte": "2.1.1"
