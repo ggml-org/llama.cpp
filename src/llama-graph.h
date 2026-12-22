@@ -862,7 +862,7 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
-// reduced draft LM head, see llama_context_params::vocab_subset (tensors owned by llama_context)
+// reduced draft LM head, see llama_set_vocab_subset (tensors owned by llama_context)
 struct llama_vocab_subset {
     std::map<const ggml_tensor *, ggml_tensor *> heads; // head -> copy of its listed rows, in the type of the head
 

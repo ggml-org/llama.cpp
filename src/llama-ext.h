@@ -165,3 +165,6 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// draft contexts: the LM head computes only these ids and the end-of-generation ids, others get -inf before any final logit softcap; n_ids = 0 restores the full head; false if the head cannot be reduced (the full head is used)
+LLAMA_API bool llama_set_vocab_subset(struct llama_context * ctx, const llama_token * ids, size_t n_ids);

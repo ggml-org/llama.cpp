@@ -136,6 +136,10 @@ struct llama_context {
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
+
+    // reduced draft LM head, see llama_set_vocab_subset()
+    bool set_vocab_subset(const llama_token * ids, size_t n_ids);
+
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 

@@ -1,5 +1,6 @@
-// tests the reduced draft LM head (llama_context_params::vocab_subset) against the full head on a small random model
+// tests the reduced draft LM head (llama_set_vocab_subset) against the full head on a small random model
 
+#include "../src/llama-ext.h" // llama_set_vocab_subset
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "llama.h"
@@ -66,25 +67,34 @@ static int run(llama_model * model, const char * name, const std::vector<llama_t
     cparams.n_threads_batch = 4;
 
     llama_context * ctx_full = llama_init_from_model(model, cparams);
-    cparams.vocab_subset   = list.data();
-    cparams.n_vocab_subset = list.size();
     llama_context * ctx_list = llama_init_from_model(model, cparams);
-    if (ctx_full == nullptr || ctx_list == nullptr) {
-        fprintf(stderr, "%s: %s: failed to create the contexts\n", __func__, name);
+    if (ctx_full == nullptr || ctx_list == nullptr || llama_set_vocab_subset(ctx_list, list.data(), list.size()) == computed.empty()) {
+        fprintf(stderr, "%s: %s: failed to set up the contexts\n", __func__, name);
         return 1;
     }
 
     int n_fail = 0;
 
-    // a batch with no outputs, a batch with several outputs and a batch with one output
+    // a batch with no outputs, a batch with several outputs and a batch with one output, then the full head (n_ids = 0), then another list replaced by this one
     const std::vector<std::vector<bool>> steps = {
         std::vector<bool>(8, false),
         std::vector<bool>(16, true),
         { true },
+        std::vector<bool>(4, true),
+        std::vector<bool>(4, true),
     };
 
+    const std::vector<llama_token> other = { 1, 2, 3 };
+
     llama_pos pos = 0;
-    for (const auto & outputs : steps) {
+    for (size_t s = 0; s < steps.size(); ++s) {
+        const auto & outputs = steps[s];
+        if ((s == 3 && !llama_set_vocab_subset(ctx_list, nullptr, 0)) ||
+            (s == 4 && (!llama_set_vocab_subset(ctx_list, other.data(), other.size()) ||
+                        llama_set_vocab_subset(ctx_list, list.data(), list.size()) == computed.empty()))) {
+            fprintf(stderr, "%s: %s: failed to change the list\n", __func__, name);
+            return n_fail + 1;
+        }
         llama_batch_ext_ptr batch_full(llama_batch_ext_init(ctx_full));
         llama_batch_ext_ptr batch_list(llama_batch_ext_init(ctx_list));
         for (size_t i = 0; i < outputs.size(); ++i) {
@@ -110,8 +120,8 @@ static int run(llama_model * model, const char * name, const std::vector<llama_t
             const float * part = llama_get_logits_ith(ctx_list, (int32_t) i);
 
             for (int32_t t = 0; t < n_vocab; ++t) {
-                // listed ids match the full head, the others are exactly -inf
-                const bool want = computed.empty() || computed.count(t);
+                // listed ids (every id after n_ids = 0) match the full head, the others are exactly -inf
+                const bool want = s == 3 || computed.empty() || computed.count(t);
                 const bool ok   = want ? std::fabs(part[t] - full[t]) <= 1e-3f*(1.0f + std::fabs(full[t])) : part[t] == -INFINITY;
                 if (!ok) {
                     fprintf(stderr, "%s: %s: token %d (%s): logit %f, full head %f\n", __func__, name, t, want ? "listed" : "not listed", part[t], full[t]);

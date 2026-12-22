@@ -558,19 +558,6 @@ llama_context::llama_context(
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
-    // reduced LM head, must exist before the graph is reserved
-    if (!hparams.vocab_only && params.vocab_subset != nullptr && params.n_vocab_subset > 0) {
-        try {
-            vocab_subset_init(params.vocab_subset, params.n_vocab_subset);
-        } catch (const std::exception & e) {
-            // e.g. out of memory or an id outside the vocabulary, the draft still works with the full head
-            LLAMA_LOG_WARN("%s: vocab_subset: %s, using the full LM head\n", __func__, e.what());
-            vocab_subset.reset();
-            vocab_subset_bufs.clear();
-            vocab_subset_ctxs.clear();
-        }
-    }
-
     // init backends
     if (!hparams.vocab_only) {
         LLAMA_LOG_DEBUG("%s: enumerating backends\n", __func__);
@@ -3122,6 +3109,34 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
+bool llama_context::set_vocab_subset(const llama_token * ids, size_t n_ids) {
+    if (model.hparams.vocab_only) {
+        return false;
+    }
+
+    // a pending graph may still read the current reduced head
+    synchronize();
+
+    vocab_subset.reset();
+    vocab_subset_bufs.clear();
+    vocab_subset_ctxs.clear();
+    sched_need_reserve = true;
+
+    if (ids == nullptr || n_ids == 0) {
+        return true;
+    }
+
+    try {
+        vocab_subset_init(ids, n_ids);
+    } catch (const std::exception & e) {
+        // e.g. out of memory or an id outside the vocabulary, the draft still works with the full head
+        LLAMA_LOG_WARN("%s: vocab_subset: %s, using the full LM head\n", __func__, e.what());
+        set_vocab_subset(nullptr, 0);
+    }
+
+    return vocab_subset != nullptr;
+}
+
 // reduced draft LM head: the listed ids get exact logits from a copy of their rows of the head, every other id gets -inf
 void llama_context::vocab_subset_init(const llama_token * list, size_t n_list) {
     // the list holds target ids, which need not match the head rows of a draft that maps its own vocabulary with d2t
@@ -4588,8 +4603,6 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
-        /*.vocab_subset                =*/ nullptr,
-        /*.n_vocab_subset              =*/ 0,
     };
 
     return result;
@@ -4892,6 +4905,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+bool llama_set_vocab_subset(llama_context * ctx, const llama_token * ids, size_t n_ids) {
+    return ctx->set_vocab_subset(ids, n_ids);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
