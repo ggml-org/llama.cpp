@@ -690,7 +690,8 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             return 5;
         }
         if (src->op == GGML_OP_RESHAPE && src->src[0]->ne[0] == node->ne[0] && src->src[0]->ne[1] == node->ne[1]) {
-            op_case = 4;
+            // The OpenVINO flash attention output has a sequence dim, so a batch of several sequences needs the reshape.
+            op_case = src->src[0]->op == GGML_OP_FLASH_ATTN_EXT ? 0 : 4;
         } else if (node->ne[0] == 1 && node->ne[1] == src->ne[0] && ggml_nrows(src) == 1) {
             // [n] -> [1, n] (gemma-4 gathers the positions of its output rows this way): the source dim
             // becomes dim 1. The next check matches too, but would make dim 2 dynamic.

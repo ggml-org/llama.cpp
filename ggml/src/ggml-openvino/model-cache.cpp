@@ -450,7 +450,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 26 keeps Q8_0 at channel-wise INT8 under q4_asym64_all.
     // Version 27 restores group-64 INT4 for aligned Q8_0 experts under q4_asym64_all.
     // Version 28 leaves MoE experts without a zero point unfused on GPU.
-    h = fnv1a_u64(h, 28);
+    // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
+    h = fnv1a_u64(h, 29);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
