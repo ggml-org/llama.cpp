@@ -454,8 +454,6 @@ Debug output, switches that turn a default optimization off, experimental option
   - `Q5_0` and `Q3_K` experts do not use the fused MoE op, so prompt processing is much slower.
     - **Workaround:** `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`, but not for granitemoe models. It converts the experts to 4 bits, which can lower the accuracy.
   - `GGML_OPENVINO_GPU_CONFIG="INFERENCE_PRECISION_HINT=f32"` fails to compile.
-- `llama-perplexity` with MoE models needs one sequence in each batch.
-  - **Workaround:** set `-b` to the `-c` value. See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - With OpenVINO 2026.5, `GGML_OPENVINO_ENABLE_KV_4D=0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`).
   - **Workaround:** keep the default (`1`). See [KV cache binding](../../ggml/src/ggml-openvino/dev_doc/README.md#kv-cache-binding).
 - The GPU plugin computes some convolutions wrongly. On the GPU, the backend gives these ops to another backend: `CONV_TRANSPOSE_1D` and `CONV_TRANSPOSE_2D` with stride 1, and `CONV_2D` with a 1x1 f16 kernel and padding. A model with such an op does not run fully on OpenVINO, so cache-only mode does not work for it.

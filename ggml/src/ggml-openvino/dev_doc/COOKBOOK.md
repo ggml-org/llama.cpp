@@ -1112,10 +1112,7 @@ export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 
 Verify: the answer is text, not one token repeated.
 
-Notes:
-
-- `llama-perplexity` with MoE models on the GPU: set `-b` to the `-c` value. See [Perplexity](#perplexity).
-- Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 
 ## Speculative decoding
 
@@ -1265,15 +1262,6 @@ CPU or GPU:
 export GGML_OPENVINO_DEVICE=GPU   # or CPU
 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
     -f wikitext-2-raw/wiki.test.raw -c 512
-```
-
-MoE models on the GPU:
-
-```bash
-# Set -b to the -c value, so that each batch holds one sequence
-export GGML_OPENVINO_DEVICE=GPU
-./build/ReleaseOV/bin/llama-perplexity -m ~/models/<moe-model>.gguf \
-    -f wikitext-2-raw/wiki.test.raw -c 512 -b 512
 ```
 
 NPU. The rules for `-b`, `-ub` and `-c` are in the `llama-perplexity` limitation of [NPU](../../../../docs/backend/OPENVINO.md#npu).
