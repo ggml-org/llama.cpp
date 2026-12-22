@@ -1466,7 +1466,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: release-ubuntu-24.04-sycl-release
+          key: release-ubuntu-24.04-sycl
           evict-old-files: 1d
 
       - name: Build
