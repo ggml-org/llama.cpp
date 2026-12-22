@@ -869,22 +869,7 @@ struct ggml_backend_opencl_context {
         }
 #else
         GGML_UNUSED(tensor);
-        const cl_int err_enq = clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL);
-        if (err_enq != CL_SUCCESS) {
-            char kname[128];
-            kname[0] = '\0';
-            clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(kname) - 1, kname, nullptr);
-            kname[sizeof(kname) - 1] = '\0';
-            const size_t g0 = (work_dim > 0 && global_work_size) ? global_work_size[0] : 0;
-            const size_t g1 = (work_dim > 1 && global_work_size) ? global_work_size[1] : 0;
-            const size_t g2 = (work_dim > 2 && global_work_size) ? global_work_size[2] : 0;
-            const size_t l0 = (work_dim > 0 && local_work_size) ? local_work_size[0] : 0;
-            const size_t l1 = (work_dim > 1 && local_work_size) ? local_work_size[1] : 0;
-            const size_t l2 = (work_dim > 2 && local_work_size) ? local_work_size[2] : 0;
-            GGML_LOG_ERROR("ggml_opencl: clEnqueueNDRangeKernel(%s) global={%zu %zu %zu} local={%zu %zu %zu} error %d at %s:%d\n",
-                kname[0] ? kname : "?", g0, g1, g2, l0, l1, l2, (int) err_enq, __FILE__, __LINE__);
-            GGML_ASSERT(0);
-        }
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
 #endif
     }
 

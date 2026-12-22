@@ -796,6 +796,7 @@ struct ggml_opencl_mul_mat_kernels {
     int q6k_tiled_gemm_ntiles = 4;
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_mc3;
     cl_kernel kernel_gemm_noshuffle_q6_K_f32;
+    size_t q6k_noshuffle_gemm_max_wg = 0;
     cl_kernel kernel_gemm_noshuffle_q6_K_f32_cok;
     cl_kernel kernel_gemm_noshuffle_q6_k_f32_32b_trans_ila_a8_bin;
     cl_kernel kernel_gemm_noshuffle_q6_k_f32_32b_trans_ila_a7_bin;

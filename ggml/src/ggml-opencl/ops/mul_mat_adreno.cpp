@@ -3431,13 +3431,15 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
             clCreateKernel(prog, "kernel_gemm_noshuffle_q6_K_f32_tiled", &err), err));
         CL_CHECK(clReleaseProgram(prog));
 
-        // Adreno 830 rejects NTILES=4 (local {64,4,1} = 256 threads) with
-        // CL_INVALID_WORK_GROUP_SIZE. Batched prompt decode takes this wide tiled GEMM.
-        // NTILES is compile-time, so the smaller launches are separate programs.
+        // NTILES=4 launches local {64,4,1} = 256 threads. Some compilers reject
+        // that with CL_INVALID_WORK_GROUP_SIZE. NTILES is compile-time, so the
+        // smaller launches are separate programs, built only when 256 is illegal.
         backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 = nullptr;
         backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 = nullptr;
         backend_ctx->mul_mat.q6k_tiled_gemm_ntiles = 4;
-        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+        const size_t max4 = backend_ctx->get_kernel_workgroup_size(
+            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled);
+        if (max4 < 256) {
             const auto build_ntiles = [&](int ntiles) -> cl_kernel {
                 const std::string opts = compile_opts + " -DNTILES=" + std::to_string(ntiles);
                 cl_program variant = build_program_from_source(
@@ -3456,30 +3458,33 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
                 }
                 return variant_kernel;
             };
-            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 = build_ntiles(2);
-            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 = build_ntiles(1);
 
             int chosen = 0;
             size_t max2 = 0;
+            size_t max1 = 0;
+            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 = build_ntiles(2);
             if (backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 != nullptr) {
                 max2 = backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2);
                 if (max2 >= 128) {
                     chosen = 2;
                 }
             }
-            size_t max1 = 0;
-            if (chosen == 0 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 != nullptr) {
-                max1 = backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1);
-                if (max1 >= 64) {
-                    chosen = 1;
+            if (chosen == 0) {
+                backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 = build_ntiles(1);
+                if (backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 != nullptr) {
+                    max1 = backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1);
+                    if (max1 >= 64) {
+                        chosen = 1;
+                    }
                 }
             }
             backend_ctx->mul_mat.q6k_tiled_gemm_ntiles = chosen;
             if (chosen == 0) {
-                GGML_LOG_ERROR("ggml_opencl: q6_K tiled GEMM has no legal A8X work-group (nt2 max=%zu nt1 max=%zu)\n", max2, max1);
+                GGML_LOG_ERROR("ggml_opencl: q6_K tiled GEMM has no legal work-group (max4=%zu max2=%zu max1=%zu)\n",
+                               max4, max2, max1);
             } else {
-                GGML_LOG_WARN("ggml_opencl: q6_K tiled GEMM NTILES=4 local {64,4,1} is not a legal A8X launch; selected NTILES=%d (nt2 max=%zu)\n",
-                              chosen, max2);
+                GGML_LOG_WARN("ggml_opencl: q6_K tiled GEMM NTILES=4 local {64,4,1} exceeds kernel max work-group; selected NTILES=%d (max4=%zu max2=%zu max1=%zu)\n",
+                              chosen, max4, max2, max1);
             }
         }
         GGML_LOG_CONT(".");
@@ -3499,6 +3504,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32 = clCreateKernel(prog, "kernel_gemm_noshuffle_q6_K_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_cok = clCreateKernel(prog, "kernel_gemm_noshuffle_q6_K_f32_cok", &err), err));
+        backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg =
+            backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32);
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -9259,22 +9266,21 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         const bool is_output_w_dp4a = strncmp(src0->name, "output", 6) == 0 ||
                                       strncmp(src0->name, "token_embd", 10) == 0;
 
-        // Adreno 830 (A8X) aborts in clEnqueueNDRangeKernel on the noshuffle GEMM
-        // below. That kernel requires a full subgroup and is launched at
-        // local {2, 128, 1} (256 threads), and the grid is not rounded to that
-        // local size.
-        const bool a8x = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+        // The noshuffle GEMM is launched at local {2, 128, 1} (256 threads).
+        // Skip it when that exceeds the kernel work-group limit.
+        const size_t q6k_gemm_max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
         const bool dp4a_aligned = (ne00 % 32 == 0) && (ne01 % 64 == 0);
-        const bool a8x_skip_full_sg_gemm = a8x && q6k_dense_dp4a_on && dp4a_aligned;
-        if (a8x_skip_full_sg_gemm && (is_output_w_dp4a || ne1 <= 8)) {
+        const bool skip_full_sg_gemm = q6k_gemm_max_wg < 256 && q6k_dense_dp4a_on && dp4a_aligned;
+        if (skip_full_sg_gemm && (is_output_w_dp4a || ne1 <= 8)) {
             static bool logged = false;
             if (!logged) {
                 logged = true;
-                GGML_LOG_WARN("ggml_opencl: q6_K noshuffle GEMM local {2,128,1} is not a legal A8X launch; falling back to dp4a\n");
+                GGML_LOG_WARN("ggml_opencl: q6_K noshuffle GEMM local {2,128,1} exceeds kernel max work-group %zu; falling back to dp4a\n",
+                              q6k_gemm_max_wg);
             }
         }
         if (q6k_dense_dp4a_on && dp4a_aligned &&
-            (a8x_skip_full_sg_gemm || (!is_output_w_dp4a && ne1 > 8))) {
+            (skip_full_sg_gemm || (!is_output_w_dp4a && ne1 > 8))) {
             const int M = ne01, N = ne1, K = ne00;
             const size_t n_blocks = (size_t)N * (K / 32);
             backend_ctx->prealloc_moe_qa.allocate(context, (size_t)N * K * sizeof(cl_char));
@@ -9366,14 +9372,10 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // The transpose kernel uses only global ids. local {1, 16} is illegal
         // when the padded height is not a multiple of 16.
         int local_y = 16;
-        while (local_y > 1 && (padded_height_B % local_y) != 0) {
-            local_y >>= 1;
-        }
-        if (local_y > 1 && (padded_height_B % local_y) != 0) {
-            local_y = 1;
-        }
-        if (padded_height_B > 0 && (padded_height_B % local_y) != 0) {
-            local_y = 1;
+        if (padded_height_B > 0) {
+            while (local_y > 1 && (padded_height_B % local_y) != 0) {
+                local_y >>= 1;
+            }
         }
         size_t local_size_t[2] = { 1, (size_t)local_y };
         size_t global_size_t[2] = { (size_t)width_B, (size_t)padded_height_B };
@@ -9422,28 +9424,36 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             local_work_size[1] = 8;               // COK_NSG
             local_work_size[2] = 1;
         } else {
-            // Full-subgroup kernel. {2, 128, 1} is 256 threads and does not divide
-            // every grid. On A8X one full subgroup (128) is the launch that matches
-            // the required subgroup; keep {2, 128} elsewhere when the grid divides.
+            // Full-subgroup kernel (128 on Adreno). {2, 128, 1} is 256 threads
+            // and does not divide every grid. Keep {2, 128} when it is legal.
             const size_t g0 = (size_t)CEIL_DIV(ne1, 8);
             const size_t g1 = (size_t)CEIL_DIV(ne01, 4);
             size_t l0 = 2;
             size_t l1 = 128;
-            const bool a8x_gemm = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+            const size_t max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
             const bool geom_bad = g0 == 0 || g1 == 0 || (g0 % l0) != 0 || (g1 % l1) != 0;
-            if (a8x_gemm || geom_bad) {
-                const size_t bmax = g1 < 128 ? g1 : 128;
-                for (size_t b = bmax; b > 0; --b) {
-                    if ((g1 % b) != 0 || (128 % b) != 0) {
-                        continue;
+            if ((max_wg < 256) || geom_bad) {
+                bool found = false;
+                if (max_wg >= 128) {
+                    const size_t bmax = g1 < 128 ? g1 : 128;
+                    for (size_t b = bmax; b > 0; --b) {
+                        if ((g1 % b) != 0 || (128 % b) != 0) {
+                            continue;
+                        }
+                        const size_t a = 128 / b;
+                        if (a == 0 || (g0 % a) != 0) {
+                            continue;
+                        }
+                        l0 = a;
+                        l1 = b;
+                        found = true;
+                        break;
                     }
-                    const size_t a = 128 / b;
-                    if (a == 0 || (g0 % a) != 0) {
-                        continue;
-                    }
-                    l0 = a;
-                    l1 = b;
-                    break;
+                }
+                if (!found) {
+                    GGML_LOG_ERROR("ggml_opencl: q6_K noshuffle GEMM has no legal local size for grid {%zu,%zu} max_wg=%zu\n",
+                                   g0, g1, max_wg);
+                    GGML_ASSERT(0);
                 }
             }
             global_work_size[0] = g0;
