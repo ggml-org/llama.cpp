@@ -211,6 +211,10 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual int decode(llama_context * ctx, common_batch & batch) {
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -334,9 +338,9 @@ struct common_speculative_solo final : common_speculative_impl {
         next.clear();
     }
 
-    int decode(common_batch & b) {
+    int decode(llama_context * ctx_tgt, common_batch & b) override {
         if (pending < 0) {
-            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+            return common_speculative_impl::decode(ctx_tgt, b);
         }
         const llama_pos base = pending;
         pending = -1;
@@ -3755,8 +3759,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 }
 
 int common_speculative_decode(common_speculative * spec, llama_context * ctx, common_batch & batch) {
-    if (spec && spec->impls.size() == 1 && spec->impls[0]->type == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {
-        return static_cast<common_speculative_solo *>(spec->impls[0].get())->decode(batch);
+    // Only a standalone implementation can take over the entire target batch.
+    if (spec && spec->impls.size() == 1) {
+        return spec->impls.front()->decode(ctx, batch);
     }
     return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 }
