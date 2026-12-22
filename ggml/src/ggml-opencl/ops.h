@@ -226,6 +226,11 @@ struct ggml_opencl_im2col_3d_kernels {
     cl_kernel kernel_im2col_3d_f16;
 };
 
+struct ggml_opencl_col2im_1d_kernels {
+    cl_kernel kernel_f32;
+    cl_kernel kernel_f16;
+};
+
 struct ggml_opencl_argmax_kernels {
     cl_kernel kernel_argmax_f32_i32;
 };
@@ -1071,6 +1076,7 @@ void ggml_cl_rope(ggml_backend_t backend, const ggml_tensor * src0, const ggml_t
 void ggml_cl_solve_tri(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_im2col(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_im2col_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_col2im_1d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_argmax(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_lightning_indexer(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -1204,6 +1210,7 @@ void ggml_cl_load_kernels_rope(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_solve_tri(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_im2col(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_im2col_3d(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_col2im_1d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_argmax(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_lightning_indexer(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_top_k(ggml_backend_opencl_context * backend_ctx);

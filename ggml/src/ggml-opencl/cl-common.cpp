@@ -898,6 +898,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_solve_tri(backend_ctx);
     ggml_cl_load_kernels_im2col(backend_ctx);
     ggml_cl_load_kernels_im2col_3d(backend_ctx);
+    ggml_cl_load_kernels_col2im_1d(backend_ctx);
     ggml_cl_load_kernels_mul_mat(backend_ctx);
     ggml_cl_load_kernels_mul(backend_ctx);
     ggml_cl_load_kernels_norm(backend_ctx);
