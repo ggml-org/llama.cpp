@@ -12,6 +12,27 @@
 #else
 #define KERNEL_LIB_NAME "libadreno-opencl-kernels.so"
 #endif // _WIN32
+
+// directory of the module this code is in: the ggml-opencl library, or the executable in a static build
+static fs::path ggml_opencl_module_dir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR) &ggml_opencl_module_dir, &module)) {
+        wchar_t path[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return fs::path(path).parent_path();
+        }
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *) &ggml_opencl_module_dir, &info) && info.dli_fname && strchr(info.dli_fname, '/')) {
+        return fs::path(info.dli_fname).parent_path();
+    }
+#endif // _WIN32
+    return {};
+}
 #endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 
 #ifdef __linux__
@@ -945,7 +966,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // try loading adreno binary kernels if enabled
     // if fails to load, builtin kernels will be used
     {
-        dl_handle * kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        dl_handle * kernel_lib_handle = nullptr;
+        // a bare name is not searched for next to the backend (dlopen: not at all; LoadLibrary: only
+        // next to the executable), so try that directory first
+        const fs::path module_dir = ggml_opencl_module_dir();
+        if (!module_dir.empty()) {
+            kernel_lib_handle = dl_load_library(module_dir / KERNEL_LIB_NAME);
+        }
+        if (!kernel_lib_handle) {
+            kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        }
         backend_ctx->adreno_use_bin_kernels = false;
 
         if (kernel_lib_handle) {
