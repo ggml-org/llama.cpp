@@ -1,5 +1,8 @@
 #pragma once
 
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -38,13 +41,8 @@ bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * pa
 // bit unpacking routines: ggml_tiled_unpack_nib4, ggml_tiled_unpack_2bit, ggml_tiled_unpack_or
 // LUT value expansion routines: ggml_tiled_lut8, ggml_tiled_unpack_sign32, ggml_tiled_unpack_tern8
 
-#define GGML_COMMON_DECL_CPP
-#include "ggml-common.h"
 #include "ggml-quants.h"
 #include "arch-fallback.h"
-
-#include <stddef.h>
-#include <stdint.h>
 
 #define TILED_TILE_K    256 // one QK_K block
 #define TILED_TILE_ROWS 256 // max window rows, ragged at edges
