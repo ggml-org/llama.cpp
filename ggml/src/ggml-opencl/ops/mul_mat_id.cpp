@@ -342,12 +342,13 @@ void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx) 
 #else
         const std::string kernel_src = read_file("mul_mv_id_iq4_xs_f32.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq4_xs_f32_aos", &err);
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_gemm_moe_iq4_xs_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 

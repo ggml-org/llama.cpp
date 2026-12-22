@@ -50,7 +50,8 @@ void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_
             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
             int use_qcom_shuffle = 0;
             if (is_partial_reduce) {
-                if (backend_ctx->has_qcom_subgroup_shuffle) {
+                // the E031.38 compiler gets this partial shuffle reduction wrong
+                if (backend_ctx->has_qcom_subgroup_shuffle && !ggml_cl_e031_38_workarounds) {
                     use_qcom_shuffle = 1;
                 }
             }
