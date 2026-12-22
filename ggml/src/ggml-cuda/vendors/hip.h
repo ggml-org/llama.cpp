@@ -334,6 +334,14 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
 }
 
+static __device__ __forceinline__ int ggml_hip_apply_signs_nz_swar(const uint32_t grid, const uint32_t signs) {
+    // Expand each sign bit to a byte selector (0 or 1).
+    const uint32_t b = ((signs & 0x0Fu) * 0x204081u) & 0x01010101u;
+    const uint32_t m = ggml_hip_perm(0xFFFFFF00u, 0xFFFFFF00u, b);
+    // IQ2/IQ3 grid bytes are nonzero, so negation cannot carry across bytes.
+    return (int) ((grid ^ m) + b);
+}
+
 // DPP control codes.
 #define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
 #define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]

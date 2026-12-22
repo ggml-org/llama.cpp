@@ -94,13 +94,16 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
-static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
+static __device__ __forceinline__ uint32_t unpack_ksigns_byte(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask
     const uint32_t p = __popc(v) & 1;
-    const uint32_t s = v ^ p << 7;
+    return v ^ p << 7;
+}
+
+static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // broadcast over uint to allow for 0x08040201 / 0x80402010 as selectors
-    return s * 0x01010101;
+    return unpack_ksigns_byte(v) * 0x01010101u;
 }
 
 static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {
