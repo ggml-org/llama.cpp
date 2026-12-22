@@ -3,8 +3,11 @@
 
 # type: ignore[reportUnusedImport]
 
+import signal
 import subprocess
 import os
+import http.client
+import socket
 import io
 import math
 import struct
@@ -54,6 +57,18 @@ class ServerError(Exception):
         self.body = body
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float | None = None):
+        super().__init__("localhost", timeout=timeout)
+        self.sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.sock_path)
+        self.sock = sock
+
+
 class ServerProcess:
     # default options
     debug: bool = False
@@ -75,6 +90,7 @@ class ServerProcess:
     model_draft_hf_repo: str | None = None
     n_threads: int | None = None
     n_gpu_layer: int | None = None
+    no_op_offload: bool = False
     n_batch: int | None = None
     n_ubatch: int | None = None
     n_ctx: int | None = None
@@ -120,6 +136,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    chat_input_special: bool | None = None
     json_schema: str | None = None
     server_path: str | None = None
     mmproj_url: str | None = None
@@ -127,8 +144,12 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_disk: str | None = None
+    cache_disk_max_size: int | None = None
+    cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
+    no_kv_unified_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
@@ -141,8 +162,14 @@ class ServerProcess:
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
+    cors_credentials: bool | None = None
     llama_cache: str | None = None
+    llama_home: str | None = None  # where the service keeps its files
+    service_sock: str | None = None
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
+    # keep the process running after the test, a later start() with the same config uses it again
+    # set per test by conftest.py from the reuse_server / fresh_server markers
+    reuse: bool = False
 
     # session variables
     process: subprocess.Popen | None = None
@@ -157,6 +184,7 @@ class ServerProcess:
         self.external_server = "DEBUG_EXTERNAL" in os.environ
 
     def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT) -> None:
+        global shared_server
         env = {
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
@@ -165,6 +193,9 @@ class ServerProcess:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
             env["LLAMA_CACHE"] = "tmp"
+        if self.llama_home is not None:
+            os.makedirs(self.llama_home, exist_ok=True)
+            env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
@@ -207,16 +238,22 @@ class ServerProcess:
             server_args.extend(["--models-memory-margin", self.models_memory_margin])
         if self.models_preset:
             server_args.extend(["--models-preset", self.models_preset])
+        if self.service_sock:
+            server_args.extend(["--service-sock", self.service_sock])
         if self.cors_origins:
             server_args.extend(["--cors-origins", self.cors_origins])
+        if self.cors_credentials is not None:
+            server_args.append("--cors-credentials" if self.cors_credentials else "--no-cors-credentials")
         if self.n_batch:
             server_args.extend(["--batch-size", self.n_batch])
         if self.n_ubatch:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.n_threads:
             server_args.extend(["--threads", self.n_threads])
-        if self.n_gpu_layer:
+        if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
+        if self.no_op_offload:
+            server_args.append("--no-op-offload")
         if self.server_continuous_batching:
             server_args.append("--cont-batching")
         if self.server_embeddings:
@@ -301,6 +338,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.chat_input_special is not None:
+            server_args.append("--chat-input-special" if self.chat_input_special else "--no-chat-input-special")
         if self.json_schema:
             server_args.extend(["--json-schema", self.json_schema])
         if self.mmproj_url:
@@ -313,10 +352,18 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
+        if self.cache_disk_max_size is not None:
+            server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
+        if self.cache_disk_min_tokens is not None:
+            server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
+        if self.no_kv_unified_preempt:
+            server_args.append("--no-kv-unified-preempt")
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
         if self.ui_mcp_proxy_allow_private_urls:
@@ -340,6 +387,16 @@ class ServerProcess:
             env["AIP_HTTP_PORT"] = str(self.server_port)
 
         args = [str(arg) for arg in [server_path, *server_args]]
+
+        # the log file belongs to one test, do not share it
+        reuse = self.reuse and not self.log_path
+        reuse_key = (tuple(args), tuple(sorted((k, v) for k, v in env.items() if k != "PYTEST_CURRENT_TEST")))
+        if reuse and self._adopt_shared_server(reuse_key):
+            print(f"tests: reusing server pid={self.process.pid}")
+            return
+        # all servers of a worker use the same port
+        stop_shared_server()
+
         print(f"tests: starting server with: {' '.join(args)}")
 
         flags = 0
@@ -375,6 +432,9 @@ class ServerProcess:
                 })
                 if response.status_code == 200:
                     self.ready = True
+                    if reuse:
+                        shared_server = SharedServer(reuse_key, self.process)
+                        server_instances.discard(self)
                     return  # server is ready
             except Exception as e:
                 pass
@@ -394,20 +454,31 @@ class ServerProcess:
             return
         if self in server_instances:
             server_instances.remove(self)
+        if shared_server is not None and self.process is shared_server.process:
+            # keep it running for the next test
+            self.process = None
+            return
         if self.process:
-            print(f"Stopping server with pid={self.process.pid}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                print(f"Server pid={self.process.pid} did not terminate in time, killing")
-                self.process.kill()
-                self.process.wait(timeout=5)
-            except Exception as e:
-                print(f"Error waiting for server: {e}")
+            terminate_process(self.process, ctrl_break=self.share_console)
             self.process = None
         if hasattr(self, '_log') and self._log != sys.stdout:
             self._log.close()
+
+    def _adopt_shared_server(self, reuse_key: tuple) -> bool:
+        if shared_server is None or shared_server.key != reuse_key or shared_server.process.poll() is not None:
+            return False
+        self.process = shared_server.process
+        try:
+            response = self.make_request("GET", "/health", headers={
+                "Authorization": f"Bearer {self.api_key}" if self.api_key else None
+            }, timeout=5)
+            if response.status_code == 200:
+                self.ready = True
+                return True
+        except Exception:
+            pass
+        self.process = None
+        return False
 
     def make_url(self, path: str, host: str | None = None) -> str:
         if host is None:
@@ -451,6 +522,32 @@ class ServerProcess:
         else:
             result.body = None
         print("Response from server", json.dumps(result.body, indent=2))
+        return result
+
+    def make_sock_request(
+        self,
+        method: str,
+        path: str,
+        data: dict | None = None,
+        timeout: float | None = DEFAULT_REQUEST_TIMEOUT,
+    ) -> ServerResponse:
+        """ a request over the service UNIX socket (--service-sock) """
+        assert self.service_sock is not None
+        conn = _UnixHTTPConnection(self.service_sock, timeout=timeout)
+        body = json.dumps(data).encode() if data is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        result = ServerResponse()
+        result.headers = dict(response.getheaders())
+        result.status_code = response.status
+        text = response.read().decode("utf-8")
+        conn.close()
+        try:
+            result.body = json.loads(text)
+        except JSONDecodeError:
+            result.body = text
+        print("Response from service socket", json.dumps(result.body, indent=2))
         return result
 
     def make_stream_request(
@@ -571,6 +668,40 @@ class ServerProcess:
 
 server_instances: Set[ServerProcess] = set()
 
+
+class SharedServer:
+    def __init__(self, key: tuple, process: subprocess.Popen):
+        self.key = key
+        self.process = process
+
+
+shared_server: SharedServer | None = None
+
+
+def terminate_process(process: subprocess.Popen, ctrl_break: bool = False) -> None:
+    print(f"Stopping server with pid={process.pid}")
+    # terminate() kills the process on Windows, the console event lets the server shut down cleanly
+    if sys.platform == "win32" and ctrl_break:
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        print(f"Server pid={process.pid} did not terminate in time, killing")
+        process.kill()
+        process.wait(timeout=5)
+    except Exception as e:
+        print(f"Error waiting for server: {e}")
+
+
+def stop_shared_server() -> None:
+    global shared_server
+    if shared_server is None:
+        return
+    server, shared_server = shared_server, None
+    terminate_process(server.process)
+
 # tiny decision models for the /v1/systemone tests, by decision type, see ServerPreset.tinydecision()
 TINY_DECISION_MODELS = {
     "lfm3-d1":                 "ggml-org-dev/tiny-d1-2B-for-testing-GGUF:Q4_0",
@@ -586,6 +717,8 @@ TINY_DECISION_MODELS = {
     "vllm-decision2":          "ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0",
     "granite-switch":          "ggml-org-dev/tiny-granite-switch-4.1-8b-for-testing-GGUF:Q4_0",
     "clef":                    "ggml-org-dev/tiny-clef-for-testing-GGUF:Q4_0",
+    "clef-omni":               "ggml-org-dev/tiny-clef-omni-for-testing-GGUF:Q4_0",
+    "nemotron-decision":       "ggml-org-dev/tiny-nemotron-decision-for-testing-GGUF:Q4_0",
     "openbmb-minicpm-ocr-jev": "ggml-org-dev/tiny-MiniCPM-OCR-Jev-for-testing-GGUF:Q4_0",
 }
 
@@ -922,11 +1055,6 @@ def get_lan_ip(server: ServerProcess) -> str | None:
 
 def is_slow_test_allowed():
     return os.environ.get("SLOW_TESTS") == "1" or os.environ.get("SLOW_TESTS") == "ON"
-
-
-# [TAG_MTMD_NO_REALLOC] TODO @ngxson : remove when mtmd side is fixed
-def is_no_realloc():
-    return os.environ.get("GGML_SCHED_NO_REALLOC") in ("1", "ON") or os.environ.get("GGML_SCHED_DEBUG_REALLOC", "0") != "0"
 
 
 def make_pcm16(seconds: float = 1.0, rate: int = 16000, freq: float = 440.0) -> bytes:

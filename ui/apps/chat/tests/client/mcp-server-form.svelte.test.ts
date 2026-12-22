@@ -29,7 +29,7 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 	it('mounts with the bearer input hidden when no auth header is present', async () => {
 		const screen = await render(McpServerFormWrapper, { headers: '' });
 
-		await expect.element(screen.getByRole('textbox', { name: /server url/i })).toBeVisible();
+		await expect.element(screen.getByRole('textbox', { name: /^url/i })).toBeVisible();
 
 		await expect.element(bearerInput(screen)).not.toBeInTheDocument();
 	});
@@ -37,7 +37,7 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 	it('toggling Authorization shows the bearer input', async () => {
 		const screen = await render(McpServerFormWrapper, { headers: '' });
 
-		await screen.getByRole('switch', { name: /authorization/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
 
 		await expect.element(bearerInput(screen)).toBeVisible();
 	});
@@ -45,7 +45,7 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 	it('typing a token writes the Authorization row with the Bearer prefix prepended', async () => {
 		const screen = await render(McpServerFormWrapper, { headers: '' });
 
-		await screen.getByRole('switch', { name: /authorization/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
 
 		const token = 'super-secret';
 
@@ -84,7 +84,7 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 		const existing = JSON.stringify({ [AUTHORIZATION_HEADER]: 'Basic old' });
 		const screen = await render(McpServerFormWrapper, { headers: existing });
 
-		await screen.getByRole('switch', { name: /authorization/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
 		await bearerInput(screen).fill('new');
 
 		const expected = JSON.stringify({ [AUTHORIZATION_HEADER]: `${BEARER_PREFIX}new` });
@@ -98,7 +98,7 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 		const existing = JSON.stringify({ [AUTHORIZATION_HEADER]: `${BEARER_PREFIX}xyz` });
 		const screen = await render(McpServerFormWrapper, { headers: existing });
 
-		await screen.getByRole('switch', { name: /authorization/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
 
 		await expect.element(capturedHeaders(screen)).toHaveAttribute('data-captured-headers', '');
 	});
@@ -107,8 +107,8 @@ describe('McpServerForm - Authorization / bearer UI', () => {
 		const existing = JSON.stringify({ [AUTHORIZATION_HEADER]: 'Basic czNjcjpwYXNz' });
 		const screen = await render(McpServerFormWrapper, { headers: existing });
 
-		await screen.getByRole('switch', { name: /authorization/i }).click();
-		await screen.getByRole('switch', { name: /authorization/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
+		await screen.getByRole('switch', { name: /authentication/i }).click();
 
 		await expect
 			.element(capturedHeaders(screen))

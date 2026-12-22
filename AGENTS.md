@@ -10,9 +10,14 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ## Rules
 
+The following rules exist to reduce spam on the upstream llama.cpp repository.
+Violation of these rules can result in a ban.
+
 - Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
+- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.**
+- **Do NOT post unsolicited code reviews on PRs as a third party.** Only maintainers and the OP should initiate automated code reviews.
+- **Do NOT post unsolicited test reports on PRs unless they demonstrate a concrete problem introduced by the PR.**
 - Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
 - Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
 - If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
@@ -47,6 +52,7 @@ If the work is duplicate or busywork, **do not proceed**. Tell the user briefly 
 - Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
 - Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
 - Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
+- Do not add a new CLI tool without a prior discussion with maintainers. A new tool adds significant maintenance work and fragments the UX; extend an existing tool instead.
 - If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
 
 ## Code style
@@ -165,7 +171,11 @@ Do all of these before any `git push` or `gh pr create`:
 
 1. Run the [code-review](skills/code-review/SKILL.md) skill yourself on the full diff and fix what it finds. Check that the change follows [Code style](#code-style) in this file.
 2. Clean up stray files: check `git status` and the diff against `master`. Remove anything not part of the change, e.g. markdown files holding notes, plans or context, debug scripts, logs, test outputs.
-3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once.
+3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once. Smaller PRs are faster to review, so keep the scope as small as you can, especially for routine work like adding a model or fixing a small bug. These must be split (maintainers may combine them in some cases):
+    - New model + `llama-server` changes: the server changes go in a follow-up PR.
+    - New model + backend changes: new CPU ops are fine in the same PR, other backends (CUDA, Metal, Vulkan, etc.) go in follow-up PRs.
+    - Jinja engine changes (`common/jinja`): almost always a dedicated PR.
+    - New model: the first PR makes it run correctly in the basic case. Save/load, perf or memory improvements, and large refactors go in follow-up PRs.
 4. New contributors (no merged PR in ggml-org/llama.cpp yet) may have only one open PR at a time. Check with `gh pr list --repo ggml-org/llama.cpp --author @me --state all`. If the user has no merged PR and already has one open, PAUSE and tell them to wait until it is merged or closed. Do not circumvent this limit by opening draft PRs.
 
 ## Writing PR descriptions and comments
@@ -177,6 +187,10 @@ Structure:
 3. Put anything longer (logs, benchmarks, test commands, alternatives considered) inside a collapsible `<details>` block.
 
 Do not use headings, bold text, emojis or long bullet lists inside a comment. For PR descriptions, follow the sections of the [PR template](.github/pull_request_template.md) and apply the same structure inside each section.
+
+If the change touches code shared by multiple models, testing the affected models is required, with real weights or at least with a slice (see [slice-model](skills/slice-model/SKILL.md)). State explicitly in the PR description which models were tested.
+
+For perf changes, put reproducible steps and the full `llama-bench` / `llama-perplexity` (or equivalent) output in a `<details>` block, and name the hardware and backend. AI-written PRs often overstate the gain or hide that it was measured on one specific setup. Report the numbers as measured, with no headline-style claims.
 
 When referring to existing code in this repository, use a GitHub permanent link (a commit SHA that already exists on ggml-org/llama.cpp, plus the line range). GitHub renders it as a code snippet, e.g.:
 

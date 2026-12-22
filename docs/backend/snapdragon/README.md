@@ -6,12 +6,13 @@ The cross-compilation toolchain images are provided by the
 [Qualcomm Snapdragon Toolchain registry](https://github.com/snapdragon-toolchain).
 These Docker images include the Android NDK, OpenCL SDK, Hexagon SDK, CMake, and the necessary cross-compilers:
 
-* **Android toolchain**: `ghcr.io/snapdragon-toolchain/arm64-android:v0.8`
-* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
+* **Android toolchain**: selected by `ggml/src/ggml-hexagon/toolchain.json` in this source tree, including its image digest.
+* **Linux toolchain**: selected by the same manifest, including its image digest. `linux`, `lnx`, and `ubuntu` select this profile.
 
 The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
 and orchestrates these containers to perform target compilation.
 You only need to ensure that Docker (or Docker Desktop on macOS/Windows) is running on your host machine.
+The local ggml manifest also selects compatible Hexagon SDK, Tools, and Android NDK versions. Native builds and direct CMake builds with Hexagon enabled validate the installed toolchain against it. `--toolchain-version` and `--toolchain-url` override Android/Linux container selection; Hexagon builds must still pass validation. Linux builds validate the SDK and Tools without requiring an Android NDK. `--hex-only` disables OpenCL and builds only Hexagon libraries. `--opencl-only` builds applications with Hexagon disabled and does not consume the Hexagon manifest; Android/Linux OpenCL-only builds use their v0.8 container tags by default. Stub builds also bypass Hexagon SDK and manifest validation.
 Specific setup, build, and installation details for Linux and Windows on Snapdragon platforms are documented in:
 * [Linux on Snapdragon guide](linux.md)
 * [Windows on Snapdragon guide](windows.md)
@@ -29,7 +30,7 @@ Build and deploy for Android target (accepts `android` or `adb` alias):
 $ ./scripts/snapdragon/build.py --target adb --push
 ```
 
-Build and deploy for Linux target (accepts `linux` or `lnx` alias):
+Build and deploy for Linux target (accepts `linux`, `lnx`, or `ubuntu` alias):
 ```
 $ ./scripts/snapdragon/build.py --target linux:user@host --push
 ```
@@ -40,7 +41,7 @@ Alternatively, you can build llama.cpp manually by entering the cross-compilatio
 
 ```bash
 # Start the cross-compilation container manually:
-~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 "$(python3 ggml/src/ggml-hexagon/toolchain.py image --target android)"
 
 # Inside the container, build the project using presets:
 [d]/workspace> cp docs/backend/snapdragon/CMakeUserPresets.json .
@@ -49,7 +50,7 @@ Alternatively, you can build llama.cpp manually by entering the cross-compilatio
 Preset CMake variables:
   ANDROID_ABI="arm64-v8a"
   ...
-  CMAKE_TOOLCHAIN_FILE="/opt/android-ndk-r28b/build/cmake/android.toolchain.cmake"
+  CMAKE_TOOLCHAIN_FILE="/opt/android-ndk-r29/build/cmake/android.toolchain.cmake"
   GGML_HEXAGON="ON"
   GGML_OPENCL="ON"
   GGML_OPENMP="OFF"
@@ -317,9 +318,9 @@ try stepping down to higher-precision configurations in the following order:
 
 | MMSEL | FWHT | OPLWR | Matmul          | Intermediates | Notes                                                                               |
 | :---: | :--: | :---: | --------------- | :-----------: | ----------------------------------------------------------------------------------- |
-|   3   |  0   |   1   | `W8A8` HMX      |    `FP16`     | Default; maximum prefill speed                                                      |
-|   3   |  1   |   1   | `W8A8` HMX+FWHT |    `FP16`     | Higher accuracy on models with activation outliers                                  |
-|   3   |  1   |   0   | `W8A8` HMX+FWHT |    `FP32`     | Avoids `FP16` activation/residual overflow while keeping `W8A8` HMX (higher DDR BW) |
+|   3   |  1   |   1   | `W8A8` HMX      |    `FP16`     | Default; auto FWHT for `Q6_K`/`Q8_0`/`F8_E4M3`, maximum speed on lower-bit quants   |
+|   3   |  2   |   1   | `W8A8` HMX+FWHT |    `FP16`     | Force FWHT on all quant types; higher accuracy on models with activation outliers   |
+|   3   |  2   |   0   | `W8A8` HMX+FWHT |    `FP32`     | Avoids `FP16` activation/residual overflow while keeping `W8A8` HMX (higher DDR BW) |
 |   2   |  -   |   1   | `FP16` HMX      |    `FP16`     | Higher matmul precision without `W8A8` quantization                                 |
 |   2   |  -   |   0   | `FP16` HMX      |    `FP32`     | Maximum HMX precision (`FP16` HMX + `FP32` intermediates)                           |
 
@@ -434,11 +435,12 @@ Notes:
 
   All HMX modes fall back to HVX vector kernels for small batch sizes (`M <= 4`).
 
-- `GGML_HEXAGON_MM_FWHT=0|1`
-  Enables online block-32 Fast Walsh-Hadamard Transform (FWHT) rotation along `K` in `W8A8` HMX matmul (configurable via `--hex-mm-fwht` in `run.py`):
+- `GGML_HEXAGON_MM_FWHT=0|1|2`
+  Controls online block-32 Fast Walsh-Hadamard Transform (FWHT) rotation along `K` in `W8A8` HMX matmul (configurable via `--hex-mm-fwht` in `run.py`):
 
-  - `0`: Disabled (default)
-  - `1`: Enabled - higher accuracy on models with activation outliers
+  - `0`: Disabled
+  - `1`: Auto (default) - enabled for `Q6_K`, `Q8_0`, and `F8_E4M3` weights unless activations are already Hadamard-rotated
+  - `2`: Always enabled - higher accuracy on models with activation outliers across all quant types
 
 - `GGML_HEXAGON_OPPOLL=N`
   Controls host polling while waiting for HTP opbatch completion (configurable via `--hex-oppoll` in `run.py`):

@@ -239,6 +239,16 @@ struct ggml_custom_op_params {
     void           * userdata;
 };
 
+// the id of an internal op (see ggml_custom_4d), NULL for any other node
+static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_CUSTOM) {
+        return NULL;
+    }
+    struct ggml_custom_op_params p;
+    memcpy(&p, tensor->op_params, sizeof(p));
+    return p.fun == NULL ? (const char *) p.userdata : NULL;
+}
+
 // bitset
 
 typedef uint32_t ggml_bitset_t;
@@ -845,6 +855,11 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
 
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outputs, num_outputs);
 }
+
+struct ggml_gallocr;
+
+// true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
+bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
 #ifdef __cplusplus
 }

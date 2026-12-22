@@ -20,7 +20,7 @@ import { groupsStore } from '#lib/stores/groups.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { SettingsConfigType, SettingsExportType } from '#lib/types/index.ts';
 import { createMessageCountMap } from '#lib/utils/index.ts';
-import { goto } from '$app/navigation';
+import { goto } from '#lib/utils/navigation.ts';
 import { strFromU8 } from 'fflate';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';

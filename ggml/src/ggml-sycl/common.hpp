@@ -98,6 +98,16 @@ enum ggml_sycl_xmx_gather_type {
     GGML_SYCL_XMX_GATHER_Q6_K     = 1 << 12,
     GGML_SYCL_XMX_GATHER_Q2_K     = 1 << 13,
     GGML_SYCL_XMX_GATHER_Q3_K     = 1 << 14,
+    GGML_SYCL_XMX_GATHER_Q5_0     = 1 << 15,
+    GGML_SYCL_XMX_GATHER_Q2_0     = 1 << 16,
+    GGML_SYCL_XMX_GATHER_Q4_0     = 1 << 17,
+    GGML_SYCL_XMX_GATHER_Q4_1     = 1 << 18,
+    GGML_SYCL_XMX_GATHER_Q5_1     = 1 << 19,
+    GGML_SYCL_XMX_GATHER_Q1_0     = 1 << 20,
+    GGML_SYCL_XMX_GATHER_MXFP4    = 1 << 21,
+    GGML_SYCL_XMX_GATHER_NVFP4    = 1 << 22,
+    GGML_SYCL_XMX_GATHER_F16      = 1 << 23,
+    GGML_SYCL_XMX_GATHER_BF16     = 1 << 24,
 };
 static constexpr int GGML_SYCL_XMX_GATHER_TYPES_DEFAULT = ~0;
 extern int g_ggml_sycl_xmx_gather_types;
@@ -107,10 +117,18 @@ enum ggml_sycl_mmid_sched_bit {
     GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,
 };
 extern int g_ggml_sycl_mmid_sched;
-// Which joint_matrix combinations the XMX dequant-GEMM paths may use, one bit each (see fused-gemm.cpp).
+// Which joint_matrix combinations the XMX dequant-GEMM paths may use, one bit each (see xmx.hpp).
 // GGML_SYCL_DYNAMIC_PRECISION picks the operand type, this mask the combinations of that type.
 static constexpr int GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT = 0xff;
 extern int g_ggml_sycl_xmx_gather_shapes;
+
+// GGML_SYCL_XMX_EMULATED_HW: architectures whose XMX combinations a GGML_SYCL_XMX_EMULATION build offers next to
+// the device's own, one bit each; GGML_SYCL_XMX_GATHER_SHAPES then chooses among all of them
+enum {
+    GGML_SYCL_XMX_EMULATED_HW_XEHPG = 1 << 0, // Arc A-series, ARL-H: the sub-group 8 combinations
+    GGML_SYCL_XMX_EMULATED_HW_XE2   = 1 << 1, // Xe2, Xe3, Xe-HPC: the sub-group 16 combinations
+};
+extern int g_ggml_sycl_xmx_emulated_hw;
 
 // GGML_SYCL_DYNAMIC_PRECISION: operand type of the XMX dequant-GEMM paths. F32 turns them off and
 // keeps the library GEMM in f32. A src1 precision request of an op [TAG_GGML_PREC] is always met.
@@ -148,6 +166,15 @@ extern int g_ggml_sycl_fa_onednn;
 extern int g_ggml_sycl_fa_onednn_max_kv;
 extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_dpas;
+extern int g_ggml_sycl_lightning_indexer;
+enum ggml_sycl_lightning_indexer_xmx_type {
+    GGML_SYCL_LIGHTNING_INDEXER_XMX_F32  = 1 << 0,
+    GGML_SYCL_LIGHTNING_INDEXER_XMX_F16  = 1 << 1,
+    GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 = 1 << 2,
+};
+static constexpr int GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT = 7;
+extern int g_ggml_sycl_lightning_indexer_xmx_types;
+extern int g_ggml_sycl_lightning_indexer_xmx_shapes;
 extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
@@ -241,7 +268,11 @@ typedef sycl::float2 dfloat2;
 
 #define MMVQ_MAX_BATCH_SIZE  8
 
-#if defined(GGML_SYCL_SUPPORT_XMX) && defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>)
+// GGML_SYCL_SUPPORT_XMX=OFF builds skip the XMX mat-vec kernels, as do spir64_gen builds for targets
+// without 16-wide DPAS (Xe-LPG, Xe-HPG) or mixed target lists, which cannot compile them
+#if defined(GGML_SYCL_SUPPORT_XMX) && defined(__INTEL_LLVM_COMPILER) && \
+    __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>) &&                 \
+    (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
 #    define GGML_SYCL_MMVQ_HAS_XMX
 #endif // GGML_SYCL_SUPPORT_XMX && __INTEL_LLVM_COMPILER
 
@@ -442,7 +473,7 @@ struct ggml_tensor_extra_gpu {
 };
 
 extern int g_ggml_sycl_use_level_zero_api;
-extern int g_ggml_sycl_bmg_vram_check;
+extern int g_ggml_sycl_vram_check;
 bool sycl_get_mem_info(int device, size_t * free, size_t * total);
 void * ggml_sycl_malloc_device(size_t size, sycl::queue &q,
                                ggml_sycl_mem_type type = GGML_SYCL_MEM_DIRECT);
@@ -477,6 +508,7 @@ struct ggml_sycl_graph {
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
+    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_RECORD_THRESHOLD
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
@@ -1173,7 +1205,7 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
         if (lane_id == 0) {
             shared_vals[warp_id] = val;
         }
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
         size_t nreduce = nwarps / WARP_SIZE;
         float tmp = 0.f;
@@ -1194,15 +1226,13 @@ static __dpct_inline__ float ggml_sycl_ue4m3_to_fp32(uint8_t x) {
     if (x == 0 || x == 0x7F) {
         return 0.0f;
     }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
+    // built from bits since pow() is slow here; the * 0.5f that halves the doubled e2m1 values of kvalues_mxfp4 is folded in
+    const uint32_t exp = (x >> 3) & 0xF;
+    const uint32_t man = x & 0x7;
     if (exp == 0) {
-        raw = man * (1.0f / 8.0f) * sycl::pow(2.0f, -6.0f);
-    } else {
-        raw = (1.0f + man / 8.0f) * sycl::pow(2.0f, (float) exp - 7.0f);
+        return (float) man * (1.0f / 1024.0f);
     }
-    return raw * 0.5f;
+    return sycl::bit_cast<float>(((exp + 119u) << 23) | (man << 20));
 }
 
 #endif // GGML_SYCL_COMMON_HPP

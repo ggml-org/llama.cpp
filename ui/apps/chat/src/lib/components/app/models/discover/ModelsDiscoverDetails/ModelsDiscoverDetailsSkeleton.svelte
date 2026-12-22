@@ -64,7 +64,7 @@
 
 	<!-- Download options: one row per bit depth, its quant chips on the right -->
 	<div class="rounded-3xl bg-muted/60 elevated-control">
-		<div class="flex w-full flex-col divide-y divide-border/50 px-4 pb-1 dark:divide-border/35">
+		<div class="flex w-full flex-col divide-y divide-divider px-4 pb-1">
 			{#each [0, 1, 2] as _, index (index)}
 				<div
 					class="grid grid-cols-[5rem_1fr] items-center gap-3 py-3 @max-lg:grid-cols-1 @max-lg:gap-1.5"

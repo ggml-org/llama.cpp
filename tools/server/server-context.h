@@ -31,6 +31,7 @@ struct server_context_meta {
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
+    int n_ubatch;
     enum llama_pooling_type pooling_type;
 
     // chat params
