@@ -581,6 +581,24 @@ public:
                op->src[0] == tensor && (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
     }
 
+    // Keep the dynamic Parameter shape and split-input cache key in sync. A host token lookup
+    // can feed other ops before normalization (e.g. Granite's SCALE), so identify it by its inputs.
+    static bool is_dynamic_embedding_input(const ggml_tensor * tensor, const ggml_tensor * op) {
+        if (!tensor || !op) {
+            return false;
+        }
+        if (is_inp_emb(tensor, op) || is_activation_input(tensor, op)) {
+            return true;
+        }
+        if (tensor->op != GGML_OP_GET_ROWS || tensor->type != GGML_TYPE_F32 || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            return false;
+        }
+        const auto * table = tensor->src[0];
+        const auto * ids = tensor->src[1];
+        return table && table->buffer && table->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+               ids && (ids->flags & GGML_TENSOR_FLAG_INPUT) && ids->type == GGML_TYPE_I32 && is_inp_tok(ids, tensor);
+    }
+
     // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the
     // target's hidden features this way ([n_embd, n_tokens], with no GET_ROWS lookup, so none of the
     // other seeds match it) and the token count differs between the prompt pass and the shorter

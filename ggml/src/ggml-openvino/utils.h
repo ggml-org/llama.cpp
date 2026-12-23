@@ -102,8 +102,7 @@ struct graph_key {
                     !(buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
                     external_inputs.emplace_back(input_srcs.size(), src);
                     input_srcs.emplace_back();
-                    if (!is_static &&
-                        (GgmlOvDecoder::is_inp_emb(src, node) || GgmlOvDecoder::is_activation_input(src, node))) {
+                    if (!is_static && GgmlOvDecoder::is_dynamic_embedding_input(src, node)) {
                         dynamic_activation_inputs.insert(src);
                     }
                 }

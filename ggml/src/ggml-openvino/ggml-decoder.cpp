@@ -1878,8 +1878,12 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         // output index
         input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
 
-    } else if (is_activation_input(input, op) && (!m_is_static || !m_model_params.is_cacheless_attn)) {
-        input_shape = ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, input->ne[0]};
+    } else if (!m_is_static && is_dynamic_embedding_input(input, op)) {
+        input_shape = ov::PartialShape{get_shape(input)};
+        input_shape[2] = -1;
+
+    } else if (m_is_static && !m_model_params.is_cacheless_attn && is_activation_input(input, op)) {
+        input_shape = ov::PartialShape{1, 1, m_is_prefill ? m_prefill_chunk_size : 1, input->ne[0]};
 
     } else if (is_inp_mean(input, op)) {
         input_shape = m_is_static ? ov::PartialShape{1, 1, input->ne[1], m_prefill_chunk_size} :
@@ -1973,7 +1977,7 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         // index list has a static length; on CPU/GPU it may change across compiles (defrag).
         input_shape = m_is_static ? ov::PartialShape{get_shape(input)} : ov::PartialShape{1, 1, 1, -1};
 
-    } else if (input != nullptr && op != nullptr && (is_inp_emb(input, op) || has_inp_embd_leaf_use(input))) {
+    } else if (input != nullptr && op != nullptr && ((m_is_static && is_inp_emb(input, op)) || has_inp_embd_leaf_use(input))) {
         input_shape = ov::PartialShape{get_shape(input)};
         if (!m_is_static) {
             input_shape[2] = -1;
