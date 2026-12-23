@@ -9439,8 +9439,8 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
                 l0 = 1;
                 l1 = 128;
             } else if (max_wg < 128) {
-                GGML_LOG_ERROR("ggml_opencl: q6_K noshuffle GEMM kernel max work-group %zu is below the required subgroup size 128\n",
-                               max_wg);
+                GGML_ABORT("ggml_opencl: q6_K noshuffle GEMM kernel max work-group %zu is below the required subgroup size 128",
+                           max_wg);
             }
             global_work_size[0] = g0;
             global_work_size[1] = g1;
