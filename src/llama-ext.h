@@ -126,6 +126,7 @@ struct llama_device_memory_data {
     int64_t free;
     llama_memory_breakdown_data mb;
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
+    size_t moe_host_experts = 0; // see llama_model_moe_cache_host_experts_size (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
     bool compute_shareable = false; // see llama_get_compute_shareable
@@ -146,6 +147,10 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
+
+// bytes of the host experts that a MoE cache of the model would cache: those of the layers that keep all of their experts in CPU memory
+// and are assigned to a GPU, once for layers that share their experts, with their scales
+LLAMA_API size_t llama_model_moe_cache_host_experts_size(const struct llama_model * model);
 
 // the ubatches of up to this many tokens leave the compute buffer of dev to the MoE cache of the model, which keeps experts in it until a larger ubatch runs
 // 0 if dev does not lend its compute buffer
@@ -168,6 +173,16 @@ struct llama_test_moe_cache_borrow_info {
 };
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+struct llama_test_moe_cache_host_info {
+    int64_t n_slots;       // slots of the host tier, 0 if none
+    size_t  device_misses; // experts uploaded by the lookups on the host
+    size_t  hits;          // of those, served by the host tier
+    size_t  misses;        // of those, read into the host tier
+    size_t  fallback;      // of those, read without the host tier
+};
+
+LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 

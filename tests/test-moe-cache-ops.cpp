@@ -917,7 +917,8 @@ static gguf_context_ptr borrow_model_meta() {
     return meta;
 }
 
-static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
+// host_size > 0: a host tier smaller than the experts, which the borrowed layers share with the layers that they come from
+static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, size_t host_size = 0) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
@@ -929,6 +930,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
     mp.devices               = devs;
     mp.tensor_buft_overrides = overrides;
+    mp.no_host               = host_size > 0; // pinned host experts have no host tier
     llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
     if (!model_cpu || !model) {
         err = "failed to create model";
@@ -944,6 +946,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
 
     // the layer that stays in the regular cache has 20 slots, enough for ubatches of 9 tokens
     cp.moe_cache_size = 6144*1024;
+    cp.moe_cache_host_size = host_size;
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
     if (!ctx_cpu || !ctx) {
         err = "failed to create context";
@@ -973,6 +976,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
 
     llama_context_params cp_draft = cp;
     cp_draft.moe_cache_size = 0;
+    cp_draft.moe_cache_host_size = 0;
     cp_draft.ctx_other      = ctx.get();
     llama_context_ptr draft(llama_init_from_model(model.get(), cp_draft));
     if (!draft) {
@@ -1045,6 +1049,16 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
         }
         pos += n;
     }
+
+    // every expert that the lookups on the host upload went through the host tier, also those of the borrowed layers
+    if (host_size > 0) {
+        const auto info = llama_test_get_moe_cache_host_info(ctx.get());
+        if (info.n_slots == 0 || info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
+            err = "host tier: " + std::to_string(info.n_slots) + " slots, " + std::to_string(info.device_misses) + " device misses, " +
+                std::to_string(info.hits) + " hits, " + std::to_string(info.misses) + " misses, " + std::to_string(info.fallback) + " fallback";
+            return TEST_FAIL;
+        }
+    }
     return TEST_OK;
 }
 
@@ -1092,9 +1106,9 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
     return ggml_backend_dev_offload_op(dev, &probe);
 }
 
-static test_case borrow_case() {
-    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
-        return test_borrow(dev, err);
+static test_case borrow_case(size_t host_size = 0) {
+    return { host_size > 0 ? "borrow, host tier" : "borrow", [=](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_borrow(dev, err, host_size);
     } };
 }
 
@@ -1155,6 +1169,7 @@ int main(void) {
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());
+            tests.push_back(borrow_case(8*1024*1024));
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));

@@ -9,6 +9,7 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_test_moe_cache_host_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -116,6 +117,9 @@ public:
     // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
     static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
 
+    // the host experts that a cache of the model would cache, before a cache exists (see llama_model_moe_cache_host_experts_size)
+    static size_t host_experts_size(const llama_model & model);
+
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 
@@ -134,6 +138,7 @@ public:
     void build_borrow(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
+    llama_test_moe_cache_host_info host_info() const;
 
 private:
     struct impl;
