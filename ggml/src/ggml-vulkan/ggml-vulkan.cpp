@@ -4178,6 +4178,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_Q5_1, arr_dmmv_q5_1_q8_1[reduc], rm_stdq_int},
                     {GGML_TYPE_Q8_0, arr_dmmv_q8_0_q8_1[reduc], rm_stdq_int},
                     {GGML_TYPE_MXFP4, arr_dmmv_mxfp4_q8_1[reduc], 2*rm_stdq_int},
+                    {GGML_TYPE_NVFP4, arr_dmmv_nvfp4_q8_1[reduc], rm_stdq_int},
                     {GGML_TYPE_Q2_K, arr_dmmv_q2_k_q8_1[reduc], 2*rm_kq_int},
                     {GGML_TYPE_Q3_K, arr_dmmv_q3_k_q8_1[reduc], rm_kq_int},
                     {GGML_TYPE_Q4_K, arr_dmmv_q4_k_q8_1[reduc], rm_kq_int},
@@ -4244,6 +4245,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q8_0], arr_dmmv_id_q8_0_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
 
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_MXFP4], arr_dmmv_id_mxfp4_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(2*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(2*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_NVFP4], arr_dmmv_id_nvfp4_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
 
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q2_K], arr_dmmv_id_q2_k_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(2*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(2*rm_kq_int)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q3_K], arr_dmmv_id_q3_k_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_kq_int)}, true, use_subgroups, subgroup_size_int);
@@ -7332,6 +7334,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_MXFP4:
+            case GGML_TYPE_NVFP4:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
@@ -7433,6 +7436,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_MXFP4:
+            case GGML_TYPE_NVFP4:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
@@ -8898,6 +8902,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     case VK_VENDOR_ID_NVIDIA:
         if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_IQ1_S || src0_type == GGML_TYPE_IQ1_M) {
             return true;
+        }
+
+        // The floating point shader with native FP4 conversions is faster for one vector.
+        if (src0_type == GGML_TYPE_NVFP4) {
+            return !device->ocp_fp4;
         }
 
         if (k <= 4096) {

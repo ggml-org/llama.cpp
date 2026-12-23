@@ -122,6 +122,10 @@ float wscale(const bool up, const int expert, const uint row) {
     return up ? data_scale1[i] : data_scale0[i];
 }
 
+#if defined(DATA_A_NVFP4)
+#include "nvfp4_dot.glsl"
+#endif
+
 // Instantiate a dot product for each weight binding, so each subgroup reads a fixed binding.
 #define data_a data_a0
 #define data_a_v4 data_a0_v4
