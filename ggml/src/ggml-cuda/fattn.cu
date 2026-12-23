@@ -951,6 +951,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int cc = ggml_cuda_info().devices[device].cc;
 
+    // RDNA3.5 FP4/FP4 GQA tile is faster than the vector kernel for single-token decode.
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && K->type == GGML_TYPE_FP4 && V->type == GGML_TYPE_FP4 &&
+            gqa_opt_applies && Q->ne[1] == 1 && Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     switch (K->ne[0]) {
         case  40:
         case  64:

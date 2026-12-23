@@ -197,6 +197,29 @@ comparison was neutral or positive. Verification on the final build:
 test-backend-ops Q4_1 102/102, TQ2_0 51/51, FLASH_ATTN_EXT 4740/4740, and
 SET_ROWS 212/212 passed; greedy 16-token output matched the baseline exactly.
 
+### FP4 GQA tile decode pass
+
+On RDNA3.5, single-token FP4/FP4 decode with GQA now selects the FP4 GQA tile
+kernel (ncols2 = 16) instead of the vector kernel when the head size is 128 and
+the GQA tile conditions hold. The FP4 tile kernel keeps 16 query heads per
+block and shares the FP4 K/V loads across them, which measured faster at both
+short context and depth 2048.
+
+Alternating A/B against ee35ffb on the same machine, 8 threads, -ngl 99, FP4 KV + FlashAttention, text-only pure ternary GGUF:
+
+- Short context (-p 0 -n 64 -r 2, balanced order): ee35ffb 22.01 t/s
+  (22.09, 22.16, 21.79) vs new build 22.33 t/s (22.41, 22.32, 22.25), about
+  +1.4% TG. This includes the K/V fusion and dedicated TQ2_0 MMVQ changes.
+- Depth 2048 (-p 0 -n 64 -d 2048 -r 2, balanced order): ee35ffb 21.09 t/s
+  (20.90, 21.27) vs new build 21.40 t/s (21.64, 21.15), about +1.5% TG.
+- Prompt processing is unchanged within run-to-run noise.
+
+The APU clock varies between runs (about +/-0.3 t/s for tg64), so the absolute
+numbers should be compared only within the alternating runs. Verification on
+the final build: test-backend-ops Q4_1 102/102, TQ2_0 51/51, FLASH_ATTN_EXT
+4740/4740, and SET_ROWS 212/212 passed; greedy 16-token output matched the
+baseline exactly.
+
 Measured device copy bandwidth on this machine is about 209 GB/s total
 (read+write), and a read-only kernel reaches about 239 GB/s, consistent with the
 LPDDR5 quad-channel integrated memory. The TQ2_0 shadow makes one decode pass
