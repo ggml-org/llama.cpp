@@ -48,6 +48,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/concat.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
+                         ops/flash_attn_gmem.cpp
                          ops/mul_mat.cpp
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
@@ -63,6 +64,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/solve_tri.cpp
                          ops/im2col.cpp
                          ops/im2col_3d.cpp
+                         ops/col2im_1d.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
@@ -267,10 +269,12 @@ set(GGML_OPENCL_KERNELS
     im2col_f16
     im2col_3d_f32
     im2col_3d_f16
+    col2im_1d
     mean
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
     mul_mv_f16_f32_l4
+    mul_mv_f16_f32_pl
     mul_mv_f16_f32
     mul_mv_f16_f32_mrow
     mul_mv_f32_f32
@@ -376,6 +380,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_id_f32_f32
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
+    mul_mv_id_iq4_xs_f32
     mul_mv_id_f16_f32
     mul_mv_id_q8_0_f32_flat
     mul_mv_id_mxfp4_f32
@@ -383,6 +388,7 @@ set(GGML_OPENCL_KERNELS
     mul_mat_id_utils
     gemm_moe_q4_0_f32_ns
     gemm_moe_q4_0_q8_1_dp4a
+    gemm_moe_iq4_xs_q8_1_dp4a
     gemv_moe_q4_0_f32_ns
     gemm_moe_q8_0_f32_ns
     gemm_moe_f16_f32_ns
@@ -406,17 +412,21 @@ set(GGML_OPENCL_KERNELS
     gemm_noshuffle_iq4_nl_q8_1_dp4a
     gemm_noshuffle_q4_0_q8_1_dp4a
     gemm_coopk_q4_0_q8_1_dp4a
+    gemm_coopk_q4_0_q8_1_dp4a_bin_c8
     gemm_coopk_q4_k_q8_1_dp4a
     gemm_coopk_q4_k_q8_1_dp4a_bin_c8
     gemm_coopk_q6_k_q8_1_dp4a
     gemm_coopk_q6_k_q8_1_dp4a_bin_c8
     pack_b_f16_coopmat
     gemm_noshuffle_q4_0_f32_coopmat
+    gemm_noshuffle_q4_1_f32_coopmat
     gemm_noshuffle_q5_0_f32_coopmat
     gemm_noshuffle_q8_0_f32_coopmat
     gemm_noshuffle_q4_k_f32_coopmat
     gemm_noshuffle_q5_k_f32_coopmat
     gemm_noshuffle_q6_k_f32_coopmat
+    mul_mm_f16_f32_attn_coopmat
+    flash_attn_coopmat
     quant_a_q8_1
     gemv_moe_q4_k_f32_ns
     gemm_moe_q5_k_f32_ns
@@ -433,6 +443,7 @@ set(GGML_OPENCL_KERNELS
     moe_sort_by_expert
     mul_mm_f32_f32_l4_lm
     mul_mm_f16_f32_l4_lm
+    mul_mm_f16_f32_skinny
     mul_mm_q1_0_f32_l4_lm
     mul_mm_q4_0_f32_l4_lm
     mul_mm_q4_1_f32_l4_lm
@@ -494,6 +505,7 @@ set(GGML_OPENCL_KERNELS
     ssm_conv
     ssm_scan
     gated_delta_net
+    gated_delta_net_chunk
     sub
     sum_rows
     cumsum
@@ -525,6 +537,7 @@ set(GGML_OPENCL_KERNELS
     flash_attn_repack
     flash_attn_pre_f16
     flash_attn_pv_direct
+    flash_attn_sparse
     flash_attn_f32_f16
     flash_attn_f32_q8_0
     flash_attn_f32_q4_0
@@ -534,11 +547,15 @@ set(GGML_OPENCL_KERNELS
 
 if (GGML_OPENCL_USE_ADRENO_KERNELS)
     list(APPEND GGML_OPENCL_KERNELS
+        flash_attn_gmem
+        flash_attn_gmem_decode
         gemm_xmem_f16_f32_os8
         gemm_moe_mxfp4_f32_ns_coopmat
+        gemm_moe_mxfp4_f32_ns_coopmat_rp
         gemm_moe_q4_0_f32_ns_coopmat
         gemm_moe_q4_1_f32_ns_coopmat
         gemm_moe_q4_k_f32_ns_coopmat
+        gemm_moe_f32_ns_coopmat2
         gemm_moe_q5_0_f32_ns_coopmat
         gemm_moe_q5_1_f32_ns_coopmat
         gemm_moe_q5_k_f32_ns_coopmat

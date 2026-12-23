@@ -93,3 +93,12 @@ For example, 200 MiB per token at 60 t/s, with an upload speed of 30 GiB/s: 200 
 These limits come from two MoE models with MTP on a PCIe 5.0 x16 link, where the draft was right about the first token 80% of the time. When fewer drafts are right (for example with sampled free-form text), the limits are lower. To be sure, compare the decode t/s with and without speculative decoding, both with `--moe-cache-fit`: each run then gets the cache that fits next to it.
 
 With speculative decoding on, "MiB per token" counts all the tokens that the ubatches check, including the draft tokens that are not accepted.
+
+## Environment variables
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
+| `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
+| `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
+| `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |

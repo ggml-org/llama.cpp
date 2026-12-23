@@ -402,18 +402,29 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             if (ALIGNED != 0) {
                 const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
                 const uint k_pair = row * LOAD_VEC_A / 2;
+#if defined(FLOAT16)
+                FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_f16(data_a_packed32[idx]));
+#else
                 FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a_packed32[idx]));
+#endif
                 store_a(col, k_pair,     aa.xy);
                 store_a(col, k_pair + 1, aa.zw);
                 return;
             }
 #endif
             const uint idx = pos_a + col * p.stride_a + row * 2;
+#if defined(FLOAT16)
+            if (idx_m < p.M && block + row * 2 + 1 < end_k) {
+                store_a(col, row, FLOAT_TYPEV2(e4m3_to_f16(data_a_scalar[idx], data_a_scalar[idx + 1])));
+            } else if (idx_m < p.M && block + row * 2 < end_k) {
+                store_a(col, row, FLOAT_TYPEV2(e4m3_to_f16(data_a_scalar[idx]), 0.0f));
+#else
             if (idx_m < p.M && block + row * 2 + 1 < end_k) {
                 store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]),
                                                e4m3_to_fp32(data_a_scalar[idx + 1])));
             } else if (idx_m < p.M && block + row * 2 < end_k) {
                 store_a(col, row, FLOAT_TYPEV2(e4m3_to_fp32(data_a_scalar[idx]), 0.0f));
+#endif
             } else {
                 store_a(col, row, FLOAT_TYPEV2(0.0f));
             }

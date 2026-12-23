@@ -105,6 +105,10 @@ public:
     // count the tokens of an ubatch that ran, for the uploads per token in the statistics
     void count_tokens(uint32_t n_tokens);
 
+    // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
+    // LLAMA_MOE_CACHE_WARMUP=0 disables it
+    void warmup();
+
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
 

@@ -207,6 +207,9 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
     int grp = get_local_id(1);
     int gid = get_global_id(0);
     ushort slid = get_sub_group_local_id();
+    // split-K across workgroups: slice kslice of ksplit writes dst[kslice * ne01 + row]
+    int kslice = get_group_id(1);
+    int ksplit = get_num_groups(1);
 
     int nb = ne00 / 32;
 
@@ -223,7 +226,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
     int gid_s = min(gid, line_stride_a - 1);
     int block_stride_a = NSUBGROUPS * ne01;
 
-    for (int k = grp; k < nb; k += NSUBGROUPS) {
+    for (int k = kslice * NSUBGROUPS + grp; k < nb; k += ksplit * NSUBGROUPS) {
         reg_d = src0_d[gid_s + k/8 * line_stride_a];
         reg_s = as_char4(src0_s[gid_s + k * line_stride_a]);
 
@@ -294,6 +297,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
         // so when ne01 is not a multiple of 128 the tail row-pairs run past row ne01
         // and would overrun dst into the adjacent tensor (garbage downstream).
         // No-op / byte-identical when ne01 % 128 == 0 (no padding).
+        dst += kslice * ne01;
         if (gid * 2 + 0 < ne01) dst[gid * 2 + 0] = total_sum.s0;
         if (gid * 2 + 1 < ne01) dst[gid * 2 + 1] = total_sum.s1;
     }

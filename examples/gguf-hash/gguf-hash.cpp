@@ -5,7 +5,7 @@
 #include <clocale>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>   /* abort() */
+#include <cstdlib>   /* exit() */
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -287,7 +287,7 @@ static void generate_uuidv5(const unsigned char sha1_digest[20], unsigned char u
     uuid[ 8] |= (0x8 << 4);
 }
 
-static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
+static hash_exit_code_t gguf_hash(hash_params & hash_params) {
     const std::string & fname = hash_params.input;
     struct ggml_context * ctx_data = NULL;
 
@@ -296,17 +296,23 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         /*.ctx      = */ &ctx_data,
     };
 
+    gguf_context * ctx = gguf_init_from_file(fname.c_str(), params);
+    if (!ctx) {
+        fprintf(stderr, "%s: failed to load '%s'\n", __func__, fname.c_str());
+        return HASH_EXIT_FAILURE;
+    }
+
     // xxh64 init
     XXH64_state_t* xxh64_model_hash_state = NULL;
     if (hash_params.xxh64) {
         xxh64_model_hash_state = XXH64_createState();
         if (xxh64_model_hash_state==NULL) {
-            abort();
-        }
-
-        XXH64_hash_t const seed = 0;
-        if (XXH64_reset(xxh64_model_hash_state, seed) == XXH_ERROR) {
-            abort();
+            fprintf(stderr, "%s: failed to create xxh64 state, skipping xxh64\n", __func__);
+            hash_params.xxh64 = false;
+        } else {
+            XXH64_hash_t const seed = 0;
+            // XXH64_reset never returns XXH_ERROR, despite the docs
+            XXH64_reset(xxh64_model_hash_state, seed);
         }
     }
 
@@ -330,7 +336,6 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         SHA1Update( &sha1_for_uuid_ctx, (unsigned char const *)uuidv5_namespace, sizeof(uuidv5_namespace));
     }
 
-    struct gguf_context * ctx = gguf_init_from_file(fname.c_str(), params);
     const int n_tensors = gguf_get_n_tensors(ctx);
     bool tensor_layer_in_manifest = false;
     bool model_in_manifest = false;
@@ -377,7 +382,8 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
             }
 
             // Overall Model Hash
-            if (XXH64_update(xxh64_model_hash_state, raw_data, n_bytes) == XXH_ERROR) abort();
+            // XXH64_update never returns XXH_ERROR, despite the docs
+            XXH64_update(xxh64_model_hash_state, raw_data, n_bytes);
         }
 
         if (hash_params.sha1) {
@@ -584,10 +590,16 @@ static hash_exit_code_t gguf_hash(const hash_params & hash_params) {
         }
     }
 
-
+    if (xxh64_model_hash_state) {
+        XXH64_freeState(xxh64_model_hash_state);
+    }
     ggml_free(ctx_data);
     gguf_free(ctx);
 
+    // no hash was generated, e.g. the xxh64 state could not be created
+    if (!hash_params.xxh64 && !hash_params.sha1 && !hash_params.sha256 && !hash_params.uuid) {
+        return HASH_EXIT_FAILURE;
+    }
 
     if (hash_params.manifest_is_usable) {
         // In hash verification mode

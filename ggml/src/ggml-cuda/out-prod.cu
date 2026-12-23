@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "out-prod.cuh"
 
+#include <algorithm>
 #include <cstdint>
 
 static __global__ void k_compute_out_prod_ptrs(
@@ -60,8 +61,12 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const bool src1_T = ggml_is_transposed(src1);
     const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
+    int64_t                 ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
+    // with one column or one row the strides of src1 do not show whether it is transposed, but cuBLAS still checks ldb
+    if ((src1_T ? ne10 : ne11) == 1) {
+        ldb = std::max(ldb, src1_T ? ne11 : ne10);
+    }
 
     // data strides in dimensions 2/3
     const size_t s02 = nb02 / sizeof(float);

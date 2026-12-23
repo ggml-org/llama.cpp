@@ -106,15 +106,15 @@ struct common_device_memory_data {
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
 // the model and the context of a measurement, loaded with no_alloc
-// kept by a caller that measures a second context which is created with this one as its ctx_other, e.g. a draft context:
-// the context of some draft models cannot be created without the context of its target
+// for a caller that measures a second context which is created with this one as its ctx_other:
+// the context of some draft models (e.g. DFlash) cannot be created without the context of its target
 struct common_fit_loaded {
     llama_model_ptr   model;
-    llama_context_ptr ctx; // freed before the model
+    llama_context_ptr ctx; // declared last, so it is freed before the model
 };
 
 // Load a model + context with no_alloc and return the per-device memory breakdown.
-// loaded: if given, it takes the model and the context instead of them being freed
+// loaded: if not null, it receives the model and the context, which are freed otherwise
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -124,5 +124,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level,
-                  common_fit_loaded * loaded = nullptr);
+                  common_fit_loaded * loaded,
+                     ggml_log_level   log_level); // log_level goes last
