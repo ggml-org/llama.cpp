@@ -973,7 +973,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && !defined(CDNA1)
         const uint32_t signs = unpack_ksigns_byte(aux32 >> (7 * k0 / 2));
         const int grid0 = ggml_hip_apply_signs_nz_swar(grid_pos.x, signs);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
@@ -1019,7 +1019,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && !defined(CDNA1)
         const uint32_t signs = unpack_ksigns_byte(q2[l0/2] >> 9);
         const int grid_l = ggml_hip_apply_signs_nz_swar(grid_pos.x, signs);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
@@ -1073,7 +1073,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && !defined(CDNA1)
         const uint32_t signs = signs_packed_8[l0/2];
         const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[0], signs);
         const int grid_h = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos[1], signs >> 4);
@@ -1117,7 +1117,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && !defined(CDNA1)
         const uint32_t signs = unpack_ksigns_byte(aux32 >> (7*l0/2));
         const int grid_l = ggml_hip_apply_signs_nz_swar((uint32_t) grid_pos.x, signs);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
