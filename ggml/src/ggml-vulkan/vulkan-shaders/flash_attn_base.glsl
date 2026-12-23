@@ -40,6 +40,8 @@ const bool USE_BIAS        = BiasBins != 0;
 const bool USE_KV_ROWS     = (Flags & 512) != 0;
 const bool KV_INTERLEAVE   = (Flags & 1024) != 0;
 const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
+// RDNA3 coopmat1: masked tiles use a scalar P*V fallback so +0 * V cannot reach coopMatMulAdd as -0 (#34760); set only for AMD_RDNA3 cm1 pipelines.
+const bool MASK_ZERO_RDNA3 = (Flags & 8192) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;

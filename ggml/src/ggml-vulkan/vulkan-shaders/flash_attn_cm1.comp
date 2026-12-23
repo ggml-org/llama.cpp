@@ -100,6 +100,9 @@ shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride)
 
 shared ACC_TYPE slope[Br];
 
+// Set when some row in the tile has a -inf mask; masked tiles use the scalar P*V fallback below so +0 * V cannot reach coopMatMulAdd as -0 (#34760).
+shared uint32_t v_masked;
+
 // row-tiled builds stage the PV result through sfsh
 const uint32_t osh_stride = col_sgs * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
@@ -384,6 +387,9 @@ void main() {
             mask_cache[idx] = f16vec4(0);
         }
 
+        // True if the current tile has any -inf masked column; set after the mask load.
+        bool v_zero_tile = false;
+
         if (MASK_ENABLE) {
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
@@ -396,6 +402,13 @@ void main() {
             }
             // Skip all-zero blocks unless a bias has to be staged
             if (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS) {
+                if (MASK_ZERO_RDNA3) {
+                    if (tid == 0) {
+                        v_masked = 0;
+                    }
+                    // Reset before the mask load writes the flag; the barrier makes the reset visible to all threads.
+                    barrier();
+                }
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
@@ -484,8 +497,18 @@ void main() {
                                 m = f16vec4(mb);
                             }
                             mask_cache[idx / WorkGroupSize] = m;
+                            if (MASK_ZERO_RDNA3) {
+                                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                    if (float(m[k]) <= NEG_FLT16_MAX) {
+                                        atomicOr(v_masked, 1u);
+                                    }
+                                }
+                            }
                         } else if (USE_SPARSE) {
                             mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
+                            if (MASK_ZERO_RDNA3) {
+                                atomicOr(v_masked, 1u);
+                            }
                         }
                     }
                 }
@@ -501,6 +524,11 @@ void main() {
                 }
                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
                     continue;
+                }
+
+                if (MASK_ZERO_RDNA3) {
+                    barrier();
+                    v_zero_tile = v_masked != 0u;
                 }
             }
         }
@@ -825,6 +853,50 @@ void main() {
         }
         barrier();
 
+        if (v_zero_tile) {
+            // Masked tile: accumulate P*V scalarly from Psh, skipping P == 0 terms, so masked V never reaches coopMatMulAdd as +0 * V = -0 (#34760).
+            [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
+                const uint d_local = d0 / threads_per_rowgroup;
+                const uint d = d0 + col_tid;
+                if (d >= HSV / 4) {
+                    continue;
+                }
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    const uint row = tile_row(r);
+                    for (uint32_t c = 0; c < Bc; ++c) {
+                        if (KV_bounds_check && j * Bc + c >= KV) {
+                            continue;
+                        }
+                        uint32_t v_row;
+                        if (!fa_kv_index(j * Bc + c, v_row)) {
+                            continue;
+                        }
+                        const FLOAT_TYPEV4 Pv = Psh[c * psh_stride + row / 4];
+                        const FLOAT_TYPE Pv_el = Pv[row % 4];
+                        if (Pv_el == FLOAT_TYPE(0.0f)) {
+                            continue;
+                        }
+                        FLOAT_TYPEV4 Vv;
+#if !defined(BFLOAT16)
+                        if (USE_DECODE_V) {
+                            const uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
+                            Vv = dequantize4(coord / BLOCK_SIZE_V, coord % BLOCK_SIZE_V, v_offset, BINDING_IDX_V);
+                        } else
+#endif
+                        {
+                            Vv = data_vv4[v_offset / 4 + v_row * v_stride / 4 + d];
+                        }
+                        O_TYPEV4 acc = Of[r][d_local];
+                        [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                            if (4 * d + k < HSV) {
+                                acc[k] += O_TYPE(Pv_el) * O_TYPE(Vv[k]);
+                            }
+                        }
+                        Of[r][d_local] = acc;
+                    }
+                }
+            }
+        } else {
         const uint num_hsv_tiles = (HSV + MatBc * col_sgs - 1) / (MatBc * col_sgs); // round up
         V_RAW_TYPE v_raw;
 
@@ -989,6 +1061,7 @@ void main() {
                     }
                 }
             }
+        }
         }
 
         barrier();

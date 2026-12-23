@@ -1627,6 +1627,8 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
+// cm1 only: masked tiles use a scalar P*V fallback on RDNA3 (#34760)
+static constexpr uint32_t FA_FLAG_MASK_ZERO_RDNA3 = 8192;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -1644,7 +1646,9 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip_direct ? 128 : 0) |
                      (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
-                     (use_fp8           ? FA_FLAG_FP8 : 0);
+                     (use_fp8           ? FA_FLAG_FP8 : 0) |
+                     // RDNA3 coopmat1: scalar P*V fallback for masked tiles (#34760)
+                     (params.path == FA_COOPMAT1 && device->architecture == vk_device_architecture::AMD_RDNA3 ? FA_FLAG_MASK_ZERO_RDNA3 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -11134,7 +11138,10 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 
     const uint32_t bias_rows_sh = ggml_vk_fa_cm1_intel(device, params.subgroup_size) ? Br * 2 * (uint32_t)sizeof(uint32_t) : 0;
 
-    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + qs_sh + kv_rows_sh + bias_rows_sh + params.limit_occupancy_shmem * 16;
+    // v_masked shared flag in flash_attn_cm1.comp (llama.cpp #34760)
+    const uint32_t v_masked_sh = params.path == FA_COOPMAT1 && !params.flip ? (uint32_t)sizeof(uint32_t) : 0;
+
+    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + qs_sh + kv_rows_sh + bias_rows_sh + v_masked_sh + params.limit_occupancy_shmem * 16;
 
     if (params.flip) {
         const uint32_t d_pad = std::max(hsk_pad, hsv_pad);
@@ -11606,7 +11613,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const bool kv_16b = use_dequant_kv ||
             (((uintptr_t)k->data | (uintptr_t)v->data | nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff) % 16) == 0;
         const bool flip_strides_aligned = q_stride_eff % 8 == 0 && k_stride % k_stride_align == 0 && v_stride % v_stride_align == 0 && (nbq2 | nbq3) % 16 == 0;
-        return flip_strides_aligned && !use_sparse && !(use_kv_rows && tp.flip_direct) && gqa_ratio == 1 && kv_16b;
+        // Flip only handles fully dead V columns; mixed columns still leak masked V as +0 * V = -0 on RDNA3 (#34760), so masked dispatches use the non-flip cm1 path with its scalar P*V fallback.
+        return flip_strides_aligned && !use_sparse && !(use_kv_rows && tp.flip_direct) && gqa_ratio == 1 && kv_16b &&
+               !(mask != nullptr && ctx->device->architecture == vk_device_architecture::AMD_RDNA3);
     };
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
