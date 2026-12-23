@@ -245,21 +245,23 @@ FuseMoeCompressed::FuseMoeCompressed() {
             return false;
         }
 
-        // MOECompressed carries one group_size and one has_zp for all three projections, so a
-        // model whose down-proj is quantized differently from gate/up cannot be described. This
-        // happens when ggml requantizes Q5_K/Q6_K experts to channel-wise int8.
-        if (gate.has_zp != down.has_zp || gate_shape.size() != down_shape.size()) {
+        // The GPU plugin crashes in this op on symmetric weights (no zero point), for example Q5_0 or Q3_K experts.
+        if (!gate.has_zp || !up.has_zp || !down.has_zp) {
+            return false;
+        }
+
+        // MOECompressed carries one group_size for all three projections, so a model whose down-proj is
+        // quantized differently from gate/up cannot be described.
+        if (gate_shape.size() != down_shape.size()) {
             return false;
         }
 
         // The kernel only takes an integer zero point (moe_3gemm_swiglu_opt validate_impl).
-        if (gate.has_zp) {
-            static const std::set<ov::element::Type> int_zp_types = { ov::element::u4, ov::element::i4,
-                                                                     ov::element::u8, ov::element::i8 };
-            if (int_zp_types.count(gate.zp.get_element_type()) == 0 ||
-                int_zp_types.count(down.zp.get_element_type()) == 0) {
-                return false;
-            }
+        static const std::set<ov::element::Type> int_zp_types = { ov::element::u4, ov::element::i4,
+                                                                 ov::element::u8, ov::element::i8 };
+        if (int_zp_types.count(gate.zp.get_element_type()) == 0 ||
+            int_zp_types.count(down.zp.get_element_type()) == 0) {
+            return false;
         }
 
         // Config holds a single group_size for all three projections.
@@ -319,16 +321,10 @@ FuseMoeCompressed::FuseMoeCompressed() {
         config.top_k = top_k;
         config.group_size = down_groups <= 1 ? std::numeric_limits<size_t>::max() : down_k / down_groups;
         config.has_batch_dim = true;
-        config.has_zp = gate.has_zp;
+        config.has_zp = true;
         // dynamic makes the output follow the hidden state, so the plugin can lower this region
         // to f16 together with the rest of the graph
         config.out_type = ov::element::dynamic;
-
-        auto absent_zp = [] {
-            auto zp = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{ 0 });
-            ov::pass::disable_constant_folding(zp);
-            return zp->output(0);
-        };
 
         // MOE takes its output type from the hidden state. Transpose the activations before the
         // f16 Convert that mul_mat_id adds on GPU, so the op stays f32 like the block it replaces
@@ -339,9 +335,9 @@ FuseMoeCompressed::FuseMoeCompressed() {
 
         const ov::OutputVector args = {
             hidden, routing, ids,
-            gate.weight,  gate.scale,   gate.has_zp ? gate.zp : absent_zp(),
-            up.weight,    up.scale,     up.has_zp ? up.zp : absent_zp(),
-            down.weight,  down.scale,   down.has_zp ? down.zp : absent_zp(),
+            gate.weight,  gate.scale,   gate.zp,
+            up.weight,    up.scale,     up.zp,
+            down.weight,  down.scale,   down.zp,
         };
 
         auto moe = std::make_shared<ov::op::internal::MOECompressed>(args, config);

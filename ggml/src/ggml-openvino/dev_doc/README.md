@@ -184,6 +184,7 @@ CPU and GPU:
 GPU:
 
 - `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` and `Q8_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
+- Experts without a zero point (`Q5_0` and `Q3_K`, and the `IQ` types with `native`) are not fused: the GPU plugin crashes on them. Prompt processing is much slower. `q4_asym64_all` converts `Q5_0` and `Q3_K` to `Q4_1_64`, which is fused.
 - The gpt-oss MoE block (i4 `MXFP4` experts with biases and `SWIGLU_OAI`) is fused into a `MOECompressed` of type `GEMM2_BIAS_SWIGLU_CLAMP` (`FuseMoeCompressedGptOss`). The op takes one gate_up weight with the gate and up rows interleaved, a copy of the gate and up weights; the pass drops the host pages of the originals at once (`GGML_OPENVINO_RELEASE_WEIGHTS`), so that the copy does not raise the peak host memory. `GGML_OPENVINO_MOE_OP=0` turns it off too.
 
 NPU:
