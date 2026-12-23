@@ -512,6 +512,11 @@ public:
     ggml_tensor * get_k_idxs_mla() const { return self_k_idxs_mla; }
     ggml_tensor * get_k_idxs_lid() const { return self_k_idxs_lid; }
 
+    // Both masks index the same cells. Reuse the indexer mask when the types match.
+    ggml_tensor * get_mask_mla() const {
+        return self_attn_mask_lid.raw->type == self_attn_mask_mla.raw->type ? self_attn_mask_lid.raw : self_attn_mask_mla.raw;
+    }
+
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
 
@@ -1395,6 +1400,8 @@ struct llm_graph_context {
             ggml_tensor * v_scale = nullptr) const;
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
+    ggml_tensor * build_attn_select_k(ggml_tensor *& k, ggml_tensor * mask, ggml_tensor * top_k, int il) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

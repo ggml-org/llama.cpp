@@ -223,8 +223,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek41(params);
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
-        case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_GLM_LOOP:
+        case LLM_ARCH_GLM_DSA:
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
             return new llama_model_mistral4(params);
@@ -1885,8 +1885,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
-    const int n_layer_all = hparams.n_layer_all;
-    const int n_gpu_layers = this->n_gpu_layers();
+    const int n_layer_all     = hparams.n_layer_all;
+    const int n_layer_offload = llama_model_n_layer_offload(this);
+    const int n_gpu_layers    = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
 
@@ -1969,10 +1970,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    const int i_gpu_start = std::max(n_layer_offload + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_offload + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
-        const bool is_swa = il < n_layer_all && hparams.is_swa(il);
+        const bool is_swa = il < n_layer_offload && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
@@ -1989,12 +1990,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
+    for (int il = 0; il < n_layer_offload; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+    for (int il = n_layer_offload; il < n_layer_all; ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer.at(layer_reuse[il - n_layer_offload]);
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    pimpl->dev_output = get_layer_buft_list(n_layer_offload);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2014,7 +2018,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // call the per-model loading function
         load_arch_tensors(ml);
 
-        for (int i = 0; i < n_layer_all; ++i) {
+        for (int i = 0; i < n_layer_offload; ++i) {
             auto & layer = layers[i];
 
             if (hparams.has_kv(i)) {
@@ -2028,6 +2032,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+        for (int il = n_layer_offload; il < n_layer_all; ++il) {
+            layers[il] = layers[layer_reuse[il - n_layer_offload]];
+        }
     }
 
     ml.done_getting_tensors();
@@ -2169,7 +2176,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
+        const int n_gpu = std::min(n_gpu_layers, n_layer_offload + 1);
 
         int n_repeating = n_gpu;
         if (n_repeating > 0) {
@@ -2178,8 +2185,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
 
-        const int max_backend_supported_layers = n_layer_all + 1;
-        const int max_offloadable_layers       = n_layer_all + 1;
+        const int max_backend_supported_layers = n_layer_offload + 1;
+        const int max_offloadable_layers       = n_layer_offload + 1;
 
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
@@ -2659,7 +2666,7 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : llama_model_n_layer_offload(this) + 1;
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -3348,6 +3355,10 @@ int32_t llama_model_n_embd_nextn(const llama_model * model) {
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+uint32_t llama_model_n_layer_offload(const llama_model * model) {
+    return model->hparams.n_layer_all - model->layer_reuse.size();
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {

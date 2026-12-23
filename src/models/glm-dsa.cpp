@@ -88,6 +88,7 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
         hparams.n_layer_all += loop_end - loop_start;
         for (uint32_t slot = n_phys; slot < hparams.n_layer_all; ++slot) {
             const uint32_t il = loop_start + slot - n_phys;
+            layer_reuse.push_back(il);
             hparams.n_head_arr[slot]        = hparams.n_head_arr[il];
             hparams.n_head_kv_arr[slot]     = hparams.n_head_kv_arr[il];
             hparams.n_ff_arr[slot]          = hparams.n_ff_arr[il];
@@ -218,12 +219,6 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
-void llama_model_glm_dsa::post_arch_tensors(llama_model_loader &) {
-    for (uint32_t slot = n_phys; slot < hparams.n_layer_all; ++slot) {
-        layers[slot] = layers[loop_start + slot - n_phys];
-    }
-}
-
 llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
         // The NextN/MTP draft head runs dense MLA (no DSA indexer), so the
@@ -284,6 +279,14 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
             filter_lid,
             nullptr,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
+}
+
+llama_rope_params llama_model_glm_dsa::get_rope_params(const llama_cparams & cparams, int il) const {
+    // Both passes attend to the same prefix and must use the same RoPE scaling.
+    if (il >= (int) n_phys) {
+        il = layer_reuse[il - n_phys];
+    }
+    return llama_model::get_rope_params(cparams, il);
 }
 
 llama_rope_params llama_model_glm_dsa::get_rope_params_indexer(const llama_cparams & cparams, int il) const {
@@ -536,13 +539,15 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                     // A position in both banks contributes twice with different keys and values.
                     ggml_tensor * base = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, visit - width);
                     ggml_tensor * window = swa->mctx->get_k(ctx0, il);
+                    ggml_tensor * mask = build_attn_select_k(base, inp_attn_dsa->get_mask_mla(), top_k, il);
+                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
                     ggml_tensor * k = ggml_concat(ctx0, base, window, 2);
                     ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3],
                             k->nb[1], k->nb[2], k->nb[3], 0);
-                    ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
-                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
+                    const int64_t n_window = cparams.causal_attn ? std::min<int64_t>(window->ne[2], hparams.n_swa) : window->ne[2];
+                    const int64_t n_kv_max = top_k->ne[0] + n_window;
                     cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
-                            model.layers[il].wv_b, 0, kq_scale, il);
+                            model.layers[il].wv_b, n_kv_max, kq_scale, il);
                     cur = build_lora_mm(model.layers[il].wo, cur);
                 } else {
                     cur = build_attn(inp_attn_dsa,

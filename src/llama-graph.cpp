@@ -3290,6 +3290,45 @@ static ggml_tensor * build_rows_in_cell_order(ggml_context * ctx, ggml_tensor * 
     return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, rows, 1, n_top, n_tokens), order), n_top, n_tokens);
 }
 
+// Gather packed KV rows without dequantizing and requantizing them.
+static ggml_tensor * gather_kv_rows(ggml_context * ctx0, ggml_tensor * t, ggml_tensor * rows,
+        ggml_backend_sched_t sched, ggml_backend_t backend) {
+    const size_t row = t->nb[2];
+    GGML_ASSERT(row % sizeof(float) == 0 && row == ggml_row_size(t->type, t->ne[0]*t->ne[1]));
+
+    auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+        GGML_ASSERT(r->nb[1] == t->nb[1]);
+        r->view_src  = t->view_src ? t->view_src : t;
+        r->view_offs = t->view_src ? t->view_offs : 0;
+        r->op        = GGML_OP_VIEW;
+        r->src[0]    = t;
+        return r;
+    };
+
+    ggml_tensor * t2d = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], row, 0);
+    ggml_tensor * g   = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2]), rows);
+    if (backend) {
+        ggml_backend_sched_set_tensor_backend(sched, g, backend);
+    }
+    return view_as(g, t->type, t->ne[0]*t->ne[1], ggml_nelements(rows));
+}
+
+// Select the first pass before joining it with the local window. Batched queries can select different rows.
+ggml_tensor * llm_graph_context::build_attn_select_k(ggml_tensor *& k, ggml_tensor * mask, ggml_tensor * top_k, int il) const {
+    if (n_tokens != 1 || k->ne[3] != 1 || top_k->ne[0] >= k->ne[2] ||
+            k->nb[2] % sizeof(float) != 0 || k->nb[2] != ggml_row_size(k->type, k->ne[0]*k->ne[1])) {
+        return build_top_k_mask(mask, top_k, il);
+    }
+
+    ggml_tensor * rows = build_rows_in_cell_order(ctx0, top_k, 1);
+    ggml_tensor * sel = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, mask, 1, mask->ne[0]), rows);
+    const bool in_file = !cparams.kv_offload_dir.empty() && llama_kv_cache::tensor_in_file(k);
+    ggml_tensor * kg = gather_kv_rows(ctx0, k, rows, sched, in_file ? backend_cpu : nullptr);
+    k = ggml_reshape_4d(ctx0, kg, k->ne[0], k->ne[1], top_k->ne[0], 1);
+    return ggml_cast(ctx0, ggml_reshape_1d(ctx0, sel, top_k->ne[0]), mask->type);
+}
+
 // gather listed rows from file-backed K/V on CPU when smaller than the window
 void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const {
     if (kv_rows == nullptr || cparams.kv_offload_dir.empty() || ggml_backend_sched_get_n_backends(sched) <= 1 ||
@@ -3324,28 +3363,16 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     ggml_backend_sched_set_tensor_backend(sched, rows_clp, backend_cpu);
     ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
 
-    auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
-        ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
-        GGML_ASSERT(r->nb[1] == t->nb[1]);
-        r->view_src  = t->view_src ? t->view_src : t;
-        r->view_offs = t->view_src ? t->view_offs : 0;
-        r->op        = GGML_OP_VIEW;
-        r->src[0]    = t;
-        return r;
-    };
-    auto gather = [&](ggml_tensor * t, size_t row) {
-        ggml_tensor * t2d = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], row, 0);
-        ggml_tensor * g   = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2]), rows_i32);
-        ggml_backend_sched_set_tensor_backend(sched, g, backend_cpu);
-        g = view_as(g, t->type, t->ne[0]*t->ne[1], n_rows);
+    auto gather = [&](ggml_tensor * t) {
+        ggml_tensor * g = gather_kv_rows(ctx0, t, rows_i32, sched, backend_cpu);
         return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], n_sel, n_slices);
     };
 
-    ggml_tensor * kg = gather(k, row_k);
+    ggml_tensor * kg = gather(k);
     ggml_tensor * vg = v_in_k
         ? ggml_view_4d(ctx0, kg, v->ne[0], v->ne[1], n_sel, n_slices,
                 kg->nb[1], kg->nb[2], kg->nb[3], v->view_offs - k->view_offs)
-        : gather(v, row_v);
+        : gather(v);
     k = kg;
     v = vg;
     kv_rows = nullptr;
@@ -3930,12 +3957,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = inp->mctx->get_mla();
 
-    // top_k indexes the cells, and the indexer mask of the same type is built the same way
-    // let's use it, so when no other layer reads the MLA mask is not allocated
-    ggml_tensor * kq_mask = inp->self_attn_mask_mla.raw;
-    if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
-        kq_mask = inp->self_attn_mask_lid.raw;
-    }
+    ggml_tensor * kq_mask = inp->get_mask_mla();
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);

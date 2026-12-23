@@ -1637,7 +1637,7 @@ struct llama_model_glm_dsa : public llama_model_base {
     ggml_tensor * loop_gate[2]   = {};
     ggml_tensor * loop_gate_b[2] = {};
 
-    void post_arch_tensors(llama_model_loader & ml) override;
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
