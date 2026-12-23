@@ -3944,17 +3944,17 @@ class tinyBLAS_PPC {
         hi = vec_extract_fp32_from_shortl(v);
     }
 
-    static inline vector float load_4(const ggml_fp16_t * p) {
-        const vector unsigned short v = vec_xl_len((unsigned short *) p, 8);
-        return vec_extract_fp32_from_shorth(v);  // elements 0..3
-    }
-
     static inline void load_8(const float * p, vector float & lo, vector float & hi) {
         __vector_pair pr = __builtin_vsx_lxvp(0, (__vector_pair *) p);
         vector float c[2];
         __builtin_vsx_disassemble_pair(c, &pr);
         lo = c[0];
         hi = c[1];
+    }
+
+    static inline vector float load_4(const ggml_fp16_t * p) {
+        const vector unsigned short v = vec_xl_len((unsigned short *) p, 8);
+        return vec_extract_fp32_from_shorth(v);  // elements 0..3
     }
 
     static inline vector float load_4(const float * p) {
