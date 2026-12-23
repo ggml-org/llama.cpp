@@ -1542,7 +1542,8 @@ struct llama_moe_cache::impl {
                     return t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == dev_host_buft;
                 });
             });
-            if (budget_host > 0 && g.host && !pinned) {
+            // nor a group whose experts all fit in the device cache, they are read once
+            if (budget_host > 0 && g.host && !pinned && g.n_slots < max_slots) {
                 g.host_chunk_slots = 1;
                 while (g.host_chunk_slots < max_slots && chunk_size_host(g, g.host_chunk_slots + 1) <= host_chunk_size) {
                     g.host_chunk_slots++;
