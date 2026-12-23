@@ -849,6 +849,17 @@ const func_builtins & value_string_t::get_builtins() const {
             jinja::string str = args.get_pos(0)->as_string().capitalize();
             return mk_val<value_string>(str);
         }},
+        {"isalnum", [](const func_args & args) -> value {
+            args.ensure_kwargs();
+            args.ensure_count(1, 1);
+            args.ensure_vals<value_string>();
+            // FIXME: ASCII only, python also accepts unicode letters and digits
+            const std::string str = args.get_pos(0)->as_string().str();
+            const bool res = !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            });
+            return mk_val<value_bool>(res);
+        }},
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             jinja::string str = args.get_pos(0)->as_string();
