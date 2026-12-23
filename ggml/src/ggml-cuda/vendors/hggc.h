@@ -12,6 +12,8 @@
 
 typedef uint32_t ggml_cuda_thread_mask_t;
 
+#define CUDART_CB HGGCRT_CB
+
 #define CUBLAS_COMPUTE_16F ACBLAS_COMPUTE_16F
 #define CUBLAS_COMPUTE_32F ACBLAS_COMPUTE_32F
 #define CUBLAS_COMPUTE_32F_FAST_16F ACBLAS_COMPUTE_32F_FAST_16F
@@ -63,6 +65,7 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaErrorGraphExecUpdateFailure hggcErrorGraphExecUpdateFailure
 #define cudaErrorInvalidDeviceFunction hggcErrorInvalidDeviceFunction
 #define cudaErrorMemoryAllocation hggcErrorMemoryAllocation
+#define cudaErrorNotReady hggcErrorNotReady
 #define cudaErrorPeerAccessAlreadyEnabled hggcErrorPeerAccessAlreadyEnabled
 #define cudaErrorPeerAccessNotEnabled hggcErrorPeerAccessNotEnabled
 #define cudaEventCreateWithFlags hggcEventCreateWithFlags
@@ -130,11 +133,15 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaSetDeviceFlags hggcSetDeviceFlags
 #define cudaStreamBeginCapture hggcStreamBeginCapture
 #define cudaStreamCaptureModeRelaxed hggcStreamCaptureModeRelaxed
+#define cudaStreamCaptureStatus hggcStreamCaptureStatus
+#define cudaStreamCaptureStatusNone hggcStreamCaptureStatusNone
 #define cudaStreamCreateWithFlags hggcStreamCreateWithFlags
 #define cudaStreamDestroy hggcStreamDestroy
 #define cudaStreamEndCapture hggcStreamEndCapture
+#define cudaStreamIsCapturing hggcStreamIsCapturing
 #define cudaStreamNonBlocking hggcStreamNonBlocking
 #define cudaStreamPerThread hggcStreamPerThread
+#define cudaStreamQuery hggcStreamQuery
 #define cudaStreamSynchronize hggcStreamSynchronize
 #define cudaStreamWaitEvent hggcStreamWaitEvent
 #define cudaStream_t hggcStream_t
