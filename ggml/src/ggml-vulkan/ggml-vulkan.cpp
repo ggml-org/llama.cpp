@@ -21413,8 +21413,12 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         }
         return true;
     case VK_VENDOR_ID_INTEL:
+        // Pre-Xe parts (e.g. Gen9.5 Iris Plus 650) report coopmat support but device-lose in prefill on Mesa < 25.2.
         // The Windows driver fails test-backend-ops with coopmat on Alchemist, so keep it disabled there.
-        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows && arch == vk_device_architecture::INTEL_XE_HPG);
+        return !(!ggml_vk_is_intel_xe1(arch) && arch != vk_device_architecture::INTEL_XE2 &&
+                 driver_props.driverID == vk::DriverId::eIntelOpenSourceMESA &&
+                 props.driverVersion < VK_MAKE_VERSION(25, 2, 0)) &&
+               !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows && arch == vk_device_architecture::INTEL_XE_HPG);
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
