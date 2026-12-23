@@ -856,6 +856,7 @@ struct vk_device_struct {
     bool subgroup_arithmetic;
     bool subgroup_shuffle;
     bool subgroup_ballot;
+    bool subgroup_extended_types;
     bool subgroup_clustered;
     bool subgroup_vote;
     bool subgroup_quad;

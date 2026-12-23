@@ -3682,6 +3682,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
 
+        // Intel before Xe compiles the generic fp16 shader to SIMD8, which leaves half of each fp16 instruction unused.
+        // Use a SIMD16 variant with 16x32 output per subgroup there.
+        const bool sg_rows = device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == OTHER &&
+                             device->subgroup_ballot && device->subgroup_extended_types && device->subgroup_require_full_support &&
+                             device->subgroup_size_control && device->subgroup_min_size == 8 && device->subgroup_max_size >= 16;
+        const std::vector<vk_tile_config> tc_mmq_rows = {
+            {{  32,  32,  32, 32, 16, 32, 1, 1, 1, 1, 16 }, s_mmq_wg_denoms, s_align},
+            {{ 128,  64,  64, 32, 16, 32, 1, 1, 1, 1, 16 }, m_mmq_wg_denoms, m_align},
+            {{ 512, 128, 128, 32, 16, 32, 1, 1, 1, 1, 16 }, l_mmq_wg_denoms, l_align},
+        };
+
         if (device->fp16) {
             // FP16 subgroup path - with dot2 runtime selection
             #define SPV_DOT2(NAME) (device->dot2_f16 ? MATMUL_SHADERS(NAME ## _dot2) : MATMUL_SHADERS(NAME))
@@ -3698,7 +3709,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native, matmul_bf16), sizeof(vk_mat_mat_push_constants), 3);
 
             for (const auto type : non_lut_quant_types) {
-                sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
+                if (sg_rows) {
+                    sg_create_quant({type, GGML_TYPE_F32, false, true}, tc_mmq_rows, "matmul_quant_f32_f16acc", MATMUL_SHADERS(matmul_quant_f32_rows_f16acc), sizeof(vk_mat_mat_push_constants), 3, 16);
+                } else {
+                    sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
+                }
                 sg_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_quant_f32",        SPV_DOT2(matmul_quant_f32),        sizeof(vk_mat_mat_push_constants), 3);
             }
     #define X_SG(TYPE, tstr) \
@@ -6092,6 +6107,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 subgroup_size_control_features.subgroupSizeControl;
 
         device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
+        device->subgroup_extended_types = vk12_features.shaderSubgroupExtendedTypes;
 
 #if defined(VK_KHR_cooperative_matrix)
         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
