@@ -400,6 +400,14 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+// Upstream remains authoritative for all draft modes. BeeLlama's adaptive
+// draft-max controller only chooses the next DFlash1 horizon; DFlash2 keeps
+// its fixed trained block limit and selector confidence.
+enum common_speculative_dm_controller {
+    COMMON_SPECULATIVE_DM_CONTROLLER_OFF,
+    COMMON_SPECULATIVE_DM_CONTROLLER_PROFIT,
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -415,6 +423,19 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    // Adaptive DFlash draft horizon. "profit" is the only retained controller;
+    // the old fringe controller was coupled to the retired fork verifier and is
+    // intentionally not part of this API.
+    bool draft_n_max_explicit = false;
+    common_speculative_dm_controller dm_controller = COMMON_SPECULATIVE_DM_CONTROLLER_PROFIT;
+    float   dm_profit_min               = 0.05f;
+    float   dm_profit_raise_margin      = 0.05f;
+    float   dm_profit_lower_margin      = 0.05f;
+    float   dm_profit_ewma_alpha        = 0.15f;
+    int32_t dm_profit_min_samples       = 3;
+    int32_t dm_profit_warmup            = 0;
+    int32_t dm_profit_baseline_interval = 1024;
 
     bool has_dft() const {
         return !draft.mparams.empty();

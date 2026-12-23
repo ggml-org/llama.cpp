@@ -1,4 +1,6 @@
 #include "server-context.h"
+
+#include "server-adaptive-dm.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -323,6 +325,13 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // adaptive DFlash1 draft-max controller (profit-only)
+    server_adaptive_dm_state adaptive_dm;
+    int64_t adaptive_cycle_start_us = 0;
+    float   adaptive_draft_ms = 0.0f;
+    int32_t adaptive_requested_n_max = 0;
+    int32_t adaptive_drafted_n = 0;
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -471,6 +480,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        adaptive_cycle_start_us = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -662,6 +672,38 @@ struct server_slot {
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    bool uses_adaptive_dflash() const {
+        return can_speculate() && common_speculative_adaptive_dm_supported(spec);
+    }
+
+    int get_adaptive_base_n_max() const {
+        return std::min(common_speculative_n_max(&task->params.speculative), common_speculative_n_max(spec));
+    }
+
+    void observe_adaptive_profit_cycle(int accepted, int output_tokens, float verify_ms, int64_t now) {
+        if (adaptive_cycle_start_us == 0) {
+            return;
+        }
+
+        const float cycle_ms = std::max(0.001f, (float) (now - adaptive_cycle_start_us) / 1000.0f);
+        adaptive_cycle_start_us = 0;
+        const int previous_n_max = adaptive_dm.adaptive_n_max;
+        const int recommended_n_max = adaptive_dm.complete_profit_cycle(
+                get_adaptive_base_n_max(), adaptive_requested_n_max, adaptive_drafted_n, accepted,
+                output_tokens, adaptive_draft_ms, verify_ms, cycle_ms);
+        if (recommended_n_max < 0) {
+            return;
+        }
+        adaptive_dm.apply_profit_recommendation(recommended_n_max);
+
+        if (adaptive_dm.adaptive_n_max != previous_n_max) {
+            SLT_INF(*this, "adaptive draft-max profit: %d -> %d (score=%.2f)\n",
+                    previous_n_max,
+                    adaptive_dm.adaptive_n_max,
+                    (double) adaptive_dm.profit_current_score);
+        }
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
@@ -2352,6 +2394,32 @@ private:
             }
         } else {
             slot.smpl.reset();
+        }
+
+        // adaptive DFlash1 draft-max: start a new measurement cycle for this request
+        const bool task_uses_dflash = std::find(
+                task.params.speculative.types.begin(),
+                task.params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task.params.speculative.types.end();
+        if (slot.can_speculate() && task_uses_dflash) {
+            if (common_speculative_adaptive_dm_supported(slot.spec)) {
+                slot.adaptive_dm.configure(task.params.speculative);
+                const int base_n_max = std::min(
+                        common_speculative_n_max(&task.params.speculative), common_speculative_n_max(slot.spec));
+                slot.adaptive_dm.reset_profit_if_config_changed(
+                        task.params.speculative, base_n_max, slot.prompt.n_tokens(), &task.params.sampling);
+                slot.adaptive_dm.reset_request_state(false);
+                if (slot.adaptive_dm.dm_adaptive) {
+                    if (slot.adaptive_dm.adaptive_n_max < 0) {
+                        slot.adaptive_dm.apply_profit_recommendation(
+                                slot.adaptive_dm.starting_profit_depth(base_n_max));
+                    }
+                } else {
+                    slot.adaptive_dm.adaptive_n_max = -1;
+                }
+            } else {
+                slot.adaptive_dm.adaptive_n_max = -1;
+            }
         }
 
         // the per-request limit takes priority over the global one
@@ -4175,7 +4243,25 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+
+                int adaptive_dflash_depth = -1;
+                if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive && !slot.spec_is_replay) {
+                    const int base_n_max = slot.get_adaptive_base_n_max();
+                    const int old_probe = slot.adaptive_dm.profit_scheduled_probe_depth;
+                    n_draft_max = slot.adaptive_dm.schedule_profit_depth(base_n_max, n_draft_max);
+                    const int probe = slot.adaptive_dm.profit_scheduled_probe_depth;
+                    if (probe != old_probe) {
+                        SLT_INF(slot, "adaptive draft-max profit probe: %d (held=%d)\n", probe, slot.adaptive_dm.adaptive_n_max);
+                    }
+                    const int planned = probe >= 0 ? probe : slot.adaptive_dm.adaptive_n_max;
+                    adaptive_dflash_depth = planned;
+                    // Avoid charging shortened context and request tails to the scheduled depth.
+                    slot.adaptive_cycle_start_us = n_draft_max == planned ? ggml_time_us() : 0;
+                    slot.adaptive_draft_ms = 0.0f;
+                    slot.adaptive_requested_n_max = n_draft_max;
+                    slot.adaptive_drafted_n = 0;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4214,6 +4300,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .dflash1_n_max = */ adaptive_dflash_depth,
                         };
 
                         drafting.push_back(&slot);
@@ -4224,9 +4311,26 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_draft_start = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            const float shared_draft_ms = (ggml_time_us() - t_draft_start) / 1000.0f;
+            size_t drafted_tokens_total = 0;
+            for (const auto * slot : drafting) {
+                drafted_tokens_total += slot->spec_draft.size();
+            }
+            for (auto * slot : drafting) {
+                if (slot->adaptive_cycle_start_us > 0) {
+                    slot->adaptive_drafted_n = (int) slot->spec_draft.size();
+                    // Upstream drafts the cohort in one batched call. Attribute that
+                    // shared wall time by actual drafted-token work so a shallow
+                    // adaptive DFlash slot is not charged the same as a deep one.
+                    slot->adaptive_draft_ms = drafted_tokens_total > 0
+                        ? shared_draft_ms * (float) slot->spec_draft.size() / (float) drafted_tokens_total
+                        : 0.0f;
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -5159,6 +5263,10 @@ private:
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
+            for (auto & slot : slots) {
+                slot.adaptive_cycle_start_us = 0;
+            }
+
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
@@ -5275,6 +5383,7 @@ private:
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
+                slot.adaptive_cycle_start_us = 0;
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
@@ -5298,6 +5407,10 @@ private:
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
+
+            // An empty or discarded draft still costs time, but none of its proposals were verified.
+            slot.adaptive_drafted_n = 0;
+            slot.observe_adaptive_profit_cycle(0, 1, 0.0f, t_now);
 
             slot.stats.n_gen += 1;
 
@@ -5431,6 +5544,8 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+
+            slot.observe_adaptive_profit_cycle((int) n_accepted, (int) ids.size(), 0.0f, ggml_time_us());
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {

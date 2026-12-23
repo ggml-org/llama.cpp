@@ -79,7 +79,14 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // Physical DFlash1 draft depth selected by the adaptive controller (-1 keeps n_max).
+    int32_t dflash1_n_max = -1;
 };
+
+// Bee's variable-depth adaptive draft-max is limited to the original DFlash path.
+bool common_speculative_dflash_adaptive_dm_supported(int32_t selector_top_k);
+bool common_speculative_adaptive_dm_supported(const common_speculative * spec);
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
