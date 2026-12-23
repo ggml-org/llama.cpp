@@ -706,8 +706,10 @@ int ggml_openvino_gdn_decompose_chunk() {
 }
 
 int ggml_openvino_npu_moe_token_chunk() {
-    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
-    return chunk > 0 ? chunk : 64;
+    // 0: NPUW compiles 8 sizes and picks one per expert call
+    constexpr int default_chunk = 0;
+    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", default_chunk);
+    return chunk > 0 ? chunk : default_chunk;
 }
 
 float ggml_openvino_gdn_q_scale() {

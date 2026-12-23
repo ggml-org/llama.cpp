@@ -5,7 +5,9 @@
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cstring>
+#include <mutex>
 #include <openvino/runtime/properties.hpp>
+#include <string>
 
 // The environment does not set the NPU compiler type. Set by ggml_openvino_npu_build_compile_config().
 static bool npu_compiler_type_is_default = false;
@@ -101,9 +103,16 @@ ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
     // address on a 32 GB system and the load hangs. A cache hit needs the same experts as an earlier token, which is
     // rare with 256 experts, so the pool is off by default.
     moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
-    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); one size
-    // uses less memory.
+    // Prefill runs the routed experts in chunks of tokens. With 0 NPUW compiles 8 chunk sizes (16 to 512) and picks
+    // one per expert call, which pads less; a positive size compiles only that one and uses less memory.
     moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", std::to_string(ggml_openvino_npu_moe_token_chunk())});
+    static std::once_flag chunk_logged;
+    std::call_once(chunk_logged, [&] {
+        const std::string chunk = moe_config.at("NPUW_MOE_TOKEN_CHUNK_SIZE").as<std::string>();
+        GGML_LOG_INFO("ggml-openvino: NPU MoE token chunk NPUW_MOE_TOKEN_CHUNK_SIZE=%s (%s)%s\n", chunk.c_str(),
+                      chunk == "0" ? "8 sizes, 16 to 512, one picked per expert call" : "one fixed size",
+                      base.count("NPUW_MOE_TOKEN_CHUNK_SIZE") ? ", set by GGML_OPENVINO_NPU_CONFIG" : "");
+    });
     // tags are appended to the ones that are set
     auto append_tag = [&](const char * key, const std::string & tag) {
         auto it = moe_config.find(key);
