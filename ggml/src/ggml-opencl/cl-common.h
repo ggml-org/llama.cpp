@@ -2561,13 +2561,10 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(
-        cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, bool fatal,
-        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
-        const std::string & compile_opts, bool fatal = true);
+        const std::string & compile_opts, bool fatal = true,
+        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 // Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
 // use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
 // the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
