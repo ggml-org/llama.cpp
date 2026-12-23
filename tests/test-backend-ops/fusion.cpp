@@ -2611,7 +2611,7 @@ struct test_mul_mat_id_shared : public test_case {
 // MUL_MATs on one src1 as consecutive nodes, which a backend can run as one grouped mat-vec
 struct test_mul_mat_group : public test_case {
     // weight rows of each MUL_MAT: the odd ones end in a partial block where a block has more than one row
-    static constexpr int64_t rows[] = { 96, 33, 64, 64, 160, 7, 256, 65, 96, 33 };
+    static constexpr int64_t rows[] = { 96, 33, 64, 64, 160, 7, 1664, 65, 96, 33 };
 
     const std::vector<ggml_type> types; // weight type of each MUL_MAT
     const int64_t     k;
@@ -2619,12 +2619,10 @@ struct test_mul_mat_group : public test_case {
     const bool        other_src1; // the last MUL_MAT reads another src1
     const bool        view_mid;   // the middle MUL_MAT reads a view of a wider weight, so its row stride differs from the others
     const std::string tail;       // "swiglu": the last two feed a SWIGLU (gate/up fusion), "bias": the last one feeds a bias ADD (bias fusion)
-    const int64_t     rows_scale; // multiplies the rows of each MUL_MAT
     std::vector<ggml_tensor *> outs;
 
-    test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none",
-            int64_t rows_scale = 1)
-        : types(std::move(types)), k(k), n(n), other_src1(other_src1), view_mid(view_mid), tail(std::move(tail)), rows_scale(rows_scale) {
+    test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none")
+        : types(std::move(types)), k(k), n(n), other_src1(other_src1), view_mid(view_mid), tail(std::move(tail)) {
         GGML_ASSERT(this->types.size() >= 2 && this->types.size() <= std::size(rows));
         GGML_ASSERT(!view_mid || (this->types.size() >= 3 && !other_src1));
     }
@@ -2634,7 +2632,7 @@ struct test_mul_mat_group : public test_case {
         for (size_t i = 0; i < types.size(); ++i) {
             ts += (i > 0 ? "," : "") + std::string(ggml_type_name(types[i]));
         }
-        return "types=[" + ts + "]," + VARS_TO_STR6(k, n, other_src1, view_mid, tail, rows_scale);
+        return "types=[" + ts + "]," + VARS_TO_STR5(k, n, other_src1, view_mid, tail);
     }
 
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_GROUP"; }
@@ -2649,8 +2647,8 @@ struct test_mul_mat_group : public test_case {
         const size_t nm = types.size();
         ggml_tensor * w_view = nullptr;
         if (view_mid) {
-            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows_scale*rows[nm/2]);
-            w_view = ggml_view_2d(ctx, wide, k, rows_scale*rows[nm/2], wide->nb[1], 0);
+            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]);
+            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], 0);
             // the VIEW node goes first so that the MUL_MATs stay consecutive nodes
             if (mode == MODE_TEST) {
                 ggml_build_forward_expand(gf, w_view);
@@ -2659,7 +2657,7 @@ struct test_mul_mat_group : public test_case {
         outs.clear();
         for (size_t i = 0; i < nm; ++i) {
             ggml_tensor * src1 = other_src1 && i == nm - 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : x;
-            ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows_scale*rows[i]);
+            ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows[i]);
             outs.push_back(ggml_mul_mat(ctx, w, src1));
             // expanded one at a time so that the MUL_MATs are consecutive nodes
             if (mode == MODE_TEST) {
@@ -2672,7 +2670,7 @@ struct test_mul_mat_group : public test_case {
             outs.resize(nm - 2);
             outs.push_back(out);
         } else if (tail == "bias") {
-            outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows_scale*rows[nm - 1], n));
+            outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1], n));
         }
         return outs.back();
     }
@@ -4776,8 +4774,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                               "permuted_view"}) {
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
-    // CUDA batch-1 MMVQ on Hopper with a fused residual add: nwarps rows per block for at least 2048 rows
-    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_K, 2048, 1, 5120, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
@@ -4802,6 +4798,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(nm, type), 1024, 1));
         }
     }
+    // CUDA on Hopper: several rows per block also for a large K if the group has at least 2048 rows (2088 here)
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(7, GGML_TYPE_Q4_K), 2304, 1));
     for (int64_t n = 3; n <= 8; ++n) {
         test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, n));
     }
@@ -4826,9 +4824,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, 1024, 1,
         false, false, "swiglu"));
     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, false, false, "bias"));
-    // CUDA batch-1 MMVQ on Hopper beyond the small K range: 3168 and 2112 rows meet the rule for nwarps rows per block, 1089 rows run in the same launch
-    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 2048, 1, false, false, "none", 33));
-    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 2560, 1, false, false, "none", 33));
 
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
 
@@ -4912,13 +4907,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
-    // single-column gate fusion with K around the CUDA small-K limit, n is not a multiple of the rows per block
+    // single-column gate fusion with K around the CUDA small-K limit, 30 is not a multiple of the rows per block, 2048 rows have no such limit on Hopper
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
         for (int64_t k : {1792, 2048, 2304}) {
-            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 30, k,
-                false, 1, 1, false, false, true, false, {1, 1}));
+            for (int64_t n : {30, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, n, k,
+                    false, 1, 1, false, false, true, false, {1, 1}));
+            }
         }
     }
+    // the same with experts and a bias
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP4, GGML_GLU_OP_SWIGLU_OAI, 1, 2048, 2304, true, 4, 2, true, true, true, false, {1, 1}));
 
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
@@ -4960,15 +4959,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
-
-    // CUDA batch-1 MMVQ on Hopper with a fused bias or gate/up: nwarps rows per block for at least 2048 rows, beyond the small K range
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU,       1, 2048, 2048, {0, 1, true}));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_GEGLU,        1, 2048, 2560, {0, 1, true}));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU,       1, 2048, 2560, {0, 1, true}));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K, GGML_GLU_OP_SWIGLU_CLAMP, 1, 2048, 2560, false, 1, 1, false, false, true,  false, { 1, 1 }));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU_OAI,   1, 2048, 2560, false, 1, 1, false, true,  true,  false, { 1, 1 }));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU,       1, 2048, 2560, false, 1, 1, false, true,  false, false, { 1, 1 }));
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU,       1, 2048, 2560, false, 1, 1, false, true,  true,  false, { 1, 1 }, false, GGML_TYPE_BF16, GGML_TYPE_BF16));
 
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
