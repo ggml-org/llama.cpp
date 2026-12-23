@@ -44,18 +44,20 @@ jobs:
       matrix:
         include:
         - sanitizer: ADDRESS
-          machine: ubuntu-26.04
         - sanitizer: THREAD
-          machine: ubuntu-26.04
         - sanitizer: UNDEFINED
-          machine: ubuntu-26.04
 
-    runs-on: ${{ matrix.machine }}
+    runs-on: hf-jobs-cpu-performance
 
     steps:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y build-essential cmake python3-full
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28

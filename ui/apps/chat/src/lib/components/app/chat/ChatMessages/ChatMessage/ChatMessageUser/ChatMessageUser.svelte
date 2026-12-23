@@ -6,7 +6,6 @@
 		ChatMessageStatistics,
 		ChatMessageUserBubble
 	} from '#lib/components/app/chat/index.ts';
-	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 	import { getChatMessageEditContext } from '#lib/contexts/index.ts';
 	import { ChatMessageStatisticsMode, MessageRole } from '#lib/enums/index.ts';
 	import { useProcessingState } from '#lib/hooks/use-processing-state.svelte.ts';
@@ -51,11 +50,8 @@
 		};
 	});
 
-	// the latest exchange keeps its stats and actions in view; earlier messages
-	// show them on hover, and the setting can keep their stats in view as well
-	let hidesStatsUntilHover = $derived(
-		!isLastUserMessage && !currentConfig[SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS]
-	);
+	// the latest exchange keeps its stats and actions in view; earlier messages show them on hover
+	let hidesStatsUntilHover = $derived(!isLastUserMessage);
 
 	let showStoredReadingStats = $derived(
 		Boolean(currentConfig.showMessageStats) && storedReadingStats !== null

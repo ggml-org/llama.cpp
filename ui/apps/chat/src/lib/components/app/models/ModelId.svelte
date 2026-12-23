@@ -5,7 +5,8 @@
 <script lang="ts">
 	import { MODEL_NAME_WEIGHT_CLASS, ModelId as LlamaUiModelId } from '@ggml-org/llama-ui/models';
 	import { TruncatedText } from '#lib/components/app/index.ts';
-	import type { ModelDraftSidecar } from '#lib/enums/index.ts';
+	import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import { type ModelDraftSidecar, ModelNameStyle } from '#lib/enums/index.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { ModelModalities, ModelSidecarBadge } from '#lib/types/models.js';
@@ -66,7 +67,7 @@
 
 	let parsed = $derived(ModelsService.parseModelId(modelId));
 	let resolvedShowRaw = $derived(
-		showRaw ?? (settingsStore.config.showRawModelNames as boolean) ?? false
+		showRaw ?? settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.RAW
 	);
 	// the quantization is opt-in per surface: the selector button asks for it together with the
 	// draft badges, and the rows render it themselves beside their names

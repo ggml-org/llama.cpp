@@ -94,7 +94,6 @@ void ggml_quantize_mat_q8_K_4x1_generic(const float * GGML_RESTRICT x, void * GG
 
     block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
 
-    const int blck_size_interleave = 1;
     float srcv[4][QK_K];
     float iscale[4];
 
@@ -5221,7 +5220,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            if (op->src[1]->type == GGML_TYPE_F32) {
+            if (op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
                 return true;
             }
             //if (op->src[1]->type == GGML_TYPE_Q8_0) {
@@ -5237,7 +5236,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            if (op->src[1]->type == GGML_TYPE_F32) {
+            if (op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
                 return true;
             }
             //if (op->src[1]->type == GGML_TYPE_Q8_0) {

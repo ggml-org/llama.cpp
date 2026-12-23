@@ -135,7 +135,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    if (tensor->type == GGML_TYPE_IQ3_S && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -195,7 +195,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_XXS) {
+    if (tensor->type == GGML_TYPE_IQ3_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -247,7 +247,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ1_M) {
+    if (tensor->type == GGML_TYPE_IQ1_M && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -345,7 +345,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_S) {
+    if (tensor->type == GGML_TYPE_IQ2_S && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -402,7 +402,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    if (tensor->type == GGML_TYPE_IQ2_XS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -451,7 +451,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -533,6 +533,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -553,6 +554,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
         CL_CHECK(clReleaseMemObject(data_device));
         return;
@@ -620,9 +622,12 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent tensor - follow view_src.
-        const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
-        ggml_tensor_extra_cl_q4_0 * extra = (ggml_tensor_extra_cl_q4_0 *)extra_src->extra;
+        // SoA extra and layout belong to the parent tensor - follow view_src.
+        if (tensor->view_src) {
+            offset += tensor->view_offs;
+            tensor = tensor->view_src;
+        }
+        ggml_tensor_extra_cl_q4_0 * extra = (ggml_tensor_extra_cl_q4_0 *)tensor->extra;
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
@@ -647,6 +652,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -713,6 +719,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -745,6 +752,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -752,10 +760,10 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
         if (use_adreno_kernels(backend_ctx, tensor)) {
-            static ggml_cl_buffer buf_trans_q;
-            static ggml_cl_buffer buf_trans_m;
-            static ggml_cl_buffer buf_trans_d;
-            static ggml_cl_buffer buf_unpacked;
+            ggml_cl_buffer buf_trans_q;
+            ggml_cl_buffer buf_trans_m;
+            ggml_cl_buffer buf_trans_d;
+            ggml_cl_buffer buf_unpacked;
 
             cl_int M = tensor->ne[1];
             cl_int K = tensor->ne[0];
@@ -813,6 +821,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -847,6 +856,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -915,6 +925,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -950,6 +961,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -1024,6 +1036,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -1056,6 +1069,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -1076,6 +1090,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -1092,9 +1107,12 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent - follow view_src.
-        const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
-        ggml_tensor_extra_cl_q8_0 * extra = (ggml_tensor_extra_cl_q8_0 *)extra_src->extra;
+        // SoA extra and layout belong to the parent tensor - follow view_src.
+        if (tensor->view_src) {
+            offset += tensor->view_offs;
+            tensor = tensor->view_src;
+        }
+        ggml_tensor_extra_cl_q8_0 * extra = (ggml_tensor_extra_cl_q8_0 *)tensor->extra;
 
         cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
         GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
@@ -1142,6 +1160,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -1151,14 +1170,11 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
     if (tensor->type == GGML_TYPE_IQ4_NL) {
         ggml_tensor_extra_cl_iq4_nl * extra = (ggml_tensor_extra_cl_iq4_nl *)tensor->extra;
 
-        cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-        GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
-
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_kernels(backend_ctx, tensor)) {
-            static ggml_cl_buffer buf_trans_q;
-            static ggml_cl_buffer buf_trans_d;
-            static ggml_cl_buffer buf_unpacked;
+            ggml_cl_buffer buf_trans_q;
+            ggml_cl_buffer buf_trans_d;
+            ggml_cl_buffer buf_unpacked;
 
             cl_int M = tensor->ne[1];
             cl_int K = tensor->ne[0];
@@ -1197,6 +1213,10 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
 #endif
+
+        cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
+        GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
+
         cl_kernel kernel = backend_ctx->repack.kernel_restore_block_iq4_nl;
         cl_ulong n_blk = ggml_nelements(tensor)/ggml_blck_size(tensor->type);
 
@@ -1212,13 +1232,14 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
         CL_CHECK(clReleaseMemObject(data_device));
         return;
     }
-    if (tensor->type == GGML_TYPE_IQ4_XS) {
+    if (tensor->type == GGML_TYPE_IQ4_XS && !ggml_cl_iq_moe_aos(tensor)) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -1332,9 +1353,6 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
-            cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-            GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
-
             cl_kernel kernel = backend_ctx->repack.kernel_restore_block_q4_k_trans4_ns;
 
             int ne00 = tensor->ne[0];
@@ -1357,6 +1375,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -1372,10 +1391,10 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             size_t size_dm = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*sizeof(ggml_fp16_t);
             size_t size_s  = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*12;
 
-            static ggml_cl_buffer buf_trans_q;
-            static ggml_cl_buffer buf_trans_d;
-            static ggml_cl_buffer buf_trans_dm;
-            static ggml_cl_buffer buf_trans_s;
+            ggml_cl_buffer buf_trans_q;
+            ggml_cl_buffer buf_trans_d;
+            ggml_cl_buffer buf_trans_dm;
+            ggml_cl_buffer buf_trans_s;
 
             buf_trans_q.allocate(backend_ctx->context, size_q);
             buf_trans_d.allocate(backend_ctx->context, size_d);
@@ -1429,6 +1448,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -1446,8 +1466,6 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
-            cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
-            GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
             cl_kernel kernel = backend_ctx->repack.kernel_restore_block_q5_k_trans4_ns;
 
             int ne00 = tensor->ne[0];
@@ -1471,6 +1489,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -1487,11 +1506,11 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             size_t size_d  = extra->size_d;
             size_t size_dm = extra->size_dm;
 
-            static ggml_cl_buffer buf_trans_q;
-            static ggml_cl_buffer buf_trans_qh;
-            static ggml_cl_buffer buf_trans_s;
-            static ggml_cl_buffer buf_trans_d;
-            static ggml_cl_buffer buf_trans_dm;
+            ggml_cl_buffer buf_trans_q;
+            ggml_cl_buffer buf_trans_qh;
+            ggml_cl_buffer buf_trans_s;
+            ggml_cl_buffer buf_trans_d;
+            ggml_cl_buffer buf_trans_dm;
 
             buf_trans_q.allocate(backend_ctx->context, size_q);
             buf_trans_qh.allocate(backend_ctx->context, size_qh);
@@ -1552,6 +1571,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));
@@ -1646,6 +1666,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                 global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
@@ -1653,11 +1674,11 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             return;
         }
         if (use_adreno_kernels(backend_ctx, tensor) && !use_flat_gemv_for_large_m_q6_K(backend_ctx, tensor)) {
-            static ggml_cl_buffer buf_trans_ql;
-            static ggml_cl_buffer buf_trans_qh;
-            static ggml_cl_buffer buf_trans_s;
-            static ggml_cl_buffer buf_trans_d;
-            static ggml_cl_buffer buf_unpacked;
+            ggml_cl_buffer buf_trans_ql;
+            ggml_cl_buffer buf_trans_qh;
+            ggml_cl_buffer buf_trans_s;
+            ggml_cl_buffer buf_trans_d;
+            ggml_cl_buffer buf_unpacked;
 
             cl_int M = tensor->ne[1];   // ne01
             cl_int K = tensor->ne[0];   // ne00
@@ -1709,6 +1730,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
             cl_event evt;
             CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
+            CL_CHECK(clReleaseEvent(evt));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
 
             return;
@@ -1736,6 +1758,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
             global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
+        CL_CHECK(clReleaseEvent(evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
             size, data, 0, NULL, NULL));

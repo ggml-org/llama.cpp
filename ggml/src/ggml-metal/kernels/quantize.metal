@@ -43,6 +43,7 @@ template [[host_name("kernel_cpy_f32_i32")]]   kernel kernel_cpy_t kernel_cpy_t_
 template [[host_name("kernel_cpy_i32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<int32_t, float>;
 template [[host_name("kernel_cpy_i32_i32")]]   kernel kernel_cpy_t kernel_cpy_t_t<int32_t, int32_t>;
 #if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_f16_bf16")]]  kernel kernel_cpy_t kernel_cpy_t_t<half,    bfloat>;
 template [[host_name("kernel_cpy_f32_bf16")]]  kernel kernel_cpy_t kernel_cpy_t_t<float,   bfloat>;
 #endif
 template [[host_name("kernel_cpy_f16_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<half,    float>;
@@ -50,6 +51,59 @@ template [[host_name("kernel_cpy_f16_f16")]]   kernel kernel_cpy_t kernel_cpy_t_
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_cpy_bf16_f32")]]  kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  float>;
 template [[host_name("kernel_cpy_bf16_bf16")]] kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  bfloat>;
+template [[host_name("kernel_cpy_bf16_f16")]]  kernel kernel_cpy_t kernel_cpy_t_t<bfloat,  half>;
+#endif
+
+template<typename T0, typename T1>
+kernel void kernel_cpy_transpose_t_t(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        threadgroup  float * tile [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i0b = tgpig[0]*32;
+    const int32_t i1b = tgpig[1]*32;
+    const int32_t i02 = tgpig[2] % args.ne02;
+    const int32_t i03 = tgpig[2] / args.ne02;
+
+    device const char * src = src0 + i03*args.nb03 + i02*args.nb02;
+    device       char * out = dst  + i03*args.nb3  + i02*args.nb2;
+
+    // read the 32x32 tile along dim 1 and write it along dim 0, so both are coalesced
+    // the tile rows have 33 floats to avoid bank conflicts
+    for (int32_t j = tpitg.y; j < 32; j += ntg.y) {
+        const int32_t i0 = i0b + j;
+        const int32_t i1 = i1b + tpitg.x;
+        if (i0 < args.ne00 && i1 < args.ne01) {
+            tile[j*33 + tpitg.x] = (float) *(device const T0 *)(src + i0*args.nb00 + i1*args.nb01);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int32_t j = tpitg.y; j < 32; j += ntg.y) {
+        const int32_t i0 = i0b + tpitg.x;
+        const int32_t i1 = i1b + j;
+        if (i0 < args.ne00 && i1 < args.ne01) {
+            *(device T1 *)(out + i0*args.nb0 + i1*args.nb1) = (T1) tile[tpitg.x*33 + j];
+        }
+    }
+}
+
+typedef decltype(kernel_cpy_transpose_t_t<float, float>) kernel_cpy_transpose_t;
+
+template [[host_name("kernel_cpy_transpose_f32_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, float>;
+template [[host_name("kernel_cpy_transpose_f32_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, half>;
+template [[host_name("kernel_cpy_transpose_f16_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  float>;
+template [[host_name("kernel_cpy_transpose_f16_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_cpy_transpose_f32_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<float, bfloat>;
+template [[host_name("kernel_cpy_transpose_f16_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<half,  bfloat>;
+template [[host_name("kernel_cpy_transpose_bf16_f32")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, float>;
+template [[host_name("kernel_cpy_transpose_bf16_f16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, half>;
+template [[host_name("kernel_cpy_transpose_bf16_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, bfloat>;
 #endif
 
 template<typename T1>
@@ -202,16 +256,16 @@ kernel void kernel_cpy_f32_q(
     }
 }
 
-typedef decltype(kernel_cpy_f32_q<QK8_0,  block_q8_0,  quantize_q8_0>)  cpy_f_q_t;
+typedef decltype(kernel_cpy_f32_q<QK8_0,  block_q8_0,  quantize_q8_0<float>>)  cpy_f_q_t;
 
-template [[host_name("kernel_cpy_f32_q8_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK8_0,  block_q8_0,   quantize_q8_0>;
+template [[host_name("kernel_cpy_f32_q8_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK8_0,  block_q8_0,   quantize_q8_0<float>>;
 template [[host_name("kernel_cpy_f32_q1_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK1_0,  block_q1_0,   quantize_q1_0>;
 template [[host_name("kernel_cpy_f32_q2_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK2_0,  block_q2_0,   quantize_q2_0>;
-template [[host_name("kernel_cpy_f32_q4_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_0,  block_q4_0,   quantize_q4_0>;
-template [[host_name("kernel_cpy_f32_q4_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_1,  block_q4_1,   quantize_q4_1>;
-template [[host_name("kernel_cpy_f32_q5_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_0,  block_q5_0,   quantize_q5_0>;
-template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_1,  block_q5_1,   quantize_q5_1>;
-template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_f32_q<QK4_NL, block_iq4_nl, quantize_iq4_nl>;
+template [[host_name("kernel_cpy_f32_q4_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_0,  block_q4_0,   quantize_q4_0<float>>;
+template [[host_name("kernel_cpy_f32_q4_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK4_1,  block_q4_1,   quantize_q4_1<float>>;
+template [[host_name("kernel_cpy_f32_q5_0")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_0,  block_q5_0,   quantize_q5_0<float>>;
+template [[host_name("kernel_cpy_f32_q5_1")]]   kernel cpy_f_q_t kernel_cpy_f32_q<QK5_1,  block_q5_1,   quantize_q5_1<float>>;
+template [[host_name("kernel_cpy_f32_iq4_nl")]] kernel cpy_f_q_t kernel_cpy_f32_q<QK4_NL, block_iq4_nl, quantize_iq4_nl<float>>;
 template [[host_name("kernel_cpy_f32_tq2_0")]]  kernel cpy_f_q_t kernel_cpy_f32_q<QK_K,   block_tq2_0,  quantize_tq2_0>;
 
 template<typename T4x4, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread T4x4 &)>
@@ -594,7 +648,7 @@ kernel void kernel_set_rows_q(
     }
 }
 
-template<typename TS, typename TI, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
+template<typename TS, typename TI, typename block_q, void (*quantize_func)(device const TS *, device block_q &)>
 kernel void kernel_set_rows_q32(
         constant ggml_metal_kargs_set_rows & args,
         device const  void * src0,
@@ -683,7 +737,7 @@ kernel void kernel_set_rows_f(
     const device TS * src_row = (const device TS *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
     for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
-        dst_row[ind] = (TD) src_row[ind];
+        dst_row[ind] = (TD)(float) src_row[ind];
     }
 }
 
@@ -696,6 +750,11 @@ template [[host_name("kernel_set_rows_f32_i32_f16")]]   kernel set_rows_f_t kern
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_set_rows_f32_i64_bf16")]]  kernel set_rows_f_t kernel_set_rows_f<float, int64_t, bfloat>;
 template [[host_name("kernel_set_rows_f32_i32_bf16")]]  kernel set_rows_f_t kernel_set_rows_f<float, int32_t, bfloat>;
+
+template [[host_name("kernel_set_rows_bf16_i64_f32")]]  kernel set_rows_f_t kernel_set_rows_f<bfloat, int64_t, float>;
+template [[host_name("kernel_set_rows_bf16_i32_f32")]]  kernel set_rows_f_t kernel_set_rows_f<bfloat, int32_t, float>;
+template [[host_name("kernel_set_rows_bf16_i64_f16")]]  kernel set_rows_f_t kernel_set_rows_f<bfloat, int64_t, half>;
+template [[host_name("kernel_set_rows_bf16_i32_f16")]]  kernel set_rows_f_t kernel_set_rows_f<bfloat, int32_t, half>;
 #endif
 
 template [[host_name("kernel_set_rows_f16_i64_f16")]]   kernel set_rows_f_t kernel_set_rows_f<half, int64_t, half>;
@@ -716,20 +775,37 @@ template [[host_name("kernel_set_rows_bf16_i64_f8_e4m3")]] kernel set_rows_f8_e4
 template [[host_name("kernel_set_rows_bf16_i32_f8_e4m3")]] kernel set_rows_f8_e4m3_t kernel_set_rows_f8_e4m3<bfloat, int32_t>;
 #endif
 
-typedef decltype(kernel_set_rows_q32<float, int64_t, block_q8_0, quantize_q8_0>) set_rows_q32_t;
+typedef decltype(kernel_set_rows_q32<float, int64_t, block_q8_0, quantize_q8_0<float>>) set_rows_q32_t;
 
-template [[host_name("kernel_set_rows_f32_i64_q8_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q8_0,   quantize_q8_0>;
-template [[host_name("kernel_set_rows_f32_i32_q8_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q8_0,   quantize_q8_0>;
-template [[host_name("kernel_set_rows_f32_i64_q4_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q4_0,   quantize_q4_0>;
-template [[host_name("kernel_set_rows_f32_i32_q4_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q4_0,   quantize_q4_0>;
-template [[host_name("kernel_set_rows_f32_i64_q4_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q4_1,   quantize_q4_1>;
-template [[host_name("kernel_set_rows_f32_i32_q4_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q4_1,   quantize_q4_1>;
-template [[host_name("kernel_set_rows_f32_i64_q5_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q5_0,   quantize_q5_0>;
-template [[host_name("kernel_set_rows_f32_i32_q5_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q5_0,   quantize_q5_0>;
-template [[host_name("kernel_set_rows_f32_i64_q5_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q5_1,   quantize_q5_1>;
-template [[host_name("kernel_set_rows_f32_i32_q5_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q5_1,   quantize_q5_1>;
-template [[host_name("kernel_set_rows_f32_i64_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_iq4_nl, quantize_iq4_nl>;
-template [[host_name("kernel_set_rows_f32_i32_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_iq4_nl, quantize_iq4_nl>;
+template [[host_name("kernel_set_rows_f32_i64_q8_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q8_0,   quantize_q8_0<float>>;
+template [[host_name("kernel_set_rows_f32_i32_q8_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q8_0,   quantize_q8_0<float>>;
+template [[host_name("kernel_set_rows_f32_i64_q4_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q4_0,   quantize_q4_0<float>>;
+template [[host_name("kernel_set_rows_f32_i32_q4_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q4_0,   quantize_q4_0<float>>;
+template [[host_name("kernel_set_rows_f32_i64_q4_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q4_1,   quantize_q4_1<float>>;
+template [[host_name("kernel_set_rows_f32_i32_q4_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q4_1,   quantize_q4_1<float>>;
+template [[host_name("kernel_set_rows_f32_i64_q5_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q5_0,   quantize_q5_0<float>>;
+template [[host_name("kernel_set_rows_f32_i32_q5_0")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q5_0,   quantize_q5_0<float>>;
+template [[host_name("kernel_set_rows_f32_i64_q5_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_q5_1,   quantize_q5_1<float>>;
+template [[host_name("kernel_set_rows_f32_i32_q5_1")]]   kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_q5_1,   quantize_q5_1<float>>;
+template [[host_name("kernel_set_rows_f32_i64_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int64_t, block_iq4_nl, quantize_iq4_nl<float>>;
+template [[host_name("kernel_set_rows_f32_i32_iq4_nl")]] kernel set_rows_q32_t kernel_set_rows_q32<float, int32_t, block_iq4_nl, quantize_iq4_nl<float>>;
+
+#if defined(GGML_METAL_HAS_BF16)
+typedef decltype(kernel_set_rows_q32<bfloat, int64_t, block_q8_0, quantize_q8_0<bfloat>>) set_rows_q32_bf16_t;
+
+template [[host_name("kernel_set_rows_bf16_i64_q8_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_q8_0,   quantize_q8_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_q8_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_q8_0,   quantize_q8_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i64_q4_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_q4_0,   quantize_q4_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_q4_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_q4_0,   quantize_q4_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i64_q4_1")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_q4_1,   quantize_q4_1<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_q4_1")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_q4_1,   quantize_q4_1<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i64_q5_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_q5_0,   quantize_q5_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_q5_0")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_q5_0,   quantize_q5_0<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i64_q5_1")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_q5_1,   quantize_q5_1<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_q5_1")]]   kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_q5_1,   quantize_q5_1<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i64_iq4_nl")]] kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int64_t, block_iq4_nl, quantize_iq4_nl<bfloat>>;
+template [[host_name("kernel_set_rows_bf16_i32_iq4_nl")]] kernel set_rows_q32_bf16_t kernel_set_rows_q32<bfloat, int32_t, block_iq4_nl, quantize_iq4_nl<bfloat>>;
+#endif
 
 typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>) set_rows_qK_t;
 
