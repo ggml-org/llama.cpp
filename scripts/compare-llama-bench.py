@@ -640,16 +640,16 @@ if len(input_file) == 1:
     if LlamaBenchDataSQLite3File.valid_format(input_file[0]):
         bench_data = LlamaBenchDataSQLite3File(input_file[0], tool)
     elif LlamaBenchDataJSON.valid_format(input_file):
-        bench_data = LlamaBenchDataJSON(input_file, tool)
+        bench_data = LlamaBenchDataJSON(input_file, tool or "llama-bench")
     elif LlamaBenchDataJSONL.valid_format(input_file[0]):
-        bench_data = LlamaBenchDataJSONL(input_file[0], tool)
+        bench_data = LlamaBenchDataJSONL(input_file[0], tool or "llama-bench")
     elif LlamaBenchDataCSV.valid_format(input_file):
-        bench_data = LlamaBenchDataCSV(input_file, tool)
+        bench_data = LlamaBenchDataCSV(input_file, tool or "llama-bench")
 else:
     if LlamaBenchDataJSON.valid_format(input_file):
-        bench_data = LlamaBenchDataJSON(input_file, tool)
+        bench_data = LlamaBenchDataJSON(input_file, tool or "llama-bench")
     elif LlamaBenchDataCSV.valid_format(input_file):
-        bench_data = LlamaBenchDataCSV(input_file, tool)
+        bench_data = LlamaBenchDataCSV(input_file, tool or "llama-bench")
 
 if not bench_data:
     raise RuntimeError("No valid (or some invalid) input files found.")
