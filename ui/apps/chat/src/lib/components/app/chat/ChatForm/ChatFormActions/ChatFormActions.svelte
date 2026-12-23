@@ -257,14 +257,16 @@
 			{/if}
 
 			{#if showModelSelector}
-				<!-- the reasoning effort sits in the model picker, under the models -->
-				<ModelsSelector
-					bind:this={selectorModelRef}
-					{disabled}
-					forceForegroundText
-					showReasoning
-					useGlobalSelection
-				/>
+				<!-- the model selector and its reasoning trigger -->
+				<div class="flex items-center gap-0">
+					<ModelsSelector
+						bind:this={selectorModelRef}
+						{disabled}
+						forceForegroundText
+						showReasoning
+						useGlobalSelection
+					/>
+				</div>
 			{/if}
 		</div>
 	{/if}
