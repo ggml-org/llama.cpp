@@ -477,6 +477,7 @@ struct hash_node {
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    struct ggml_tensor * inplace_src; // the source whose memory the node reuses
 };
 
 struct tensor_alloc {
@@ -492,6 +493,7 @@ struct leaf_alloc {
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    int inplace_src; // index of the source whose memory the node reuses, -1 if none
 };
 
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
@@ -731,6 +733,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
                             hn->addr = view_src_hn->addr;
+                            hn->inplace_src = parent;
                             view_src_hn->allocated = false; // avoid freeing the parent
                             ggml_gallocr_free_extra_space(galloc, node, view_src);
                             return;
@@ -739,6 +742,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;
+                        hn->inplace_src = parent;
                         p_hn->allocated = false; // avoid freeing the parent
                         ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
@@ -924,6 +928,7 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        node_alloc->inplace_src = -1;
         if (node->view_src || node->data) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -933,6 +938,12 @@ static bool ggml_gallocr_reserve_n_impl(
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
             node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            for (int j = 0; hn->inplace_src != NULL && j < GGML_MAX_SRC; j++) {
+                if (node->src[j] == hn->inplace_src) {
+                    node_alloc->inplace_src = j;
+                    break;
+                }
+            }
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -1118,6 +1129,17 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
             return true;
+        }
+
+        // the plan writes the node over this source, which is only safe while the layouts still match
+        if (node_alloc->inplace_src >= 0) {
+            const struct ggml_tensor * src = node->src[node_alloc->inplace_src];
+            if (src == NULL || !ggml_are_same_layout(node, src) || (ggml_impl_is_view(src) && src->view_offs != 0)) {
+#ifndef NDEBUG
+                GGML_LOG_DEBUG("%s: node %s can no longer reuse the memory of src %d\n", __func__, node->name, node_alloc->inplace_src);
+#endif
+                return true;
+            }
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
