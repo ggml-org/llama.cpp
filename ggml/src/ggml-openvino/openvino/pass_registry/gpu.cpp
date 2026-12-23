@@ -1,11 +1,11 @@
-#include "pipeline.h"
-
 #include "ggml-openvino/ggml-openvino-extra.h"
 #include "ggml-openvino/openvino/pass/align_eltwise_ranks.h"
+#include "ggml-openvino/openvino/pass/convert_packed_mxfp4_matmul.h"
 #include "ggml-openvino/openvino/pass/fuse_moe_compressed.h"
 #include "ggml-openvino/openvino/pass/fuse_moe_router.h"
 #include "ggml-openvino/openvino/pass/keep_sum_square_fp32.h"
 #include "ggml-openvino/openvino/pass/move_scale_before_matmul.h"
+#include "pipeline.h"
 
 namespace ov {
 namespace frontend {
@@ -22,11 +22,14 @@ void register_gpu_passes(ov::pass::Manager & manager, const GraphTraits & traits
     // pass. GGML_OPENVINO_MOE_OP=0 keeps the unfused GatherMatmul path for fallback/debugging.
     if (ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) != 0) {
         manager.register_pass<pass::FuseMoeRouter>();
+        manager.register_pass<pass::ConvertPackedMxfp4MatMul>();
         manager.register_pass<pass::FuseMoeCompressed>();
         // Same fusion for models whose gate and up projections share one fused expert
         // weight (gemma-4). It only matches that shape and only when the experts carry an
         // integer zero point, so it is a no-op on the separate-gate/up models above.
         manager.register_pass<pass::FuseMoeCompressedFusedGateUp>();
+        // gpt-oss: biases and SWIGLU_OAI, GEMM2_BIAS_SWIGLU_CLAMP
+        manager.register_pass<pass::FuseMoeCompressedGptOss>();
     }
 
     // f16 range: apply a scalar scale before a weight MatMul instead of after it (granite residual_scale).

@@ -5,12 +5,11 @@
 	same rows. Tapping a model switches the chat to it, loading it if need be, as on a desktop;
 	holding it opens its menu, as a held chat row does: unload it, use it for dictation when it
 	hears, or open its details over the sheet. A search shows its results in place; it stays at
-	the sheet's foot, under the reasoning effort as the desktop picker has it.
+	the sheet's foot.
 -->
 <script lang="ts">
 	import ModelAvatar from '../ModelAvatar.svelte';
 	import ModelId from '../ModelId.svelte';
-	import ModelsSelectorReasoning from './ModelsSelectorReasoning.svelte';
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
 	import {
 		InsetList,
@@ -32,9 +31,8 @@
 		SHEET_AUTO_HEIGHT_CLASS,
 		SHEET_FULL_HEIGHT_CLASS
 	} from '#lib/constants/index.ts';
-	import { ModelsSheetPage } from '#lib/enums/index.ts';
+	import { ModelNameStyle, ModelsSheetPage } from '#lib/enums/index.ts';
 	import { useLongPress } from '#lib/hooks/use-long-press.svelte.ts';
-	import { useReasoningMenu } from '#lib/hooks/use-reasoning-menu.svelte.ts';
 	import {
 		modelsStore,
 		serverStore,
@@ -74,8 +72,6 @@
 		/** The few models the sheet opens with: the chat's, the dictation's, and those in reach. */
 		quickItems?: ModelItem[];
 		searchTerm?: string;
-		/** The chat's reasoning effort, as a row that opens its levels. */
-		showReasoning?: boolean;
 		/** The chat's model when the server no longer lists it, shown as not available. */
 		unavailableModel?: string | null;
 	}
@@ -96,7 +92,6 @@
 		open = $bindable(false),
 		quickItems = [],
 		searchTerm = '',
-		showReasoning = false,
 		unavailableModel = null
 	}: Props = $props();
 
@@ -105,8 +100,6 @@
 
 	const pages = useSheetPages({ id: ModelsSheetPage.ROOT });
 	const page = $derived(pages.page);
-
-	const reasoning = useReasoningMenu();
 
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	// unlinking the model chosen for dictation gives its memory back, so it asks first; the model
@@ -118,7 +111,6 @@
 	// the full list: its own page or a search's results; the sheet opens on the short view even
 	// when no model is in reach, with the way to all of them
 	let showFull = $derived(page.id === ModelsSheetPage.ALL || isSearching);
-	let hasEffort = $derived(showReasoning && reasoning.levels.length > 0);
 
 	// the models past the loaded and favorite ones: a group per family, or one for them all
 	let otherGroups = $derived.by(() => {
@@ -253,7 +245,7 @@
 	});
 
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 
 	// the height of the sheet's floating foot, which the list keeps clear below its last row
@@ -380,7 +372,7 @@
 
 		<Drawer.Description class="sr-only">{MODELS_SHEET_TEXT.DESCRIPTION}</Drawer.Description>
 
-		<!-- the first page's boxes, the reasoning row and the search keep one gap (the foot's top
+		<!-- the first page's boxes and the search keep one gap (the foot's top
 		     padding), which is also the search's gap from the sheet's foot; the full list's titled
 		     groups sit further apart -->
 		<SheetPages
@@ -425,22 +417,14 @@
 			{/if}
 		</SheetPages>
 
-		<!-- the reasoning effort, then the search at the sheet's foot: a plain text field in the chat
-		     form's shape; both keep the lists' gutter -->
+		<!-- the search at the sheet's foot: a plain text field in the chat
+		     form's shape; it keeps the list's gutter -->
 		<!-- the foot floats over the list with no fill of its own, so the rows scroll under the
 		     search and show through around it; the list keeps the foot's height clear at its end -->
 		<div
 			bind:clientHeight={footHeight}
 			class="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-4 px-4 pt-4 pb-[max(1rem,var(--safe-area-bottom))] *:pointer-events-auto"
 		>
-			<!-- the full list, on the All models page or under a search, has the sheet to itself: the
-			     reasoning row steps aside, and stays mounted so its levels are as they were left -->
-			{#if hasEffort}
-				<div class={showFull ? 'hidden' : 'contents'}>
-					<ModelsSelectorReasoning variant="list" />
-				</div>
-			{/if}
-
 			<SearchInput
 				inputClass="h-12 max-md:h-12 rounded-(--chat-form-single-row-radius) bg-(--surface-glass) backdrop-blur-2xl dark:bg-(--surface-glass)"
 				onInput={(value) => onSearchChange?.(value)}

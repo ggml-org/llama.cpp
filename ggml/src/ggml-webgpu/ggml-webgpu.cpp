@@ -16,8 +16,13 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+#    include <dawn/native/DawnNative.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #ifdef GGML_WEBGPU_GPU_PROFILE
 #    include <iomanip>
@@ -29,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -305,19 +311,26 @@ struct webgpu_context_struct {
 
 typedef std::shared_ptr<webgpu_context_struct> webgpu_context;
 
+// Per-device struct for the global logical device interface
+struct ggml_backend_webgpu_device_context {
+    webgpu_global_context      webgpu_global_ctx;
+    std::string                device_name;
+    std::string                device_desc;
+    enum ggml_backend_dev_type device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
+    ggml_backend_buffer_type   buffer_type = {};
+};
+
 // Metadata required for the ggml backend registration/discovery interface
 struct ggml_backend_webgpu_reg_context {
     // Since the Instance is a global entrypoint into the WebGPU API, it lives here
     webgpu_global_context webgpu_global_ctx;
     size_t                device_count;
     const char *          name;
-};
+    std::mutex            mutex;
 
-// Per-device struct for the global logical device interface
-struct ggml_backend_webgpu_device_context {
-    webgpu_global_context webgpu_global_ctx;
-    std::string           device_name;
-    std::string           device_desc;
+    std::vector<wgpu::Adapter>                      adapters;
+    std::vector<ggml_backend_webgpu_device_context> device_ctxs;
+    std::vector<ggml_backend_device>                devices;
 };
 
 // Per-thread data required to actually run WebGPU operations in a backend instance
@@ -1567,6 +1580,64 @@ static webgpu_encoded_op ggml_webgpu_ssm_scan(webgpu_context & ctx,
     compute_2d_workgroups(total_wg, max_wg_per_dim, wg_x, wg_y);
 
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+}
+
+static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor * dst) {
+    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
+    shader_lib_ctx.src2                           = dst->src[2];
+
+    const uint32_t n_heads  = dst->src[2]->ne[1];
+    const uint32_t n_tokens = dst->src[2]->ne[2];
+    const uint32_t n_seqs   = dst->src[6]->ne[1];
+
+    ggml_tensor *        tensors[] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3],
+                                       dst->src[4], dst->src[5], dst->src[6], dst };
+    wgpu::BindGroupEntry ranges[8];
+    uint32_t             order[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    uint32_t             groups[8];
+    for (uint32_t idx : order) {
+        ranges[idx] = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, tensors[idx]);
+    }
+    // overlapping ranges of one buffer cannot be bound twice, so they share a binding
+    std::stable_sort(std::begin(order), std::end(order),
+                     [&](uint32_t lhs, uint32_t rhs) { return ranges[lhs].offset < ranges[rhs].offset; });
+    for (uint32_t idx : order) {
+        auto & range = ranges[idx];
+        groups[idx]  = idx;
+        for (uint32_t prev : order) {
+            if (prev == idx) {
+                break;
+            }
+            auto & merged = ranges[prev];
+            if (groups[prev] == prev && merged.buffer.Get() == range.buffer.Get() &&
+                range.offset < merged.offset + merged.size) {
+                merged.size = std::max(merged.size, range.offset - merged.offset + range.size);
+                groups[idx] = prev;
+                break;
+            }
+        }
+    }
+
+    std::vector<uint32_t>             params = { n_heads, n_tokens, n_tokens / n_seqs };
+    std::vector<wgpu::BindGroupEntry> entries;
+    entries.reserve(8);
+    uint32_t slots[8];
+    uint32_t group_slots[8];
+    std::fill(std::begin(group_slots), std::end(group_slots), UINT32_MAX);
+    for (uint32_t idx = 0; idx < 8; ++idx) {
+        const uint32_t group = groups[idx];
+        auto &         range = ranges[group];
+        if (group_slots[group] == UINT32_MAX) {
+            group_slots[group] = entries.size();
+            range.binding      = group_slots[group];
+            entries.push_back(range);
+        }
+        slots[idx] = group_slots[group];
+        params.push_back((ggml_webgpu_tensor_offset(tensors[idx]) - range.offset) / sizeof(float));
+    }
+
+    webgpu_pipeline pipeline = ctx->shader_lib->get_rwkv_wkv7_pipeline(shader_lib_ctx, slots, entries.size());
+    return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(entries), n_heads, n_seqs);
 }
 
 static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
@@ -3132,12 +3203,27 @@ static webgpu_encoded_op ggml_webgpu_rope(webgpu_context & ctx,
     shader_lib_ctx.dst                            = dst;
     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
 
-    webgpu_pipeline pipeline = ctx->shader_lib->get_rope_pipeline(shader_lib_ctx);
+    const bool      src_overlap = src2 != nullptr && ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, src0, src2);
+    webgpu_pipeline pipeline    = ctx->shader_lib->get_rope_pipeline(shader_lib_ctx, src_overlap);
 
     auto * decisions = static_cast<ggml_webgpu_generic_shader_decisions *>(pipeline.context.get());
 
     const bool inplace         = decisions->inplace;
     const int  has_freq_factor = (src2 != nullptr);
+
+    uint32_t offset_src0 = (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type));
+    uint32_t offset_src2 =
+        src2 != nullptr ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src2) / ggml_type_size(src2->type)) : 0;
+    size_t merged_offset = 0;
+    size_t merged_size   = 0;
+    if (src_overlap) {
+        const ggml_webgpu_merged_binding_range merged_range =
+            ggml_webgpu_tensor_merged_binding_range(ctx, { src0, src2 });
+        merged_offset = merged_range.offset;
+        merged_size   = merged_range.size;
+        offset_src0   = ggml_webgpu_tensor_merged_element_offset(src0, merged_range);
+        offset_src2   = ggml_webgpu_tensor_merged_element_offset(src2, merged_range);
+    }
 
     const int n_dims     = ((int32_t *) dst->op_params)[1];
     const int mode       = ((int32_t *) dst->op_params)[2];
@@ -3166,40 +3252,45 @@ static webgpu_encoded_op ggml_webgpu_rope(webgpu_context & ctx,
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(dst),
                              corr_dims);
 
-    std::vector<uint32_t> params = {
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type)),
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src1) / ggml_type_size(src1->type)),
-        src2 != nullptr ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src2) / ggml_type_size(src2->type)) : 0,
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
-        (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
-        (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
-        (uint32_t) (src0->nb[3] / ggml_type_size(src0->type)),
-        (uint32_t) (dst->nb[1] / ggml_type_size(dst->type)),
-        (uint32_t) (dst->nb[2] / ggml_type_size(dst->type)),
-        (uint32_t) (dst->nb[3] / ggml_type_size(dst->type)),
-        (uint32_t) ggml_nelements(src0) / 2,
-        (uint32_t) src0->ne[0],
-        (uint32_t) src0->ne[1],
-        (uint32_t) src0->ne[2],
-        (uint32_t) n_dims,
-        (uint32_t) mode,
-        ggml_webgpu_u32_from_f32(theta_scale),
-        ggml_webgpu_u32_from_f32(attn_factor),
-        ggml_webgpu_u32_from_f32(freq_scale),
-        ggml_webgpu_u32_from_f32(ext_factor),
-        ggml_webgpu_u32_from_f32(corr_dims[0]),
-        ggml_webgpu_u32_from_f32(corr_dims[1]),
-        (uint32_t) sections[0],
-        (uint32_t) sections[1],
-        (uint32_t) sections[2],
-        (uint32_t) sections[3],
-        (uint32_t) n_offs
-    };
+    std::vector<uint32_t> params = { offset_src0,
+                                     (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src1) /
+                                                 ggml_type_size(src1->type)),
+                                     offset_src2,
+                                     (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
+                                     (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
+                                     (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
+                                     (uint32_t) (src0->nb[3] / ggml_type_size(src0->type)),
+                                     (uint32_t) (dst->nb[1] / ggml_type_size(dst->type)),
+                                     (uint32_t) (dst->nb[2] / ggml_type_size(dst->type)),
+                                     (uint32_t) (dst->nb[3] / ggml_type_size(dst->type)),
+                                     (uint32_t) ggml_nelements(src0) / 2,
+                                     (uint32_t) src0->ne[0],
+                                     (uint32_t) src0->ne[1],
+                                     (uint32_t) src0->ne[2],
+                                     (uint32_t) n_dims,
+                                     (uint32_t) mode,
+                                     ggml_webgpu_u32_from_f32(theta_scale),
+                                     ggml_webgpu_u32_from_f32(attn_factor),
+                                     ggml_webgpu_u32_from_f32(freq_scale),
+                                     ggml_webgpu_u32_from_f32(ext_factor),
+                                     ggml_webgpu_u32_from_f32(corr_dims[0]),
+                                     ggml_webgpu_u32_from_f32(corr_dims[1]),
+                                     (uint32_t) sections[0],
+                                     (uint32_t) sections[1],
+                                     (uint32_t) sections[2],
+                                     (uint32_t) sections[3],
+                                     (uint32_t) n_offs };
 
-    std::vector<wgpu::BindGroupEntry> entries     = { ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src0),
-                                                      ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1) };
-    uint32_t                          dst_binding = 2;
-    if (has_freq_factor) {
+    std::vector<wgpu::BindGroupEntry> entries;
+    if (src_overlap) {
+        entries.push_back(
+            ggml_webgpu_make_bind_group_entry(0, ggml_webgpu_tensor_buf(src0), merged_offset, merged_size));
+    } else {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src0));
+    }
+    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1));
+    uint32_t dst_binding = 2;
+    if (has_freq_factor && !src_overlap) {
         dst_binding = 3;
         entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, src2));
     }
@@ -3951,6 +4042,8 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_SSM_SCAN:
             return ggml_webgpu_ssm_scan(ctx, src0, src1, src2, node->src[3], node->src[4], node->src[5], node->src[6],
                                         node);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_webgpu_rwkv_wkv7(ctx, node);
         case GGML_OP_GATED_DELTA_NET:
             if (ggml_webgpu_can_fuse_gdn_cache(ctx->global_ctx, cgraph, node_idx, num_encoded_ops)) {
                 ggml_tensor * dst_fuse = cgraph->nodes[node_idx + num_encoded_ops - 1]->src[1];
@@ -4805,6 +4898,17 @@ static size_t ggml_backend_webgpu_buffer_type_get_alloc_size(ggml_backend_buffer
     return res;
 }
 
+static ggml_backend_buffer_type_i ggml_backend_webgpu_buffer_type_i = {
+    /* .get_name         = */ ggml_backend_webgpu_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_webgpu_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ NULL,
+    /* .get_alignment    = */ ggml_backend_webgpu_buffer_type_get_alignment,
+    /* .get_max_size     = */ ggml_backend_webgpu_buffer_type_get_max_size,
+    /* .get_alloc_size   = */ ggml_backend_webgpu_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
+    /* .is_host          = */ NULL,  // defaults to false
+};
+
 /* End GGML Backend Buffer Type Interface */
 
 /* GGML Backend Device Interface */
@@ -4836,8 +4940,8 @@ static void ggml_backend_webgpu_device_get_memory(ggml_backend_dev_t dev, size_t
 }
 
 static enum ggml_backend_dev_type ggml_backend_webgpu_device_get_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
+    ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
+    return ctx->device_type;
 }
 
 static void ggml_backend_webgpu_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
@@ -4875,14 +4979,30 @@ static void ggml_webgpu_init_scatter_write_pipeline(webgpu_global_context & ctx)
     ctx->set_tensor_n_pipeline = ggml_webgpu_create_pipeline(ctx->device, wgsl_set_tensor_n, "set_tensor_n", constants);
 }
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+// TODO: track need for these toggles: https://issues.chromium.org/issues/42251215
+static constexpr const char * webgpu_adapter_enabled_toggles[] = { "vulkan_enable_f16_on_nvidia",
+                                                                   "use_vulkan_memory_model" };
+#endif
+
+static bool ggml_webgpu_adapter_is_supported(const wgpu::Adapter & adapter) {
+    if (adapter == nullptr || !adapter.HasFeature(wgpu::FeatureName::ShaderF16)) {
+        return false;
+    }
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+    if (!adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 static void ggml_backend_webgpu_request_adapter(wgpu::Instance & instance, wgpu::Adapter & adapter) {
     wgpu::RequestAdapterOptions options = {};
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
-    // TODO: track need for these toggles: https://issues.chromium.org/issues/42251215
-    const char * const          adapterEnabledToggles[] = { "vulkan_enable_f16_on_nvidia", "use_vulkan_memory_model" };
     wgpu::DawnTogglesDescriptor adapterTogglesDesc;
-    adapterTogglesDesc.enabledToggles     = adapterEnabledToggles;
+    adapterTogglesDesc.enabledToggles     = webgpu_adapter_enabled_toggles;
     adapterTogglesDesc.enabledToggleCount = 2;
     options.nextInChain                   = &adapterTogglesDesc;
 #endif
@@ -4900,8 +5020,7 @@ static void ggml_backend_webgpu_request_adapter(wgpu::Instance & instance, wgpu:
         UINT64_MAX);
 }
 
-static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
-    ggml_backend_webgpu_request_adapter(ctx->webgpu_global_ctx->instance, ctx->webgpu_global_ctx->adapter);
+static void create_webgpu_device(ggml_backend_webgpu_device_context * ctx) {
     GGML_ASSERT(ctx->webgpu_global_ctx->adapter != nullptr);
 
     ctx->webgpu_global_ctx->adapter.GetLimits(&ctx->webgpu_global_ctx->capabilities.limits);
@@ -5024,6 +5143,13 @@ static void create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
                               "memset_params_buf");
     ctx->webgpu_global_ctx->queue = ctx->webgpu_global_ctx->device.GetQueue();
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+    // registered once the driver is loaded, so that the device is destroyed before the driver cleans up at exit
+    static auto * const global_ctx = ctx->webgpu_global_ctx.get();
+    static const int    registered = std::atexit([] { global_ctx->device.Destroy(); });
+    GGML_UNUSED(registered);
+#endif
+
     GGML_LOG_INFO(
         "ggml_webgpu: adapter_info: vendor_id: %u | vendor: %s | architecture: %s | device_id: %u | name: %s | "
         "device_desc: %s\n",
@@ -5096,30 +5222,12 @@ static ggml_backend_t ggml_backend_webgpu_backend_init(ggml_backend_dev_t dev, c
 }
 
 static ggml_backend_buffer_type_t ggml_backend_webgpu_device_get_buffer_type(ggml_backend_dev_t dev) {
-    // See GGML Backend Buffer Type Interface section
-
-    static struct ggml_backend_buffer_type ggml_backend_webgpu_buffer_type = {
-        /* .iface = */ {
-                        /* .get_name            = */ ggml_backend_webgpu_buffer_type_get_name,
-                        /* .alloc_buffer        = */ ggml_backend_webgpu_buffer_type_alloc_buffer,
-                        /* .alloc_buffer_n      = */ NULL,
-                        /* .get_alignment       = */ ggml_backend_webgpu_buffer_type_get_alignment,
-                        /* .get_max_size        = */ ggml_backend_webgpu_buffer_type_get_max_size,
-                        /* .get_alloc_size      = */ ggml_backend_webgpu_buffer_type_get_alloc_size,
-                        /* .get_alloc_size_n    = */ NULL,
-                        /* .is_host             = */ NULL,  // defaults to false
-        },
-        /* .device  = */
-        dev,
-        /* .context = */ NULL
-    };
-
-    return &ggml_backend_webgpu_buffer_type;
+    ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
+    return &ctx->buffer_type;
 }
 
 static bool ggml_backend_webgpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(dev);
-    return buft->iface.get_name == ggml_backend_webgpu_buffer_type_get_name;
+    return buft->iface.get_name == ggml_backend_webgpu_buffer_type_get_name && buft->device == dev;
 }
 
 static bool ggml_webgpu_supported_qtype(ggml_type type) {
@@ -5221,6 +5329,9 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             break;
         case GGML_OP_MUL_MAT:
             {
+                if (op->type != GGML_TYPE_F32) {  // the shaders write an F32 result
+                    return false;
+                }
                 switch (src1->type) {
                     case GGML_TYPE_F16:
                         supports_op |= (src0->type == GGML_TYPE_F16);
@@ -5267,6 +5378,9 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                 break;
             }
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32) {  // the shaders write an F32 result
+                return false;
+            }
             switch (src1->type) {
                 case GGML_TYPE_F16:
                     supports_op |= (src0->type == GGML_TYPE_F16);
@@ -5492,6 +5606,17 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             supports_op = op->type == GGML_TYPE_F32 &&
                           src0->ne[0] <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
             break;
+        case GGML_OP_RWKV_WKV7:
+            {
+                const int64_t head_size = src2->ne[0];
+                supports_op =
+                    op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                    src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                    op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
+                    op->src[6]->type == GGML_TYPE_F32 && (head_size == 64 || head_size == 128) &&
+                    head_size <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+            }
+            break;
         case GGML_OP_GATED_DELTA_NET:
             {
                 const uint32_t s_v = (uint32_t) src2->ne[0];
@@ -5538,7 +5663,7 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32;
             break;
         case GGML_OP_ARGMAX:
-            supports_op = op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32;
+            supports_op = op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0);
             break;
         case GGML_OP_ARGSORT:
             supports_op = op->type == GGML_TYPE_I32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src0);
@@ -5636,27 +5761,59 @@ static size_t ggml_backend_webgpu_reg_get_device_count(ggml_backend_reg_t reg) {
     return ctx->device_count;
 }
 
-// Only one device is supported for now
 static ggml_backend_dev_t ggml_backend_webgpu_reg_get_device(ggml_backend_reg_t reg, size_t index) {
-    GGML_ASSERT(index == 0);
     WEBGPU_LOG_DEBUG("ggml_backend_reg_get_device()");
 
     WEBGPU_CPU_PROFILE_TOTAL_START(reg_get_device);
 
     ggml_backend_webgpu_reg_context * reg_ctx = static_cast<ggml_backend_webgpu_reg_context *>(reg->context);
+    GGML_ASSERT(index < reg_ctx->device_count);
 
-    create_webgpu_device(reg_ctx);
+    std::lock_guard<std::mutex> lock(reg_ctx->mutex);
 
-    static ggml_backend_webgpu_device_context device_ctx;
-    device_ctx.device_name            = GGML_WEBGPU_NAME;
-    device_ctx.device_desc            = GGML_WEBGPU_NAME;
-    device_ctx.webgpu_global_ctx      = reg_ctx->webgpu_global_ctx;
-    // See GGML Backend Device Interface section
-    static ggml_backend_device device = {
-        /* .iface   = */ ggml_backend_webgpu_device_i,
-        /* .reg     = */ reg,
-        /* .context = */ &device_ctx,
-    };
+    ggml_backend_webgpu_device_context & device_ctx = reg_ctx->device_ctxs[index];
+    ggml_backend_device &                device     = reg_ctx->devices[index];
+
+    if (device.context == nullptr) {
+        wgpu::AdapterInfo info{};
+        reg_ctx->adapters[index].GetInfo(&info);
+
+        device_ctx.device_name = GGML_WEBGPU_NAME + std::to_string(index);
+
+        std::string_view device_str(info.device);
+        std::string_view desc_str(info.description);
+        if (!device_str.empty()) {
+            device_ctx.device_desc = std::string(device_str);
+        } else if (!desc_str.empty()) {
+            device_ctx.device_desc = std::string(desc_str);
+        } else {
+            device_ctx.device_desc = GGML_WEBGPU_NAME;
+        }
+
+        if (info.adapterType == wgpu::AdapterType::IntegratedGPU) {
+            device_ctx.device_type = GGML_BACKEND_DEVICE_TYPE_IGPU;
+        } else {
+            device_ctx.device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        }
+
+        device_ctx.webgpu_global_ctx           = webgpu_global_context(new webgpu_global_context_struct());
+        device_ctx.webgpu_global_ctx->instance = reg_ctx->webgpu_global_ctx->instance;
+        device_ctx.webgpu_global_ctx->adapter  = reg_ctx->adapters[index];
+        create_webgpu_device(&device_ctx);
+
+        device_ctx.buffer_type = {
+            /* .iface   = */ ggml_backend_webgpu_buffer_type_i,
+            /* .device  = */ &device,
+            /* .context = */ NULL,
+        };
+
+        // See GGML Backend Device Interface section
+        device = {
+            /* .iface   = */ ggml_backend_webgpu_device_i,
+            /* .reg     = */ reg,
+            /* .context = */ &device_ctx,
+        };
+    }
 
     WEBGPU_CPU_PROFILE_TOTAL_END(reg_get_device, reg_ctx->webgpu_global_ctx);
     return &device;
@@ -5684,8 +5841,7 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
         /* .context     = */ ctx,
     };
 
-    ctx->name         = GGML_WEBGPU_NAME;
-    ctx->device_count = 0;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
 
     // Keep one Dawn/WebGPU instance alive for the lifetime of the static backend
     // registry. Recreating it on repeated registry lookups can invalidate
@@ -5693,6 +5849,9 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     if (ctx->webgpu_global_ctx != nullptr && ctx->webgpu_global_ctx->instance != nullptr) {
         return &reg;
     }
+
+    ctx->name         = GGML_WEBGPU_NAME;
+    ctx->device_count = 0;
 
     wgpu::InstanceDescriptor               instance_descriptor{};
     std::vector<wgpu::InstanceFeatureName> instance_features = { wgpu::InstanceFeatureName::TimedWaitAny };
@@ -5705,26 +5864,69 @@ ggml_backend_reg_t ggml_backend_webgpu_reg() {
     instanceTogglesDesc.enabledToggles     = instanceEnabledToggles;
     instanceTogglesDesc.enabledToggleCount = 1;
     instance_descriptor.nextInChain        = &instanceTogglesDesc;
+
+    // dawn::native::Instance is needed to enumerate all adapters
+    dawn::native::Instance dawn_instance(&instance_descriptor);
+    wgpu::Instance         inst = dawn_instance.Get();
+#else
+    wgpu::Instance inst = wgpu::CreateInstance(&instance_descriptor);
 #endif
 
-    wgpu::Instance inst              = wgpu::CreateInstance(&instance_descriptor);
     ctx->webgpu_global_ctx           = webgpu_global_context(new webgpu_global_context_struct());
     ctx->webgpu_global_ctx->instance = std::move(inst);
 
-    // Probe for adapter support
+    // Probe for default adapter
     wgpu::Adapter adapter;
     if (ctx->webgpu_global_ctx->instance != nullptr) {
         ggml_backend_webgpu_request_adapter(ctx->webgpu_global_ctx->instance, adapter);
     }
 
-    // WebGPU backend requires f16 support and, on native, implicit device synchronization.
-    if (adapter != nullptr && adapter.HasFeature(wgpu::FeatureName::ShaderF16)
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
-        && adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)
-#endif
-    ) {
-        ctx->device_count = 1;
+    wgpu::AdapterInfo default_info{};
+    const bool        has_default = adapter != nullptr;
+    if (has_default) {
+        adapter.GetInfo(&default_info);
     }
+
+    wgpu::RequestAdapterOptions options = {};
+    wgpu::DawnTogglesDescriptor adapterTogglesDesc;
+    adapterTogglesDesc.enabledToggles     = webgpu_adapter_enabled_toggles;
+    adapterTogglesDesc.enabledToggleCount = 2;
+    options.backendType                   = has_default ? default_info.backendType : wgpu::BackendType::Undefined;
+    options.nextInChain                   = &adapterTogglesDesc;
+
+    wgpu::BackendType selected_backend = options.backendType;
+    bool              moved_default    = false;
+    for (const dawn::native::Adapter & native_adapter : dawn_instance.EnumerateAdapters(&options)) {
+        wgpu::Adapter     candidate = native_adapter.Get();
+        wgpu::AdapterInfo info{};
+        candidate.GetInfo(&info);
+        if (info.adapterType == wgpu::AdapterType::CPU || !ggml_webgpu_adapter_is_supported(candidate)) {
+            continue;
+        }
+        if (selected_backend == wgpu::BackendType::Undefined) {
+            selected_backend = info.backendType;
+        }
+        if (info.backendType != selected_backend) {
+            continue;
+        }
+        if (has_default && !moved_default && info.vendorID == default_info.vendorID &&
+            info.deviceID == default_info.deviceID) {
+            ctx->adapters.insert(ctx->adapters.begin(), candidate);
+            moved_default = true;
+        } else {
+            ctx->adapters.push_back(candidate);
+        }
+    }
+#else
+    if (ggml_webgpu_adapter_is_supported(adapter)) {
+        ctx->adapters.push_back(adapter);
+    }
+#endif
+
+    ctx->device_count = ctx->adapters.size();
+    ctx->device_ctxs.resize(ctx->device_count);
+    ctx->devices.resize(ctx->device_count);
 
     return &reg;
 }
