@@ -17,6 +17,13 @@
 // server_prompt
 //
 
+// a state or a checkpoint is useful when its pos_min is below this threshold:
+// the token at pos_eval attends to the positions > pos_eval - n_swa, so a SWA state
+// starting at pos_eval - n_swa + 1 is enough, while a state without SWA must end before pos_eval
+static llama_pos reuse_pos_min_thold(llama_pos pos_eval, int32_t n_swa) {
+    return std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+}
+
 server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
@@ -27,7 +34,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     const llama_pos pos_eval = res.pos_next - (has_new_tokens ? 0 : 1);
 
     // a state or a checkpoint is useful when its pos_min is below this threshold
-    const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+    const auto pos_min_thold = reuse_pos_min_thold(pos_eval, n_swa);
 
     if (pos_min < pos_min_thold) {
         return res;
@@ -62,6 +69,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     res.ckpt     = *it;
 
     return res;
+}
+
+bool server_prompt::live_state_ok(llama_pos pos_next, int32_t n_swa, llama_pos pos_min) {
+    // tokens follow the state, so the token evaluated next is at pos_next
+    return pos_min >= 0 && pos_min < reuse_pos_min_thold(pos_next, n_swa);
 }
 
 //
@@ -1082,6 +1094,13 @@ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool ex
     return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
 }
 
+int32_t server_prompt::get_live_shareable_prefix(const server_tokens & input) const {
+    const int32_t n = tokens.get_common_prefix(input);
+    const bool has_new_tokens = n < (int32_t) input.size();
+    // the live state can be copied only as a whole, when it is exactly the start of input
+    return n == n_tokens() && has_new_tokens ? n : 0;
+}
+
 server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {
     server_slot_donor ret;
 
@@ -1093,7 +1112,10 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
         }
 
         // what the slot has now, and what it has once its prompt is processed
-        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
+        // bounded SWA: only the live state can be copied, never a checkpoint
+        const int32_t n_done = donor_n_swa > 0
+            ? slot.prompt->get_live_shareable_prefix(task.tokens)
+            : slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
         int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
 
         if (donor_exact) {
@@ -1114,6 +1136,12 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
         }
 
         n_cur = std::max(n_cur, n_done);
+
+        // bounded SWA: the split must be late enough for a live state to keep the window of the
+        // next token: pos_min is at least 0, so an earlier split could never be copied
+        if (donor_n_swa > 0 && !server_prompt::live_state_ok(n_cur, donor_n_swa, 0)) {
+            continue;
+        }
 
         SLT_TRC(slot, " - checking donor, n_tokens = %d, n_done = %d, n_have = %d\n", n_cur, n_done, n_have);
 

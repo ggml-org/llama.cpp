@@ -64,7 +64,16 @@ struct server_prompt {
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
+    // whether a live state that ends at pos_next is reusable when tokens are evaluated after it;
+    // the next token attends to the positions > pos_next - n_swa, so the state must reach back
+    // to pos_next - n_swa + 1 (same bound as get_reuse())
+    static bool live_state_ok(llama_pos pos_next, int32_t n_swa, llama_pos pos_min);
+
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+
+    // tokens of input that the live state can share by itself, without checkpoints:
+    // the whole live prompt, when it is a prefix of input and input has more tokens
+    int32_t get_live_shareable_prefix(const server_tokens & input) const;
 };
 
 struct server_prompt_data {
@@ -266,6 +275,10 @@ struct server_slot_sched {
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
+
+    // bounded SWA: only the live end of the donor prompt can be copied, and only when its state
+    // still holds the window of the next token (n_swa; 0 when the model has no bounded SWA cache)
+    int32_t donor_n_swa = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
