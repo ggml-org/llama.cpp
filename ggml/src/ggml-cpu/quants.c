@@ -759,14 +759,19 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
     for (int i = 0; i < nb; ++i) {
         int sumi0 = 0;
         int sumi1 = 0;
-        for (int j = 0; j < QK_FP4/2; ++j) {
-            const int v0 = kvalues_fp4[x[i].qs[j] & 0x0F];
-            const int v1 = kvalues_fp4[x[i].qs[j] >> 4];
-            sumi0 += v0 * y[2*i + 0].qs[j];
-            sumi1 += v1 * y[2*i + 1].qs[j];
+        int sumi2 = 0;
+        int sumi3 = 0;
+        for (int j = 0; j < QK_FP4/4; ++j) {
+            const uint8_t q0 = x[i].qs[j];
+            const uint8_t q1 = x[i].qs[j + QK_FP4/4];
+            sumi0 += kvalues_fp4[q0 & 0x0F] * y[2*i + 0].qs[2*j + 0];
+            sumi1 += kvalues_fp4[q0 >> 4]   * y[2*i + 0].qs[2*j + 1];
+            sumi2 += kvalues_fp4[q1 & 0x0F] * y[2*i + 1].qs[2*j + 0];
+            sumi3 += kvalues_fp4[q1 >> 4]   * y[2*i + 1].qs[2*j + 1];
         }
         const float dx = GGML_CPU_FP16_TO_FP32(x[i].d) * 0.5f;
-        sumf += dx * (sumi0 * GGML_CPU_FP16_TO_FP32(y[2*i + 0].d) + sumi1 * GGML_CPU_FP16_TO_FP32(y[2*i + 1].d));
+        sumf += dx * ((sumi0 + sumi1) * GGML_CPU_FP16_TO_FP32(y[2*i + 0].d) +
+                      (sumi2 + sumi3) * GGML_CPU_FP16_TO_FP32(y[2*i + 1].d));
     }
 
     *s = sumf;

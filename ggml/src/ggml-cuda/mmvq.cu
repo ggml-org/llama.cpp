@@ -10,13 +10,14 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "dequantize.cuh"
 
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include <mutex>
 #include <map>
-#include <unordered_map>
+#include <tuple>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1929,7 +1930,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-static __device__ __forceinline__ block_tq2_0 tq1_58_pack_tq2_0(const int8_t * q, const ggml_half d) {
+static __device__ __forceinline__ block_tq2_0 tq1_pack_tq2_0(const int8_t * q, const ggml_half d) {
     block_tq2_0 out;
     for (int c = 0; c < 2; ++c) {
         for (int m = 0; m < 32; ++m) {
@@ -1952,30 +1953,116 @@ static __global__ void tq1_58_to_tq2_0_kernel(
             i += (int64_t) gridDim.x * blockDim.x) {
         int8_t q[QK_TQ1_58];
         tq1_58_decode_block_dev(&src[i], q);
-        dst[i] = tq1_58_pack_tq2_0(q, src[i].d);
+        dst[i] = tq1_pack_tq2_0(q, src[i].d);
     }
 }
 
-const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream) {
-    static std::mutex mutex;
-    static std::unordered_map<const void *, void *> cache;
+// TQ1_0 -> TQ2_0 device shadow conversion: same trits and fp16 scales, repacked from the 5/4-trit byte layout to TQ2_0's 2-bit layout.
+static __global__ void tq1_0_to_tq2_0_kernel(
+        const block_tq1_0 * __restrict__ src, block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
+            i += (int64_t) gridDim.x * blockDim.x) {
+        int8_t q[QK_K];
+#pragma unroll
+        for (int e = 0; e < QK_K; ++e) {
+            q[e] = (int8_t) tq1_0_symbol(&src[i], e);
+        }
+        dst[i] = tq1_pack_tq2_0(q, src[i].d);
+    }
+}
 
-    const void * key = tensor->data;
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto it = cache.find(key);
-    if (it != cache.end()) {
+static std::mutex g_tq1_shadow_mutex;
+static std::map<std::tuple<int, const void *, size_t, int>, void *> g_tq1_shadow_cache;
+static std::map<std::tuple<int, const void *, const void *, size_t, int>, void *> g_tq1_pair_shadow_cache;
+
+void ggml_cuda_tq1_clear_shadow_cache_for_range(const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(g_tq1_shadow_mutex);
+    if (g_tq1_shadow_cache.empty() && g_tq1_pair_shadow_cache.empty()) {
+        return;
+    }
+    const std::uintptr_t lo = (std::uintptr_t) base;
+    const std::uintptr_t hi = lo + size;
+    int cur = -1;
+    CUDA_CHECK(cudaGetDevice(&cur));
+    for (auto it = g_tq1_shadow_cache.begin(); it != g_tq1_shadow_cache.end();) {
+        const std::uintptr_t p = (std::uintptr_t) std::get<1>(it->first);
+        if (p >= lo && p < hi) {
+            CUDA_CHECK(cudaSetDevice(std::get<0>(it->first)));
+            CUDA_CHECK(cudaFree(it->second));
+            it = g_tq1_shadow_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_tq1_pair_shadow_cache.begin(); it != g_tq1_pair_shadow_cache.end();) {
+        const std::uintptr_t p0 = (std::uintptr_t) std::get<1>(it->first);
+        const std::uintptr_t p1 = (std::uintptr_t) std::get<2>(it->first);
+        if ((p0 >= lo && p0 < hi) || (p1 >= lo && p1 < hi)) {
+            CUDA_CHECK(cudaSetDevice(std::get<0>(it->first)));
+            CUDA_CHECK(cudaFree(it->second));
+            it = g_tq1_pair_shadow_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (cur >= 0) {
+        CUDA_CHECK(cudaSetDevice(cur));
+    }
+}
+
+void ggml_cuda_tq1_clear_shadow_cache_for_device(int device) {
+    std::lock_guard<std::mutex> lock(g_tq1_shadow_mutex);
+    if (g_tq1_shadow_cache.empty() && g_tq1_pair_shadow_cache.empty()) {
+        return;
+    }
+    int cur = -1;
+    CUDA_CHECK(cudaGetDevice(&cur));
+    CUDA_CHECK(cudaSetDevice(device));
+    for (auto it = g_tq1_shadow_cache.begin(); it != g_tq1_shadow_cache.end();) {
+        if (std::get<0>(it->first) == device) {
+            CUDA_CHECK(cudaFree(it->second));
+            it = g_tq1_shadow_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_tq1_pair_shadow_cache.begin(); it != g_tq1_pair_shadow_cache.end();) {
+        if (std::get<0>(it->first) == device) {
+            CUDA_CHECK(cudaFree(it->second));
+            it = g_tq1_pair_shadow_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (cur >= 0) {
+        CUDA_CHECK(cudaSetDevice(cur));
+    }
+}
+
+const void * ggml_cuda_tq1_get_shadow_tq2_0(const ggml_tensor * tensor, cudaStream_t stream) {
+    GGML_ASSERT((tensor->type == GGML_TYPE_TQ1_58 || tensor->type == GGML_TYPE_TQ1_0) && ggml_is_contiguous(tensor));
+    const int device = ggml_cuda_get_device();
+    const auto key = std::make_tuple(device, (const void *) tensor->data, (size_t) ggml_nbytes(tensor), (int) tensor->type);
+    std::lock_guard<std::mutex> lock(g_tq1_shadow_mutex);
+    const auto it = g_tq1_shadow_cache.find(key);
+    if (it != g_tq1_shadow_cache.end()) {
         return it->second;
     }
 
-    const int64_t n_blocks = ggml_nelements(tensor) / QK_TQ1_58;
+    const int64_t n_blocks = ggml_nelements(tensor) / QK_K;
     void * dst = nullptr;
     CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * sizeof(block_tq2_0)));
     const int threads = 256;
     const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
-    tq1_58_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
-        (const block_tq1_58 *) tensor->data, (block_tq2_0 *) dst, n_blocks);
+    if (tensor->type == GGML_TYPE_TQ1_58) {
+        tq1_58_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+            (const block_tq1_58 *) tensor->data, (block_tq2_0 *) dst, n_blocks);
+    } else {
+        tq1_0_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+            (const block_tq1_0 *) tensor->data, (block_tq2_0 *) dst, n_blocks);
+    }
     CUDA_CHECK(cudaGetLastError());
-    cache.emplace(key, dst);
+    g_tq1_shadow_cache.emplace(key, dst);
     return dst;
 }
 
@@ -1988,32 +2075,54 @@ static __global__ void tq1_58_pair_to_tq2_0_kernel(
         int8_t qu[QK_TQ1_58];
         tq1_58_decode_block_dev(&gate[i], qg);
         tq1_58_decode_block_dev(&up[i], qu);
-        dst[2*i + 0] = tq1_58_pack_tq2_0(qg, gate[i].d);
-        dst[2*i + 1] = tq1_58_pack_tq2_0(qu, up[i].d);
+        dst[2*i + 0] = tq1_pack_tq2_0(qg, gate[i].d);
+        dst[2*i + 1] = tq1_pack_tq2_0(qu, up[i].d);
     }
 }
 
-static const void * ggml_cuda_tq1_58_get_shadow_pair_tq2_0(const ggml_tensor * gate, const ggml_tensor * up, cudaStream_t stream) {
-    static std::mutex mutex;
-    static std::map<std::pair<const void *, const void *>, void *> cache;
+static __global__ void tq1_0_pair_to_tq2_0_kernel(
+        const block_tq1_0 * __restrict__ gate, const block_tq1_0 * __restrict__ up,
+        block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
+            i += (int64_t) gridDim.x * blockDim.x) {
+        int8_t qg[QK_K];
+        int8_t qu[QK_K];
+#pragma unroll
+        for (int e = 0; e < QK_K; ++e) {
+            qg[e] = (int8_t) tq1_0_symbol(&gate[i], e);
+            qu[e] = (int8_t) tq1_0_symbol(&up[i], e);
+        }
+        dst[2*i + 0] = tq1_pack_tq2_0(qg, gate[i].d);
+        dst[2*i + 1] = tq1_pack_tq2_0(qu, up[i].d);
+    }
+}
 
-    const std::pair<const void *, const void *> key(gate->data, up->data);
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto it = cache.find(key);
-    if (it != cache.end()) {
+static const void * ggml_cuda_tq1_get_shadow_pair_tq2_0(const ggml_tensor * gate, const ggml_tensor * up, cudaStream_t stream) {
+    GGML_ASSERT((gate->type == GGML_TYPE_TQ1_58 || gate->type == GGML_TYPE_TQ1_0) && up->type == gate->type);
+    GGML_ASSERT(ggml_is_contiguous(gate) && ggml_is_contiguous(up));
+    const int device = ggml_cuda_get_device();
+    const auto key = std::make_tuple(device, (const void *) gate->data, (const void *) up->data, (size_t) ggml_nbytes(gate), (int) gate->type);
+    std::lock_guard<std::mutex> lock(g_tq1_shadow_mutex);
+    const auto it = g_tq1_pair_shadow_cache.find(key);
+    if (it != g_tq1_pair_shadow_cache.end()) {
         return it->second;
     }
 
     GGML_ASSERT(ggml_nelements(gate) == ggml_nelements(up));
-    const int64_t n_blocks = ggml_nelements(gate) / QK_TQ1_58;
+    const int64_t n_blocks = ggml_nelements(gate) / QK_K;
     void * dst = nullptr;
     CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * 2 * sizeof(block_tq2_0)));
     const int threads = 256;
     const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
-    tq1_58_pair_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
-        (const block_tq1_58 *) gate->data, (const block_tq1_58 *) up->data, (block_tq2_0 *) dst, n_blocks);
+    if (gate->type == GGML_TYPE_TQ1_58) {
+        tq1_58_pair_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+            (const block_tq1_58 *) gate->data, (const block_tq1_58 *) up->data, (block_tq2_0 *) dst, n_blocks);
+    } else {
+        tq1_0_pair_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+            (const block_tq1_0 *) gate->data, (const block_tq1_0 *) up->data, (block_tq2_0 *) dst, n_blocks);
+    }
     CUDA_CHECK(cudaGetLastError());
-    cache.emplace(key, dst);
+    g_tq1_pair_shadow_cache.emplace(key, dst);
     return dst;
 }
 
@@ -2226,13 +2335,18 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const auto tq1_shadow_ok = [cc](const ggml_type type) {
+        return type == GGML_TYPE_TQ1_58 ||
+            (type == GGML_TYPE_TQ1_0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)));
+    };
 
-    if (src0->type == GGML_TYPE_TQ1_58 && fusion && fusion->gate && !ids &&
+    if (tq1_shadow_ok(src0->type) && fusion && fusion->gate && !ids &&
         fusion->glu_op == GGML_GLU_OP_SWIGLU && !fusion->x_bias && !fusion->gate_bias &&
         !fusion->x_scale && !fusion->gate_scale &&
         src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
-        fusion->gate->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(fusion->gate) &&
+        fusion->gate->type == src0->type && ggml_is_contiguous(fusion->gate) &&
         fusion->gate->ne[0] == src0->ne[0] && fusion->gate->ne[1] == src0->ne[1] &&
         fusion->gate->nb[1] == src0->nb[1] &&
         (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && ggml_is_contiguous(dst)) {
@@ -2243,7 +2357,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int nrows = (int) src0->ne[1];
         const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-        const void * pair_shadow = ggml_cuda_tq1_58_get_shadow_pair_tq2_0(fusion->gate, src0, stream);
+        const void * pair_shadow = ggml_cuda_tq1_get_shadow_pair_tq2_0(fusion->gate, src0, stream);
         mul_mat_vec_tq2_0_2out_pair<<<dim3(nrows), dim3(warp_size), 0, stream>>>(
             pair_shadow, (const block_q8_1 *) src1_q8_1_d,
             dst->data, (uint32_t) src0->ne[0], nrows, stride_row_x, dst->type);
@@ -2251,13 +2365,13 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
-    if (src0->type == GGML_TYPE_TQ1_58 && !ids && !fusion &&
+    if (tq1_shadow_ok(src0->type) && !ids && !fusion &&
         src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
         (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && ggml_is_contiguous(dst)) {
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
         const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
-        const void * shadow = ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream);
+        const void * shadow = ggml_cuda_tq1_get_shadow_tq2_0(src0, stream);
         const uint32_t stride_row_x = (uint32_t) (src0->nb[1] / ggml_type_size(src0->type));
         const int nrows = (int) src0->ne[1];
         const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
@@ -2298,14 +2412,14 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
-    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0);
     const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
-    const void * src0_data = src0_is_tq1_58 ? ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream) : src0->data;
+    const void * src0_data = src0_is_tq1_58 ? ggml_cuda_tq1_get_shadow_tq2_0(src0, stream) : src0->data;
     const auto data_for_type = [&](const ggml_tensor * t) -> const void * {
         if (t == nullptr) {
             return nullptr;
         }
-        return t->type == GGML_TYPE_TQ1_58 ? ggml_cuda_tq1_58_get_shadow_tq2_0(t, stream) : t->data;
+        return t->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(t) ? ggml_cuda_tq1_get_shadow_tq2_0(t, stream) : t->data;
     };
 
     const size_t ts_src0 = ggml_type_size(src0->type);
@@ -2451,10 +2565,10 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int stride_row_x = ne00 / ggml_blck_size(src0->type);
     const int stride_col_y = src1_padded_row_size / QK8_1;
 
-    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0);
     const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const void * src0_data = src0_is_tq1_58
-        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream) + (size_t) row_low * stride_row_x * sizeof(block_tq2_0)
+        ? (const char *) ggml_cuda_tq1_get_shadow_tq2_0(src0, stream) + (size_t) row_low * stride_row_x * sizeof(block_tq2_0)
         : (const void *) src0_dd_i;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};

@@ -185,10 +185,10 @@ void ggml_cuda_mul_mat_q(
 
     cudaStream_t stream = ctx.stream();
 
-    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58;
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0);
     const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const char * src0_d = src0_is_tq1_58
-        ? (const char *) ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream)
+        ? (const char *) ggml_cuda_tq1_get_shadow_tq2_0(src0, stream)
         : (const char *) src0->data;
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -206,7 +206,7 @@ void ggml_cuda_mul_mat_q(
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
             fusion_device.gate       = gate->type == GGML_TYPE_TQ1_58
-                ? ggml_cuda_tq1_58_get_shadow_tq2_0(gate, stream)
+                ? ggml_cuda_tq1_get_shadow_tq2_0(gate, stream)
                 : gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
             fusion_device.glu_op     = fusion->glu_op;
