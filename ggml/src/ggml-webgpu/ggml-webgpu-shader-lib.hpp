@@ -601,14 +601,18 @@ struct ggml_webgpu_binary_pipeline_key_hash {
 
 struct ggml_webgpu_add_id_pipeline_key {
     bool inplace;
+    bool src_overlap;
 
-    bool operator==(const ggml_webgpu_add_id_pipeline_key & other) const { return inplace == other.inplace; }
+    bool operator==(const ggml_webgpu_add_id_pipeline_key & other) const {
+        return inplace == other.inplace && src_overlap == other.src_overlap;
+    }
 };
 
 struct ggml_webgpu_add_id_pipeline_key_hash {
     size_t operator()(const ggml_webgpu_add_id_pipeline_key & key) const {
         size_t seed = 0;
         ggml_webgpu_hash_combine(seed, key.inplace);
+        ggml_webgpu_hash_combine(seed, key.src_overlap);
         return seed;
     }
 };
@@ -740,6 +744,12 @@ struct ggml_webgpu_flash_attn_decisions {
     uint32_t kv_tile       = 0;
     uint32_t wg_size       = 0;
 };
+
+inline bool ggml_webgpu_check_vec4_aligned(const ggml_tensor * t) {
+    const size_t vec4_size = 4 * ggml_type_size(t->type);
+    return t->view_offs % vec4_size == 0 && t->nb[1] % vec4_size == 0 && t->nb[2] % vec4_size == 0 &&
+           t->nb[3] % vec4_size == 0;
+}
 
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH = 4u;
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE       = 4u;
@@ -2360,10 +2370,12 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_mul_mat_vec_pipeline_key key = {};
         key.src0_type                            = context.src0->type;
         key.src1_type                            = context.src1->type;
-        key.vectorized  = (context.src0->ne[0] % 4 == 0 &&
-                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
-                              1 :
-                              0;
+        key.vectorized =
+            (context.src0->ne[0] % 4 == 0 &&
+             (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+             ggml_webgpu_check_vec4_aligned(context.src0) && ggml_webgpu_check_vec4_aligned(context.src1)) ?
+                1 :
+                0;
         key.num_cols    = context.dst->ne[1];
         key.use_mmvq    = ggml_webgpu_can_use_mmvq(context.src0, context.src1, context.src1->ne[1],
                                                    context.supports_dot_product, context.vendor);
@@ -2559,10 +2571,12 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_mul_mat_pipeline_key key = {};
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
-        key.vectorized          = (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
-                                   (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
-                                      1 :
-                                      0;
+        key.vectorized =
+            (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
+             (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+             ggml_webgpu_check_vec4_aligned(context.src0) && ggml_webgpu_check_vec4_aligned(context.src1)) ?
+                1 :
+                0;
         key.use_subgroup_matrix = context.supports_subgroup_matrix;
         key.src_overlap         = src_overlap;
 
@@ -3191,9 +3205,10 @@ class ggml_webgpu_shader_lib {
         return binary_pipelines[key];
     }
 
-    webgpu_pipeline get_add_id_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_add_id_pipeline(const ggml_webgpu_shader_lib_context & context, bool src_overlap) {
         ggml_webgpu_add_id_pipeline_key key = {};
         key.inplace                         = ggml_webgpu_tensor_equal(context.src0, context.dst);
+        key.src_overlap                     = !key.inplace && src_overlap;
 
         auto it = add_id_pipelines.find(key);
         if (it != add_id_pipelines.end()) {
@@ -3207,14 +3222,18 @@ class ggml_webgpu_shader_lib {
         if (key.inplace) {
             defines.push_back("INPLACE");
             variant += "_inplace";
+        } else if (key.src_overlap) {
+            defines.push_back("SRC_OVERLAP");
+            variant += "_src_overlap";
         }
 
         defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
 
-        auto processed              = preprocessor.preprocess(shader_src, defines);
-        auto pipeline_decisions     = std::make_shared<ggml_webgpu_generic_shader_decisions>();
-        pipeline_decisions->wg_size = context.max_wg_size;
-        pipeline_decisions->inplace = key.inplace;
+        auto processed                  = preprocessor.preprocess(shader_src, defines);
+        auto pipeline_decisions         = std::make_shared<ggml_webgpu_binary_shader_decisions>();
+        pipeline_decisions->wg_size     = context.max_wg_size;
+        pipeline_decisions->inplace     = key.inplace;
+        pipeline_decisions->src_overlap = key.src_overlap;
 
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = pipeline_decisions;

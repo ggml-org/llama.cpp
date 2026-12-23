@@ -1227,6 +1227,13 @@ static value array_sum(const func_args & args) {
     return is_float ? value(mk_val<value_float>(sum)) : value(mk_val<value_int>(float_to_int(sum)));
 }
 
+static value normalize_case(const value & val, bool case_sensitive) {
+    if (!case_sensitive && is_val<value_string>(val)) {
+        return mk_val<value_string>(val->as_string().lowercase());
+    }
+    return val;
+}
+
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -1395,19 +1402,21 @@ const func_builtins & value_array_t::get_builtins() const {
             value val_reverse = args.get_kwarg_or_pos("reverse",        1);
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 2);
             value attribute   = args.get_kwarg_or_pos("attribute",      3);
-            // FIXME: sorting is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> arr = val->as_array(); // copy
-            std::sort(arr.begin(), arr.end(),[&](const value & a, const value & b) {
+            std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
                 value val_a = a;
                 value val_b = b;
                 if (!attribute->is_undefined()) {
                     val_a = get_attribute(a, attribute, undef);
                     val_b = get_attribute(b, attribute, undef);
                 }
-                return value_compare(val_a, val_b, reverse ? value_compare_op::gt : value_compare_op::lt);
+                return value_compare(
+                    normalize_case(val_a, case_sensitive),
+                    normalize_case(val_b, case_sensitive),
+                    reverse ? value_compare_op::gt : value_compare_op::lt);
             });
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
@@ -1423,8 +1432,7 @@ const func_builtins & value_array_t::get_builtins() const {
             args.ensure_vals<value_array>();
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: min is currently always case sensitive
-            (void) val_case;
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
             if (arr.empty()) {
@@ -1438,7 +1446,7 @@ const func_builtins & value_array_t::get_builtins() const {
                     val_arr = get_attribute(val_arr, attribute, undef);
                     val_cmp = get_attribute(val_cmp, attribute, undef);
                 }
-                if (value_compare(val_arr, val_cmp, value_compare_op::lt)) {
+                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::lt)) {
                     result = item;
                 }
             }
@@ -1449,8 +1457,7 @@ const func_builtins & value_array_t::get_builtins() const {
             args.ensure_vals<value_array>();
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: max is currently always case sensitive
-            (void) val_case;
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
             if (arr.empty()) {
@@ -1464,7 +1471,7 @@ const func_builtins & value_array_t::get_builtins() const {
                     val_arr = get_attribute(val_arr, attribute, undef);
                     val_cmp = get_attribute(val_cmp, attribute, undef);
                 }
-                if (value_compare(val_arr, val_cmp, value_compare_op::gt)) {
+                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::gt)) {
                     result = item;
                 }
             }
@@ -1476,8 +1483,7 @@ const func_builtins & value_array_t::get_builtins() const {
             value val       = args.get_pos(0);
             value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: unique is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> result;
             std::vector<value> seen;
@@ -1486,6 +1492,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!attribute->is_undefined()) {
                     key = get_attribute(item, attribute, undef);
                 }
+                key = normalize_case(key, case_sensitive);
                 bool dup = false;
                 for (const auto & s : seen) {
                     if (value_compare(s, key, value_compare_op::eq)) {
@@ -1594,8 +1601,7 @@ const func_builtins & value_object_t::get_builtins() const {
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value val_by      = args.get_kwarg_or_pos("by",             2);
             value val_reverse = args.get_kwarg_or_pos("reverse",        3);
-            // FIXME: sorting is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             const bool by_value = is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true : false;
             const auto & obj = val_input->as_ordered_object();
@@ -1605,14 +1611,12 @@ const func_builtins & value_object_t::get_builtins() const {
                 auto item = mk_val<value_tuple>(pair);
                 arr.push_back(std::move(item));
             }
-            std::sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
-                const auto & tup_a = a->as_array();
-                const auto & tup_b = b->as_array();
-                if (by_value) {
-                    return value_compare(tup_a[1], tup_b[1], reverse ? value_compare_op::gt : value_compare_op::lt);
-                } else {
-                    return value_compare(tup_a[0], tup_b[0], reverse ? value_compare_op::gt : value_compare_op::lt);
-                }
+            const size_t cmp_idx = by_value ? 1 : 0;
+            std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
+                return value_compare(
+                    normalize_case(a->as_array()[cmp_idx], case_sensitive),
+                    normalize_case(b->as_array()[cmp_idx], case_sensitive),
+                    reverse ? value_compare_op::gt : value_compare_op::lt);
             });
             return mk_val<value_array>(std::move(arr));
         }},

@@ -7314,6 +7314,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
+    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && m <= 8192) {
+        // Quantized types only gain on large matrices with a single column.
+        const bool large = ggml_is_quantized(a_type) ? (num_cols == 1 && m >= 4096 && k >= 8192)
+                                                     : (k >= 1024 && (a_type != GGML_TYPE_F32 || num_cols > 1));
+        if (large) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
     }
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
