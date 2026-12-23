@@ -1064,7 +1064,7 @@ class TestQwen4ExpPleScale(unittest.TestCase):
 
 
 class TestSlidingWindowPattern(unittest.TestCase):
-    def get_pattern(self, model_class, architecture, layer_types):
+    def get_kv(self, model_class, architecture, layer_types, extra_hparams=None):
         hparams = {
             "architectures": [architecture],
             "num_hidden_layers": 3,
@@ -1078,15 +1078,20 @@ class TestSlidingWindowPattern(unittest.TestCase):
         }
         if layer_types is not None:
             hparams["layer_types"] = layer_types
+        if extra_hparams:
+            hparams.update(extra_hparams)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / "config.json").write_text(json.dumps(hparams))
             save_file({"model.norm.weight": torch.zeros(8)}, str(path / "model.safetensors"))
             model = model_class(path, gguf.LlamaFileType.ALL_F32, path / "out.gguf", hparams=hparams)
             model.set_gguf_parameters()
-            key = gguf.Keys.Attention.SLIDING_WINDOW_PATTERN.format(arch=model.gguf_writer.arch)
-            value = model.gguf_writer.kv_data[0].get(key)
-            return None if value is None else value.value
+            kv = model.gguf_writer.kv_data[0]
+            pat_key = gguf.Keys.Attention.SLIDING_WINDOW_PATTERN.format(arch=model.gguf_writer.arch)
+            win_key = gguf.Keys.Attention.SLIDING_WINDOW.format(arch=model.gguf_writer.arch)
+            pat = kv.get(pat_key)
+            win = kv.get(win_key)
+            return (None if pat is None else pat.value), (None if win is None else win.value)
 
     def test_layer_types_are_written(self):
         layer_types = ["full_attention", "sliding_attention", "full_attention"]
@@ -1096,8 +1101,20 @@ class TestSlidingWindowPattern(unittest.TestCase):
             (GptOssModel, "GptOssForCausalLM"),
         ):
             with self.subTest(architecture=architecture):
-                self.assertEqual(self.get_pattern(model_class, architecture, layer_types), [False, True, False])
-                self.assertIsNone(self.get_pattern(model_class, architecture, None))
+                self.assertEqual(self.get_kv(model_class, architecture, layer_types)[0], [False, True, False])
+                self.assertIsNone(self.get_kv(model_class, architecture, None)[0])
+
+    def test_gemma3_layer_types_override_pattern_one(self):
+        mixed = ["full_attention", "sliding_attention", "full_attention"]
+        self.assertEqual(
+            self.get_kv(Gemma3Model, "Gemma3ForCausalLM", mixed, {"sliding_window_pattern": 1}),
+            ([False, True, False], 4),
+        )
+        all_full = ["full_attention", "full_attention", "full_attention"]
+        self.assertEqual(
+            self.get_kv(Gemma3Model, "Gemma3ForCausalLM", all_full, {"sliding_window_pattern": 1}),
+            ([False, False, False], None),
+        )
 
 
 if __name__ == "__main__":
