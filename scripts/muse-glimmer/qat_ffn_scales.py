@@ -129,9 +129,13 @@ def main():
     ap.add_argument("--calib-dir", default=os.path.join(WORK_DIR, "calib_official"))
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--lr", type=float, default=0.02)
+    ap.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    ap.add_argument("--grad-clip", type=float, default=0.0)
     ap.add_argument("--train-tokens", type=int, default=1536)
     ap.add_argument("--layers", default="0-51")
     ap.add_argument("--recompute-trits", action="store_true")
+    ap.add_argument("--auto-recompute-trits", action="store_true",
+                    help="recompute trits after training and keep them only if validation MSE improves")
     ap.add_argument("--skip-copy", action="store_true")
     args = ap.parse_args()
 
@@ -175,12 +179,19 @@ def main():
         init_tr = eval_mse(net, x_tr, y_tr)
         init_va = eval_mse(net, x_va, y_va)
         opt = torch.optim.Adam(net.log_alpha.parameters(), lr=args.lr)
+        scheduler = None
+        if args.lr_schedule == "cosine":
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.steps), eta_min=args.lr * 0.05)
         for step in range(args.steps):
             opt.zero_grad(set_to_none=True)
             pred = net(x_tr)
             loss = ((pred - y_tr) ** 2).mean()
             loss.backward()
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(net.log_alpha.parameters(), args.grad_clip)
             opt.step()
+            if scheduler is not None:
+                scheduler.step()
         final_tr = eval_mse(net, x_tr, y_tr)
         final_va = eval_mse(net, x_va, y_va)
 
@@ -193,9 +204,18 @@ def main():
                 T_new = torch.clamp(torch.round(w * inv[..., None]), -1.0, 1.0)
                 T = T_new
             out_params[mod] = (T, a16, w)
+        use_recomputed = args.recompute_trits
         if args.recompute_trits:
             rt = eval_mse(net, x_tr, y_tr, params=out_params)
             rv = eval_mse(net, x_va, y_va, params=out_params)
+            if args.auto_recompute_trits and rv[1] >= final_va[1]:
+                use_recomputed = False
+                rt, rv = final_tr, final_va
+                out_params = {}
+                for mod in ("gate_proj", "up_proj", "down_proj"):
+                    T, _, w = params[mod]
+                    a16 = torch.exp(net.log_alpha[mod]).detach().half().float()
+                    out_params[mod] = (T, a16, w)
         else:
             rt, rv = final_tr, final_va
 
@@ -204,7 +224,7 @@ def main():
             write_projection(files, key, out_params[mod][0], out_params[mod][1])
         print(
             f"layer {layer:2d}: val rel {init_va[1]:.4f} -> {final_va[1]:.4f}"
-            + (f" (recomputed {rv[1]:.4f})" if args.recompute_trits else "")
+            + (f" (recomputed {rv[1]:.4f}, used={use_recomputed})" if args.recompute_trits else "")
             + f"  {time.time()-tl:.1f}s",
             flush=True,
         )

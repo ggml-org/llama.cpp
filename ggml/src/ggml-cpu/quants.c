@@ -701,8 +701,8 @@ static GGML_TQ1_58_TLS tq1_58_lut_cache_t g_tq1_58_lut = {0};
 static uint64_t tq1_58_sample_hash(const block_q8_0 * y, int n) {
     const int nb8 = n / QK8_0;
     uint64_t h = 1469598103934665603ULL;
-    for (int s = 0; s < 16; ++s) {
-        const int idx = (int) ((long long) s * (nb8 - 1) / 15);
+    for (int s = 0; s < 64; ++s) {
+        const int idx = (int) ((long long) s * (nb8 - 1) / 63);
         const block_q8_0 * b = &y[idx];
         uint16_t d;
         uint32_t q0, q1;
@@ -775,6 +775,180 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
     }
 
     *s = sumf;
+}
+
+// Cached TQ1_58 -> TQ1_0 row shadow for the CPU backend. The standard TQ1_0
+// AVX2/AVX-512 vec_dot is much faster than decoding base-3 blocks for every
+// dot product, while the converted row is only 1 byte per 256 weights larger.
+typedef struct tq1_58_row_entry {
+    const void * key;
+    void * data;
+    uint64_t sig;
+    struct tq1_58_row_entry * next;
+} tq1_58_row_entry;
+
+#if defined(_MSC_VER)
+typedef volatile long tq1_58_spinlock_t;
+static void tq1_58_lock(volatile long * l) {
+    while (_InterlockedExchange(l, 1)) {
+        _mm_pause();
+    }
+}
+static void tq1_58_unlock(volatile long * l) {
+    _InterlockedExchange(l, 0);
+}
+#else
+typedef volatile int tq1_58_spinlock_t;
+static void tq1_58_lock(volatile int * l) {
+    while (__atomic_test_and_set(l, __ATOMIC_ACQUIRE)) {
+    }
+}
+static void tq1_58_unlock(volatile int * l) {
+    __atomic_clear(l, __ATOMIC_RELEASE);
+}
+#endif
+
+#define TQ1_58_ROW_BUCKETS (1u << 20)
+#define TQ1_58_ROW_STRIPES 4096
+
+static tq1_58_row_entry ** g_tq1_58_row_buckets = NULL;
+static tq1_58_spinlock_t g_tq1_58_row_locks[TQ1_58_ROW_STRIPES] = {0};
+static tq1_58_spinlock_t g_tq1_58_row_init_lock = 0;
+
+
+static uint64_t tq1_58_row_sig(const block_tq1_58 * x, int nblocks) {
+    const int idx[3] = { 0, nblocks / 2, nblocks - 1 };
+    uint64_t h = 1469598103934665603ULL;
+    for (int s = 0; s < 3; ++s) {
+        const uint8_t * p = (const uint8_t *) &x[idx[s]];
+        for (int j = 0; j < 53; ++j) {
+            h ^= p[j];
+            h *= 1099511628211ULL;
+        }
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+static void tq1_58_row_to_tq1_0(const block_tq1_58 * src, block_tq1_0 * dst, int nblocks) {
+    const uint32_t M = 43046721u;
+    const uint64_t R = 428528437130ULL;
+    static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+    for (int b = 0; b < nblocks; ++b) {
+        uint32_t limbs[13];
+        for (int k = 0; k < 13; ++k) {
+            const uint8_t * p = src[b].qs + 4*k;
+            uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            if (k < 12) {
+                v |= (uint32_t) p[3] << 24;
+            }
+            limbs[k] = v;
+        }
+        uint8_t codes[QK_TQ1_58];
+        for (int j = 0; j < 16; ++j) {
+            uint32_t rem = 0;
+            for (int k = limb_count[j] - 1; k >= 0; --k) {
+                const uint64_t cur = ((uint64_t) rem << 32) | limbs[k];
+                uint64_t q = tq1_58_mulhi_u64(cur, R);
+                uint64_t r = cur - q * (uint64_t) M;
+                if (r >= M) {
+                    r -= M;
+                    ++q;
+                }
+                limbs[k] = (uint32_t) q;
+                rem = (uint32_t) r;
+            }
+            for (int i = 0; i < 16; ++i) {
+                codes[16*j + i] = (uint8_t) (rem % 3u);
+                rem /= 3u;
+            }
+        }
+
+        for (int m = 0; m < 32; ++m) {
+            uint32_t q = 0;
+            for (int n = 0; n < 5; ++n) {
+                q = q * 3 + codes[m + n*32];
+            }
+            dst[b].qs[m] = (uint8_t) ((q * 256 + 242) / 243);
+        }
+        for (int m = 0; m < 16; ++m) {
+            uint32_t q = 0;
+            for (int n = 0; n < 5; ++n) {
+                q = q * 3 + codes[160 + m + n*16];
+            }
+            dst[b].qs[32 + m] = (uint8_t) ((q * 256 + 242) / 243);
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint32_t q = 0;
+            for (int m = 0; m < 4; ++m) {
+                q = q * 3 + codes[240 + j + m*4];
+            }
+            q *= 3;
+            dst[b].qh[j] = (uint8_t) ((q * 256 + 242) / 243);
+        }
+        dst[b].d = src[b].d;
+    }
+}
+
+static size_t tq1_58_row_hash(const void * key) {
+    uintptr_t v = (uintptr_t) key;
+    v ^= v >> 33;
+    v *= (uintptr_t) 0xff51afd7ed558ccdULL;
+    v ^= v >> 33;
+    return (size_t) v;
+}
+
+static void tq1_58_row_cache_init(void) {
+    if (g_tq1_58_row_buckets != NULL) {
+        return;
+    }
+    tq1_58_lock(&g_tq1_58_row_init_lock);
+    if (g_tq1_58_row_buckets == NULL) {
+        g_tq1_58_row_buckets = (tq1_58_row_entry **) calloc(TQ1_58_ROW_BUCKETS, sizeof(tq1_58_row_entry *));
+        GGML_ASSERT(g_tq1_58_row_buckets != NULL);
+    }
+    tq1_58_unlock(&g_tq1_58_row_init_lock);
+}
+
+static void * tq1_58_get_tq1_0_row(const void * vx, int n) {
+    const int nblocks = n / QK_TQ1_58;
+    const uint64_t sig = tq1_58_row_sig((const block_tq1_58 *) vx, nblocks);
+    tq1_58_row_cache_init();
+    const size_t bucket = tq1_58_row_hash(vx) & (TQ1_58_ROW_BUCKETS - 1);
+    tq1_58_spinlock_t * lock = &g_tq1_58_row_locks[bucket & (TQ1_58_ROW_STRIPES - 1)];
+    tq1_58_lock(lock);
+    tq1_58_row_entry * e = g_tq1_58_row_buckets[bucket];
+    while (e != NULL && e->key != vx) {
+        e = e->next;
+    }
+    if (e != NULL && e->key == vx && e->sig == sig) {
+        void * data = e->data;
+        tq1_58_unlock(lock);
+        return data;
+    }
+    if (e == NULL) {
+        e = (tq1_58_row_entry *) malloc(sizeof(*e));
+        GGML_ASSERT(e != NULL);
+        e->data = malloc((size_t) nblocks * sizeof(block_tq1_0));
+        GGML_ASSERT(e->data != NULL);
+        e->key = vx;
+        e->next = g_tq1_58_row_buckets[bucket];
+        g_tq1_58_row_buckets[bucket] = e;
+    }
+    tq1_58_row_to_tq1_0((const block_tq1_58 *) vx, (block_tq1_0 *) e->data, nblocks);
+    e->sig = sig;
+    void * data = e->data;
+    tq1_58_unlock(lock);
+    return data;
+}
+
+void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQ1_58 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    void * row = tq1_58_get_tq1_0_row(vx, n);
+    ggml_vec_dot_tq1_0_q8_K(n, s, bs, row, 0, vy, by, 1);
 }
 
 void ggml_vec_dot_tq1_58_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
