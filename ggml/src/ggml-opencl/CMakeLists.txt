@@ -64,6 +64,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/solve_tri.cpp
                          ops/im2col.cpp
                          ops/im2col_3d.cpp
+                         ops/col2im_1d.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
@@ -268,6 +269,7 @@ set(GGML_OPENCL_KERNELS
     im2col_f16
     im2col_3d_f32
     im2col_3d_f16
+    col2im_1d
     mean
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
