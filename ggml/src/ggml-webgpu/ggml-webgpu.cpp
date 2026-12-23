@@ -2896,8 +2896,8 @@ static webgpu_encoded_op ggml_webgpu_add_id(webgpu_context & ctx,
     std::vector<wgpu::BindGroupEntry> entries;
 
     if (decisions->src_overlap) {
-        entries.push_back(ggml_webgpu_make_bind_group_entry(0, ggml_webgpu_tensor_buf(src0), merged_range.offset,
-                                                            merged_range.size));
+        entries.push_back(
+            ggml_webgpu_make_bind_group_entry(0, ggml_webgpu_tensor_buf(src0), merged_range.offset, merged_range.size));
         entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src2));
         entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, dst));
     } else {
