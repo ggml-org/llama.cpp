@@ -641,6 +641,7 @@ struct common_params {
         bool n_ubatch      = false;
         bool n_batch       = false;
         bool cpu_share     = false;
+        bool host_size     = false;
     } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;

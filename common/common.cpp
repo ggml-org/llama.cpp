@@ -1314,6 +1314,8 @@ void common_moe_cache_fit(common_params & params) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
+            // the host tier is picked below from the RAM, a measurement does not allocate it
+            cparams.moe_cache_host_size = 0;
             const uint32_t n_streams  = cparams.kv_unified ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
             const bool     n_ctx_auto = params.fit_params && cparams.n_ctx == 0 && n_streams > 1;
             if (n_ctx_auto) {
@@ -1439,6 +1441,7 @@ void common_moe_cache_fit(common_params & params) {
     const int32_t         n_ubatch_dft_user = params.speculative.draft.n_ubatch; // 0: the draft context has the ubatch of the main context
     const llama_load_mode load_mode_user    = params.load_mode;
     const float           cpu_share_user    = params.moe_cache_cpu_share;
+    const size_t          host_user         = params.moe_cache_host_size;
     const int32_t         threads_user[]    = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
     auto restore = [&]() {
         if (!placement_user && !tbo.empty()) {
@@ -1450,6 +1453,7 @@ void common_moe_cache_fit(common_params & params) {
         params.speculative.draft.n_ubatch = n_ubatch_dft_user;
         params.load_mode                  = load_mode_user;
         params.moe_cache_cpu_share        = cpu_share_user;
+        params.moe_cache_host_size        = host_user;
         params.cpuparams.n_threads        = threads_user[0];
         params.cpuparams_batch.n_threads  = threads_user[1];
     };
@@ -1666,6 +1670,41 @@ void common_moe_cache_fit(common_params & params) {
         }
     }
 
+    // host tier: an LRU in pinned RAM between the cache and the model files, for host experts that the RAM cannot hold
+    // it gets the RAM that the other host weights, the host buffers and 4 GiB leave, the uncached experts are then read with direct I/O
+    // not needed when the host experts are pinned or fit in the RAM, nor on an integrated GPU: its cache is in the RAM already
+    const int64_t ram_other = host_model - host_experts + (int64_t) (m.mem.back().context + m.mem.back().compute);
+    const int64_t ram_tier  = ram_avail > 0 ? ram_avail - ram_other - 4096*MiB : 0;
+    std::string line_host = string_format("%zu, kept as given", (size_t) (params.moe_cache_host_size/MiB));
+    if (keep.host_size) {
+        if (params.moe_cache_host_size > 0 && pinned) {
+            line_host += " (not used: the host experts are in pinned memory)";
+        } else if (params.moe_cache_host_size > 0 && ram_avail > 0 && (int64_t) params.moe_cache_host_size > ram_tier) {
+            line_host += string_format(" (more than the %" PRId64 " MiB of RAM left for it)", std::max<int64_t>(ram_tier, 0)/MiB);
+        }
+    } else {
+        params.moe_cache_host_size = 0;
+        const char * reason = nullptr;
+        if (pinned) {
+            reason = "the host experts are in pinned memory";
+        } else if (igpu) {
+            reason = "the cache of an integrated GPU is in the RAM";
+        } else if (ram_avail <= 0) {
+            reason = "the available RAM is not known";
+        } else if (ram_need + 4096*MiB <= ram_avail) {
+            reason = "the host experts fit in the RAM";
+        } else if (ram_tier < 1024*MiB) {
+            reason = "less than 1024 MiB of RAM are left for it";
+        }
+        if (reason == nullptr) {
+            params.moe_cache_host_size = (size_t) (ram_tier/MiB*MiB);
+            line_host = string_format("%zu (%" PRId64 " MiB of RAM available - %" PRId64 " MiB of other host weights and buffers - 4096, "
+                "the %" PRId64 " MiB of host experts do not fit)", (size_t) (params.moe_cache_host_size/MiB), ram_avail/MiB, ram_other/MiB, host_experts/MiB);
+        } else {
+            line_host = string_format("0 (%s)", reason);
+        }
+    }
+
     // cache size: what the devices have left, checked with the cache in place
     std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
     if (size_user == 0) {
@@ -1738,8 +1777,9 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_user ? "" : "-cmoe ",
-        (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
+    LOG_INF("%s:   --moe-cache-host-mib   : %s\n", __func__, line_host.c_str());
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-host-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_user ? "" : "-cmoe ",
+        (size_t) (params.moe_cache_size/MiB), (size_t) (params.moe_cache_host_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
         params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "",
         ub_dft_kept ? string_format(" --spec-draft-n-ubatch %d", params.speculative.draft.n_ubatch).c_str() : "");

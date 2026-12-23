@@ -2873,12 +2873,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-host-mib"}, "N",
-        "host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib. split among the GPUs like the cache (default: 0, disabled)",
+        "host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib or --moe-cache-fit, which picks it if not given. split among the GPUs like the cache (default: 0, disabled)",
         [](common_params & params, int value) {
             if (value < 0 || (size_t) value > SIZE_MAX/1024/1024) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_host_size = (size_t) value*1024*1024;
+            params.moe_cache_fit_keep.host_size = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_HOST_MIB"));
     add_opt(common_arg(
@@ -2895,7 +2896,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache-fit"},
-        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
             params.moe_cache_fit = true;
         }

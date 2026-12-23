@@ -1794,13 +1794,15 @@ struct llama_moe_cache::impl {
                     }
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                // a host tier is the RAM cache of its experts: the page cache would hold them twice, and fill the RAM that the tier takes as it fills
+                const bool host_tier = std::any_of(groups.begin(), groups.end(), [](const group & g) { return g.n_host_slots > 0; });
+                bool direct_io = host_tier || (mem_after > 0 && (double) mapped > 1.2*(double) mem_avail);
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : host_tier && direct_io ? " (host tier)" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
