@@ -1977,14 +1977,8 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
-#if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
-    // with an indexed bias only tiles of 32 columns are launched on Turing
-    if (bias_indexed && ncols1*ncols2 < 32) {
-        NO_DEVICE_CODE;
-        return;
-    }
-#elif defined(TURING_MMA_AVAILABLE) || defined(VOLTA_MMA_AVAILABLE)
-    // with an indexed bias only tiles of 64 columns are launched on Volta, Ampere and newer
+#if defined(TURING_MMA_AVAILABLE) || defined(VOLTA_MMA_AVAILABLE)
+    // with an indexed bias only tiles of 64 columns are launched on Volta, Turing, Ampere and newer
     if (bias_indexed && ncols1*ncols2 < 64) {
         NO_DEVICE_CODE;
         return;
@@ -1995,7 +1989,7 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
-#endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
+#endif // defined(TURING_MMA_AVAILABLE) || defined(VOLTA_MMA_AVAILABLE)
 #ifdef VOLTA_MMA_AVAILABLE
     if (ncols1*ncols2 < 32) {
         NO_DEVICE_CODE;
@@ -2004,7 +1998,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // VOLTA_MMA_AVAILABLE
 
 #if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
-    if (ncols1*ncols2 > 32) {
+    if (ncols1*ncols2 > 32 && DKQ > 128) {
         NO_DEVICE_CODE;
         return;
     }
