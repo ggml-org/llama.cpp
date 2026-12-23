@@ -1065,6 +1065,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
         if (tsrc0 == GGML_TYPE_F8_E4M3) {
             res.smem += 256*sizeof(uint16_t);
+        } else if (tsrc0 == GGML_TYPE_Q4_K && !direct) {
+            res.smem = NRA * N_MM_NK_Q4_K * sizeof(ggml_fp16_t);
         }
     } else {
         res.nr0 = 64;
