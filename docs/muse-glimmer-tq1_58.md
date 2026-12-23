@@ -340,9 +340,10 @@ for every chunk.
       --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
       --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
 
-The default direction adds one byte per 256 weights: the pure text model grows
-from 8,748,034,048 to 8,829,024,256 bytes (+80,990,208 bytes) and the default
-`general.file_type` becomes TQ1_0 (36). `--file-type keep`, `tq1_58` and
+The default direction adds one byte per 256 weights: the pure text tensor
+payload grows by 80,990,208 bytes and the GGUF file grows from 8,761,160,864 to
+8,842,151,040 bytes. The default `general.file_type` becomes TQ1_0 (36).
+`--file-type keep`, `tq1_58` and
 `tq1_58_hybrid` are also available, and `--dry-run` prints the plan without
 writing.
 
