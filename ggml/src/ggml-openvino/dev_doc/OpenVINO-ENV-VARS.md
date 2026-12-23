@@ -45,7 +45,7 @@ These variables write the graphs, the OpenVINO IR and the tensor values.
 Notes:
 
 - `GGML_OPENVINO_DUMP_CGRAPH` writes the graph before the backend filters it to the COMPUTE nodes. Each graph call overwrites `cgraph_ov.txt`.
-- On the GPU, `GGML_OPENVINO_DUMP_CGRAPH` also logs the replay fusion group counts (see [Testing and profiling](QWEN-MTP.md#testing-and-profiling)) and the number of GDN groups that run as `PagedGatedDeltaNet` (`paged GDN: <n> groups`, INFO level).
+- `GGML_OPENVINO_DUMP_CGRAPH` also logs replay details on the CPU and the GPU (see [Testing and profiling](QWEN-MTP.md#testing-and-profiling)). On the GPU, it logs the number of GDN groups that run as `PagedGatedDeltaNet` (`paged GDN: <n> groups`, INFO level).
 - How to read `cgraph_ov.txt`: [Reading graph dumps](README.md#reading-graph-dumps).
 - `GGML_OPENVINO_DUMP_IR` file names:
   - Dynamic path (CPU, GPU): `model_<timestamp>.xml`.

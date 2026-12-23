@@ -52,7 +52,7 @@ core.compile_model() -> export blob + manifest             utils.cpp        |
         v                                                                   |
 ov::InferRequest <----------------------------------------------------------+
         |  bind ggml buffers as tensors (USM on GPU)
-infer() -> replay writeback (query_state) -> ggml tensors
+infer() -> recurrent cache rows on the host (CPU) -> ggml tensors
 ```
 
 - `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what).
@@ -66,7 +66,7 @@ infer() -> replay writeback (query_state) -> ggml tensors
 - `FrontEnd::convert()` runs a `TranslateSession`, which builds an `ov::Model`. `translate_graph()` calls one translator for each node, then `apply_transformations()` runs the pass pipeline of the device.
 - `core.compile_model()` compiles the model. With a cache directory, the backend exports the blob and its manifest.
 - The backend binds the ggml buffers as input and output tensors. On the GPU (stateless), the KV and recurrent cache buffers (`cache_*`) and the MTP feature buffers are USM device allocations, which the plugin uses in place. Weight and compute buffers stay in host memory; the GPU plugin keeps its own device copy of the weights. Small host inputs (up to 4 MiB) go through USM host staging tensors.
-- After `infer()`, the backend copies the replay cache states back to the ggml banks. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
+- The model reads and returns only the active rows of the recurrent caches. On the GPU, the plugin writes them to the ggml banks. On the CPU, and on the GPU when the banks have no remote binding, the backend copies them back after `infer()`. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
 - The static path follows the same stages, except the shared compiled-model cache: each backend context keeps its own static models. It compiles a prefill model with a fixed chunk (`GGML_OPENVINO_PREFILL_CHUNK_SIZE`) and one or more decode models. A cacheless graph (BERT-style embedding and reranking models) has no decode model; its chunk is its token count. See [KV cache binding](#kv-cache-binding), [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu) and [KV-only prefill](#kv-only-prefill).
 
 ## Where to change what
@@ -81,7 +81,7 @@ The table names the files for common changes. Paths are relative to `ggml/src/gg
 | Change a weight layout | `ggml_openvino_get_requant_type()` in `ggml-openvino-extra.cpp`, `ggml-quants.cpp`, `device/npu_quant_policy.cpp` |
 | Add an environment variable | `env_vars[]` in `ggml-openvino-extra.cpp`, plus a table row in the docs |
 | Add a setting that changes the graph | `cache_settings[]` (`model-cache.cpp`); `ggml_openvino_model_cache_extra_cfg()` or, NPU static, `static_cache_base_extra()` (`utils.cpp`) |
-| Change the replay pattern | `openvino/op/recurrent_replay_graph.hpp` and its OpenVINO copy |
+| Change the replay graph | `openvino/op/recurrent_replay_graph.hpp` (the graph), `openvino/recurrent_replay_fusion.cpp` (the recognized ggml groups) |
 
 ```cpp
 // Add a GGML op
@@ -103,7 +103,7 @@ Notes:
 - NPU compile properties are not passes. `device/npu_config.cpp` builds them.
 - The backend checks the value of each variable in `env_vars[]` at start. Another `GGML_OPENVINO_*` name gives a warning. Document a user variable in [OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration) and a developer variable in [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md).
 - A setting that changes the converted or compiled graph must be part of the cache key, and a translation change can need a new fingerprint version. See [Cache key](#cache-key).
-- A change of the replay pattern also needs the OpenVINO side. See [Replay graph contract](QWEN-MTP.md#replay-graph-contract).
+- A GPU plugin with the replay fusion pass matches the replay graph. After a change of that graph, check with such a plugin that the fusion still works: [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
 
 ## Source layout
 
@@ -115,7 +115,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `ggml-openvino.cpp` | Backend, device and buffer interfaces; op support checks, including the replay op checks |
 | `ggml-openvino-extra.cpp` | Variable registry (`env_vars[]`), value checks, device selection, requant policy, KV window helpers |
 | `ggml-decoder.cpp` | `GgmlOvDecoder`: finds inputs, weights and KV cache; dynamic dimensions, control inputs, output names, `cgraph_ov.txt` |
-| `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, replay writeback |
+| `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, recurrent row moves and writeback |
 | `ggml-openvino-file*.cpp` | Model file reads (Linux, Windows) that restore released host weights (`GGML_OPENVINO_RELEASE_WEIGHTS`) |
 | `model-cache.cpp` | Compiled model cache on disk: fingerprint, `cache_settings[]`, manifest, NPU weights file, source file identity |
 | `ggml-quants.cpp` | Extraction and requantization of the GGUF weights |
@@ -152,7 +152,7 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
 
-The backend uses two six-input `GatedDeltaNet` nodes for scalar-gated replay. The Intel GPU plugin can fuse them into one kernel. [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay)
+The backend uses two six-input `GatedDeltaNet` nodes for scalar-gated replay. A GPU plugin with the replay fusion pass runs them as one kernel. See [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay).
 
 ## Weight layouts
 

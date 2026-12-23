@@ -24,7 +24,7 @@ Contents:
 ## Requirements
 
 - A GGUF model file that contains MTP weights.
-- OpenVINO runs replay on CPU and GPU with dynamic stateless execution. On the NPU, the ggml CPU backend runs the replay ops. See [Replay graph contract](#replay-graph-contract).
+- CPU or GPU, with dynamic stateless execution. See [Replay graph contract](#replay-graph-contract). MTP does not run on the NPU: see [Known Limitations](../../../../docs/backend/OPENVINO.md#npu).
 - For several slots, the unified KV cache (`--kv-unified`) is the recommended layout. See [KV cache binding](README.md#kv-cache-binding).
 - The recommended weight layout for Qwen3.6-35B-A3B Q4_K_M: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
@@ -66,7 +66,7 @@ On other devices and on the static or stateful path, `supports_replay_cache_bank
 
 For scalar gates, the backend emits one six-input OpenVINO `GatedDeltaNet` to replay the retained prefix and a second to process the live tokens. A per-sequence mask zeros pending K, V, gate and beta after the retained prefix. The first GDN produces the replayed state and the second uses that state to compute attention and the live state. A scalar commit flag selects which state to write back. Transposes adapt the compact cache layout `[B,H,Dv,Dk]` to the standard op layout `[B,H,Dk,Dv]`.
 
-The Intel GPU pass recognizes this graph and lowers it to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. OpenVINO runtimes without the fusion execute the two GDN nodes separately. For per-key gates, the backend uses arithmetic for pending replay and a `Loop` for live tokens. Both translations use compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
+A GPU plugin with the replay fusion pass lowers this graph to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. OpenVINO 2026.5.1 does not have this pass: it runs the two GDN nodes separately, with the same result. To check, see [Testing and profiling](#testing-and-profiling). For per-key gates, the backend uses arithmetic for pending replay and a `Loop` for live tokens. Both translations use compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
 
 On GPU with remote banks, the backend enqueues resets, active input staging and inactive row moves on the shared in-order queue. It binds contiguous input rows directly where the read is safe. At compilation or blob import, it checks that every compact GDN state Result has a replay kernel and caches the decision with the compiled model. In that case, committed state can use the same contiguous source and destination rows when no preceding move overwrites them. Scratch protects other overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
 
@@ -172,7 +172,7 @@ slot 3 -> row 0 -> private scratch, ignored
 
 ## Testing and profiling
 
-- `GGML_OPENVINO_DUMP_CGRAPH=1` also logs the number of convolution and GDN replay groups (`replay fusion: <n> convolution, <m> GDN groups`) when it converts a graph. An import or a `graph_key` hit logs nothing. The line has the INFO level, so llama-cli needs `-lv 4`. To read the dump, see [Reading graph dumps](README.md#reading-graph-dumps).
+- `GGML_OPENVINO_DUMP_CGRAPH=1` also logs the number of convolution and GDN replay groups (`replay fusion: <n> convolution, <m> GDN groups`) when it converts a graph. On the GPU, it also logs how many GDN replay layers the plugin fused into the replay kernel (`<n>/<m> compact GDN replay layers fused`), after a compilation or an import. `<n>` is 0 with a plugin without the replay fusion pass, such as OpenVINO 2026.5.1. An import or a `graph_key` hit does not log the group counts. The lines have the INFO level, so llama-cli needs `-lv 4`. To read the dump, see [Reading graph dumps](README.md#reading-graph-dumps).
 - `test-backend-ops` does not cover the OpenVINO replay path. Its replay cases have no recurrent cache banks, so the backend rejects them. To check replay with an MTP model, see [Speculative decoding](COOKBOOK.md#speculative-decoding).
 - GPU profiles and OpenCL copy traces add overhead.
 - The lack of an explicit copy call does not prove zero traffic inside a kernel.

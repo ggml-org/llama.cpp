@@ -30,7 +30,7 @@
   - [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu)
   - [MoE models on the GPU](#moe-models-on-the-gpu)
 - [Speculative decoding](#speculative-decoding)
-  - [Qwen MTP on the GPU](#qwen-mtp-on-the-gpu)
+  - [Qwen MTP on the CPU and the GPU](#qwen-mtp-on-the-cpu-and-the-gpu)
   - [Muse-Glimmer-30B with a DFlash draft on the GPU](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu)
 - [Image input](#image-input)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
@@ -88,8 +88,8 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `bge-reranker-v2-m3-Q8_0.gguf` | [gpustack/bge-reranker-v2-m3-GGUF][hf-bgererank] | [reranking](#reranking) |
 | `qwen3-reranker-0.6b-q8_0.gguf` | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF][hf-qwen3rerank] | [reranking](#reranking) |
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
-| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision) |
-| `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-gpu) |
+| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision), [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
+| `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
 [hf-llama32]: https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF
@@ -1116,10 +1116,11 @@ Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/O
 
 ## Speculative decoding
 
-### Qwen MTP on the GPU
+### Qwen MTP on the CPU and the GPU
 
-- OpenVINO runs replay on CPU and GPU with dynamic stateless execution. On the NPU, the ggml CPU backend runs the replay ops.
-- Why the commands set `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- Use a GGUF file that contains the MTP weights. MTP does not run on the NPU.
+- With a small model on the GPU, MTP can be slower than normal decoding. Compare the speed with a run without `--spec-type`.
+- Why the Qwen3.6-35B-A3B commands set `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 - Internals: [Qwen MTP and recurrent replay](QWEN-MTP.md).
 
 One slot:
@@ -1139,6 +1140,13 @@ export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 # Several slots: the unified KV cache is the recommended layout on the GPU
 ./build/ReleaseOV/bin/llama-server -m ~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 \
     -np 4 --kv-unified
+```
+
+A small model on the CPU:
+
+```bash
+export GGML_OPENVINO_DEVICE=CPU
+./build/ReleaseOV/bin/llama-server -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -c 8192 --spec-type draft-mtp --spec-draft-n-max 2 -np 1
 ```
 
 Verify:

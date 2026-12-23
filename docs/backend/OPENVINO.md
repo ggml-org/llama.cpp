@@ -470,6 +470,8 @@ Debug output, switches that turn a default optimization off, experimental option
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - `-fa off` fails on the NPU. Keep the default (`-fa auto`).
+- Qwen3.5 and Qwen3.6 speculative decoding with MTP (`--spec-type draft-mtp`) fails on the NPU with `Compute error`.
+  - **Workaround:** use the CPU or the GPU, or run without `--spec-type`. See [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 - `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
   - **Workaround:** use a `Q8_0` file, or `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` (0.997 and 0.994). See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).
 - Embedding and reranking models without a KV cache (BERT-style models such as bge-m3, nomic-embed-text and the bge and jina rerankers, and embeddinggemma) compile again for each new input length on the NPU, and the compiled model cache does not store these graphs. Each new length adds a few seconds. Qwen3-Embedding and Qwen3-Reranker use the KV cache and do not compile again.
