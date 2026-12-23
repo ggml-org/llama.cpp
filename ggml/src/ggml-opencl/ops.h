@@ -280,6 +280,7 @@ struct ggml_opencl_repeat_kernels {
 
 struct ggml_opencl_pad_kernels {
     cl_kernel kernel_pad;
+    cl_kernel kernel_pad_reflect_1d;
 };
 
 struct ggml_opencl_tanh_kernels {
@@ -1089,6 +1090,7 @@ void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, const gg
 void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
+void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_timestep_embedding(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);

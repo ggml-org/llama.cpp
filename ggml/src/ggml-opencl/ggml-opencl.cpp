@@ -1974,6 +1974,20 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 default:
                     return false;
             }
+        case GGML_OP_PAD_REFLECT_1D: {
+            const ggml_tensor * src0 = op->src[0];
+            const int32_t left = ggml_get_op_params_i32(op, 0);
+            const int32_t right = ggml_get_op_params_i32(op, 1);
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
+                left < 0 || right < 0 || left >= src0->ne[0] || right >= src0->ne[0] ||
+                op->ne[0] < src0->ne[0] || op->ne[0] - src0->ne[0] != (int64_t) left + right ||
+                op->ne[1] != src0->ne[1] || op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) {
+                return false;
+            }
+            ggml_cl_load_kernels_pad(backend_ctx);
+            return backend_ctx->pad.kernel_pad_reflect_1d != nullptr;
+        }
         case GGML_OP_PAD:
             // TODO: add circular padding support for opencl, see https://github.com/ggml-org/llama.cpp/pull/16985
             if (ggml_get_op_params_i32(op, 8) != 0) {
@@ -3314,6 +3328,14 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
             }
             func = ggml_cl_repeat;
             break;
+        case GGML_OP_PAD_REFLECT_1D: {
+            const auto * ctx = static_cast<const ggml_backend_opencl_context *>(backend->context);
+            if (!any_on_device || !ctx->pad.kernel_pad_reflect_1d) {
+                return false;
+            }
+            ggml_cl_pad_reflect_1d(backend, tensor->src[0], tensor);
+            return true;
+        }
         case GGML_OP_PAD:
             if (!any_on_device) {
                 return false;

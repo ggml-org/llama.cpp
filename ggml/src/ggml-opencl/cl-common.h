@@ -532,6 +532,7 @@ struct ggml_backend_opencl_context {
     // argmax and argsort are loaded in supports_op; argsort availability depends on the compiled kernel's workgroup limit.
     bool kernels_loaded_argmax = false;
     bool kernels_loaded_argsort = false;
+    bool kernels_loaded_pad = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
