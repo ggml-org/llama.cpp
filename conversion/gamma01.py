@@ -27,7 +27,7 @@ CHAT_TEMPLATE = """<|bos|>{%- for message in messages -%}
 
 
 @ModelBase.register("Gamma01ForCausalLM")
-@ModelBase.example("cobwebAI/gamma-edge-32k-sft")
+@ModelBase.example("cobwebAI/gamma-edge-prev")
 class Gamma01Model(TextModel):
     model_arch = gguf.MODEL_ARCH.GAMMA01
 
