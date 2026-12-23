@@ -2,6 +2,9 @@
 
 #include "ggml-backend.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <vector>
@@ -9,6 +12,33 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+
+// The layer clock advances on each visit. Scale the frequency class to compare ages across layers.
+struct llama_moe_cache_priority {
+    static constexpr int n_class = 8;
+
+    int32_t visits = 1;
+
+    int class_of(float crf) const {
+        return std::min(n_class - 1, (int) std::log2(crf*visits));
+    }
+
+    void thresholds(float * res) const {
+        // log2 rounds up to c for some CRF below 2^c, so search for the least CRF of class c among the floats in [1, 2^n_class]
+        auto bits  = [](float x)    { uint32_t u; memcpy(&u, &x, sizeof(u)); return u; };
+        auto value = [](uint32_t u) { float x;    memcpy(&x, &u, sizeof(x)); return x; };
+        res[0] = 0.0f;
+        for (int c = 1; c < n_class; ++c) {
+            uint32_t lo = bits(1.0f) - 1; // a single use can already be in class c
+            uint32_t hi = bits(std::ldexp(1.0f, n_class)); // class >= c
+            while (hi - lo > 1) {
+                const uint32_t mid = lo + (hi - lo)/2;
+                (class_of(value(mid)) >= c ? hi : lo) = mid;
+            }
+            res[c] = value(hi);
+        }
+    }
+};
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
