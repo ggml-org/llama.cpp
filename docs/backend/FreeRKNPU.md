@@ -10,9 +10,12 @@ FreeRKNPU offloads matrix multiplication to the Rockchip RK3588 and RK3588S NPUs
 | Driver | Orange Pi 5 (RK3588S) kernel | Default for single rows (`M=1`) |
 | --- | --- | --- |
 | Vendor `rknpu` | `6.1.99-rockchip-rk3588` | NPU |
-| Mainline `rocket` | `6.18.70-current-rockchip64` | CPU |
+| Stock mainline `rocket` | `6.18.70-current-rockchip64` | CPU |
+| Experimental patched `rocket` with synchronous batches | `6.18.70-current-rockchip64` | NPU |
 
-Mainline `rocket` requires Linux 6.18 or newer. Depending on the padded output width, FreeRKNPU requests one to three cores on the vendor driver or queues up to three independent jobs on `rocket`. Linux schedules the `rocket` jobs across available cores.
+For stock mainline Rocket, use Linux 6.18 or newer with the distribution driver (`sudo modprobe rocket`). See the [Rocket setup guide](https://github.com/allbilly/freerknpu/blob/main/docs/rocket.md) for driver identification, the optional patched driver build and load commands, and safety precautions.
+
+Both modules use `FREERKNPU_DRIVER=rocket`. The runtime selects NPU decode when the driver advertises synchronous batches and read-only outputs with three cores and shared VM enabled. Older patched modules default to CPU decode. Restart llama.cpp after changing modules.
 
 GGML registers a device only if `freerknpu_probe()` succeeds. Initialization can still fail if the device becomes unavailable.
 
@@ -39,7 +42,7 @@ When OpenMP is enabled and available, the adapter requests four workers for F32 
 | Environment Variable | Default Value | Description                                                                                 |
 | -------------------- | ------------- | ------------------------------------------------------------------------------------------- |
 | `FREERKNPU_DRIVER`   | `auto`        | Driver selection: `auto` (`rknpu` then `rocket`), `rknpu`, `rknpu-exclusive`, or `rocket`   |
-| `FREERKNPU_ROCKET_CORES` | `3` | Use three DRM contexts on `rocket`, or set `1` for a single-context comparison. |
+| `FREERKNPU_ROCKET_CORES` | `3` | Use up to three Rocket queues, or set `1` for a single-queue comparison. |
 | `FREERKNPU_FORCE_MATMUL` | `0` | For supported `M=1` operations, use `cpu` for CPU, `1` for NPU, or `0` for the driver default. Larger shapes are unaffected. |
 | `FREERKNPU_PROFILE` | `0` | Set to `1` to print successful matrix multiplications and driver submissions to stderr when each device closes. Counts include warmup. |
 
@@ -48,13 +51,14 @@ When OpenMP is enabled and available, the adapter requests four workers for F32 
 The backend requires a compatible `freerknpu` 0.3.x CMake package, starting at 0.3.0. On Debian or Ubuntu, install the DRM headers first:
 
 ```sh
-sudo apt-get update && sudo apt-get install -y libdrm-dev
+sudo apt-get update && sudo apt-get install -y build-essential cmake git libdrm-dev
 ```
 
-Clone, build and install FreeRKNPU `v0.3.0`:
+Clone, build and install the tested FreeRKNPU 0.3.0 revision:
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/allbilly/freerknpu.git
+git clone https://github.com/allbilly/freerknpu.git
+git -C freerknpu checkout --detach b5d786b0bf86ec19b959a0b312abc9a172a1917b
 cmake -S freerknpu -B freerknpu/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build freerknpu/build -j "$(nproc)"
 cmake --install freerknpu/build
@@ -73,6 +77,7 @@ From the root of the llama.cpp repository, run:
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON \
+    -DLLAMA_BUILD_TESTS=ON \
     -DCMAKE_PREFIX_PATH="$HOME/.local"
 cmake --build build --config Release -j "$(nproc)"
 ```
