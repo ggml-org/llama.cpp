@@ -1373,7 +1373,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
 
     // GCN without fp16 spills registers on the O accumulators of large heads, so spread them over more threads
-    const uint32_t max_d_split = (device->architecture == AMD_GCN && !device->fp16 && hsv > 256) ? 16 : 8;
+    const uint32_t max_d_split = (device->architecture == AMD_GCN && !device->fp16 && hsv > 320) ? 16 : 8;
     result.d_split = std::min(std::min(result.subgroup_size, max_d_split), D_lsb / 4);
 
     // The scalar shader's column loop is empty if there are more thread groups than KV columns.
