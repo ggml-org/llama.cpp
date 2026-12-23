@@ -3389,7 +3389,9 @@ static webgpu_encoded_op ggml_webgpu_glu(webgpu_context & ctx,
         dst_binding = 2;
         entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1));
     }
-    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, dst_binding, dst));
+    if (!decisions->inplace && !decisions->overlap) {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, dst_binding, dst));
+    }
 
     uint32_t wg_x;
     uint32_t wg_y;
