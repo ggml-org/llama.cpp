@@ -1482,12 +1482,23 @@ struct ggml_tensor_extra_cl_q4_K {
     cl_mem d = nullptr;
     // Min
     cl_mem dm  = nullptr;
+    // Bin layout only: q as uint4, d and dm as half4, s as uint texels (four rows each).
+    cl_mem q_img4 = nullptr;
+    cl_mem d_img  = nullptr;
+    cl_mem dm_img = nullptr;
+    cl_mem s_img  = nullptr;
 
     ~ggml_tensor_extra_cl_q4_K() {
         reset();
     }
 
     void reset() {
+        for (cl_mem * img : { &q_img4, &d_img, &dm_img, &s_img }) {
+            if (*img != nullptr) {
+                CL_CHECK(clReleaseMemObject(*img));
+                *img = nullptr;
+            }
+        }
         if (q != nullptr) {
             CL_CHECK(clReleaseMemObject(q));
             q = nullptr;

@@ -538,7 +538,197 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
 }
 #endif // GGML_CL_ONLY == 2
 
-// The bin build (Q4K_BIN) carries only the two kernels above.
+#ifdef Q4K_BIN
+// Four rows per lane over the bin plane, every operand read as an image. Word w of
+// K-block k of rows 4g..4g+3 is one uint4 texel at (4k + w)*M/4 + g, its nibble n is
+// element 8w + n; d, dm (half4) and each scale byte (uchar4) of the four rows are one
+// texel too. The min term is dm * min * (sum of the block's activations).
+#define R4_DOT(qw, ye, yo) \
+    (dot(convert_float4(as_uchar4((qw) & 0x0F0F0F0Fu)), (ye)) + \
+     dot(convert_float4(as_uchar4(((qw) >> 4) & 0x0F0F0F0Fu)), (yo)))
+
+// scale (sv) and min (mv) codes of sub-block j of superblock sb for the four rows
+#define R4_SCALES(S, sv, mv) {                                                   \
+    if (j < 4) {                                                                 \
+        sv = R4_SC(S, j)     & (uchar4)(0x3F);                                   \
+        mv = R4_SC(S, j + 4) & (uchar4)(0x3F);                                   \
+    } else {                                                                     \
+        const uchar4 r4a = R4_SC(S, j + 4);                                      \
+        const uchar4 r4b = R4_SC(S, j - 4);                                      \
+        const uchar4 r4c = R4_SC(S, j);                                          \
+        sv = (r4a & (uchar4)(0x0F)) | ((r4b & (uchar4)(0xC0)) >> (uchar4)(2));   \
+        mv = (r4a >> (uchar4)(4))   | ((r4c & (uchar4)(0xC0)) >> (uchar4)(2));   \
+    } }
+#define R4_SC(S, i) as_uchar4(read_imageui(S, (int)((sb * 12 + (i)) * M4 + g)).x)
+
+kernel void kernel_gemv_q4_k_bin_r4(
+        read_only image1d_buffer_t src0_q,  // uint4
+        read_only image1d_buffer_t src0_d,  // half4
+        read_only image1d_buffer_t src0_m,  // half4
+        read_only image1d_buffer_t src0_s,  // uint (uchar4)
+        read_only image1d_buffer_t src1,    // float4
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01)
+{
+    const uint groupId = get_local_id(1);
+    const uint lid     = get_local_id(0);
+    const uint gid     = get_global_id(0);
+    uint nsg = get_local_size(1);
+    MATERIALIZE_WG(nsg);
+
+    const uint M4 = ne01 / 4;
+    const uint nb = ne00 / 32;
+
+    // padded lanes read the last row group; their results are not stored
+    const uint g = min(gid, M4 - 1);
+
+    float4 acc = (float4)(0.0f);
+    for (uint k = groupId; k < nb; k += nsg) {
+        const uint sb = k >> 3;
+        const uint j  = k & 7;
+
+        const float4 dd = read_imagef(src0_d, (int)(sb * M4 + g));
+        const float4 dm = read_imagef(src0_m, (int)(sb * M4 + g));
+        uchar4 sv, mv;
+        R4_SCALES(src0_s, sv, mv);
+
+        float4 s  = (float4)(0.0f);
+        float  ys = 0.0f;
+        #pragma unroll
+        for (uint w = 0; w < 4; ++w) {
+            const uint4  qw = read_imageui(src0_q, (int)((4 * k + w) * M4 + g));
+            const float4 a  = read_imagef(src1, (int)(8 * k + 2 * w));
+            const float4 b  = read_imagef(src1, (int)(8 * k + 2 * w + 1));
+            const float4 ye = (float4)(a.s0, a.s2, b.s0, b.s2);
+            const float4 yo = (float4)(a.s1, a.s3, b.s1, b.s3);
+            const float4 t  = a + b;
+            ys += (t.s0 + t.s1) + (t.s2 + t.s3);
+            s.s0 += R4_DOT(qw.s0, ye, yo);
+            s.s1 += R4_DOT(qw.s1, ye, yo);
+            s.s2 += R4_DOT(qw.s2, ye, yo);
+            s.s3 += R4_DOT(qw.s3, ye, yo);
+        }
+
+        acc += dd * convert_float4(sv) * s - dm * convert_float4(mv) * ys;
+    }
+
+    local float4 reduceLM[SUBGROUP_SIZE * 15];
+    if (groupId > 0) {
+        reduceLM[SUBGROUP_SIZE * (groupId - 1) + lid] = acc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (groupId == 0) {
+        for (uint i = 0; i < nsg - 1; ++i) {
+            acc += reduceLM[SUBGROUP_SIZE * i + lid];
+        }
+        if (gid < M4) {
+            dst = (global float *)((global char *)dst + offsetd);
+            vstore4(acc, 0, dst + 4 * gid);
+        }
+    }
+}
+
+// The fused gate/up GEMV + GLU of the same layout: g* = gate (GLU src[0]), u* = up.
+kernel void kernel_gemv_q4_k_bin_r4_glu(
+        read_only image1d_buffer_t gq,
+        read_only image1d_buffer_t gd,
+        read_only image1d_buffer_t gm,
+        read_only image1d_buffer_t gs,
+        read_only image1d_buffer_t uq,
+        read_only image1d_buffer_t ud,
+        read_only image1d_buffer_t um,
+        read_only image1d_buffer_t us,
+        read_only image1d_buffer_t src1,
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int glu_op)
+{
+    const uint groupId = get_local_id(1);
+    const uint lid     = get_local_id(0);
+    const uint gid     = get_global_id(0);
+    uint nsg = get_local_size(1);
+    MATERIALIZE_WG(nsg);
+
+    const uint M4 = ne01 / 4;
+    const uint nb = ne00 / 32;
+    const uint g  = min(gid, M4 - 1);
+
+    float4 accg = (float4)(0.0f);
+    float4 accu = (float4)(0.0f);
+    for (uint k = groupId; k < nb; k += nsg) {
+        const uint sb = k >> 3;
+        const uint j  = k & 7;
+
+        float4 sg = (float4)(0.0f);
+        float4 su = (float4)(0.0f);
+        float  ys = 0.0f;
+        #pragma unroll
+        for (uint w = 0; w < 4; ++w) {
+            const uint4  qg = read_imageui(gq, (int)((4 * k + w) * M4 + g));
+            const uint4  qu = read_imageui(uq, (int)((4 * k + w) * M4 + g));
+            const float4 a  = read_imagef(src1, (int)(8 * k + 2 * w));
+            const float4 b  = read_imagef(src1, (int)(8 * k + 2 * w + 1));
+            const float4 ye = (float4)(a.s0, a.s2, b.s0, b.s2);
+            const float4 yo = (float4)(a.s1, a.s3, b.s1, b.s3);
+            const float4 t  = a + b;
+            ys += (t.s0 + t.s1) + (t.s2 + t.s3);
+            sg.s0 += R4_DOT(qg.s0, ye, yo);
+            sg.s1 += R4_DOT(qg.s1, ye, yo);
+            sg.s2 += R4_DOT(qg.s2, ye, yo);
+            sg.s3 += R4_DOT(qg.s3, ye, yo);
+            su.s0 += R4_DOT(qu.s0, ye, yo);
+            su.s1 += R4_DOT(qu.s1, ye, yo);
+            su.s2 += R4_DOT(qu.s2, ye, yo);
+            su.s3 += R4_DOT(qu.s3, ye, yo);
+        }
+
+        uchar4 sv, mv;
+        R4_SCALES(gs, sv, mv);
+        accg += read_imagef(gd, (int)(sb * M4 + g)) * convert_float4(sv) * sg
+              - read_imagef(gm, (int)(sb * M4 + g)) * convert_float4(mv) * ys;
+        R4_SCALES(us, sv, mv);
+        accu += read_imagef(ud, (int)(sb * M4 + g)) * convert_float4(sv) * su
+              - read_imagef(um, (int)(sb * M4 + g)) * convert_float4(mv) * ys;
+    }
+
+    // reduce gate then up through the same local array
+    local float4 reduceLM[SUBGROUP_SIZE * 15];
+    if (groupId > 0) {
+        reduceLM[SUBGROUP_SIZE * (groupId - 1) + lid] = accg;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (groupId == 0) {
+        for (uint i = 0; i < nsg - 1; ++i) {
+            accg += reduceLM[SUBGROUP_SIZE * i + lid];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (groupId > 0) {
+        reduceLM[SUBGROUP_SIZE * (groupId - 1) + lid] = accu;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (groupId == 0) {
+        for (uint i = 0; i < nsg - 1; ++i) {
+            accu += reduceLM[SUBGROUP_SIZE * i + lid];
+        }
+        if (gid < M4) {
+            dst = (global float *)((global char *)dst + offsetd);
+            vstore4((float4)(glu_apply(glu_op, accg.s0, accu.s0), glu_apply(glu_op, accg.s1, accu.s1),
+                             glu_apply(glu_op, accg.s2, accu.s2), glu_apply(glu_op, accg.s3, accu.s3)),
+                    0, dst + 4 * gid);
+        }
+    }
+}
+#undef R4_SC
+#undef R4_SCALES
+#undef R4_DOT
+#endif // Q4K_BIN
+
+// The bin build (Q4K_BIN) carries only the four kernels above.
 #ifndef Q4K_BIN
 
 #if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
