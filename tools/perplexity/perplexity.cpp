@@ -1987,6 +1987,157 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 }
 
 // satisfies -Wmissing-declarations
+// ---- 1214 per-tensor sensitivity probe ----
+//
+// Measures how much one tensor's quantization error costs the model output:
+// run the perplexity of a fixed corpus slice untouched, then for every
+// (tensor, candidate type) named in LLAMA_QUANT_SENSITIVITY quantize-dequantize
+// that single tensor in place (its storage type is kept) and run the same slice
+// again. The recorded error is the relative perplexity increase, max(0, ...).
+// The entries are written as a quant_sensitivity_v1 document to
+// LLAMA_QUANT_SENSITIVITY_OUT. The work is bounded to the tensors the caller
+// names, one forward pass per entry.
+
+static int bits_for_quant_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_K: return 2;
+        case GGML_TYPE_Q3_K: return 3;
+        case GGML_TYPE_Q4_K: return 4;
+        case GGML_TYPE_Q5_K: return 5;
+        case GGML_TYPE_Q6_K: return 6;
+        case GGML_TYPE_Q8_0: return 8;
+        default: return 0;
+    }
+}
+
+static ggml_type quant_type_for_name(const std::string & name) {
+    for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
+        if (name == ggml_type_name((ggml_type) i)) {
+            return (ggml_type) i;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+static bool quant_sensitivity_probe(llama_context * ctx, const common_params & params, const int32_t n_ctx) {
+    const char * list_env = getenv("LLAMA_QUANT_SENSITIVITY");
+    const char * out_env  = getenv("LLAMA_QUANT_SENSITIVITY_OUT");
+    if (list_env == nullptr || out_env == nullptr) {
+        LOG_ERR("%s: LLAMA_QUANT_SENSITIVITY and LLAMA_QUANT_SENSITIVITY_OUT are required\n", __func__);
+        return false;
+    }
+    const llama_model * model = llama_get_model(ctx);
+
+    std::vector<std::pair<std::string, ggml_type>> jobs;
+    {
+        const std::string text(list_env);
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t comma = text.find(',', start);
+            const std::string item = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!item.empty()) {
+                const size_t colon = item.rfind(':');
+                if (colon == std::string::npos) {
+                    LOG_ERR("%s: expected tensor:type, got '%s'\n", __func__, item.c_str());
+                    return false;
+                }
+                const ggml_type type = quant_type_for_name(item.substr(colon + 1));
+                if (type == GGML_TYPE_COUNT) {
+                    LOG_ERR("%s: unknown type '%s'\n", __func__, item.substr(colon + 1).c_str());
+                    return false;
+                }
+                jobs.emplace_back(item.substr(0, colon), type);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+    }
+    if (jobs.empty()) {
+        LOG_ERR("%s: no tensor:type entries\n", __func__);
+        return false;
+    }
+
+    LOG_INF("%s: baseline perplexity\n", __func__);
+    const results_perplexity base = perplexity(ctx, params, n_ctx);
+    if (!(base.ppl_value > 0.0)) {
+        LOG_ERR("%s: baseline perplexity failed\n", __func__);
+        return false;
+    }
+
+    struct entry {
+        std::string tensor;
+        int         bits;
+        double      error;
+    };
+    std::vector<entry> entries;
+
+    for (const auto & job : jobs) {
+        const std::string & name = job.first;
+        const ggml_type     type = job.second;
+
+        ggml_tensor * tensor = nullptr;
+        for (const auto & item : model->tensors_by_name) {
+            if (item.first == name) {
+                tensor = item.second;
+                break;
+            }
+        }
+        if (tensor == nullptr) {
+            LOG_WRN("%s: tensor '%s' not found, skipped\n", __func__, name.c_str());
+            continue;
+        }
+        const int64_t n     = ggml_nelements(tensor);
+        const int64_t nrows = ggml_nrows(tensor);
+        if (tensor->ne[0] % ggml_blck_size(tensor->type) != 0 || tensor->ne[0] % ggml_blck_size(type) != 0) {
+            LOG_WRN("%s: '%s' has an incompatible row size, skipped\n", __func__, name.c_str());
+            continue;
+        }
+
+        std::vector<uint8_t> saved(ggml_nbytes(tensor));
+        ggml_backend_tensor_get(tensor, saved.data(), 0, saved.size());
+        std::vector<float> values(n);
+        ggml_get_type_traits(tensor->type)->to_float(saved.data(), values.data(), n);
+
+        std::vector<uint8_t> quantized(ggml_row_size(type, tensor->ne[0]) * nrows);
+        ggml_quantize_chunk(type, values.data(), quantized.data(), 0, nrows, tensor->ne[0], nullptr);
+        std::vector<float> perturbed(n);
+        ggml_get_type_traits(type)->to_float(quantized.data(), perturbed.data(), n);
+
+        std::vector<uint8_t> stored(ggml_nbytes(tensor));
+        ggml_quantize_chunk(tensor->type, perturbed.data(), stored.data(), 0, nrows, tensor->ne[0], nullptr);
+        ggml_backend_tensor_set(tensor, stored.data(), 0, stored.size());
+
+        LOG_INF("%s: %s -> %s\n", __func__, name.c_str(), ggml_type_name(type));
+        const results_perplexity pert = perplexity(ctx, params, n_ctx);
+        ggml_backend_tensor_set(tensor, saved.data(), 0, saved.size());
+
+        if (!(pert.ppl_value > 0.0)) {
+            LOG_WRN("%s: '%s' at %s failed\n", __func__, name.c_str(), ggml_type_name(type));
+            continue;
+        }
+        const double error = std::max(0.0, (pert.ppl_value - base.ppl_value) / base.ppl_value);
+        LOG_INF("%s: %s at %d bits -> ppl %.4f (%.2f%% over baseline)\n", __func__,
+                name.c_str(), bits_for_quant_type(type), pert.ppl_value, 100.0 * error);
+        entries.push_back({ name, bits_for_quant_type(type), error });
+    }
+
+    FILE * file = fopen(out_env, "w");
+    if (file == nullptr) {
+        LOG_ERR("%s: cannot write %s\n", __func__, out_env);
+        return false;
+    }
+    fprintf(file, "{\"schema\":\"quant_sensitivity_v1\",\"tensors\":[");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        fprintf(file, "%s{\"tensor\":\"%s\",\"bits\":%d,\"error\":%.6f}",
+                i == 0 ? "" : ",", entries[i].tensor.c_str(), entries[i].bits, entries[i].error);
+    }
+    fprintf(file, "]}\n");
+    fclose(file);
+    LOG_INF("%s: wrote %zu entries to %s\n", __func__, entries.size(), out_env);
+    return true;
+}
 int llama_perplexity(int argc, char ** argv);
 
 int llama_perplexity(int argc, char ** argv) {
@@ -2054,6 +2205,15 @@ int llama_perplexity(int argc, char ** argv) {
     {
         LOG_INF("\n");
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
+    }
+
+    // [1214] per-tensor sensitivity probe: measure, write quant_sensitivity_v1, done.
+    if (getenv("LLAMA_QUANT_SENSITIVITY") != nullptr) {
+        const bool ok = quant_sensitivity_probe(ctx, params, n_ctx);
+        llama_perf_context_print(ctx);
+        common_memory_breakdown_print(ctx);
+        llama_backend_free();
+        return ok ? 0 : 1;
     }
 
     struct results_perplexity results;
