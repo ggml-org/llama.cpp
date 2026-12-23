@@ -1521,15 +1521,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
 
-    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_MXFP4);
-    constexpr int nrows = warp_size / threads_per_row;
-    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
-    const int kbx  = txi / QI_MXFP4;
-    const int kqsx = txi % QI_MXFP4;
+    constexpr int threads_per_row = MMQ_ITER_K / QK_MXFP4;
+    constexpr int rows_per_warp   = warp_size / threads_per_row;
+    const int     kbx             = threadIdx.x % threads_per_row;
+    const int     row_in_warp     = threadIdx.x / threads_per_row;
+    constexpr bool staggered      = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
 
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
-        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+    for (int i0 = 0; i0 < I; i0 += rows_per_warp*nwarps) {
+        int i = i0 + threadIdx.y*rows_per_warp + row_in_warp;
 
         if (fallback) {
             i = min(i, i_max);
@@ -1537,30 +1537,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
 
-        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
-        const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
+        int qs[QI_MXFP4];
+        uint8_t e;
+        ggml_cuda_load_mxfp4_block(bxi, qs, e);
 
-        x_qs[i*sram_stride + k0 + 0]        = v.x;
-        x_qs[i*sram_stride + k0 + QI_MXFP4] = v.y;
-    }
-
-    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
-    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
-    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
-
+        const int k0 = kbx * (2 * QI_MXFP4);
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
-        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-
-        if (fallback) {
-            i = min(i, i_max);
+        for (int l = 0; l < QI_MXFP4; ++l) {
+            const int2 v = get_int_from_table_16(qs[l], kvalues_mxfp4);
+            x_qs[i*sram_stride + k0 + l]            = v.x;
+            x_qs[i*sram_stride + k0 + l + QI_MXFP4] = v.y;
         }
-
-        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
-
-        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
-        x_df[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
+        x_df[i*sram_stride + kbx + (staggered ? (i/8)%4 : 0)] = ggml_cuda_e8m0_to_fp32(e)*0.5f;
     }
 }
 
@@ -1595,15 +1583,22 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i * stride + kbx;
 
+        int qs[4];
+        uint8_t e8;
+        ggml_cuda_load_mxfp4_block(bxi, qs, e8);
+
         // quantize_mxfp4_mmq permutes nibbles to match the quantized format
         const int k0 = kbx * 4;
-        memcpy(x_qs + i*sram_stride + k0, bxi->qs, 16);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            x_qs[i*sram_stride + k0 + l] = qs[l];
+        }
 
         // Load E8M0 scales: pack 2 consecutive scales into one uint32
+        const uint32_t e      = e8;
+        const uint32_t e_next = ggml_cuda_shfl_xor(e, 1, warp_size);
         if (kbx % 2 == 0) {
-            uint32_t e = bxi->e;
-            e |= ((bxi + 1)->e << 8);
-            x_sc[i*sram_stride + kbx / 2] = e;
+            x_sc[i*sram_stride + kbx / 2] = e | (e_next << 8);
         }
     }
 }
