@@ -96,7 +96,7 @@ static cl_kernel ggml_cl_fa_gmem_build(ggml_backend_opencl_context * backend_ctx
     }
 
     cl_kernel kernel = nullptr;
-    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts, /*fatal=*/false, name);
+    cl_program prog = build_program_from_source_cached_ex(backend_ctx, kernel_src.c_str(), opts, /*fatal=*/false, name, nullptr);
     if (prog != nullptr) {
         cl_int err;
         CL_CHECK((kernel = clCreateKernel(prog, name, &err), err));
