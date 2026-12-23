@@ -2370,12 +2370,12 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_mul_mat_vec_pipeline_key key = {};
         key.src0_type                            = context.src0->type;
         key.src1_type                            = context.src1->type;
-        key.vectorized  = (context.src0->ne[0] % 4 == 0 &&
-                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
-                           ggml_webgpu_check_vec4_aligned(context.src0) &&
-                           ggml_webgpu_check_vec4_aligned(context.src1)) ?
-                              1 :
-                              0;
+        key.vectorized =
+            (context.src0->ne[0] % 4 == 0 &&
+             (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+             ggml_webgpu_check_vec4_aligned(context.src0) && ggml_webgpu_check_vec4_aligned(context.src1)) ?
+                1 :
+                0;
         key.num_cols    = context.dst->ne[1];
         key.use_mmvq    = ggml_webgpu_can_use_mmvq(context.src0, context.src1, context.src1->ne[1],
                                                    context.supports_dot_product, context.vendor);
@@ -2571,12 +2571,12 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_mul_mat_pipeline_key key = {};
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
-        key.vectorized          = (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
-                                   (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
-                                   ggml_webgpu_check_vec4_aligned(context.src0) &&
-                                   ggml_webgpu_check_vec4_aligned(context.src1)) ?
-                                      1 :
-                                      0;
+        key.vectorized =
+            (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
+             (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+             ggml_webgpu_check_vec4_aligned(context.src0) && ggml_webgpu_check_vec4_aligned(context.src1)) ?
+                1 :
+                0;
         key.use_subgroup_matrix = context.supports_subgroup_matrix;
         key.src_overlap         = src_overlap;
 
