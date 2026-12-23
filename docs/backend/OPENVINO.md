@@ -450,7 +450,9 @@ Debug output, switches that turn a default optimization off, experimental option
   - Only GPUs can be combined. A list with several NPUs, or with a GPU and the CPU or the NPU, is rejected.
 - MoE models run in f16 only on the GPU, with or without the fused MoE op (`GGML_OPENVINO_MOE_OP`):
   - granitemoe models (for example `granite-3.1-1b-a400m`) can give wrong output (one repeated token) after a short prompt.
-    - **Workaround:** `GGML_OPENVINO_MOE_OP=0`. The output is correct, but prompt processing is much slower. See [MoE models on the GPU](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#moe-models-on-the-gpu).
+    - **Workaround:** `GGML_OPENVINO_MOE_OP=0`. The output is correct, but prompt processing is much slower. A file with `Q5_1` experts also needs `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`. See [MoE models on the GPU](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#moe-models-on-the-gpu).
+  - `Q5_0` and `Q3_K` experts do not use the fused MoE op, so prompt processing is much slower.
+    - **Workaround:** `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`, but not for granitemoe models. It converts the experts to 4 bits, which can lower the accuracy.
   - `GGML_OPENVINO_GPU_CONFIG="INFERENCE_PRECISION_HINT=f32"` fails to compile.
 - `llama-perplexity` with MoE models needs one sequence in each batch.
   - **Workaround:** set `-b` to the `-c` value. See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).

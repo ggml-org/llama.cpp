@@ -1089,7 +1089,7 @@ Notes:
 
 ### MoE models on the GPU
 
-Use when: a MoE model on the GPU gives wrong output.
+Use when: a MoE model on the GPU gives wrong output or processes prompts slowly.
 
 granitemoe models (for example `granite-3.1-1b-a400m`) can give wrong output (one repeated token) after a short prompt. Turn the fused MoE op off:
 
@@ -1097,7 +1097,18 @@ granitemoe models (for example `granite-3.1-1b-a400m`) can give wrong output (on
 # The output is correct, but prompt processing is much slower.
 export GGML_OPENVINO_DEVICE=GPU
 export GGML_OPENVINO_MOE_OP=0
+# Only for a file with Q5_1 experts
+# export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<granitemoe-model>.gguf -c 1024
+```
+
+`Q5_0` and `Q3_K` experts do not use the fused MoE op. Convert them to 4 bits for faster prompt processing. A `Q4_K_M` file can also have `Q5_0` experts, when the row width is not a multiple of 256.
+
+```bash
+# Not for granitemoe models: the fused MoE op gives wrong output there.
+export GGML_OPENVINO_DEVICE=GPU
+export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
+./build/ReleaseOV/bin/llama-cli -m ~/models/<moe-model>.gguf -c 1024
 ```
 
 Verify: the answer is text, not one token repeated.

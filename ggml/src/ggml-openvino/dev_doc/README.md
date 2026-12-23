@@ -184,7 +184,7 @@ CPU and GPU:
 GPU:
 
 - `Q4_K`, `Q5_K` and `Q6_K` MoE expert tensors, and `Q4_0` and `Q8_0` ones whose row width is a multiple of 64, are converted to `Q4_1_64`. This lets the GPU plugin use its fused MoE op (`MOECompressed`), which is much faster for prompt processing. `GGML_OPENVINO_REQUANT_KQUANT` does not change this. `GGML_OPENVINO_MOE_OP=0` turns the fused MoE op off.
-- Experts without a zero point (`Q5_0` and `Q3_K`, and the `IQ` types with `native`) are not fused: the GPU plugin crashes on them. Prompt processing is much slower. `q4_asym64_all` converts `Q5_0` and `Q3_K` to `Q4_1_64`, which is fused.
+- Experts without a zero point (`Q5_0` and `Q3_K`, and the `IQ` types with `native`) are not fused: the GPU plugin crashes on them. Prompt processing is much slower. `q4_asym64_all` converts `Q5_0` and `Q3_K` to `Q4_1_64`, which is fused. Do not use it for granitemoe models without `GGML_OPENVINO_MOE_OP=0`: see [Known Limitations](../../../../docs/backend/OPENVINO.md#gpu).
 - The gpt-oss MoE block (i4 `MXFP4` experts with biases and `SWIGLU_OAI`) is fused into a `MOECompressed` of type `GEMM2_BIAS_SWIGLU_CLAMP` (`FuseMoeCompressedGptOss`). The op takes one gate_up weight with the gate and up rows interleaved, a copy of the gate and up weights; the pass drops the host pages of the originals at once (`GGML_OPENVINO_RELEASE_WEIGHTS`), so that the copy does not raise the peak host memory. `GGML_OPENVINO_MOE_OP=0` turns it off too.
 
 NPU:
@@ -221,7 +221,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 ### In-process caches
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
-- `graph_key` holds the node and leaf counts, the names of the first and last nodes, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
+- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
 - `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
