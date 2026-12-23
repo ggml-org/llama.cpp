@@ -1463,6 +1463,8 @@ struct llama_moe_cache::impl {
             return n_full*chunk_size_host(g, g.host_chunk_slots) + (n_tail > 0 ? chunk_size_host(g, n_tail) : 0);
         };
         bool host_fallback = false;
+        // the RAM before the host tier: its pinned memory may count only as it fills (see the direct I/O check)
+        const size_t mem_start = host_size > 0 && !no_alloc ? llama_moe_cache_mem_available() : 0;
 
         // the budget is split among the devices with host experts like the layers, by the tensor split or by default by free memory
         const float * tensor_split = model.tensor_split();
@@ -1794,15 +1796,21 @@ struct llama_moe_cache::impl {
                     }
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                // a host tier is the RAM cache of its experts: the page cache would hold them twice, and fill the RAM that the tier takes as it fills
-                const bool host_tier = std::any_of(groups.begin(), groups.end(), [](const group & g) { return g.n_host_slots > 0; });
-                bool direct_io = host_tier || (mem_after > 0 && (double) mapped > 1.2*(double) mem_avail);
+                // a host tier takes its RAM from the page cache as it fills, so the page cache gets at most what the RAM had before it
+                if (mem_after > 0 && mem_start > 0) {
+                    size_t tier = 0;
+                    for (const device & d : devices) {
+                        tier += d.host_buf_size;
+                    }
+                    mem_avail = std::min(mem_avail, mem_start > tier ? mem_start - tier : 0);
+                }
+                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : host_tier && direct_io ? " (host tier)" : "");
+                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
