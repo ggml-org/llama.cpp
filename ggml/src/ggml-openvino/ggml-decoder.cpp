@@ -2432,54 +2432,37 @@ void GgmlOvDecoder::compute_model_inputs() {
     }
 }
 
-// VIEW and RESHAPE nodes are not outputs, so a node that another graph reads only through one of them, such as
-// ffn_moe_topk = view(argsort) read by MUL_MAT_ID on the CPU, must be an output itself.
-static bool is_read_through_view_by_other_graph(ggml_cgraph * cgraph, const ggml_tensor * tensor) {
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        const ggml_tensor * view = cgraph->nodes[i];
-        if ((view->op != GGML_OP_VIEW && view->op != GGML_OP_RESHAPE) || view->src[0] != tensor) {
-            continue;
-        }
-        int input_use_count = 0;
-        for (int j = 0; j < cgraph->n_nodes; j++) {
-            for (int k = 0; k < GGML_MAX_SRC; k++) {
-                input_use_count += cgraph->nodes[j]->src[k] == view;
-            }
-        }
-        if (cgraph->use_counts[ggml_hash_find(&cgraph->visited_hash_set, view)] != input_use_count ||
-            is_read_through_view_by_other_graph(cgraph, view)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void GgmlOvDecoder::compute_model_outputs() {
     m_model_outputs.clear();
     m_model_output_names.clear();
-    for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
+
+    // In reverse graph order all local consumers are known when we reach their producer.
+    // A split retains the full graph's use counts, including reads by other backends.
+    std::unordered_map<const ggml_tensor *, int> local_uses;
+    std::unordered_set<const ggml_tensor *> alias_outputs;
+    local_uses.reserve(m_cgraph->n_nodes);
+    for (int node_n = m_cgraph->n_nodes - 1; node_n >= 0; --node_n) {
         auto * cur_node = m_cgraph->nodes[node_n];
-        // if the node op is NONE means this node is not used at all, we can skip it directly without adding to model outputs.
         if (cur_node->op == GGML_OP_NONE) {
             continue;
         }
-        if (cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
-            // A terminal VIEW/RESHAPE (e.g. Qwen2.5-VL's final ggml_reshape_3d after window_idx GET_ROWS) shares its
-            // backing buffer with its computed view_src, which was skipped below because this node consumes it.
-            auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
-            if (cur_node_use_count == 0 || (cur_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-                ggml_tensor * root = cur_node;
-                while (root != nullptr && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE)) {
-                    root = root->src[0];
+        for (const auto * src : cur_node->src) {
+            if (src != nullptr) {
+                ++local_uses[src];
+            }
+        }
+        const int cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
+        const bool external_read = local_uses[cur_node] != cur_node_use_count;
+        const bool terminal = cur_node_use_count == 0 || alias_outputs.count(cur_node) != 0;
+        if (ggml_op_is_empty(cur_node->op)) {
+            // OV results are dense. Propagate the writeback through layout aliases instead of
+            // writing their logical order into shared storage. Stop at this split's inputs.
+            if (terminal || external_read || (cur_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                // `-fa off` reads the quantized K cache with a MUL_MAT on another backend.
+                if (cur_node->op == GGML_OP_PERMUTE && is_quantized_kvcache(cur_node->view_src)) {
+                    throw std::runtime_error("ggml-openvino: a quantized KV cache needs flash attention (-fa on)");
                 }
-                if (root != nullptr && ::is_inplace_op(root) && root->view_src != nullptr && ggml_nbytes(root) > 0) {
-                    root = root->view_src;
-                }
-                if (root != nullptr && root->op != GGML_OP_NONE) {
-                    const auto name = get_tensor_ov_name(m_cgraph, root);
-                    m_model_outputs[name] = root;
-                    m_model_output_names.insert(name);
-                }
+                alias_outputs.insert(cur_node->src[0]);
             }
             continue;
         }
@@ -2498,7 +2481,6 @@ void GgmlOvDecoder::compute_model_outputs() {
             continue;
         }
         const bool inactive_top_k = is_sampling_top_k(cur_node) && !(cur_node->flags & GGML_TENSOR_FLAG_COMPUTE);
-        auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
         // llama flags result_norm in every graph but reads it only with embeddings on, when it has no consumer
         // and is kept by the rule below.
         const bool unread_embd = strcmp(cur_node->name, "result_norm") == 0 && cur_node_use_count > 0;
@@ -2519,40 +2501,14 @@ void GgmlOvDecoder::compute_model_outputs() {
             m_model_outputs[name] = cache;
             m_model_output_names.insert(name);
         }
-        if (cur_node_use_count == 0) {
-            // The output of in-place ops is the view_src tensor, which is updated in place. We should use the view_src name as the output name to make sure it can be correctly matched with the later ops that use the view_src.
-            if (cur_node != nullptr && ::is_inplace_op(cur_node) &&
-                (ggml_nbytes(cur_node) > 0 || runtime_recurrent_write)) {
-                cur_node = cur_node->view_src;
-            }
-        } else {
-            int input_use_count = 0;
-            for (int i = 0; i < m_cgraph->n_nodes; i++) {
-                ggml_tensor * node = m_cgraph->nodes[i];
-                for (int j = 0; j < GGML_MAX_SRC; j++) {
-                    if (node->src[j] != NULL && node->src[j] == cur_node) {
-                        input_use_count++;
-                    }
-                }
-            }
-            // op tests (the naive path) can read any node of the graph, e.g. the intermediate sum of a fused
-            // ADD + RMS_NORM + MUL, so every node is a model output there. An in-place node is written back
-            // through its view_src, as when it has no consumer.
-            if (input_use_count == cur_node_use_count &&
-                (::is_inplace_op(cur_node) || !is_read_through_view_by_other_graph(m_cgraph, cur_node))) {
-                if (!m_naive) {
-                    cur_node = nullptr;
-                } else if (::is_inplace_op(cur_node)) {
-                    cur_node =
-                        cur_node->view_src != nullptr && ggml_nbytes(cur_node) > 0 ? cur_node->view_src : nullptr;
-                }
-            }
+        // Op tests on the naive path can inspect any computed intermediate.
+        if (!terminal && !external_read && !m_naive) {
+            continue;
+        }
+        if (::is_inplace_op(cur_node) && (terminal || !external_read)) {
+            cur_node = cur_node->view_src;
         }
         if (cur_node != nullptr) {
-            // `-fa off` reads the quantized K cache with a MUL_MAT on another backend
-            if (cur_node->op == GGML_OP_PERMUTE && is_quantized_kvcache(cur_node->view_src)) {
-                throw std::runtime_error("ggml-openvino: a quantized KV cache needs flash attention (-fa on)");
-            }
             std::string cur_node_name = get_tensor_ov_name(m_cgraph, cur_node);
             m_model_outputs[cur_node_name] = cur_node;
             m_model_output_names.insert(cur_node_name);

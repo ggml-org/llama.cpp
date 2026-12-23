@@ -816,6 +816,14 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         }
     }
 
+    // A graph may start at the consumer of a layout alias. Its cached dense tensor
+    // describes the original storage, not the order expected by the consumer.
+    const bool permuted_input = (ggml_tensor->op == GGML_OP_TRANSPOSE || ggml_tensor->op == GGML_OP_PERMUTE) &&
+                                ggml_tensor->data != nullptr && ggml_blck_size(ggml_tensor->type) == 1;
+    if ((ggml_decoder->is_splited_model() || permuted_input) && !ggml_is_contiguous(ggml_tensor)) {
+        return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
+    }
+
     if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model()) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
@@ -837,10 +845,6 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
     } else {
         input_shape = GgmlOvDecoder::get_shape(ggml_tensor);
-    }
-
-    if (ggml_decoder->is_splited_model() && !ggml_is_contiguous(ggml_tensor)) {
-        return make_contiguous_split_input_tensor(ggml_tensor, input_shape);
     }
 
     // A graph input may legitimately be left unallocated (data == nullptr, no buffer): llama.cpp
@@ -1251,10 +1255,6 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
                                const std::string & device,
                                const ov::AnyMap & config,
                                ov_compiled_model_cache & cache) {
-    if (cgraph->n_nodes == 1 && (cgraph->nodes[0]->op == GGML_OP_NONE || cgraph->nodes[0]->op == GGML_OP_VIEW)) {
-        return GGML_STATUS_SUCCESS;
-    }
-
     std::unique_lock<std::mutex> compile_lock(cache.mutex);
     bool naive = true;
     auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph, naive);
@@ -1304,12 +1304,10 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
         infer_request->set_input_tensor(i, input_tensor);
     }
 
-    // Use get_output_tensor + memcpy instead of set_output_tensor to avoid memory overwritten
-    // when i/o buffer overlaps, e.g. the cgraph is a single PERMUTE
-
+    // Defer writeback until inference finishes because input and output buffers can overlap.
     infer_request->infer();
 
-    // Copy the results back in graph order. Every node is a model output on this path, and ggml-alloc gives the
+    // Copy the results back in graph order. Every computed node is a model output here, and ggml-alloc gives the
     // memory of a node to a later node once nothing reads it (in whisper's conv graph both IM2COL results and
     // the final GELU share memory). Copied in name order, a dead intermediate overwrote the live result. A result
     // that is the view_src of later nodes (an in-place write) takes the position of the last of them.
@@ -1317,7 +1315,7 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         write_pos[node] = i;
-        if (node->view_src != nullptr) {
+        if (node->view_src != nullptr && !ggml_op_is_empty(node->op)) {
             write_pos[node->view_src] = i;
         }
     }
@@ -3877,6 +3875,16 @@ enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) 
         std::shared_ptr<ov_runtime_context> r_ctx = std::static_pointer_cast<ov_runtime_context>(ctx->runtime_context);
         std::lock_guard<std::mutex> execution_lock(r_ctx->execution_mutex);
         cgraph = get_compute_graph(cgraph, *r_ctx, !is_static && !r_ctx->stateful);
+
+        // Layout-only splits have no results to compile. Quantized KV permutations
+        // still need the decoder's cross-backend flash attention check.
+        const auto layout_only = [](const ggml_tensor * node) {
+            return ggml_op_is_empty(node->op) &&
+                   !(node->op == GGML_OP_PERMUTE && GgmlOvDecoder::is_quantized_kvcache(node->view_src));
+        };
+        if (std::all_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, layout_only)) {
+            return GGML_STATUS_SUCCESS;
+        }
 
         return is_static ? ov_graph_compute_static(cgraph, r_ctx) : ov_graph_compute_dynamic(cgraph, r_ctx);
     } catch (const ov::Exception & e) {
