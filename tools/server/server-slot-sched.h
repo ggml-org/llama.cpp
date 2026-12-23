@@ -21,6 +21,18 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+struct server_checkpoint_candidate {
+    int64_t n_tokens = 0;
+    int id_task = -1;
+    bool is_user = false;
+};
+
+std::vector<size_t> server_checkpoint_select(
+        const std::vector<server_checkpoint_candidate> & candidates,
+        int32_t max_checkpoints,
+        int32_t min_step,
+        bool preserve_tail);
+
 struct server_prompt {
     server_tokens tokens;
 

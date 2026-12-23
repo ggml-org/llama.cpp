@@ -64,6 +64,202 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+std::vector<size_t> server_checkpoint_select(
+        const std::vector<server_checkpoint_candidate> & candidates,
+        int32_t max_checkpoints,
+        int32_t min_step,
+        bool preserve_tail) {
+    if (candidates.empty() || max_checkpoints <= 0) {
+        return {};
+    }
+
+    const size_t n_candidates = candidates.size();
+    std::vector<bool> anchor(n_candidates, false);
+    size_t latest_user = n_candidates;
+
+    for (size_t i = 0; i < n_candidates; ++i) {
+        if (candidates[i].is_user) {
+            latest_user = i;
+        }
+    }
+
+    anchor[0] = true;
+    anchor[n_candidates - 1] = true;
+    if (latest_user < n_candidates) {
+        anchor[latest_user] = true;
+    }
+    if (preserve_tail && n_candidates > 1 &&
+        (candidates[n_candidates - 2].id_task == candidates[n_candidates - 1].id_task ||
+         candidates[n_candidates - 2].id_task == -1) &&
+        candidates[n_candidates - 1].n_tokens - candidates[n_candidates - 2].n_tokens < min_step) {
+        anchor[n_candidates - 2] = true;
+    }
+
+    const int64_t span = candidates.back().n_tokens - candidates.front().n_tokens;
+    std::vector<size_t> pool;
+    if (n_candidates > (size_t) max_checkpoints && span < min_step) {
+        if (max_checkpoints == 1) {
+            pool.push_back(n_candidates - 1);
+        } else {
+            std::vector<bool> chosen(n_candidates, false);
+            const auto add = [&](const size_t i) {
+                if (pool.size() >= (size_t) max_checkpoints || chosen[i]) {
+                    return;
+                }
+                chosen[i] = true;
+                pool.push_back(i);
+            };
+            add(0);
+            add(n_candidates - 1);
+            for (size_t i = 0; i < n_candidates; ++i) {
+                if (anchor[i]) {
+                    add(i);
+                }
+            }
+            for (int32_t k = 1; k < max_checkpoints - 1; ++k) {
+                const int64_t target = candidates.front().n_tokens + span * k / (max_checkpoints - 1);
+                size_t best = n_candidates;
+                int64_t best_distance = 0;
+                for (size_t i = 0; i < n_candidates; ++i) {
+                    if (chosen[i]) {
+                        continue;
+                    }
+                    const int64_t distance = candidates[i].n_tokens > target
+                        ? candidates[i].n_tokens - target
+                        : target - candidates[i].n_tokens;
+                    if (best == n_candidates || distance < best_distance ||
+                        (distance == best_distance && candidates[i].is_user && !candidates[best].is_user)) {
+                        best = i;
+                        best_distance = distance;
+                    }
+                }
+                if (best == n_candidates) {
+                    break;
+                }
+                add(best);
+            }
+            std::sort(pool.begin(), pool.end());
+        }
+    } else {
+        for (size_t i = 0; i < n_candidates; ++i) {
+            pool.push_back(i);
+        }
+    }
+
+    std::vector<size_t> selected;
+    if (span < min_step) {
+        selected = pool;
+    } else {
+        const auto select_spaced = [&]() {
+            std::vector<size_t> result;
+            result.push_back(pool.front());
+            for (size_t j = 1; j < pool.size(); ++j) {
+                const size_t i = pool[j];
+                if (anchor[i]) {
+                    if (i != pool.back() && result.back() != i) {
+                        result.push_back(i);
+                    }
+                    continue;
+                }
+                if (i == pool.back()) {
+                    continue;
+                }
+
+                const size_t last = result.back();
+                const int64_t gap = candidates[i].n_tokens - candidates[last].n_tokens;
+                if (gap >= min_step) {
+                    result.push_back(i);
+                } else if (candidates[i].is_user && !candidates[last].is_user && !anchor[last] && last != 0) {
+                    result.back() = i;
+                }
+            }
+            if (result.back() != pool.back()) {
+                result.push_back(pool.back());
+            }
+            return result;
+        };
+
+        selected = select_spaced();
+        const bool needs_coverage = selected.size() < 3 ||
+            (n_candidates > (size_t) max_checkpoints && selected.size() == 3);
+        if (min_step > 0 && needs_coverage && max_checkpoints >= 3 &&
+            std::count(anchor.begin(), anchor.end(), true) < max_checkpoints && pool.size() > 2) {
+            const int64_t midpoint = candidates.front().n_tokens + span / 2;
+            size_t best = n_candidates;
+            int64_t best_distance = 0;
+            for (size_t j = 1; j + 1 < pool.size(); ++j) {
+                const size_t i = pool[j];
+                if (anchor[i]) {
+                    continue;
+                }
+                const int64_t distance = candidates[i].n_tokens > midpoint
+                    ? candidates[i].n_tokens - midpoint
+                    : midpoint - candidates[i].n_tokens;
+                if (best == n_candidates || distance < best_distance) {
+                    best = i;
+                    best_distance = distance;
+                }
+            }
+            if (best != n_candidates) {
+                anchor[best] = true;
+                selected = select_spaced();
+            }
+        }
+    }
+
+    auto evict = [&]() {
+        size_t victim = selected.size();
+        size_t victim_checkpoint = 0;
+        int64_t victim_gap = 0;
+
+        for (size_t j = 1; j < selected.size(); ++j) {
+            const size_t left = selected[j - 1];
+            const size_t right = selected[j];
+            const int64_t gap = candidates[right].n_tokens - candidates[left].n_tokens;
+            for (int endpoint = 0; endpoint < 2; ++endpoint) {
+                const size_t candidate = endpoint == 0 ? left : right;
+                const size_t other = endpoint == 0 ? right : left;
+                if (anchor[candidate] || (candidates[candidate].is_user && !candidates[other].is_user)) {
+                    continue;
+                }
+                if (victim == selected.size() || gap < victim_gap ||
+                    (gap == victim_gap && candidates[candidate].is_user < candidates[victim_checkpoint].is_user)) {
+                    victim = j - 1 + (size_t) endpoint;
+                    victim_checkpoint = candidate;
+                    victim_gap = gap;
+                }
+            }
+        }
+
+        if (victim == selected.size()) {
+            for (size_t j = 0; j < selected.size(); ++j) {
+                const size_t candidate = selected[j];
+                if (anchor[candidate]) {
+                    continue;
+                }
+                if (victim == selected.size() || candidates[candidate].is_user < candidates[victim_checkpoint].is_user) {
+                    victim = j;
+                    victim_checkpoint = candidate;
+                }
+            }
+        }
+
+        if (victim == selected.size()) {
+            return false;
+        }
+        selected.erase(selected.begin() + victim);
+        return true;
+    };
+
+    while (selected.size() > (size_t) max_checkpoints) {
+        if (!evict()) {
+            selected.erase(selected.begin());
+        }
+    }
+
+    return selected;
+}
+
 //
 // server_prompt_cache_disk
 //

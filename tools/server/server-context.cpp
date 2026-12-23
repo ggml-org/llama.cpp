@@ -2976,76 +2976,65 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, const bool preserve_tail) {
         const int id_task = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+        auto & checkpoints = slot.prompt.checkpoints;
 
-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
-        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-
-            int64_t next = n_tokens_new;
-            for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
-                --it;
-                const auto & cur = **it;
-
-                const bool keep =
-                    cur.id_task == id_task ||
-                    it == slot.prompt.checkpoints.begin() ||
-                    cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
-                    cur.n_tokens + params_base.checkpoint_min_step <= next;
-
-                if (!keep) {
-                    SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-                    it = slot.prompt.checkpoints.erase(it);
-                    continue;
-                }
-
-                next = cur.n_tokens;
+        for (auto it = checkpoints.begin(); it != checkpoints.end(); ) {
+            if ((*it)->n_tokens == n_tokens_new) {
+                SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                it = checkpoints.erase(it);
+            } else {
+                ++it;
             }
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-
+        std::vector<std::shared_ptr<const common_prompt_checkpoint>> candidates(checkpoints.begin(), checkpoints.end());
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
-
         cur.id_task = id_task;
+        cur.update_pos(n_tokens_new, pos_min, pos_max);
+        candidates.push_back(ckpt);
+
+        std::vector<server_checkpoint_candidate> policy_candidates;
+        policy_candidates.reserve(candidates.size());
+        for (const auto & ckpt : candidates) {
+            policy_candidates.push_back({
+                ckpt->n_tokens,
+                ckpt->id_task,
+                slot.task->params.message_spans.is_user_start((int32_t) ckpt->n_tokens) ||
+                    ckpt->n_tokens == slot.prompt.last_user_pos ||
+                    ckpt->n_tokens == slot.prompt.n_system,
+            });
+        }
+        const auto selected = server_checkpoint_select(
+                policy_candidates, params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, preserve_tail);
+
+        std::vector<bool> keep(candidates.size(), false);
+        for (const size_t i : selected) {
+            keep[i] = true;
+        }
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (!keep[i]) {
+                const auto & cur = *candidates[i];
+                SLT_TRC(slot, "erasing redundant context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            }
+        }
+
+        checkpoints.clear();
+        for (const size_t i : selected) {
+            checkpoints.push_back(candidates[i]);
+        }
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
-
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
-
-        slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -4912,7 +4901,7 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, near_prompt_end);
                     }
                 }
 

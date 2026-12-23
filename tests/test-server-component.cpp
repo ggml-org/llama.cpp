@@ -1879,6 +1879,138 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static std::vector<int64_t> checkpoint_policy_positions(
+        const std::vector<server_checkpoint_candidate> & candidates,
+        int32_t max_checkpoints,
+        int32_t min_step,
+        bool preserve_tail = false) {
+    const auto selected = server_checkpoint_select(candidates, max_checkpoints, min_step, preserve_tail);
+    std::vector<int64_t> result;
+    for (const size_t i : selected) {
+        result.push_back(candidates[i].n_tokens);
+    }
+    return result;
+}
+
+static void test_server_checkpoint_policy(testing & t) {
+    t.test("empty and capacity", [&](testing & t) {
+        t.assert_true("empty", server_checkpoint_select({}, 4, 100, false).empty());
+        const std::vector<server_checkpoint_candidate> candidates = {
+            { 0, 1, false },
+            { 100, 1, false },
+        };
+        t.assert_true("cap1", checkpoint_policy_positions(candidates, 1, 100) == std::vector<int64_t>({ 100 }));
+        t.assert_true("cap2", checkpoint_policy_positions(candidates, 2, 100) == std::vector<int64_t>({ 0, 100 }));
+    });
+
+    t.test("spacing boundaries", [&](testing & t) {
+        const std::vector<server_checkpoint_candidate> exact = {
+            { 0, 1, false },
+            { 32768, 1, false },
+            { 65536, 1, false },
+        };
+        t.assert_true("exact step", checkpoint_policy_positions(exact, 32, 32768) == std::vector<int64_t>({ 0, 32768, 65536 }));
+
+        const std::vector<server_checkpoint_candidate> close = {
+            { 0, 1, false },
+            { 32767, 1, false },
+            { 65534, 1, false },
+            { 98301, 1, false },
+        };
+        t.assert_true("close checkpoints thinned", checkpoint_policy_positions(close, 32, 32768) == std::vector<int64_t>({ 0, 65534, 98301 }));
+    });
+
+    t.test("dense tail cluster", [&](testing & t) {
+        const std::vector<server_checkpoint_candidate> candidates = {
+            { 0, 1, false },
+            { 32768, 1, false },
+            { 65536, 1, false },
+            { 65600, 1, false },
+            { 65604, 1, false },
+            { 65608, 1, false },
+        };
+        const auto positions = checkpoint_policy_positions(candidates, 4, 32768, true);
+        t.assert_true("bounded", positions.size() <= 4);
+        t.assert_true("oldest anchor", !positions.empty() && positions.front() == 0);
+        t.assert_true("newest anchor", !positions.empty() && positions.back() == 65608);
+        t.assert_true("spread retained", std::find(positions.begin(), positions.end(), 32768) != positions.end());
+        t.assert_true("tail thinned", std::count_if(positions.begin(), positions.end(), [](int64_t pos) { return pos >= 65600; }) <= 2);
+    });
+
+    t.test("short session", [&](testing & t) {
+        const std::vector<server_checkpoint_candidate> candidates = {
+            { 0, 1, false },
+            { 100, 1, false },
+            { 200, 1, false },
+            { 300, 1, false },
+            { 400, 1, false },
+        };
+        const auto positions = checkpoint_policy_positions(candidates, 4, 1000);
+        t.assert_true("short session bounded", positions.size() == 4);
+        t.assert_true("short session oldest", positions.front() == 0);
+        t.assert_true("short session newest", positions.back() == 400);
+        t.assert_true("short session not collapsed", positions.size() > 2);
+    });
+
+    t.test("midpoint coverage", [&](testing & t) {
+        std::vector<server_checkpoint_candidate> candidates;
+        for (int64_t pos = 0; pos <= 32000; pos += 1000) {
+            candidates.push_back({ pos, 1, false });
+        }
+        candidates.push_back({ 32900, 2, false });
+        candidates.push_back({ 32932, 2, false });
+        const auto positions = checkpoint_policy_positions(candidates, 32, 32768, true);
+        t.assert_true("midpoint bounded", positions.size() <= 32);
+        t.assert_true("midpoint oldest", positions.front() == 0);
+        t.assert_true("midpoint newest", positions.back() == 32932);
+        t.assert_true("midpoint retained", std::any_of(positions.begin(), positions.end(), [](int64_t pos) { return pos > 1000 && pos < 32000; }));
+    });
+
+    t.test("user priority", [&](testing & t) {
+        const std::vector<server_checkpoint_candidate> candidates = {
+            { 0, 1, false },
+            { 1000, 1, false },
+            { 1100, 1, true },
+            { 2000, 1, false },
+            { 3000, 1, false },
+        };
+        t.assert_true("user checkpoint retained", checkpoint_policy_positions(candidates, 3, 1000) == std::vector<int64_t>({ 0, 1100, 3000 }));
+    });
+
+    t.test("long session", [&](testing & t) {
+        std::vector<server_checkpoint_candidate> candidates;
+        for (int turn = 1; turn <= 100; ++turn) {
+            const int task = turn;
+            const int64_t pos = (int64_t) turn * 1000;
+            const auto apply = [&](bool preserve_tail) {
+                const auto selected = server_checkpoint_select(candidates, 32, 32768, preserve_tail);
+                std::vector<server_checkpoint_candidate> next;
+                for (const size_t i : selected) {
+                    next.push_back(candidates[i]);
+                }
+                candidates = std::move(next);
+            };
+
+            candidates.push_back({ pos, task, true });
+            apply(false);
+            candidates.push_back({ pos + 100, task, false });
+            apply(true);
+            candidates.push_back({ pos + 104, task, false });
+            apply(true);
+        }
+
+        std::vector<int64_t> positions;
+        for (const auto & ckpt : candidates) {
+            positions.push_back(ckpt.n_tokens);
+        }
+        t.assert_true("bounded long session", positions.size() <= 32);
+        t.assert_true("oldest long session", !positions.empty() && positions.front() == 1000);
+        t.assert_true("newest long session", !positions.empty() && positions.back() == 100104);
+        t.assert_true("early spread", std::any_of(positions.begin(), positions.end(), [](int64_t pos) { return pos >= 30000 && pos <= 40000; }));
+        t.assert_true("middle spread", std::any_of(positions.begin(), positions.end(), [](int64_t pos) { return pos >= 60000 && pos <= 70000; }));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1900,6 +2032,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("server_checkpoint_policy",        test_server_checkpoint_policy);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
