@@ -1,7 +1,7 @@
 // Included for each weight binding with its buffer and function names set by mul_mat_vec_moe.comp.
 #include "dequant_funcs.glsl"
 
-#if !defined(DATA_A_Q4_K) && !defined(DATA_A_Q5_K) && !defined(DATA_A_Q6_K) // these only use their own layouts, below
+#if !defined(DATA_A_Q4_K) && !defined(DATA_A_Q5_K) && !defined(DATA_A_Q6_K) && !defined(DATA_A_NVFP4) // these only use their own layouts, below
 void rows_dot_generic(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
     [[unroll]] for (uint step = 0; step < (K + 8 * ROW_LANES - 1) / (8 * ROW_LANES); ++step) {
         const uint col = step * 8 * ROW_LANES + 8 * lane;
@@ -45,7 +45,34 @@ void rows_dot_generic(const uint ib_first, const uint b_base, const uint lane, i
 
 #endif
 
-#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#if defined(DATA_A_NVFP4)
+// With the work divided as in mul_mat_vec_nvfp4.comp: 4 lanes per block, and the 16 values of a sub-block per lane.
+void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout float acc[MAX_ROWS]) {
+    const uint sub = lane % 4;
+    const uint nb = K / QUANT_K;                    // blocks per row
+    const uint bps = ROW_LANES / 4;                 // blocks per step
+    [[unroll]] for (uint step = 0; step < (nb + bps - 1) / bps; ++step) {
+        const uint bk = step * bps + lane / 4;
+        if (nb % bps != 0 && bk >= nb) {
+            continue;
+        }
+        const uint y = b_base + (bk * QUANT_K + sub * 16) / 4;
+        vec2 b[8];
+        [[unroll]] for (uint k = 0; k < 2; ++k) {
+            nvfp4_set_b(b, k, data_b4[y + k], data_b4[y + k + 2]);
+        }
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            const uint ib = ib_first + i * nb + bk;
+            vec2 v[8];
+            [[unroll]] for (uint k = 0; k < 2; ++k) {
+                nvfp4_unpack(v, k, data_a_packed32[ib].qs[sub*2 + k]);
+            }
+            acc[i] = fma(nvfp4_dot(b, v), ue4m3_to_fp32(data_a[ib].d[sub]), acc[i]);
+        }
+    }
+}
+
+#elif defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 // q4_K and q5_K, with the work divided as in mul_mat_vec_q4_k.comp: 16 lanes per block and 16 values per lane. A step covers
 // ROW_LANES / 16 blocks.
 // q5_K has the same scales and low 4 bits as q4_K, plus a fifth bit per value in qh.

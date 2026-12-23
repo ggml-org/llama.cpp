@@ -177,6 +177,52 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, t.dm, cache_b_ds, 2);
 }
+#elif defined(DATA_A_NVFP4)
+struct a_tile {
+    i32vec4 qs;
+    FLOAT_TYPE d;
+};
+
+// The doubled magnitudes of the 8 E2M1 values in x: 0, 1, 2, 3, 4, 6, 8, 12 for the codes 0 to 7.
+// These are code + e + 2*(code == 7), where e is the mantissa and low exponent bit of codes with the high exponent bit set.
+uint nvfp4_magnitudes(uint x) {
+    const uint high = ((x >> 2) & 0x11111111u) | ((x >> 1) & 0x22222222u);
+    const uint e = x & high;
+    return (x & 0x77777777u) + e + ((e << 1) & e & 0x22222222u);
+}
+
+// Negates the bytes of mag that have a 1 in sign. Those bytes must not be zero.
+int32_t negate_bytes(uint mag, uint sign) {
+    return int32_t((mag ^ (sign * 255u)) + sign);
+}
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / 2;
+    const uint sub = (ib_a % 2) * 2 + iqs;
+
+    a_tile t;
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        const uint x = data_a_packed32[ib].qs[sub * 2 + i];
+        const uint mag = nvfp4_magnitudes(x);
+        // No sign for negative zeros
+        const uint sign = (x >> 3) & (x | (x >> 1) | (x >> 2)) & 0x11111111u;
+        // Values 0 to 7 are in the low nibbles, and 8 to 15 in the high nibbles
+        t.qs[i]     = negate_bytes( mag       & 0x0F0F0F0Fu,  sign       & 0x01010101u);
+        t.qs[i + 2] = negate_bytes((mag >> 4) & 0x0F0F0F0Fu, (sign >> 4) & 0x01010101u);
+    }
+    t.d = FLOAT_TYPE(ue4m3_to_fp32_build(uint(data_a[ib].d[sub])) * 0.5);
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(t.d * cache_b_ds.x * float(q_sum));
+}
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1)
 #define A_TILE_DM_TYPE FLOAT_TYPEV2
