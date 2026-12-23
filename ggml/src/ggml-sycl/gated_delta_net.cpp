@@ -487,20 +487,21 @@ static void launch_gated_delta_net(const float *   q_d,
     }
 }
 
-#ifndef GGML_SYCL_SUPPORT_XMX
-int ggml_sycl_gdn_xmx_combo(const sycl::device &) {
-    return -1;
-}
-#else
 int ggml_sycl_gdn_xmx_combo(const sycl::device & device) {
+#ifndef GGML_SYCL_SUPPORT_XMX
+    GGML_UNUSED(device);
+    return -1;
+#else
     if (!g_ggml_sycl_gdn_chunked || g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F16) {
         return -1;
     }
     // F16 8x16x16 (combination 0, Xe2 and newer) or 8x8x16 (combination 4, Xe-HPG)
     const int combos = xmx_device_combos(device);
     return combos & (1 << 0) ? 0 : combos & (1 << 4) ? 4 : -1;
+#endif
 }
 
+#ifdef GGML_SYCL_SUPPORT_XMX
 namespace {
 
 namespace mx = ggml_sycl_xmx::matrix;
@@ -513,7 +514,9 @@ namespace mx = ggml_sycl_xmx::matrix;
 //   O = scale (diag(e^G) Q S0 + P D),         P[r][s] = e^(G_r - G_s) q_r.k_s      (s <= r)
 //   S_C = e^(G_C) S0 + sum_s e^(G_C - G_s) k_s d_s^T
 // Build U, W and P for all chunks in parallel. Only the second kernel needs the incoming state.
-// Keep the solve and the state in F32. Round the operands of the matrix products to F16.
+// Keep the solve and the state in F32. Round the operands of the matrix products to F16. The state update adds
+// Kd D in compensated F16 (hi Kd hi D + hi Kd lo D + lo Kd hi D), because its rounding error accumulates in the
+// state over all chunks.
 
 // Clamp b v, the state and D to the F16 range before they become F16 operands, so an overflow saturates and does
 // not put inf or NaN into the recurrent state. The other operands are bounded by 1 (L2-normed q and k, beta <= 1,
@@ -521,6 +524,12 @@ namespace mx = ggml_sycl_xmx::matrix;
 static inline sycl::half gdn_f16(float x) {
     x = x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
     return (sycl::half) x;
+}
+
+// The F16 rounding error of gdn_f16(x), so gdn_f16(x) + gdn_f16_lo(x) carries about 22 bits of x.
+static inline sycl::half gdn_f16_lo(float x) {
+    x = x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
+    return (sycl::half) (x - (float) (sycl::half) x);
 }
 
 template <int D> constexpr int gdn_chunk = D / 2;
@@ -553,6 +562,7 @@ struct gdn_chunk_args {
     sycl::half *  Wh    = nullptr;  // -W, [bh][TP][S_v]
     sycl::half *  QK    = nullptr;  // Qe and transposed decayed K, [bh][NC][2 * C * S_v]
     sycl::half *  Ph    = nullptr;  // P,  [bh][NC][C][C]
+    sycl::half *  Kl    = nullptr;  // low part of the transposed decayed K, [bh][NC][S_v][C]
 
     const float * qrow(int64_t seq, int64_t h, int64_t t) const {
         return q + (seq / rq3) * sq3 + t * sq2 + (h % neqk1) * sq1;
@@ -818,6 +828,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
     {
         // All reads of W are complete. Store Qe and the transposed decayed keys.
         sycl::half * kd = qk + C * S_v + col * C;
+        sycl::half * kl = a.Kl + base * S_v + col * C;
         for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
             float qv[GDN_LD], kv[GDN_LD];
 #pragma unroll
@@ -830,8 +841,11 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
                 const int r = r0 + j;
-                qk[r * S_v + col] = (sycl::half) (sycl::exp(G[r]) * qv[j]);
-                kd[r]             = (sycl::half) (sycl::exp(G[C - 1] - G[r]) * kv[j]);
+                const float      kdv = sycl::exp(G[C - 1] - G[r]) * kv[j];
+                const sycl::half kdh = kdv;
+                qk[r * S_v + col]    = (sycl::half) (sycl::exp(G[r]) * qv[j]);
+                kd[r]                = kdh;
+                kl[r]                = (sycl::half) (kdv - (float) kdh);
             }
         }
     }
@@ -876,6 +890,15 @@ static ESIMD_INLINE void gdn_pack(uint32_t offset, grouped_gemm_esimd::simd<floa
     slm_block_store<uint32_t, 64>(offset, packed.bit_cast_view<uint32_t>());
 }
 
+// The F16 rounding error of the values gdn_pack stores, packed the same way.
+static ESIMD_INLINE void gdn_pack_lo(uint32_t offset, grouped_gemm_esimd::simd<float, 8 * 16> values) {
+    using namespace sycl::ext::intel::esimd;
+    values.merge(simd<float, 8 * 16>(65504.0f), values > 65504.0f);
+    values.merge(simd<float, 8 * 16>(-65504.0f), values < -65504.0f);
+    simd<float, 8 * 16> hi = simd<sycl::half, 8 * 16>(values);
+    gdn_pack(offset, values - hi);
+}
+
 template <int D, int MR>
 static void gdn_advance_core(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs, const float * curr_state,
                              float * dst, float * state, float scale) {
@@ -889,8 +912,9 @@ static void gdn_advance_core(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n
             if constexpr (!grouped_gemm_built<grouped_gemm_xe2>()) {
                 return;
             }
-            constexpr uint32_t delta = D * N * sizeof(sycl::half);
-            slm_init<(D + C) * N * sizeof(sycl::half)>();
+            constexpr uint32_t delta    = D * N * sizeof(sycl::half);
+            constexpr uint32_t delta_lo = (D + C) * N * sizeof(sycl::half);
+            slm_init<(D + 2 * C) * N * sizeof(sycl::half)>();
             const int row = it.get_local_id(0) * MR;
             const int col = (it.get_group(0) % (D / N)) * N;
             const int64_t bh = it.get_group(0) / (D / N);
@@ -930,6 +954,7 @@ static void gdn_advance_core(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n
 #pragma unroll
                     for (int g = 0; g < MR / 8; ++g) {
                         gdn_pack(delta + (row + g * 8) * N * sizeof(sycl::half), d.acc[g][0]);
+                        gdn_pack_lo(delta_lo + (row + g * 8) * N * sizeof(sycl::half), d.acc[g][0]);
                     }
                 }
                 barrier();
@@ -948,13 +973,15 @@ static void gdn_advance_core(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n
                         }
                     }
                 }
-                // S = exp(G) S + Kd D
+                // S = exp(G) S + Kd D, compensated
                 const float decay = a.decay[bh * a.NC + c];
 #pragma unroll
                 for (int g = 0; g < MR / 8; ++g) {
                     s.acc[g][0] *= decay;
                 }
                 gdn_product<C, MR>(s, qk + C * D + row * C, delta);
+                gdn_product<C, MR>(s, qk + C * D + row * C, delta_lo);
+                gdn_product<C, MR>(s, a.Kl + base * D + row * C, delta);
                 barrier();
             }
 #pragma unroll
@@ -981,6 +1008,7 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
         sycl::local_accessor<sycl::half, 1> Sh(S_v * TN, cgh);  // the same, f16 packed B operand
         sycl::local_accessor<float, 1>      Df(C * TN, cgh);    // d of the chunk, [C][TN]
         sycl::local_accessor<sycl::half, 1> Dh(C * TN, cgh);    // the same, f16 packed B operand
+        sycl::local_accessor<sycl::half, 1> Dl(C * TN, cgh);    // its f16 rounding error, packed the same way
         sycl::local_accessor<float, 1>      Of(C * TN, cgh);    // outputs of the chunk, [C][TN]
         cgh.parallel_for(
             sycl::nd_range<3>(sycl::range<3>(n_seqs, a.HS, (size_t) (S_v / TN) * NI), sycl::range<3>(1, 1, NI)),
@@ -1002,6 +1030,7 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
                 const auto sh_p = Sh.get_multi_ptr<sycl::access::decorated::no>();
                 const auto df_p = Df.get_multi_ptr<sycl::access::decorated::no>();
                 const auto dh_p = Dh.get_multi_ptr<sycl::access::decorated::no>();
+                const auto dl_p = Dl.get_multi_ptr<sycl::access::decorated::no>();
                 const auto of_p = Of.get_multi_ptr<sycl::access::decorated::no>();
 
                 // state column j of s0 is S0[:, j]: element i at col * S_v + i
@@ -1037,6 +1066,7 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
                         const int r = idx / TN;
                         const int n = idx % TN;
                         Dh[((r >> 1) * TN + n) * 2 + (r & 1)] = gdn_f16(Df[idx]);
+                        Dl[((r >> 1) * TN + n) * 2 + (r & 1)] = gdn_f16_lo(Df[idx]);
                     }
                     sycl::group_barrier(wg);
 
@@ -1064,11 +1094,13 @@ static void gdn_advance(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
                     }
                     sycl::group_barrier(wg);
 
-                    // S_C = e^(G_C) S0 + Kd D
+                    // S_C = e^(G_C) S0 + Kd D, compensated
                     for (int mt = sg_id; mt < S_v / TM; mt += n_sg) {
                         gdn_acc<TN> acc;
                         mx::joint_matrix_load(sg, acc, sf_p + mt * TM * TN, TN, mx::layout::row_major);
                         gdn_mad<C, C>(sg, acc, gdn_gp(a.QK + (2 * base + C) * S_v + mt * TM * C), dh_p);
+                        gdn_mad<C, C>(sg, acc, gdn_gp(a.QK + (2 * base + C) * S_v + mt * TM * C), dl_p);
+                        gdn_mad<C, C>(sg, acc, gdn_gp(a.Kl + base * S_v + mt * TM * C), dh_p);
                         mx::joint_matrix_store(sg, acc, sf_p + mt * TM * TN, TN, mx::layout::row_major);
                     }
                     sycl::group_barrier(wg);
@@ -1133,7 +1165,8 @@ static bool gdn_chunked(ggml_backend_sycl_context & ctx, gdn_chunk_args a, int64
     a.TP = a.NC * C;
 
     // Limit pool scratch to 176 MiB plus one float per chunk. Process the heads in equal slices that fit.
-    const int64_t max_heads = 131072 / (n_seqs * a.TP);
+    constexpr int64_t token_bytes = S_v * sizeof(float) + (4 * S_v + C) * sizeof(sycl::half);
+    const int64_t     max_heads   = (int64_t(176) << 20) / (token_bytes * n_seqs * a.TP);
     if (max_heads < 1) {
         return false;
     }
@@ -1142,12 +1175,13 @@ static bool gdn_chunked(ggml_backend_sycl_context & ctx, gdn_chunk_args a, int64
 
     const int64_t rows = n_seqs * HS * a.TP;
     ggml_sycl_pool_alloc<float> u(ctx.pool(), rows * S_v + n_seqs * HS * a.NC);
-    ggml_sycl_pool_alloc<sycl::half> hs(ctx.pool(), rows * (3 * S_v + C));
+    ggml_sycl_pool_alloc<sycl::half> hs(ctx.pool(), rows * (4 * S_v + C));
     a.U     = u.get();
     a.decay = a.U + rows * S_v;
     a.Wh    = hs.get();
     a.QK    = a.Wh + rows * S_v;
     a.Ph    = a.QK + 2 * rows * S_v;
+    a.Kl    = a.Ph + rows * C;
 
     for (a.h0 = 0; a.h0 < a.H; a.h0 += HS) {
         a.HS = std::min(HS, a.H - a.h0);
