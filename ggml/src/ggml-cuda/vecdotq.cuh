@@ -847,15 +847,6 @@ static __device__ __forceinline__ float vec_dot_tq1_58_q8_1(
     return (float) bq->d * sumf;
 }
 
-static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q, const int shift) {
-    const uint32_t indices = (q >> shift) & 0x03030303;
-#ifdef GGML_USE_HIP
-    return ggml_hip_perm(0x020100FF, 0x020100FF, indices);
-#else
-    return __vsub4(indices, 0x01010101);
-#endif // GGML_USE_HIP
-}
-
 static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
