@@ -590,6 +590,12 @@ struct ggml_backend_opencl_context {
     bool adreno_has_large_buffer;
     bool fa_coopmat_possible = false;
     bool adreno_use_large_buffer;
+#if GGML_OPENCL_TARGET_VERSION >= 210
+    decltype(&clGetKernelSubGroupInfo) get_kernel_sub_group_info = nullptr;
+#endif
+#if GGML_OPENCL_TARGET_VERSION >= 300
+    decltype(&clCreateBufferWithProperties) create_buffer_with_properties = nullptr;
+#endif
     bool adreno_use_bin_kernels;
     get_adreno_bin_kernel_func_t get_adreno_bin_kernel_func = nullptr;
     ggml_cl_compiler_version adreno_cl_compiler_version;

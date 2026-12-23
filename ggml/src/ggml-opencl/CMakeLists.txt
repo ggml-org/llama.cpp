@@ -81,6 +81,14 @@ ggml_add_backend_library(${TARGET_NAME}
 target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
 target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
 
+if (NOT WIN32 AND OpenCL_LIBRARY MATCHES "\\.a$")
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_STATIC)
+endif()
+
+if (GGML_OPENCL_TARGET_VERSION GREATER_EQUAL 210 OR GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
+    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
+endif ()
+
 if (GGML_OPENCL_PROFILING)
     message(STATUS "OpenCL profiling enabled (increases CPU overhead)")
     add_compile_definitions(GGML_OPENCL_PROFILING)
@@ -106,7 +114,6 @@ endif ()
 if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
     message(STATUS "OpenCL will use precompiled binary kernels for Adreno (improved performance on some platforms)")
     add_compile_definitions(GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
-    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif ()
 
 # The library is only published for Windows on ARM64 and Android on ARM64. A
