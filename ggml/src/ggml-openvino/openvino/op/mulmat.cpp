@@ -35,6 +35,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
 
     ov::Output<ov::Node> B = process_view_input_new(context, 0);
     ov::Output<ov::Node> A = process_view_input_new(context, 1);
+    auto B_shape = context.get_input_shape(0).to_shape();
     const auto & B_info = B.get_node()->get_rt_info();
     // Only the weight node itself carries the zero-point correction (see extract_quantized_weights). A Slice or Reshape of the weight (a VIEW) has none and keeps the integer zero point.
     const auto zp_correction_it = B_info.find(GGML_OV_ZP_CORRECTION);
@@ -63,6 +64,8 @@ OutputVector translate_mulmat(const NodeContext & context) {
                 auto order = order_const->cast_vector<int64_t>();
                 if (order == std::vector<int64_t>{2, 0, 1, 3} || order == std::vector<int64_t>{3, 0, 1, 2}) {
                     std::swap(order[2], order[3]);
+                    // The batch expansion below must reshape B with the folded matrix axes.
+                    std::swap(B_shape[2], B_shape[3]);
                     B = std::make_shared<ov::op::v1::Transpose>(
                         tr->input_value(0),
                         ov::op::v0::Constant::create(ov::element::i64, {order.size()}, order));
@@ -98,7 +101,6 @@ OutputVector translate_mulmat(const NodeContext & context) {
         return node;
     };
 
-    auto B_shape = context.get_input_shape(0).to_shape();
     auto A_shape = context.get_input_shape(1).to_shape();
     int64_t A_batch = A_shape[1];
     int64_t B_batch = B_shape[1];
