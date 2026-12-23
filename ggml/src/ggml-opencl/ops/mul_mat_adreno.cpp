@@ -9270,8 +9270,11 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // Skip it when that exceeds the kernel work-group limit.
         const size_t q6k_gemm_max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
         const bool dp4a_aligned = (ne00 % 32 == 0) && (ne01 % 64 == 0);
-        const bool skip_full_sg_gemm = q6k_gemm_max_wg < 256 && q6k_dense_dp4a_on && dp4a_aligned;
-        if (skip_full_sg_gemm && (is_output_w_dp4a || ne1 <= 8)) {
+        const bool dp4a_possible = dp4a_aligned && backend_ctx->has_integer_dot;
+        // Below 128 the kernel cannot form its required full subgroup.
+        const bool skip_full_sg_gemm = dp4a_possible && q6k_gemm_max_wg < 256 &&
+            (q6k_dense_dp4a_on || q6k_gemm_max_wg < 128);
+        if (skip_full_sg_gemm && (is_output_w_dp4a || ne1 <= 8 || !q6k_dense_dp4a_on)) {
             static bool logged = false;
             if (!logged) {
                 logged = true;
@@ -9279,8 +9282,8 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
                               q6k_gemm_max_wg);
             }
         }
-        if (q6k_dense_dp4a_on && dp4a_aligned &&
-            (skip_full_sg_gemm || (!is_output_w_dp4a && ne1 > 8))) {
+        if (dp4a_aligned &&
+            ((q6k_dense_dp4a_on && (!is_output_w_dp4a && ne1 > 8)) || skip_full_sg_gemm)) {
             const int M = ne01, N = ne1, K = ne00;
             const size_t n_blocks = (size_t)N * (K / 32);
             backend_ctx->prealloc_moe_qa.allocate(context, (size_t)N * K * sizeof(cl_char));
@@ -9424,37 +9427,20 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             local_work_size[1] = 8;               // COK_NSG
             local_work_size[2] = 1;
         } else {
-            // Full-subgroup kernel (128 on Adreno). {2, 128, 1} is 256 threads
-            // and does not divide every grid. Keep {2, 128} when it is legal.
+            // Full-subgroup kernel (128 on Adreno). Keep {2, 128} when 256 is legal,
+            // including a partial last work-group. Only shrink when the kernel limit
+            // is below 256.
             const size_t g0 = (size_t)CEIL_DIV(ne1, 8);
             const size_t g1 = (size_t)CEIL_DIV(ne01, 4);
             size_t l0 = 2;
             size_t l1 = 128;
             const size_t max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
-            const bool geom_bad = g0 == 0 || g1 == 0 || (g0 % l0) != 0 || (g1 % l1) != 0;
-            if ((max_wg < 256) || geom_bad) {
-                bool found = false;
-                if (max_wg >= 128) {
-                    const size_t bmax = g1 < 128 ? g1 : 128;
-                    for (size_t b = bmax; b > 0; --b) {
-                        if ((g1 % b) != 0 || (128 % b) != 0) {
-                            continue;
-                        }
-                        const size_t a = 128 / b;
-                        if (a == 0 || (g0 % a) != 0) {
-                            continue;
-                        }
-                        l0 = a;
-                        l1 = b;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    GGML_LOG_ERROR("ggml_opencl: q6_K noshuffle GEMM has no legal local size for grid {%zu,%zu} max_wg=%zu\n",
-                                   g0, g1, max_wg);
-                    GGML_ASSERT(0);
-                }
+            if (max_wg < 256 && max_wg >= 128) {
+                l0 = 1;
+                l1 = 128;
+            } else if (max_wg < 128) {
+                GGML_LOG_ERROR("ggml_opencl: q6_K noshuffle GEMM kernel max work-group %zu is below the required subgroup size 128\n",
+                               max_wg);
             }
             global_work_size[0] = g0;
             global_work_size[1] = g1;
