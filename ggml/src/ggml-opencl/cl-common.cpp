@@ -91,6 +91,8 @@ static cl_program build_program_from_source_cached(ggml_backend_opencl_context *
         // non-identifier sentinel avoids colliding with kernel names or "" (wg-reject)
         static constexpr const char * k_build_fail = "!build_fail";
         if (!fatal && cl_program_cache_wg_reject_load(cache, program_buffer, compile_opts, k_build_fail, 0)) {
+            GGML_LOG_WARN("ggml_opencl: skipping %s due to cached build failure (delete the cache at '%s' to retry)\n",
+                (tag && tag[0]) ? tag : "program", cache.dir.c_str());
             if (cache_reject) { *cache_reject = true; }
             if (cache_hit) { *cache_hit = false; }
             return nullptr;
