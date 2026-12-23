@@ -74,6 +74,8 @@ ggml_add_backend_library(ggml-hip
                          ${GGML_SOURCES_ROCM}
                         )
 
+target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
+
 # TODO: do not use CUDA definitions for HIP
 if (NOT GGML_BACKEND_DL)
     target_compile_definitions(ggml PUBLIC GGML_USE_CUDA)
@@ -99,10 +101,6 @@ endif()
 
 if (GGML_HIP_NO_VMM)
     add_compile_definitions(GGML_HIP_NO_VMM)
-endif()
-
-if (NOT GGML_HIP_MMQ_MFMA)
-    add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
 endif()
 
 if (GGML_HIP_RCCL)

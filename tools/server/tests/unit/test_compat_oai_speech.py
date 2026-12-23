@@ -4,6 +4,8 @@ import requests
 import struct
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 BODY = {
@@ -130,6 +132,7 @@ def test_speech_no_tts_model():
     assert post_audio("/v1/audio/speech").status_code == 501 # ERROR_TYPE_NOT_SUPPORTED
 
 
+@pytest.mark.fresh_server
 def test_speech_router():
     global server
     model = server.model_hf_repo

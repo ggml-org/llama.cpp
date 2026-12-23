@@ -1,5 +1,4 @@
 import { DEFAULT_AGENTIC_CONFIG } from './agentic.constants';
-import { AGENT_ENABLED } from './app.constants';
 import { CLI_FLAGS } from './cli-flags.constants';
 import { COMPACTION } from './compaction.constants';
 import { DEFAULT_MCP_CONFIG } from './mcp.constants';
@@ -12,7 +11,6 @@ import { TOOL_CALL_SHOWN_ARG_DEFAULT } from '@ggml-org/llama-harness';
 import { VOICE_MICROPHONE_AUTO } from '@ggml-org/llama-voice';
 import AudioLines from '@lucide/svelte/icons/audio-lines';
 import Code from '@lucide/svelte/icons/code';
-import Database from '@lucide/svelte/icons/database';
 import Funnel from '@lucide/svelte/icons/funnel';
 import ListRestart from '@lucide/svelte/icons/list-restart';
 import Mic from '@lucide/svelte/icons/mic';
@@ -21,9 +19,16 @@ import Moon from '@lucide/svelte/icons/moon';
 import PencilRuler from '@lucide/svelte/icons/pencil-ruler';
 import SlidersVertical from '@lucide/svelte/icons/sliders-vertical';
 import Sun from '@lucide/svelte/icons/sun';
+import Tags from '@lucide/svelte/icons/tags';
 import TextCursorInput from '@lucide/svelte/icons/text-cursor-input';
+import Type from '@lucide/svelte/icons/type';
 import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
-import { SettingsPlatform, SyncableParameterType, VoiceInputMode } from '#lib/enums/index.ts';
+import {
+	ModelNameStyle,
+	SettingsPlatform,
+	SyncableParameterType,
+	VoiceInputMode
+} from '#lib/enums/index.ts';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import { ColorMode } from '#lib/enums/ui.enums.ts';
 import type {
@@ -37,6 +42,8 @@ import type {
 /** Settings sections — slug is the routing identity, title is the display label. */
 export const SETTINGS_SECTIONS = {
 	AGENTIC: { slug: 'agentic', title: 'Agent' },
+	// what is sent and read: the advanced settings' Writing and Messages, together
+	CHAT: { slug: 'chat', title: 'Chat' },
 	COMPOSER: { slug: 'composer', title: 'Writing' },
 	DEVELOPER: { slug: 'developer', title: 'Developer' },
 	DISPLAY: { slug: 'display', title: 'Display' },
@@ -53,6 +60,7 @@ export const SETTINGS_SECTIONS = {
 
 export const SETTINGS_SECTION_SLUGS = {
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.slug,
+	CHAT: SETTINGS_SECTIONS.CHAT.slug,
 	COMPOSER: SETTINGS_SECTIONS.COMPOSER.slug,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.slug,
 	DISPLAY: SETTINGS_SECTIONS.DISPLAY.slug,
@@ -68,6 +76,7 @@ export const SETTINGS_SECTION_SLUGS = {
 
 export const SETTINGS_SECTION_TITLES = {
 	AGENTIC: SETTINGS_SECTIONS.AGENTIC.title,
+	CHAT: SETTINGS_SECTIONS.CHAT.title,
 	COMPOSER: SETTINGS_SECTIONS.COMPOSER.title,
 	DEVELOPER: SETTINGS_SECTIONS.DEVELOPER.title,
 	DISPLAY: SETTINGS_SECTIONS.DISPLAY.title,
@@ -109,6 +118,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
+				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
+				key: SETTINGS_KEYS.ENABLE_MCP,
+				label: 'Enable MCP and browser tools',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
 				help: 'Adds Models to the sidebar, to load and configure models.',
 				key: SETTINGS_KEYS.SHOW_MODELS_MANAGER,
 				label: 'Enable Models Manager',
@@ -116,9 +132,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Fetch model details (avatars, context length, chat template) from the Hugging Face Hub API, and with the models manager on, let the search find models on the Hub to view and download.',
-				key: SETTINGS_KEYS.USE_HUGGING_FACE_HUB,
-				label: 'Use the Hugging Face Hub API',
+				help: 'Let the search look for models on Hugging Face too, besides the suggested ones.',
+				key: SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS,
+				label: 'Search Hugging Face models',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -140,7 +156,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: 2500,
+				defaultValue: 3000,
 				help: 'On pasting long text, it will be converted to a file. You can control the file length by setting the value of this parameter. Value 0 means disable.',
 				key: SETTINGS_KEYS.PASTE_LONG_TEXT_TO_FILE_LEN,
 				label: 'Paste long text to file length',
@@ -160,14 +176,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				help: 'Render the markdown in the message input as you write it: every line but the one you are on shows as it will look in the conversation. When disabled, the input shows the plain markdown text.',
 				key: SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
 				label: 'Live markdown preview in the message input',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Enable "Continue" button for assistant messages, including reasoning models.',
-				isExperimental: true,
-				key: SETTINGS_KEYS.ENABLE_CONTINUE_GENERATION,
-				label: 'Enable "Continue" button',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -222,13 +230,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
-				defaultValue: false,
-				help: 'When copying a message with text attachments, combine them into a single plain text string instead of a special format that can be pasted back as attachments.',
-				key: SETTINGS_KEYS.COPY_TEXT_ATTACHMENTS_AS_PLAIN_TEXT,
-				label: 'Copy text attachments as plain text',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: true,
 				help: 'Parse PDF as image instead of text. Automatically falls back to text processing for non-vision models.',
 				key: SETTINGS_KEYS.PDF_AS_IMAGE,
@@ -245,13 +246,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				max: PDF_RENDERING.MAX_DPI,
 				min: PDF_RENDERING.MIN_DPI,
 				placeholder: String(PDF_RENDERING.DEFAULT_DPI),
-				type: SettingsFieldType.INPUT
-			},
-			{
-				defaultValue: 0,
-				help: 'Images larger than this will be resized before sending to server. Set to 0 to disable.',
-				key: SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
-				label: 'Maximum image resolution (megapixels)',
 				type: SettingsFieldType.INPUT
 			},
 			{
@@ -290,14 +284,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				dependsOn: SETTINGS_KEYS.SHOW_MESSAGE_STATS,
-				help: 'Keep the generation statistics under every message in view. When off, they show under the latest exchange and appear on earlier messages when you point at them. Message actions always work that way.',
-				key: SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS,
-				label: 'Always show message statistics',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Expand the thought process and the tool calls of a reply while it generates, and fold them again once it is done. Sections you expand or collapse by hand keep your choice.',
 				key: SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
 				label: 'Show work in progress',
@@ -312,27 +298,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
-				defaultValue: true,
-				help: 'Render user messages using markdown formatting in the chat. Turn this off to keep a message exactly as typed; @-mention badges show either way.',
-				key: SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-				label: 'Render user content as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: true,
-				help: 'Render the reasoning/thinking block content as formatted Markdown instead of plain text.',
-				key: SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-				label: 'Render thinking as Markdown',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display tool call blocks, reasoning and code blocks at their full natural height. Off, they keep a maximum height while generating and once done, scrolling inside it.',
-				key: SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
-				label: 'Full height for tool calls, reasoning and code blocks',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
 				defaultValue: false,
 				help: 'Stop the view from following new content while messages stream, so you control the viewport position yourself.',
 				key: SETTINGS_KEYS.DISABLE_AUTO_SCROLL,
@@ -342,18 +307,22 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			{
 				defaultValue: false,
 				help: 'Show open chats as tabs above the conversation.',
-				isEssential: true,
 				key: SETTINGS_KEYS.CONVERSATION_TABS,
 				label: 'Conversation tabs',
 				platform: SettingsPlatform.DESKTOP,
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
-				defaultValue: false,
-				help: 'Display full raw model identifiers (e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0") instead of parsed names with badges.',
-				key: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				label: 'Show raw model names',
-				type: SettingsFieldType.CHECKBOX
+				defaultValue: ModelNameStyle.SHORT,
+				help: 'Short: the name alone. Detailed: the organization and every badge too. Raw: the full identifier, e.g. "ggml-org/GLM-4.7-Flash-GGUF:Q8_0".',
+				key: SETTINGS_KEYS.MODEL_NAME_STYLE,
+				label: 'Model names',
+				options: [
+					{ icon: Type, label: 'Short', value: ModelNameStyle.SHORT },
+					{ icon: Tags, label: 'Detailed', value: ModelNameStyle.DETAILED },
+					{ icon: Code, label: 'Raw', value: ModelNameStyle.RAW }
+				],
+				type: SettingsFieldType.SELECT
 			},
 			{
 				defaultValue: false,
@@ -364,48 +333,9 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Keep the quantization and draft badges (e.g. Q8_0, MTP) on the model shown in the selector button, as a pair. Off keeps the button to the model name alone; the badges stay in the list.',
-				key: SETTINGS_KEYS.SHOW_MODEL_BADGES_IN_SELECTOR,
-				label: 'Show quantization and draft badges in the models selector button',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'The models selector list shows the parameters, quantization and drafts of each model. On, it also shows the rest of its badges: tags (e.g. "chat", "Instruct") and aliases.',
-				key: SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR,
-				label: 'Show all model badges in models selector',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display the organization name alongside model names in the models selector: its button, and the rows of its dropdown and sheet. Raw names already carry it, so it stays out of the way under them.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME,
-				label: 'Show organization name in model selector',
-				lockedBy: SETTINGS_KEYS.SHOW_RAW_MODEL_NAMES,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Keep organization names on a phone too, where the model selector is narrow. Applies only while organization names are always shown.',
-				key: SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE,
-				label: 'Always show organization names on mobile',
-				platform: SettingsPlatform.MOBILE,
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Display the current build version in the bottom-right corner of the interface.',
 				key: SETTINGS_KEYS.SHOW_BUILD_VERSION,
 				label: 'Show build version information',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
-				help: 'Display the full file system path inside file and folder @-mention badges instead of just the file or folder name.',
-				key: SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS,
-				label: 'Show full path in mentions',
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
@@ -533,14 +463,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		settings: [
 			{
 				defaultValue: false,
-				help: 'Use your MCP servers in chats.',
-				isEssential: true,
-				key: SETTINGS_KEYS.ENABLE_MCP,
-				label: 'Enable MCP',
-				type: SettingsFieldType.CHECKBOX
-			},
-			{
-				defaultValue: false,
 				help: 'Summarize an agentic conversation once it reaches the budget below: before a message goes out, between the steps of a run, and when a run ends. A run that overflows the model context is compacted and runs again once.',
 				key: SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
 				label: 'Compact automatically',
@@ -588,7 +510,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		slug: SETTINGS_SECTION_SLUGS.AGENTIC,
 		title: SETTINGS_SECTION_TITLES.AGENTIC
 	},
-	// MCP: the servers, listed while Enable MCP is on
+	// MCP: the servers come from the extension registry, not from settings
 	{
 		icon: McpLogo,
 		settings: [],
@@ -596,13 +518,6 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 		title: SETTINGS_SECTION_TITLES.EXTENSIONS
 	},
 
-	// Data: import and export
-	{
-		icon: Database,
-		settings: [],
-		slug: SETTINGS_SECTION_SLUGS.IMPORT_EXPORT,
-		title: SETTINGS_SECTION_TITLES.IMPORT_EXPORT
-	},
 	// Sampling
 	{
 		icon: Funnel,
@@ -926,75 +841,25 @@ function toSettingsSection(section: SettingsSectionEntry): SettingsSection {
 /** Sidebar sections in custom display order (the registry array order). */
 export const SETTINGS_CHAT_SECTIONS: SettingsSection[] = SETTINGS_REGISTRY.map(toSettingsSection);
 
-/**
- * Sections that show without Advanced settings: General, which then lists the essential
- * settings of every section and holds the data's import and export, and the MCP servers, which
- * the Enable MCP switch beside them turns on.
- */
-const ESSENTIAL_SECTION_SLUGS: readonly string[] = [
-	SETTINGS_SECTION_SLUGS.GENERAL,
-	SETTINGS_SECTION_SLUGS.EXTENSIONS
-];
 /** General lists the essential settings by kind: the choices, the switches, then the texts. */
 const ESSENTIAL_TYPE_ORDER: readonly SettingsFieldType[] = [
 	SettingsFieldType.SELECT,
 	SettingsFieldType.CHECKBOX,
 	SettingsFieldType.TEXTAREA
 ];
-/** The switches that turn a whole feature of the app on, kept within easy reach. */
-const FEATURE_KEYS: readonly string[] = [SETTINGS_KEYS.ENABLE_MCP];
 const FIRST_LEVEL_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
 	(section) => section.fields ?? []
 ).filter((field) => field.isEssential);
 
-/** The feature switches, as General lists them under the essential settings. */
-export const SETTINGS_FEATURE_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter((field) =>
-	FEATURE_KEYS.includes(field.key)
-);
-
-/** The switch that lists the advanced sections in the menu, among the feature switches in General. */
+/** The switch that lists the advanced sections in the menu, at the bottom of General. */
 export const SETTINGS_ADVANCED_SWITCH_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
 	(field) => field.key === SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS
 );
 
-/** The models manager switch, among the feature switches in General: the models are an app surface of their own, not a hidden preference. */
-export const SETTINGS_MODELS_MANAGER_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
-	(section) => section.fields ?? []
-).filter((field) => field.key === SETTINGS_KEYS.SHOW_MODELS_MANAGER);
-
 /** The few settings most people change, from every section, as General lists them. */
 export const SETTINGS_ESSENTIAL_FIELDS: SettingsFieldConfig[] = FIRST_LEVEL_FIELDS.filter(
-	(field) =>
-		!FEATURE_KEYS.includes(field.key) &&
-		!SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
+	(field) => !SETTINGS_ADVANCED_SWITCH_FIELDS.some((switchField) => switchField.key === field.key)
 ).sort((a, b) => ESSENTIAL_TYPE_ORDER.indexOf(a.type) - ESSENTIAL_TYPE_ORDER.indexOf(b.type));
-
-/**
- * The sections to show: without the agent features there are no server tools and no agent to
- * set up, which are in Tools and Agent. MCP shows while Enable MCP is on, for a plain chat too.
- */
-export function settingsChatSections(
-	agentic: boolean,
-	mcpServersEnabled = true,
-	showAdvanced = true
-): SettingsSection[] {
-	return SETTINGS_CHAT_SECTIONS.filter((section) => {
-		if (!showAdvanced && !ESSENTIAL_SECTION_SLUGS.includes(section.slug)) return false;
-
-		if (section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS) {
-			return AGENT_ENABLED && mcpServersEnabled;
-		}
-
-		if (
-			section.slug === SETTINGS_SECTION_SLUGS.TOOLS ||
-			section.slug === SETTINGS_SECTION_SLUGS.AGENTIC
-		) {
-			return agentic;
-		}
-
-		return true;
-	});
-}
 
 /** INPUT-type settings whose value is a number. */
 export const NUMERIC_FIELDS = getAllSettings()

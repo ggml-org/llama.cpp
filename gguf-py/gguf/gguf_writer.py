@@ -32,7 +32,7 @@ from .constants import (
     ExpertGatingFuncType,
 )
 
-from .quants import quant_shape_from_byte_shape
+from .quants import byteswap, quant_shape_from_byte_shape
 
 logger = logging.getLogger(__name__)
 
@@ -392,8 +392,7 @@ class GGUFWriter:
             tensor_endianess = GGUFEndian.BIG if sys.byteorder == 'big' else GGUFEndian.LITTLE
 
         if tensor_endianess != self.endianess:
-            # Don't byteswap inplace since lazy copies cannot handle it
-            tensor = tensor.byteswap(inplace=False)
+            tensor = byteswap(tensor, raw_dtype)
         if self.use_temp_file and self.temp_file is None:
             fp = tempfile.SpooledTemporaryFile(mode="w+b", max_size=256 * 1024 * 1024)
             fp.seek(0)
@@ -427,10 +426,6 @@ class GGUFWriter:
         if tensor_endianess is None:
             tensor_endianess = GGUFEndian.BIG if sys.byteorder == 'big' else GGUFEndian.LITTLE
 
-        if tensor_endianess != self.endianess:
-            # Don't byteswap inplace since lazy copies cannot handle it
-            tensor = tensor.byteswap(inplace=False)
-
         file_id = -1
         for i, tensors in enumerate(self.tensors):
             if len(tensors) > 0:
@@ -443,6 +438,9 @@ class GGUFWriter:
         first_tensor_name = next(iter(self.tensors[file_id]))
         ti = self.tensors[file_id].pop(first_tensor_name)
         assert ti.nbytes == tensor.nbytes
+
+        if tensor_endianess != self.endianess:
+            tensor = byteswap(tensor, ti.dtype)
 
         self.write_padding(fout, fout.tell())
         tensor.tofile(fout)
@@ -928,6 +926,9 @@ class GGUFWriter:
     def add_expert_gating_func(self, value: ExpertGatingFuncType) -> None:
         self.add_uint32(Keys.LLM.EXPERT_GATING_FUNC.format(arch=self.arch), value.value)
 
+    def add_router_bias_space(self, value: str) -> None:
+        self.add_string(Keys.LLM.ROUTER_BIAS_SPACE.format(arch=self.arch), value)
+
     def add_swiglu_clamp_exp(self, values: Sequence[float]) -> None:
         self.add_array(Keys.LLM.SWIGLU_CLAMP_EXP.format(arch=self.arch), values)
 
@@ -1128,6 +1129,9 @@ class GGUFWriter:
 
     def add_target_layers(self, value: Sequence[int]) -> None:
         self.add_array(Keys.LLM.TARGET_LAYERS.format(arch=self.arch), value)
+
+    def add_target_feature_tap(self, value: str) -> None:
+        self.add_string(Keys.LLM.TARGET_FEATURE_TAP.format(arch=self.arch), value)
 
     def add_target_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.TARGET_HIDDEN_SIZE.format(arch=self.arch), value)
@@ -1333,6 +1337,9 @@ class GGUFWriter:
 
     def add_ssm_conv_kernel(self, value: int) -> None:
         self.add_uint32(Keys.SSM.CONV_KERNEL.format(arch=self.arch), value)
+
+    def add_ssm_decay_min(self, value: float) -> None:
+        self.add_float32(Keys.SSM.DECAY_MIN.format(arch=self.arch), value)
 
     def add_ssm_inner_size(self, value: int) -> None:
         self.add_uint32(Keys.SSM.INNER_SIZE.format(arch=self.arch), value)
@@ -1547,6 +1554,9 @@ class GGUFWriter:
     def add_decision_max_head_tokens(self, value: int) -> None:
         self.add_uint32(Keys.Decision.MAX_HEAD_TOKENS.format(arch=self.arch), value)
 
+    def add_decision_state_end_token_id(self, value: int) -> None:
+        self.add_uint32(Keys.Decision.STATE_END_TOKEN_ID.format(arch=self.arch), value)
+
     def add_decision_labels(self, labels: Sequence[str]) -> None:
         self.add_array(Keys.Decision.LABELS.format(arch=self.arch), labels)
 
@@ -1556,6 +1566,9 @@ class GGUFWriter:
     def add_decision_score_bias(self, values: Sequence[float]) -> None:
         for i, value in enumerate(values):
             self.add_float32(Keys.Decision.SCORE_BIAS.format(arch=self.arch, n=len(values), i=i), value)
+
+    def add_decision_calibration(self, name: str, knots: Sequence[Sequence[float]]) -> None:
+        self.add_array(Keys.Decision.CALIBRATION.format(arch=self.arch, name=name), [float(v) for knot in knots for v in knot])
 
     # for vision models
 
@@ -1846,6 +1859,12 @@ class GGUFWriter:
 
     def add_gen_audio_sampling_penalty_last_n(self, value: int) -> None:
         self.add_int32(Keys.ClipGenAudio.SAMPLING_PENALTY_LAST_N, value)
+
+    def add_gen_audio_eos_threshold(self, value: float) -> None:
+        self.add_float32(Keys.ClipGenAudio.EOS_THRESHOLD, value)
+
+    def add_gen_audio_flow_time_rms_norm(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.FLOW_TIME_RMS_NORM, value)
 
     def add_gen_audio_head_count(self, value: int) -> None:
         self.add_uint32(Keys.ClipGenAudio.Attention.HEAD_COUNT, value)

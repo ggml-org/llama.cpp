@@ -4,6 +4,7 @@
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
+#include "server-storage.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -145,7 +146,9 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
-        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+        // TODO: handle the -hf case: model.path is empty until the model is downloaded, so enc-dec models
+        //       from the hub are only caught after loading, in server_context_impl::load_model()
+        if (!params.model.path.empty() && params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
             SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
             params.n_parallel = 1;
         }
@@ -265,6 +268,7 @@ static bool server_setup_features(
         const common_params & params,
         server_mcp & mcp_mgr,
         server_tools & tools,
+        server_ui_settings & ui_settings,
         server_role_type role_type) {
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
@@ -281,6 +285,15 @@ static bool server_setup_features(
 
     if (params.cors_origins == "*" && params.api_keys.empty()) {
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
+    }
+
+    if (!params.chat_input_special) {
+        // the legacy template engine does not mark user input
+        if (!params.use_jinja) {
+            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
+            return false;
+        }
+        SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
     }
 
     // tools can run shell commands: do not expose them to the network without auth
@@ -321,6 +334,11 @@ static bool server_setup_features(
         SRV_ERR("MCP starting failed: %s\n", e.what());
         return false;
     }
+
+    // Llama Chat's settings in ~/.config/llama/ui.json
+    ui_settings.setup(params, loopback_only || !params.api_keys.empty());
+    ctx_http.get ("/storage/settings", ex_wrapper(ui_settings.handle_get));
+    ctx_http.post("/storage/settings", ex_wrapper(ui_settings.handle_post));
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {
@@ -413,8 +431,11 @@ struct server_signal_handlers {
 // once the HTTP server listens: log the addresses and spawn llama-connect if asked, so the port is
 // bound and the child startup health check reaches us. the destructor of connect_proc stops it
 static bool server_on_listening(server_http_context & ctx_http, const common_params & params, server_connect & connect_proc) {
-    for (const auto & address : ctx_http.listening_addresses) {
-        SRV_INF("listening on %s\n", address.c_str());
+    const auto & addresses = ctx_http.listening_addresses;
+    for (auto it = addresses.begin(); it != addresses.end(); ++it) {
+        if (std::find(addresses.begin(), it, *it) == it) {
+            SRV_INF("listening on %s\n", it->c_str());
+        }
     }
 
     if (params.server_connect && !connect_proc.start(params, ctx_http.port)) {
@@ -564,6 +585,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
+    server_ui_settings ui_settings;
 
     // the router loads no model, its context stays empty; the routes it does not proxy still need one
     server_context ctx_server;
@@ -634,7 +656,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     };
     register_router_routes(ctx_http);
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_ROUTER)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, ui_settings, SERVER_ROLE_ROUTER)) {
         return 1;
     }
 
@@ -716,7 +738,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     if (service.has_value()) {
         try {
-            service->write_lock(ctx_http.port, argc, argv);
+            service->write_lock(ctx_http, argc, argv);
         } catch (const std::exception & e) {
             SRV_ERR("failed to write the service lock file: %s\n", e.what());
             ctx_http.stop();
@@ -757,6 +779,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
+    server_ui_settings ui_settings;
 
     // struct that contains llama context and inference
     server_context ctx_server;
@@ -780,7 +803,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, ui_settings, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 

@@ -457,7 +457,10 @@ static bool log_mel_spectrogram(
 
     const int64_t effective_n_len = n_samples_in / frame_step;
     if (params.norm_per_feature) {
-        GGML_ASSERT(effective_n_len > 1);
+        if (effective_n_len <= 1) {
+            LOG_ERR("%s: audio too short for per-feature normalization (n=%lld)\n", __func__, (long long) effective_n_len);
+            return false;
+        }
         for (int64_t i = 0; i < out.n_mel; i++) {
             double mean = 0;
             for (int64_t j = 0; j < effective_n_len; ++j) {
@@ -700,6 +703,40 @@ bool mtmd_audio_preprocessor_qwen3a::process(const float *                 sampl
         }
         output.push_back(std::move(out));
     }
+    return true;
+}
+
+//
+// mtmd_audio_preprocessor_fish_rt
+//
+// Matches LogMelSpectrogram of audio_mel.py (fishaudio/realtime1-mini-atd), used by the thinker:
+//   - the waveform is zero-padded to a multiple of 640 samples
+//   - center=False STFT, log10 mel, clamped to a fixed floor, then (x + 4) / 4
+//
+
+bool mtmd_audio_preprocessor_fish_rt::process(const float *                 samples,
+                                               size_t                        n_samples,
+                                               std::vector<mtmd_audio_mel> & output,
+                                               bool                          shape_only) const {
+    using g = mtmd_graph_fish_rt_a;
+
+    if (n_samples == 0) {
+        return false;
+    }
+
+    std::vector<float> padded((n_samples + g::pad_multiple - 1) / g::pad_multiple * g::pad_multiple, 0.0f);
+    std::copy(samples, samples + n_samples, padded.begin());
+
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, mel)) {
+        return false;
+    }
+    if (!shape_only) {
+        for (float & v : mel.data) {
+            v = (std::max(v, g::log_floor) + 4.0f) / 4.0f;
+        }
+    }
+    output.push_back(std::move(mel));
     return true;
 }
 
@@ -954,6 +991,12 @@ bool mtmd_audio_preprocessor_qwen3tts_spk::process(const float *                
     mtmd_audio_mel out;
     bool ok = log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, out);
     if (!ok) {
+        return false;
+    }
+
+    // the dilated convs of the encoder reflect pad up to 4 frames, the clip must be longer than that
+    if (out.n_len <= 4) {
+        LOG_ERR("%s: audio too short (%d frames, need at least 5)\n", __func__, (int) out.n_len);
         return false;
     }
 
