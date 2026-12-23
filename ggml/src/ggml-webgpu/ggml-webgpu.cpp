@@ -2865,13 +2865,23 @@ static webgpu_encoded_op ggml_webgpu_add_id(webgpu_context & ctx,
     shader_lib_ctx.dst                            = dst;
     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
 
-    webgpu_pipeline pipeline = ctx->shader_lib->get_add_id_pipeline(shader_lib_ctx);
+    const bool      src_overlap = ggml_webgpu_tensor_binding_overlap(ctx->global_ctx, src0, src1);
+    webgpu_pipeline pipeline    = ctx->shader_lib->get_add_id_pipeline(shader_lib_ctx, src_overlap);
 
-    auto * decisions = static_cast<ggml_webgpu_generic_shader_decisions *>(pipeline.context.get());
+    auto * decisions = static_cast<ggml_webgpu_binary_shader_decisions *>(pipeline.context.get());
+
+    uint32_t offset_src0 = (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type));
+    uint32_t offset_src1 = (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src1) / ggml_type_size(src1->type));
+    ggml_webgpu_merged_binding_range merged_range = {};
+    if (decisions->src_overlap) {
+        merged_range = ggml_webgpu_tensor_merged_binding_range(ctx, { src0, src1 });
+        offset_src0  = ggml_webgpu_tensor_merged_element_offset(src0, merged_range);
+        offset_src1  = ggml_webgpu_tensor_merged_element_offset(src1, merged_range);
+    }
 
     std::vector<uint32_t> params = {
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type)),
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src1) / ggml_type_size(src1->type)),
+        offset_src0,
+        offset_src1,
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src2) / ggml_type_size(src2->type)),
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
         (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
@@ -2886,12 +2896,18 @@ static webgpu_encoded_op ggml_webgpu_add_id(webgpu_context & ctx,
 
     std::vector<wgpu::BindGroupEntry> entries;
 
-    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src0));
-    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1));
-    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, src2));
-
-    if (!decisions->inplace) {
-        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 3, dst));
+    if (decisions->src_overlap) {
+        entries.push_back(
+            ggml_webgpu_make_bind_group_entry(0, ggml_webgpu_tensor_buf(src0), merged_range.offset, merged_range.size));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src2));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, dst));
+    } else {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, src0));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1));
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 2, src2));
+        if (!decisions->inplace) {
+            entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 3, dst));
+        }
     }
 
     uint32_t       wg_x           = 1;

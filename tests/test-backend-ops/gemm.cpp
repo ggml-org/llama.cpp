@@ -1777,6 +1777,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 128, 128, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 133, 2)); // A batch stride is 1 mod 8
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 128, 128, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 133, 2)); // A batch stride is 1 mod 8
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 128, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 133, 0, 4)); // A base pointer is 4-byte aligned
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 133, 4)); // A batch stride is 1 mod 4, mat-vec
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 129, 0, 4)); // A offset is 1 mod 4, mat-vec
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 128, 128, {2, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, false, 133, 2)); // A batch stride is 2 mod 4
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 32,  80, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32, 588, {1, 1}, {1, 1})); // 14*14*3, e.g. conv_2d im2col
