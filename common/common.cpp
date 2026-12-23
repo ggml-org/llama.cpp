@@ -1301,6 +1301,7 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        bool has_expert_override = false;
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
     };
@@ -1322,11 +1323,11 @@ void common_moe_cache_fit(common_params & params) {
             // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
             common_fit_loaded loaded_main;
             common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, &m.has_expert_override, log_level);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, &m.has_expert_override, log_level);
             }
             m.dft_own.assign(m.devs.size(), 0);
 
@@ -1346,7 +1347,7 @@ void common_moe_cache_fit(common_params & params) {
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, nullptr, log_level);
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1430,8 +1431,8 @@ void common_moe_cache_fit(common_params & params) {
     };
 
     auto & tbo = params.tensor_buft_overrides;
-    const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
-    const size_t size_user      = params.moe_cache_size;
+    const auto   tbo_user  = tbo;
+    const size_t size_user = params.moe_cache_size;
 
     // the params as given, if no cache can be set up
     const int32_t         n_ubatch_user     = params.n_ubatch;
@@ -1441,9 +1442,7 @@ void common_moe_cache_fit(common_params & params) {
     const float           cpu_share_user    = params.moe_cache_cpu_share;
     const int32_t         threads_user[]    = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
     auto restore = [&]() {
-        if (!placement_user && !tbo.empty()) {
-            tbo[0] = { nullptr, nullptr };
-        }
+        tbo = tbo_user;
         params.moe_cache_size             = size_user;
         params.n_ubatch                   = n_ubatch_user;
         params.n_batch                    = n_batch_user;
@@ -1466,6 +1465,7 @@ void common_moe_cache_fit(common_params & params) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
         return;
     }
+    const bool placement_user = m.has_expert_override;
     const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
@@ -1485,10 +1485,20 @@ void common_moe_cache_fit(common_params & params) {
         }
 
         // all the experts in the CPU, as -cmoe
-        if (tbo.size() < llama_max_tensor_buft_overrides()) {
-            tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+        size_t i = 0;
+        while (i < tbo.size() && tbo[i].pattern != nullptr) {
+            ++i;
         }
-        tbo[0] = llm_ffn_exps_cpu_override();
+        const size_t max_overrides = llama_max_tensor_buft_overrides();
+        if (i >= max_overrides - 1) {
+            LOG_WRN("%s: no room for another tensor override, nothing is changed\n", __func__);
+            return;
+        }
+        if (tbo.size() < max_overrides) {
+            tbo.resize(max_overrides, { nullptr, nullptr });
+        }
+        tbo[i] = llm_ffn_exps_cpu_override();
+        tbo[i + 1] = { nullptr, nullptr };
         params.moe_cache_size = 0;
         const bool ok = measure(m);
         params.moe_cache_size = size_user;

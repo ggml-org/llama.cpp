@@ -125,4 +125,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                   common_fit_loaded * loaded,
+                               bool * has_expert_override,
                      ggml_log_level   log_level); // log_level goes last
