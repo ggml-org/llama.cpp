@@ -119,15 +119,23 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q1_0)
-// 16-bit loads: 8-bit SSBO access is not available everywhere (e.g. Turnip on Adreno 6xx)
+// USE_PACKED16: 16-bit loads for devices without 8-bit storage
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+#if defined(USE_PACKED16)
     const uint bits = uint(data_a_packed16[a_offset + ib].qs[iqs / 16u]) >> (iqs % 16u);
+#else
+    const uint bits = uint(data_a[a_offset + ib].qs[iqs / 8u]) >> (iqs % 8u);
+#endif
     return vec2(
         (bits & 1u) != 0u ? 1.0f : -1.0f,
         (bits & 2u) != 0u ? 1.0f : -1.0f);
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+#if defined(USE_PACKED16)
     const uint bits = uint(data_a_packed16[a_offset + ib].qs[iqs / 16u]) >> (iqs % 16u);
+#else
+    const uint bits = uint(data_a[a_offset + ib].qs[iqs / 8u]) >> (iqs % 8u);
+#endif
     return vec4(
         (bits & 1u) != 0u ? 1.0f : -1.0f,
         (bits & 2u) != 0u ? 1.0f : -1.0f,
