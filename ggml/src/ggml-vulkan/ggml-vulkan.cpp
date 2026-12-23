@@ -2249,7 +2249,8 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 
 static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT, bool is_int = false) {
     if (device->architecture == AMD_GCN) {
-        if (device->driver_id != vk::DriverId::eMesaRadv) {
+        // Without fp16 (Polaris) the large tile is much slower at common model sizes.
+        if (device->driver_id != vk::DriverId::eMesaRadv || !device->fp16) {
             return false;
         }
         // Select types by net prefill gain on RADV/Vega 20.
