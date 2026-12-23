@@ -4012,8 +4012,9 @@ class tinyBLAS_PPC {
             i = (cols >> 3);
             if (i > 0) {
                 do {
-                    for (int it = 0; it < 4; it++)
+                    for (int it = 0; it < 4; it++) {
                         load_8(aoffsets[it], c1[it], c2[it]);
+                    }
                     vector_permute_store_4(c1, boffset);
                     vector_permute_store_4(c2, boffset + 16);
                     for (int it = 0; it < 4; it++)
