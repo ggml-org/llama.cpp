@@ -112,10 +112,13 @@ python scripts/muse-glimmer/repack_tq1_0.py \
   --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
 ```
 
-Every trit and FP16 scale is preserved and checked per chunk. Use `--dry-run`
-to inspect the size and tensor changes, or `--file-type` to override the output
-metadata. The fork's `llama-quantize` also accepts `TQ1_58` and
-`TQ1_58_HYBRID` directly.
+Every trit and FP16 scale is preserved and checked per chunk. `--jobs` controls
+parallel tensor conversion (default `min(8, CPU count)`), and other tensor types
+in the GGUF are sized with the gguf-py quantization table so mixed-type files
+repack as well. Use `--dry-run` to inspect the size and tensor changes, or
+`--file-type` to override the output metadata. The fork's `llama-quantize` also
+accepts `TQ1_58` and `TQ1_58_HYBRID` directly, and uses the imatrix weights for
+the TQ1_58 scale calibration when `--imatrix` is supplied.
 
 ## Windows quick start
 

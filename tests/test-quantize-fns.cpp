@@ -597,6 +597,27 @@ static int test_tq1_58_roundtrip(bool verbose) {
     return failed;
 }
 
+static int test_tq1_58_imatrix(bool verbose) {
+    const auto * qfns = ggml_get_type_traits(GGML_TYPE_TQ1_58);
+    std::vector<float> x(256, 0.1f);
+    x[0] = 1.0f;
+    std::vector<float> w(256, 0.0f);
+    w[0] = 1.0f;
+    std::vector<uint8_t> q0(ggml_row_size(GGML_TYPE_TQ1_58, 256));
+    std::vector<uint8_t> q1(q0.size());
+    ggml_quantize_init(GGML_TYPE_TQ1_58);
+    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q0.data(), 0, 1, 256, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_TQ1_58, x.data(), q1.data(), 0, 1, 256, w.data());
+    std::vector<float> y0(256), y1(256);
+    qfns->to_float(q0.data(), y0.data(), 256);
+    qfns->to_float(q1.data(), y1.data(), 256);
+    const bool failed = std::fabs(y1[0] - 1.0f) > 1e-4f || std::fabs(y1[1]) > 1e-4f || std::fabs(y0[1] - 0.1f) > 1e-2f;
+    if (failed || verbose) {
+        printf("%5s imatrix weighting:             %s (weighted %f/%f, unweighted %f)\n", ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed], y1[0], y1[1], y0[1]);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -623,6 +644,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
     num_failed += test_tq1_58_roundtrip(verbose);
+    num_failed += test_tq1_58_imatrix(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

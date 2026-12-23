@@ -13,6 +13,7 @@ standard TQ1_0 type. Use --to tq1_58 for the reverse conversion.
 """
 
 import argparse
+import concurrent.futures
 import importlib.util
 import os
 import struct
@@ -40,12 +41,15 @@ TQ1_58_LAYOUT = ("GGML_TYPE_TQ1_58 (144); dims [K, N]; block size 256; 53-byte b
 POW3_5 = np.array([1, 3, 9, 27, 81], dtype=np.uint16)
 POW3_4 = np.array([1, 3, 9, 27], dtype=np.uint16)
 
+_GGUF_QUANT_SIZES = None
+
 
 def log(msg):
     print(msg, flush=True)
 
 
 def nbytes_for(dims, tt):
+    global _GGUF_QUANT_SIZES
     numel = 1
     for d in dims:
         numel *= int(d)
@@ -70,6 +74,21 @@ def nbytes_for(dims, tt):
     if tt == TQ1_58:
         assert numel % 256 == 0
         return numel // 256 * 53
+    if _GGUF_QUANT_SIZES is None:
+        try:
+            gguf_py = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", "gguf-py"))
+            if os.path.isdir(gguf_py) and gguf_py not in sys.path:
+                sys.path.insert(0, gguf_py)
+            from gguf.constants import GGML_QUANT_SIZES
+            _GGUF_QUANT_SIZES = {int(k): v for k, v in GGML_QUANT_SIZES.items()}
+        except Exception:
+            _GGUF_QUANT_SIZES = {}
+    sizes = _GGUF_QUANT_SIZES.get(int(tt))
+    if sizes is not None:
+        block_size, type_size = sizes
+        if numel % block_size != 0:
+            raise ValueError(f"tensor shape {dims} is not divisible by type {tt} block size {block_size}")
+        return numel // block_size * type_size
     raise ValueError(f"unsupported tensor type {tt}")
 
 
@@ -160,7 +179,52 @@ def read_header(path):
     raise RuntimeError("GGUF header is larger than 256 MiB")
 
 
-def convert(src, dst, to_type, file_type="auto", verify=True, dry_run=False):
+_worker_fi = None
+_worker_fo = None
+
+
+def _init_worker(src, dst):
+    global _worker_fi, _worker_fo
+    _worker_fi = open(src, "rb")
+    _worker_fo = open(dst, "r+b")
+
+
+def _process_tensor(task):
+    name, old_off, new_off, dims, tt, new_tt, verify = task
+    fi = _worker_fi
+    fo = _worker_fo
+    n_old = nbytes_for(dims, tt)
+    n_new = nbytes_for(dims, new_tt)
+    fo.seek(new_off)
+    if tt == new_tt:
+        fi.seek(old_off)
+        left = n_old
+        while left > 0:
+            buf = fi.read(min(16 << 20, left))
+            if not buf:
+                raise EOFError(f"unexpected EOF in {name}")
+            fo.write(buf)
+            left -= len(buf)
+        return name, tt, new_tt
+    src_bs = 53 if tt == TQ1_58 else 54
+    dst_bs = 54 if tt == TQ1_58 else 53
+    n_blocks = n_old // src_bs
+    assert n_blocks * src_bs == n_old and n_blocks * dst_bs == n_new
+    fi.seek(old_off)
+    done = 0
+    while done < n_blocks:
+        nb = min(65536, n_blocks - done)
+        raw = fi.read(nb * src_bs)
+        if len(raw) != nb * src_bs:
+            raise EOFError(f"unexpected EOF in {name}")
+        blocks = np.frombuffer(raw, dtype=np.uint8).reshape(nb, src_bs)
+        out = convert_blocks(blocks, tt, new_tt, verify=verify)
+        fo.write(out.tobytes())
+        done += nb
+    return name, tt, new_tt
+
+
+def convert(src, dst, to_type, file_type="auto", verify=True, dry_run=False, jobs=1):
     t0 = time.time()
     hdr = read_header(src)
     if hdr["version"] != 3:
@@ -239,47 +303,32 @@ def convert(src, dst, to_type, file_type="auto", verify=True, dry_run=False):
     if os.path.exists(dst) and os.path.getsize(dst) != 0:
         raise FileExistsError(f"output already exists: {dst}")
 
-    chunk_blocks = 65536
-    copy_chunk = 16 << 20
-    with open(src, "rb") as fi, open(dst, "wb") as fo:
+    with open(dst, "wb") as fo:
         fo.write(header)
         fo.write(b"\x00" * (data_start - len(header)))
-        for idx, inf in enumerate(infos):
-            tt = inf["old_type"]
-            new_tt = inf["type"]
-            old_off = old_data_start + inf["old_offset"]
-            new_off = data_start + inf["offset"]
-            n_old = nbytes_for(inf["dims"], tt)
-            n_new = nbytes_for(inf["dims"], new_tt)
-            fo.seek(new_off)
-            if tt == new_tt:
-                fi.seek(old_off)
-                left = n_old
-                while left > 0:
-                    buf = fi.read(min(copy_chunk, left))
-                    if not buf:
-                        raise EOFError(f"unexpected EOF in {inf['name']}")
-                    fo.write(buf)
-                    left -= len(buf)
-            else:
-                src_bs = 53 if tt == TQ1_58 else 54
-                dst_bs = 54 if tt == TQ1_58 else 53
-                n_blocks = n_old // src_bs
-                assert n_blocks * src_bs == n_old and n_blocks * dst_bs == n_new
-                fi.seek(old_off)
-                done = 0
-                while done < n_blocks:
-                    nb = min(chunk_blocks, n_blocks - done)
-                    raw = fi.read(nb * src_bs)
-                    if len(raw) != nb * src_bs:
-                        raise EOFError(f"unexpected EOF in {inf['name']}")
-                    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(nb, src_bs)
-                    out = convert_blocks(blocks, tt, new_tt, verify=verify)
-                    fo.write(out.tobytes())
-                    done += nb
-            if idx % 100 == 0 or idx + 1 == len(infos):
-                log(f"  [{idx + 1}/{len(infos)}] {inf['name']} ({tt} -> {new_tt})")
         fo.truncate(total_size)
+
+    tasks = [
+        (inf["name"], old_data_start + inf["old_offset"], data_start + inf["offset"],
+         inf["dims"], inf["old_type"], inf["type"], verify)
+        for inf in infos
+    ]
+    if jobs > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=jobs, initializer=_init_worker, initargs=(src, dst)) as ex:
+            for idx, (name, tt, new_tt) in enumerate(ex.map(_process_tensor, tasks, chunksize=1)):
+                if idx % 100 == 0 or idx + 1 == len(tasks):
+                    log(f"  [{idx + 1}/{len(tasks)}] {name} ({tt} -> {new_tt})")
+    else:
+        _init_worker(src, dst)
+        try:
+            for idx, task in enumerate(tasks):
+                name, tt, new_tt = _process_tensor(task)
+                if idx % 100 == 0 or idx + 1 == len(tasks):
+                    log(f"  [{idx + 1}/{len(tasks)}] {name} ({tt} -> {new_tt})")
+        finally:
+            _worker_fi.close()
+            _worker_fo.close()
+    with open(dst, "r+b") as fo:
         fo.flush()
         os.fsync(fo.fileno())
 
@@ -299,8 +348,11 @@ def main():
                         help="general.file_type metadata in the output (default: auto)")
     parser.add_argument("--no-verify", action="store_true", help="skip per-chunk trit/scale round-trip verification")
     parser.add_argument("--dry-run", action="store_true", help="print the repack plan without writing")
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                        help="parallel tensor conversion workers (default: min(8, CPU count))")
     args = parser.parse_args()
-    convert(args.src, args.dst, args.to, args.file_type, verify=not args.no_verify, dry_run=args.dry_run)
+    convert(args.src, args.dst, args.to, args.file_type, verify=not args.no_verify, dry_run=args.dry_run,
+            jobs=max(1, args.jobs))
 
 
 if __name__ == "__main__":

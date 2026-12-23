@@ -15,10 +15,14 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
 
 ## Implemented backends
 
-- CPU: dequantize_row_tq1_58, quantize_row_tq1_58_ref, and
-  ggml_vec_dot_tq1_58_q8_0. The vec_dot keeps weights in packed base-3/base-81
-  form and uses a per-thread activation LUT (81 ternary dot products per group
-  of 4 activations), so no trit array is unpacked.
+- CPU: dequantize_row_tq1_58, quantize_row_tq1_58_ref, and a shared TQ1_0
+  row-shadow cache. Each TQ1_58 row is converted once to TQ1_0 (54-byte blocks)
+  and then evaluated with the standard AVX2/AVX-512 TQ1_0 q8_K vec_dot. The
+  cache is shared across threads and keyed by row pointer plus a block
+  signature, and uses about 4.4 GB extra RAM for the pure model. CPU text-only
+  generation improved from about 0.54 tok/s with the old direct LUT path to
+  3.57 tok/s on 32 threads. The original
+  ggml_vec_dot_tq1_58_q8_0 LUT path remains available for direct q8_0 callers.
 - CUDA/HIP (shared ggml-cuda sources): dequantize_tq1_58 for the
   conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and a lazy device-side
   TQ1_58 -> TQ2_0 shadow conversion. TQ2_0 stores the exact ternary values
@@ -61,8 +65,16 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   up block, so the two weights share the q8_1 loads and form one contiguous
   device stream. The pair shadow stores the same exact trits and FP16 scales as
   the per-tensor TQ2_0 shadows; prompt processing still uses the per-tensor
-  shadows, so both can coexist (about 3.56 GiB extra device memory for the 52
-  gate/up pairs).
+  shadows, so both can coexist (about 3.13 GB extra device memory for the 52
+  gate/up pairs at 58 bytes per block).
+- Compact base-81 decode shadow: the dedicated single-token gate/up and
+  single-output kernels read a 58-byte shadow block (56 bytes of 64 seven-bit
+  base-81 codes plus the FP16 scale) instead of the 66-byte TQ2_0 shadow. Each
+  lane decodes eight codes with a shared 81-entry LUT and dp4a. In balanced
+  alternating A/B runs on the pure text model, the old TQ2_0 shadow measured
+  21.76, 20.98, 21.40 and 21.68 t/s while the base-81 shadow measured 23.11,
+  22.69, 23.16 and 22.79 t/s, about +6.9% TG. Prompt processing still uses the
+  TQ2_0 MMQ shadow, and greedy 16-token output matched the old build.
 - Attention Q/gate fusion: the Muse Glimmer graph places the gate projection
   next to Q for all layers except the last, and a dedicated RDNA3.5 MMVQ kernel
   computes both Q4_1 projections in one launch with one q8_1 activation load.
@@ -285,9 +297,12 @@ Q4_K GGUF. Two QAT scale passes were added using 2,048 WikiText-2 train tokens
 collected from the official Q4_K model:
 
 - Pure ternary QAT: initialize scales with an imatrix-weighted ternary
-  least-squares solution, then run 30 steps per layer of scale-only QAT with
-  fixed trits, minimizing MSE against the official Q4_K FFN output. PPL is
-  19.38 +/- 0.59 and mean KLD vs official logits is 1.325 +/- 0.016.
+  least-squares solution, then run 60 steps per layer of scale-only QAT with
+  cosine LR, gradient clipping and 6,144 train tokens (2,048 validation tokens),
+  minimizing MSE against the official Q4_K FFN output. Trits stay fixed during
+  training and are recomputed only when validation MSE improves. PPL is
+  16.93 +/- 0.51 and mean KLD vs official logits is 1.178 +/- 0.015, down from
+  19.38 +/- 0.59 and 1.325 +/- 0.016 for the 30-step run.
 - Hybrid QAT: keep `gate_proj` and `up_proj` ternary and fix `down_proj` to the
   exact source INT4 (GGUF Q4_1). Run 40 steps per layer of gate/up scale-only
   QAT against the same target. PPL is 9.88 +/- 0.29 and mean KLD is
@@ -330,7 +345,9 @@ TQ1_0 layout and back without changing any trit or FP16 scale. Both types use
 256-weight blocks with one FP16 scale; only the byte packing differs. The script
 rewrites GGUF offsets and sizes in a streaming pass, updates `general.file_type`
 and the Muse Glimmer layout metadata, and verifies the trit and scale round trip
-for every chunk.
+for every chunk. Other tensor types are sized with the gguf-py quantization
+table, so mixed-type GGUFs repack as well, and `--jobs` parallelizes conversion
+across tensor workers.
 
     python scripts/muse-glimmer/repack_tq1_0.py \
       --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf \
@@ -347,8 +364,10 @@ payload grows by 80,990,208 bytes and the GGUF file grows from 8,761,160,864 to
 `tq1_58_hybrid` are also available, and `--dry-run` prints the plan without
 writing.
 
-Verification on this machine: converting the pure text GGUF took 284.5 s with
-per-chunk verification. The fork produced identical greedy 16-token output from
+Verification on this machine: converting the pure text GGUF took 284.5 s
+sequentially, 146.1 s with `--jobs 8` in the first comparison, and 106.5 s for
+the regenerated v2 file; the parallel outputs were byte-identical to the
+sequential SHA-256 (`58c22c77...`) with per-chunk verification. The fork produced identical greedy 16-token output from
 the TQ1_58 original and the TQ1_0 repack. The repacked file also loaded and ran
 on an unmodified upstream llama.cpp build at base commit b580dc1 (CPU, text-only
 model), producing the same tokens. On the fork, llama-bench tg64 with FP4 KV and
@@ -372,8 +391,11 @@ Tooling notes:
 - `llama-quantize` accepts `TQ1_58` (ternary gate/up/down, Q4_1 elsewhere) and
   `TQ1_58_HYBRID` (ternary gate/up, Q4_1 down and elsewhere). Without `--pure`,
   both reproduce the published tensor layout; `--pure` quantizes all eligible
-  tensors to the selected type. The model loader also recognizes TQ1_58 when
-  guessing a missing file type.
+  tensors to the selected type. When `--imatrix` is supplied, the TQ1_58 scale
+  calibration uses the per-row imatrix weights for its weighted mean-absolute
+  initialization and iterative refinement; output without an imatrix is
+  unchanged. The model loader also recognizes TQ1_58 when guessing a missing
+  file type.
 - gguf-py exposes `GGMLQuantizationType.FP4 = 145` and the TQ1_58 file types
   144/145. Its TQ1_58 quantizer matches the C reference byte-for-byte, and its
   FP4 quantizer/dequantizer matches the C E2M1 block layout.
@@ -383,6 +405,10 @@ Tooling notes:
 - The CUDA/HIP TQ1 -> TQ2_0 shadow cache is keyed by device, address, size and
   type, and entries are freed when the owning device buffer is released. This
   avoids stale shadows when a model is reloaded or buffers reuse an address.
+- Vulkan compatibility was verified on the Radeon 8060S: the TQ1_0 repack runs
+  on the Vulkan backend (about 7.6 tok/s in a short run), while the TQ1_58 file
+  falls back to CPU for the ternary FFN (about 1.5 tok/s). Metal and NVIDIA
+  CUDA compilation/execution remain to be checked on their respective systems.
 
 ## License and attribution
 

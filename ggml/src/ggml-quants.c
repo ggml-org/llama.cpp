@@ -2717,32 +2717,55 @@ size_t quantize_fp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, i
     return nrow * row_size;
 }
 
-void quantize_row_tq1_58_ref(const float * GGML_RESTRICT x, block_tq1_58 * GGML_RESTRICT y, int64_t k) {
+static void quantize_row_tq1_58_ref_impl(const float * GGML_RESTRICT x, block_tq1_58 * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT weights) {
     assert(k % QK_TQ1_58 == 0);
     const int64_t nb = k / QK_TQ1_58;
 
     for (int64_t i = 0; i < nb; ++i) {
         float alpha = 0.0f;
-        for (int j = 0; j < QK_TQ1_58; ++j) {
-            alpha += fabsf(x[j]);
+        bool weighted = weights != NULL;
+        if (weighted) {
+            float wsum = 0.0f;
+            for (int j = 0; j < QK_TQ1_58; ++j) {
+                const float w = weights[j] > 0.0f ? weights[j] : 0.0f;
+                alpha += w * fabsf(x[j]);
+                wsum += w;
+            }
+            if (wsum > 0.0f) {
+                alpha /= wsum;
+            } else {
+                weighted = false;
+                alpha = 0.0f;
+            }
         }
-        alpha /= (float) QK_TQ1_58;
+        if (!weighted) {
+            for (int j = 0; j < QK_TQ1_58; ++j) {
+                alpha += fabsf(x[j]);
+            }
+            alpha /= (float) QK_TQ1_58;
+        }
 
         int8_t q[QK_TQ1_58];
         for (int iter = 0; iter < 3 && alpha > 0.0f; ++iter) {
             const float inv = 1.0f / alpha;
             float sum = 0.0f;
-            int cnt = 0;
+            float cnt = 0.0f;
             for (int j = 0; j < QK_TQ1_58; ++j) {
                 int t = (int) lroundf(x[j] * inv);
                 t = MAX(-1, MIN(1, t));
                 q[j] = (int8_t) t;
                 if (t != 0) {
-                    sum += fabsf(x[j]);
-                    ++cnt;
+                    if (weighted) {
+                        const float w = weights[j] > 0.0f ? weights[j] : 0.0f;
+                        sum += w * fabsf(x[j]);
+                        cnt += w;
+                    } else {
+                        sum += fabsf(x[j]);
+                        cnt += 1.0f;
+                    }
                 }
             }
-            alpha = cnt > 0 ? sum / (float) cnt : 0.0f;
+            alpha = cnt > 0.0f ? sum / cnt : 0.0f;
         }
 
         const ggml_half d16 = GGML_FP32_TO_FP16(alpha);
@@ -2762,7 +2785,14 @@ void quantize_row_tq1_58_ref(const float * GGML_RESTRICT x, block_tq1_58 * GGML_
         }
         tq1_58_encode_block(codes, d16, &y[i]);
         x += QK_TQ1_58;
+        if (weights != NULL) {
+            weights += QK_TQ1_58;
+        }
     }
+}
+
+void quantize_row_tq1_58_ref(const float * GGML_RESTRICT x, block_tq1_58 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq1_58_ref_impl(x, y, k, NULL);
 }
 
 void dequantize_row_tq1_58(const block_tq1_58 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -2781,11 +2811,10 @@ void dequantize_row_tq1_58(const block_tq1_58 * GGML_RESTRICT x, float * GGML_RE
 }
 
 size_t quantize_tq1_58(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void)quant_weights;
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_58, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_tq1_58_ref(src, (block_tq1_58 *)qrow, n_per_row);
+        quantize_row_tq1_58_ref_impl(src, (block_tq1_58 *)qrow, n_per_row, quant_weights ? quant_weights + row * n_per_row : NULL);
         src  += n_per_row;
         qrow += row_size;
     }

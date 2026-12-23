@@ -46,3 +46,10 @@ def test_tq1_58_tq1_0_lossless_gguf_roundtrip(tmp_path):
     assert reader2.fields["general.file_type"].contents() == 144
     assert reader2.tensors[0].tensor_type == GGMLQuantizationType.TQ1_58
     np.testing.assert_array_equal(np.asarray(reader2.tensors[0].data).reshape(source_payload.shape), source_payload)
+
+
+def test_repacker_uses_gguf_quant_sizes():
+    repack = load_repacker()
+    assert repack.nbytes_for([256], 12) == 144  # Q4_K
+    assert repack.nbytes_for([256], 14) == 210  # Q6_K
+    assert repack.nbytes_for([32], 8) == 34  # Q8_0
