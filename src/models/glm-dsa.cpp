@@ -539,15 +539,13 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                     // A position in both banks contributes twice with different keys and values.
                     ggml_tensor * base = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, visit - width);
                     ggml_tensor * window = swa->mctx->get_k(ctx0, il);
-                    ggml_tensor * mask = build_attn_select_k(base, inp_attn_dsa->get_mask_mla(), top_k, il);
-                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
                     ggml_tensor * k = ggml_concat(ctx0, base, window, 2);
                     ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3],
                             k->nb[1], k->nb[2], k->nb[3], 0);
-                    const int64_t n_window = cparams.causal_attn ? std::min<int64_t>(window->ne[2], hparams.n_swa) : window->ne[2];
-                    const int64_t n_kv_max = top_k->ne[0] + n_window;
+                    ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
+                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
                     cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
-                            model.layers[il].wv_b, n_kv_max, kq_scale, il);
+                            model.layers[il].wv_b, 0, kq_scale, il);
                     cur = build_lora_mm(model.layers[il].wo, cur);
                 } else {
                     cur = build_attn(inp_attn_dsa,
