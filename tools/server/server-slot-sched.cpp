@@ -13,6 +13,12 @@
 #include <iterator>
 #include <regex>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
+
 //
 // server_prompt
 //
@@ -380,6 +386,16 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     const fs::path path     = dir / name;
     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+
+#if !defined(_WIN32)
+    // owner-only before any data is written, the stream and the rename keep the mode
+    const int fd = open(path_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        SRV_ERR("failed to create '%s': %s\n", path_tmp.string().c_str(), strerror(errno));
+        return false;
+    }
+    close(fd);
+#endif
 
     std::error_code ec;
     {

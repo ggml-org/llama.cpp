@@ -268,6 +268,10 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+#if !defined(_WIN32)
+        const auto perms = fs::status(dir / disk.get_entries().front().name).permissions();
+        t.assert_true("file is owner-only", perms == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
     }
 
     {
@@ -489,6 +493,22 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
         t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
     }
+
+#if !defined(_WIN32)
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before symlink", disk.save(state));
+        const auto path   = dir / disk.get_entries().front().name;
+        const auto target = dir / "target";
+        fs::remove(path);
+        fs::create_symlink(target, path.string() + ".tmp");
+        t.assert_true("symlink, not saved", !disk.save(state));
+        t.assert_true("symlink, not followed", !fs::exists(target));
+        t.assert_true("symlink, no file", !fs::exists(path));
+    }
+#endif
 
     {
         fs::remove_all(dir);
