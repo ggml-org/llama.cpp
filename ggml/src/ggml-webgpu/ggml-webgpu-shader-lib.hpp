@@ -745,6 +745,12 @@ struct ggml_webgpu_flash_attn_decisions {
     uint32_t wg_size       = 0;
 };
 
+inline bool ggml_webgpu_check_vec4_aligned(const ggml_tensor * t) {
+    const size_t vec4_size = 4 * ggml_type_size(t->type);
+    return t->view_offs % vec4_size == 0 && t->nb[1] % vec4_size == 0 && t->nb[2] % vec4_size == 0 &&
+           t->nb[3] % vec4_size == 0;
+}
+
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH = 4u;
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE       = 4u;
 
@@ -2365,7 +2371,9 @@ class ggml_webgpu_shader_lib {
         key.src0_type                            = context.src0->type;
         key.src1_type                            = context.src1->type;
         key.vectorized  = (context.src0->ne[0] % 4 == 0 &&
-                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
+                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+                           ggml_webgpu_check_vec4_aligned(context.src0) &&
+                           ggml_webgpu_check_vec4_aligned(context.src1)) ?
                               1 :
                               0;
         key.num_cols    = context.dst->ne[1];
@@ -2564,7 +2572,9 @@ class ggml_webgpu_shader_lib {
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
         key.vectorized          = (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
-                                   (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
+                                   (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16) &&
+                                   ggml_webgpu_check_vec4_aligned(context.src0) &&
+                                   ggml_webgpu_check_vec4_aligned(context.src1)) ?
                                       1 :
                                       0;
         key.use_subgroup_matrix = context.supports_subgroup_matrix;
