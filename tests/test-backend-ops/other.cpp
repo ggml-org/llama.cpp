@@ -1483,20 +1483,30 @@ struct test_silu_back : public test_case {
 struct test_sigmoid_back : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const bool offset_views;
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return offset_views ? VARS_TO_STR3(type, ne, offset_views) : VARS_TO_STR2(type, ne);
     }
 
     test_sigmoid_back(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {64, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {64, 5, 4, 3}, bool offset_views = false)
+        : type(type), ne(ne), offset_views(offset_views) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        auto make_src = [&](int offset) {
+            if (!offset_views) {
+                return ggml_new_tensor(ctx, type, 4, ne.data());
+            }
+            auto * base = ggml_new_tensor_1d(ctx, type, ne[0] * ne[1] * ne[2] * ne[3] + offset);
+            const size_t nb1 = ggml_row_size(type, ne[0]);
+            return ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3],
+                               nb1, nb1 * ne[1], nb1 * ne[1] * ne[2], offset * ggml_type_size(type));
+        };
+        ggml_tensor * a = make_src(1);
         ggml_set_name(a, "a");
 
-        ggml_tensor * grad = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * grad = make_src(3);
         ggml_set_name(grad, "grad");
 
         ggml_tensor * out = ggml_sigmoid_back(ctx, a, grad);
@@ -4530,6 +4540,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_scale(GGML_TYPE_F16, {10, 10, 10, 10}, 2.0f, 1.0f, false, 1));
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());
+    test_cases.emplace_back(new test_sigmoid_back(GGML_TYPE_F32, {517, 3, 2, 1}));
+    test_cases.emplace_back(new test_sigmoid_back(GGML_TYPE_F32, {513, 8, 8, 9}));
+    test_cases.emplace_back(new test_sigmoid_back(GGML_TYPE_F32, {517, 3, 2, 1}, true));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
@@ -5141,6 +5154,7 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // LEAKY_RELU at FFN activation width, for direct comparison with RELU
     for (int64_t n_tokens : {512, 2048}) {
         test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }, 0.1f));
+        test_cases.emplace_back(new test_sigmoid_back(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }));
     }
 
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {4096, 1, 1, 1}, {1,   1, 1, 1}));
