@@ -3061,6 +3061,12 @@ static void test_object_methods(testing & t) {
         "A=1 B=2 a=1 b=2 c=3 "
     );
 
+    test_template(t, "dictsort non-string keys",
+        "{% for k, v in {10: true, 2: true}|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        json::object(),
+        "2=True 10=True "
+    );
+
     test_template(t, "object|tojson",
         "{{ obj|tojson }}",
         {{"obj", {{"name", "test"}, {"value", 42}}}},
