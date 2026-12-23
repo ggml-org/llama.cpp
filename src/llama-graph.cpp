@@ -3316,7 +3316,8 @@ static ggml_tensor * gather_kv_rows(ggml_context * ctx0, ggml_tensor * t, ggml_t
 
 // Select the first pass before joining it with the local window. Batched queries can select different rows.
 ggml_tensor * llm_graph_context::build_attn_select_k(ggml_tensor *& k, ggml_tensor * mask, ggml_tensor * top_k, int il) const {
-    if (n_tokens != 1 || k->ne[3] != 1 || top_k->ne[0] >= k->ne[2] ||
+    // Keep the same graph topology as sequences enter and leave the batch.
+    if (cparams.n_seq_max > 1 || n_tokens != 1 || k->ne[3] != 1 || top_k->ne[0] >= k->ne[2] ||
             k->nb[2] % sizeof(float) != 0 || k->nb[2] != ggml_row_size(k->type, k->ne[0]*k->ne[1])) {
         return build_top_k_mask(mask, top_k, il);
     }
