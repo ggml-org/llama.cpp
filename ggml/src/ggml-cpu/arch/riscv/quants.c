@@ -2022,7 +2022,7 @@ static NOINLINE void ggml_vec_dot_q4_K_q8_K_vl256(int n, float * GGML_RESTRICT s
         int32_t sum_1 = 0;
         int32_t sum_2 = 0;
 
-        vint16m1_t vzero = __riscv_vmv_v_x_i16m1(0, 1);
+        vint32m1_t vzero = __riscv_vmv_v_x_i32m1(0, 1);
 
         for (int j = 0; j < QK_K/64; ++j) {
             // load Q4
@@ -2032,17 +2032,17 @@ static NOINLINE void ggml_vec_dot_q4_K_q8_K_vl256(int n, float * GGML_RESTRICT s
             vint8m1_t  q8_0 = __riscv_vle8_v_i8m1(q8, vl);
             vint8m1_t  q4_0 = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q4_x, 0x0F, vl));
             vint16m2_t qv_0 = __riscv_vwmul_vv_i16m2(q4_0, q8_0, vl);
-            vint16m1_t vs_0 = __riscv_vredsum_vs_i16m2_i16m1(qv_0, vzero, vl);
+            vint32m1_t vs_0 = __riscv_vwredsum_vs_i16m2_i32m1(qv_0, vzero, vl);
 
-            sum_1 += __riscv_vmv_x_s_i16m1_i16(vs_0) * scales[2*j+0];
+            sum_1 += __riscv_vmv_x_s_i32m1_i32(vs_0) * scales[2*j+0];
 
             // load Q8 and multiply it with upper Q4 nibble
             vint8m1_t  q8_1 = __riscv_vle8_v_i8m1(q8+32, vl);
             vint8m1_t  q4_1 = __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q4_x, 0x04, vl));
             vint16m2_t qv_1 = __riscv_vwmul_vv_i16m2(q4_1, q8_1, vl);
-            vint16m1_t vs_1 = __riscv_vredsum_vs_i16m2_i16m1(qv_1, vzero, vl);
+            vint32m1_t vs_1 = __riscv_vwredsum_vs_i16m2_i32m1(qv_1, vzero, vl);
 
-            sum_2 += __riscv_vmv_x_s_i16m1_i16(vs_1) * scales[2*j+1];
+            sum_2 += __riscv_vmv_x_s_i32m1_i32(vs_1) * scales[2*j+1];
 
             q4 += 32;    q8 += 64;
 
