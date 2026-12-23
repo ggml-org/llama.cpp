@@ -1801,6 +1801,21 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         case GGML_TYPE_F16:
                         case GGML_TYPE_F32:
                             return true;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0: {
+                            // whole blocks from contiguous source rows into a contiguous destination
+                            const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                            // a whole q4_0 tensor uploaded with set_tensor has the Adreno weight layout, which ggml_cl_cpy cannot write
+                            if (op->type == GGML_TYPE_Q4_0 && ggml_cl_is_q4_0_soa(dst)) {
+                                const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+                                if (use_adreno_kernels(backend_ctx, base) || use_adreno_moe_kernels(backend_ctx, base)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            return op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous(dst);
+                        }
                         default:
                             return false;
                     }

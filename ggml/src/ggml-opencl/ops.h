@@ -210,6 +210,8 @@ struct ggml_opencl_cpy_kernels {
     cl_kernel kernel_cpy_i32_f32;
     cl_kernel kernel_cpy_f32_i32;
     cl_kernel kernel_cpy_f32_f32_flat;
+    cl_kernel kernel_cpy_f32_q8_0;
+    cl_kernel kernel_cpy_f32_q4_0;
 };
 
 struct ggml_opencl_solve_tri_kernels {
