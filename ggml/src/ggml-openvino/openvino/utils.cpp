@@ -1420,12 +1420,16 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                         }
                     }
                     if (contiguous_when_sorted) {
-                        auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
+                        // Static prefill and decode can change the token count. Keep the captured shape only
+                        // when it still fits the input, e.g. after a row selection that removed the padding.
+                        const bool keep_captured = is_static && current.get_partial_shape().is_static() &&
+                                                   ov::shape_size(current.get_shape()) == view_elems;
+                        const auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
                         std::vector<int64_t> sorted_pattern(ndims);
                         std::vector<int64_t> inv_order(ndims);
                         for (size_t k = 0; k < ndims; ++k) {
-                            sorted_pattern[k] =
-                                is_static ? static_cast<int64_t>(view_ggml_shape[order[k]]) : base_pattern[order[k]];
+                            sorted_pattern[k] = keep_captured ? static_cast<int64_t>(view_ggml_shape[order[k]]) :
+                                                                base_pattern[order[k]];
                             inv_order[order[k]] = static_cast<int64_t>(k);
                         }
                         auto reshaped = std::make_shared<ov::op::v1::Reshape>(
