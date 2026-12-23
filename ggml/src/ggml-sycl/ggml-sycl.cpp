@@ -4216,11 +4216,11 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                || src0->type == GGML_TYPE_BF16
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+#else
+    GGML_ASSERT(src0->type == GGML_TYPE_F16);
 #endif
-    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
     GGML_ASSERT(src1->ne[3] == 1);
@@ -8151,15 +8151,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_ROPE_BACK:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_IM2COL:
-            return ((op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
-#ifdef GGML_SYCL_HAS_BF16
-                     || op->type == GGML_TYPE_BF16
-#endif
-                     ) &&
-                    op->src[1]->type == GGML_TYPE_F32);
         case GGML_OP_IM2COL_3D:
         case GGML_OP_UPSCALE:
-            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+            return true;
         case GGML_OP_COL2IM_1D:
             return ggml_is_contiguous(op->src[0]) &&
                    (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
