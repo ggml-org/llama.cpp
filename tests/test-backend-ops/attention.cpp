@@ -532,6 +532,26 @@ struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
     }
 };
 
+struct test_flash_attn_ext_accum : public test_flash_attn_ext {
+    test_flash_attn_ext_accum() : test_flash_attn_ext(64, 64, 1, {8, 1}, 1024, 512, false) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",accum=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k"), 0.0f, 0.0f);
+
+        // With uniform attention, the small terms must survive cancellation of the large terms.
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        constexpr float values[] = { 1.0f, 1.0f/4096, -1.0f, 1.0f/4096 };
+        std::vector<ggml_fp16_t> data(ggml_nelements(v));
+        for (int64_t i = 0; i < kv; ++i) {
+            std::fill_n(data.data() + i*hsv, hsv, ggml_fp32_to_fp16(values[(i/64) % 4]));
+        }
+        ggml_backend_tensor_set(v, data.data(), 0, ggml_nbytes(v));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -1638,6 +1658,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
+    test_cases.emplace_back(new test_flash_attn_ext_accum());
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
