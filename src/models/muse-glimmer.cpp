@@ -90,8 +90,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
 
-            // Compute the attention gate projection next to Q for all layers except the last
-            // (the last layer slices attn_inp with inp_out_ids before its gate projection).
+            // Compute the attention gate projection next to Q for all layers except the last.
             ggml_tensor * gate = nullptr;
             if (il < n_layer - 1) {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);

@@ -2598,9 +2598,7 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
-// ====================== Ternary base-3, group 256 (TQ1_58)
-// 256 trits are stored as a 51-byte little-endian base-3 integer plus a fp16 scale.
-// See block_tq1_58 in ggml-common.h and the Muse Glimmer 1.58-bit quantization spec.
+// ====================== Ternary base-3, group 256 (TQ1_58): 256 trits stored as a 51-byte little-endian base-3 integer plus a fp16 scale; see block_tq1_58 in ggml-common.h.
 
 static void tq1_58_decode_block(const block_tq1_58 * GGML_RESTRICT blk, int8_t * GGML_RESTRICT out) {
     uint32_t limbs[13];

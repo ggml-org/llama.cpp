@@ -744,8 +744,7 @@ static __device__ __forceinline__ void vec_dot_tq1_0_q8_1_2rows_2weights(
     out1b = (float) bq1b->d * (tq1_0_weight_dot8(bq1b, iqs, act) - y_bias);
 }
 
-// TQ1_58: 256 trits packed as a 51-byte little-endian base-3 integer + fp16 scale.
-// Decode one 53-byte block into 256 signed trits in {-1, 0, +1}.
+// TQ1_58: 256 trits packed as a 51-byte little-endian base-3 integer plus a fp16 scale; decode one 53-byte block into 256 signed trits in {-1, 0, +1}.
 static __device__ __forceinline__ void tq1_58_decode_block_dev(const block_tq1_58 * GGML_CUDA_RESTRICT blk, int8_t * GGML_CUDA_RESTRICT out) {
     uint32_t limbs[13];
 #pragma unroll
@@ -805,9 +804,7 @@ static __device__ __forceinline__ float vec_dot_tq1_58_q8_1(
 
     float sumf = 0.0f;
 
-    // One lane owns the whole 256-weight block (qi = 1): decode 16 base-3 chunks,
-    // pack each group of four trits into a signed int8x4 word, and accumulate the
-    // eight Q8_1 sub-block dot products with dp4a.
+    // One lane owns the whole 256-weight block (qi = 1): decode 16 base-3 chunks, pack each group of four trits into a signed int8x4 word, and accumulate the eight Q8_1 sub-block dot products with dp4a.
 #pragma unroll
     for (int k8 = 0; k8 < QK_TQ1_58 / QK8_1; ++k8) {
         int sumi = 0;

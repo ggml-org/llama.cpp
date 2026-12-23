@@ -1928,10 +1928,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-// TQ1_58 -> TQ2_0 device shadow conversion.
-// The ternary values and fp16 scales are identical; only the packing changes
-// from base-3 (53 bytes) to TQ2_0's 2-bit layout (66 bytes), which lets the
-// existing optimized TQ2_0 ternary MMVQ/MMQ kernels consume the weights.
+// TQ1_58 -> TQ2_0 device shadow conversion: same trits and fp16 scales, repacked from base-3 (53 bytes) to TQ2_0's 2-bit layout (66 bytes).
 static __global__ void tq1_58_to_tq2_0_kernel(
         const block_tq1_58 * __restrict__ src, block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
@@ -1978,8 +1975,7 @@ const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaS
     return dst;
 }
 
-// Single Q4_1 mat-vec for a single token: one warp per output row, matching the
-// paired Q4_1 kernel's layout without the two-row helper of the generic path.
+// Single Q4_1 mat-vec for a single token: one warp per output row, matching the paired Q4_1 kernel's layout.
 static __global__ void mul_mat_vec_q_q4_1_1out(
         const void * __restrict__ vx_ptr, const block_q8_1 * __restrict__ vy,
         void * __restrict__ dst_ptr, const uint32_t ncols_x, const int nrows_dst,
@@ -2015,8 +2011,7 @@ static __global__ void mul_mat_vec_q_q4_1_1out(
     }
 }
 
-// Two Q4_1 mat-vecs with the same single-token activation. Each warp handles one row of both
-// weights and loads the activation q8_1 blocks once, so attention Q and gate share the input load.
+// Two Q4_1 mat-vecs with the same single-token activation: each warp handles one row of both weights and loads the activation q8_1 blocks once.
 static __global__ void mul_mat_vec_q_q4_1_2out(
         const void * __restrict__ vx0_ptr, const void * __restrict__ vx1_ptr,
         const block_q8_1 * __restrict__ vy,

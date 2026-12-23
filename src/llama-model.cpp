@@ -2029,9 +2029,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         post_arch_tensors(ml);
     }
 
-    // Muse Glimmer integrated GGUF embeds the vision encoder/projector tensors
-    // (v.* / mm.*) in the same file as the LLM. The LLM loader intentionally
-    // creates only the language-model tensors and ignores the vision ones.
+    // Muse Glimmer integrated GGUF embeds vision tensors (v.* / mm.*) in the same file as the LLM; the LLM loader creates only language-model tensors.
     const bool has_integrated_vision =
         arch == LLM_ARCH_MUSE_GLIMMER && ml.get_tensor_meta("v.patch_embd.weight") != nullptr;
     ml.done_getting_tensors(has_integrated_vision);

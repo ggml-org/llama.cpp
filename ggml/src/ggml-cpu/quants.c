@@ -601,8 +601,7 @@ void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
     *s = sumf;
 }
 
-// TQ1_58 x Q8_0. Each 53-byte block holds 256 base-3 packed trits + fp16 scale.
-// Eight Q8_0 blocks cover one 256-wide TQ1_58 block.
+// TQ1_58 x Q8_0: each 53-byte block holds 256 base-3 packed trits plus a fp16 scale, and eight Q8_0 blocks cover one 256-wide TQ1_58 block.
 static inline uint64_t tq1_58_mulhi_u64(uint64_t a, uint64_t b) {
 #if defined(_MSC_VER) && defined(_M_X64)
     uint64_t hi;
@@ -651,12 +650,10 @@ static void tq1_58_decode_block_cpu(const block_tq1_58 * GGML_RESTRICT blk, int8
         limbs[k] = v;
     }
 
-    // Fast extraction of 16 base-3^16 chunks: q = floor(cur / 3^16) using
-    // a 64-bit reciprocal high-multiply, then split each chunk into 4 base-81 digits.
+    // Fast extraction of 16 base-3^16 chunks: q = floor(cur / 3^16) using a 64-bit reciprocal high-multiply, then split each chunk into 4 base-81 digits.
     const uint32_t M = 43046721u;       // 3^16
     const uint64_t R = 428528437130ULL; // floor(2^64 / 3^16)
-    // Number of 32-bit limbs needed for the remaining value after extracting j chunks:
-    // ceil((256 - 16*j) * log2(3) / 32).
+    // Number of 32-bit limbs needed for the remaining value after extracting j chunks: ceil((256 - 16*j) * log2(3) / 32).
     static const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
     for (int j = 0; j < 16; ++j) {
         uint32_t rem = 0;
@@ -683,10 +680,7 @@ static void tq1_58_decode_block_cpu(const block_tq1_58 * GGML_RESTRICT blk, int8
     }
 }
 
-// Direct ternary-state CPU inference for TQ1_58:
-// weights stay as packed base-3 digits. For every group of 4 activations we
-// precompute all 3^4 = 81 ternary dot products (int16), then each packed
-// base-81 weight digit becomes one table lookup - no trit array is unpacked.
+// Direct ternary-state CPU inference for TQ1_58: keep packed base-3 digits and use an 81-entry activation LUT per 4-activation group.
 #if defined(_MSC_VER)
 #define GGML_TQ1_58_TLS __declspec(thread)
 #else
