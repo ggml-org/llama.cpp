@@ -130,10 +130,6 @@ int entry_point(struct ggml_et_rms_norm_mul_params * params, void * env) {
                         : [vout] "=f"(sum)::"t0", "f1", "f2", "f3", "f4", "f5");
 
                     const float scale = et_powf(sum * inv_ne0 + eps, -0.5f);
-                    if (!(scale > 0.0f)) {
-                        __asm__ volatile("mova.m.x %0" ::"r"(saved_mask));
-                        return -1;
-                    }
 
                     uint32_t scale_bits;
                     __asm__ volatile("fmv.x.s %0, %1" : "=r"(scale_bits) : "f"(scale));
@@ -253,10 +249,6 @@ int entry_point(struct ggml_et_rms_norm_mul_params * params, void * env) {
         }
 
         const float scale = et_powf(total_sum * inv_ne0 + eps, -0.5f);
-        if (!(scale > 0.0f)) {
-            __asm__ volatile("mova.m.x %0" ::"r"(saved_mask));
-            return -1;
-        }
 
         // Apply scale * weights to own chunk
         if (my_start < my_end) {
