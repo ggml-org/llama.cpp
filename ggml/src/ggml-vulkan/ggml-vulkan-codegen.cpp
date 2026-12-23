@@ -11,9 +11,15 @@
 #include <sstream>
 
 bool ggml_vk_codegen_enabled(const vk_device & device) {
-    GGML_UNUSED(device);
-    static const bool env = getenv("GGML_VK_DISABLE_CODEGEN") == nullptr;
-    return env;
+    static const bool env_disable = getenv("GGML_VK_DISABLE_CODEGEN") != nullptr;
+    static const bool env_enable  = getenv("GGML_VK_ENABLE_CODEGEN") != nullptr;
+    if (env_disable) {
+        return false;
+    }
+    if (device && device->architecture == vk_device_architecture::AMD_RDNA2 && !env_enable) {
+        return false;
+    }
+    return true;
 }
 
 std::vector<vk_epilogue> & vk_epilogue_cache::get(uint64_t uid, int n_nodes) {
