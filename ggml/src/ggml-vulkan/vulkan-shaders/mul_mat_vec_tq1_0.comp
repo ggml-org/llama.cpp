@@ -7,8 +7,104 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-// Walks the packed bytes directly (byte m, digit t) rather than via
-// tq1_0_byte_of()/tq1_0_digit_of(): one byte per thread, expanded in place.
+uint tq1_0_trit_m(uint qbyte, uint mul) {
+    const uint q = (qbyte * mul) & 255u;
+    return ((q << 1u) + q) >> 8u;
+}
+
+// Each group of 32 lanes processes one 256-element block (8 elements per lane) with coalesced reads of qs and activations.
+// For small NUM_COLS, activations are cached in registers and reused across NUM_ROWS rows; for larger NUM_COLS they are streamed from L1 to avoid register spilling.
+void process_block_lane(const uint a_offset, const uint b_offset, const uint first_row, const uint num_rows, const uint num_blocks_per_row, const uint ib, const uint lane, const bool hi, const uint b1, const uint b3_qh, const uint m1, const uint m2, const uint m3) {
+    const uint b_block_off = b_offset + ib * QUANT_K + lane;
+
+    if (NUM_COLS <= 2u) {
+        FLOAT_TYPE yv[NUM_COLS][8];
+        FLOAT_TYPE ysum[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint ybase = j * p.batch_stride_b + b_block_off;
+            ysum[j] = FLOAT_TYPE(0);
+            [[unroll]] for (uint n = 0; n < 8; ++n) {
+                const FLOAT_TYPE y = FLOAT_TYPE(load_b_scalar(ybase + n * 32u));
+                yv[j][n] = y;
+                ysum[j] += y;
+            }
+        }
+
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            if (r < num_rows) {
+                const uint ib_a = a_offset + (first_row + r) * num_blocks_per_row + ib;
+                const uint q0 = uint(data_a[ib_a].qs[lane]);
+                const uint q1 = uint(data_a[ib_a].qs[b1]);
+                // for lane < 16, element 224 + lane uses qs[32 + lane], which is already in q1
+                const uint q3 = hi ? uint(data_a[ib_a].qh[b3_qh]) : q1;
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib_a].d);
+
+                const FLOAT_TYPE t0 = FLOAT_TYPE(((q0 << 1u) + q0) >> 8u);
+                const FLOAT_TYPE t1 = FLOAT_TYPE(tq1_0_trit_m(q0, 3u));
+                const FLOAT_TYPE t2 = FLOAT_TYPE(tq1_0_trit_m(q0, 9u));
+                const FLOAT_TYPE t3 = FLOAT_TYPE(tq1_0_trit_m(q0, 27u));
+                const FLOAT_TYPE t4 = FLOAT_TYPE(tq1_0_trit_m(q0, 81u));
+                const FLOAT_TYPE t5 = FLOAT_TYPE(tq1_0_trit_m(q1, m1));
+                const FLOAT_TYPE t6 = FLOAT_TYPE(tq1_0_trit_m(q1, m2));
+                const FLOAT_TYPE t7 = FLOAT_TYPE(tq1_0_trit_m(q3, m3));
+
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    FLOAT_TYPE s = fma(t0, yv[j][0], -ysum[j]);
+                    s = fma(t1, yv[j][1], s);
+                    s = fma(t2, yv[j][2], s);
+                    s = fma(t3, yv[j][3], s);
+                    s = fma(t4, yv[j][4], s);
+                    s = fma(t5, yv[j][5], s);
+                    s = fma(t6, yv[j][6], s);
+                    s = fma(t7, yv[j][7], s);
+                    temp[j][r] = fma(d, s, temp[j][r]);
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            if (r < num_rows) {
+                const uint ib_a = a_offset + (first_row + r) * num_blocks_per_row + ib;
+                const uint q0 = uint(data_a[ib_a].qs[lane]);
+                const uint q1 = uint(data_a[ib_a].qs[b1]);
+                const uint q3 = hi ? uint(data_a[ib_a].qh[b3_qh]) : q1;
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib_a].d);
+
+                const FLOAT_TYPE t0 = FLOAT_TYPE(((q0 << 1u) + q0) >> 8u);
+                const FLOAT_TYPE t1 = FLOAT_TYPE(tq1_0_trit_m(q0, 3u));
+                const FLOAT_TYPE t2 = FLOAT_TYPE(tq1_0_trit_m(q0, 9u));
+                const FLOAT_TYPE t3 = FLOAT_TYPE(tq1_0_trit_m(q0, 27u));
+                const FLOAT_TYPE t4 = FLOAT_TYPE(tq1_0_trit_m(q0, 81u));
+                const FLOAT_TYPE t5 = FLOAT_TYPE(tq1_0_trit_m(q1, m1));
+                const FLOAT_TYPE t6 = FLOAT_TYPE(tq1_0_trit_m(q1, m2));
+                const FLOAT_TYPE t7 = FLOAT_TYPE(tq1_0_trit_m(q3, m3));
+
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const uint ybase = j * p.batch_stride_b + b_block_off;
+                    const FLOAT_TYPE y0 = FLOAT_TYPE(load_b_scalar(ybase + 0u * 32u));
+                    const FLOAT_TYPE y1 = FLOAT_TYPE(load_b_scalar(ybase + 1u * 32u));
+                    const FLOAT_TYPE y2 = FLOAT_TYPE(load_b_scalar(ybase + 2u * 32u));
+                    const FLOAT_TYPE y3 = FLOAT_TYPE(load_b_scalar(ybase + 3u * 32u));
+                    const FLOAT_TYPE y4 = FLOAT_TYPE(load_b_scalar(ybase + 4u * 32u));
+                    const FLOAT_TYPE y5 = FLOAT_TYPE(load_b_scalar(ybase + 5u * 32u));
+                    const FLOAT_TYPE y6 = FLOAT_TYPE(load_b_scalar(ybase + 6u * 32u));
+                    const FLOAT_TYPE y7 = FLOAT_TYPE(load_b_scalar(ybase + 7u * 32u));
+                    const FLOAT_TYPE ysum = y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7;
+                    FLOAT_TYPE s = fma(t0, y0, -ysum);
+                    s = fma(t1, y1, s);
+                    s = fma(t2, y2, s);
+                    s = fma(t3, y3, s);
+                    s = fma(t4, y4, s);
+                    s = fma(t5, y5, s);
+                    s = fma(t6, y6, s);
+                    s = fma(t7, y7, s);
+                    temp[j][r] = fma(d, s, temp[j][r]);
+                }
+            }
+        }
+    }
+}
+
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
@@ -22,48 +118,32 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    for (uint nrow = 0; nrow < num_rows; ++nrow) {
-        const uint ib0 = a_offset + (first_row + nrow) * num_blocks_per_row;
-        for (uint jcol = 0; jcol < NUM_COLS; ++jcol) {
-            const uint b_base = (jcol * p.batch_stride_b);
-            for (uint i = tid/8; i < num_blocks_per_row; i += gl_WorkGroupSize.x/8) {
-                const FLOAT_TYPE d = float(data_a[ib0 + i].d);
+    if (BLOCK_SIZE >= 32u) {
+        const uint lane = tid & 31u;
+        const bool hi = lane >= 16u;
+        const uint b1 = 32u + (lane & 15u);
+        const uint b3_qh = (lane - 16u) & 3u;
+        const uint m1 = hi ? 3u : 1u;
+        const uint m2 = hi ? 27u : 9u;
+        const uint n3 = hi ? ((lane - 16u) >> 2u) : 4u;
+        const uint m3 = (n3 == 0u) ? 1u : (n3 == 1u) ? 3u : (n3 == 2u) ? 9u : (n3 == 3u) ? 27u : 81u;
 
-                // First qs chunk: 32 bytes (5*32 elements)
-                [[unroll]] for (uint m = tid%8; m < 32; m += 8) {
-                    const uint q_byte = uint(data_a[ib0 + i].qs[m]);
-                    [[unroll]] for (uint t = 0; t < 5; ++t) {
-                        const uint xi = tq1_0_trit(q_byte, t);
-                        const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
-                        const uint elem = t * 32u + m;
-                        const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
-                    }
-                }
-
-                // Second qs chunk: 16 bytes (5*16 elements)
-                [[unroll]] for (uint m = tid%8; m < 16; m += 8) {
-                    const uint q_byte = uint(data_a[ib0 + i].qs[32u + m]);
-                    [[unroll]] for (uint t = 0; t < 5; ++t) {
-                        const uint xi = tq1_0_trit(q_byte, t);
-                        const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
-                        const uint elem = 160u + t * 16u + m;
-                        const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
-                    }
-                }
-
-                // qh bytes: 4 bytes (4*4 elements)
-                [[unroll]] for (uint j = tid%8; j < 4; j += 8) {
-                    const uint qh_byte = uint(data_a[ib0 + i].qh[j]);
-                    [[unroll]] for (uint t = 0; t < 4; ++t) {
-                        const uint xi = tq1_0_trit(qh_byte, t);
-                        const FLOAT_TYPE dequant_val = FLOAT_TYPE(d * (float(xi) - 1.0f));
-                        const uint elem = 240u + t * 4u + j;
-                        const uint b_idx = i * QUANT_K + elem;
-                        temp[jcol][nrow] += dequant_val * FLOAT_TYPE(load_b_scalar(b_base + b_offset + b_idx));
-                    }
-                }
+        const uint it_id = tid >> 5u;
+        const uint it_size = BLOCK_SIZE >> 5u;
+        for (uint ib = it_id; ib < num_blocks_per_row; ib += it_size) {
+            process_block_lane(a_offset, b_offset, first_row, num_rows, num_blocks_per_row, ib, lane, hi, b1, b3_qh, m1, m2, m3);
+        }
+    } else {
+        for (uint ib = 0u; ib < num_blocks_per_row; ++ib) {
+            for (uint lane = tid; lane < 32u; lane += BLOCK_SIZE) {
+                const bool hi = lane >= 16u;
+                const uint b1 = 32u + (lane & 15u);
+                const uint b3_qh = (lane - 16u) & 3u;
+                const uint m1 = hi ? 3u : 1u;
+                const uint m2 = hi ? 27u : 9u;
+                const uint n3 = hi ? ((lane - 16u) >> 2u) : 4u;
+                const uint m3 = (n3 == 0u) ? 1u : (n3 == 1u) ? 3u : (n3 == 2u) ? 9u : (n3 == 3u) ? 27u : 81u;
+                process_block_lane(a_offset, b_offset, first_row, num_rows, num_blocks_per_row, ib, lane, hi, b1, b3_qh, m1, m2, m3);
             }
         }
     }
