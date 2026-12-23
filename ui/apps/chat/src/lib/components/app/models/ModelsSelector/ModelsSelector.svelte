@@ -338,7 +338,7 @@
 			class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 			disabled={disabled || ms.updating}
 			onclick={() => ms.handleOpenChange(true)}
-			style="max-width: min(calc(100vw-4rem), 32rem)"
+			style="max-width: min(calc(100vw - 4rem), 32rem)"
 			type="button"
 		>
 			{@render selectorTriggerInner()}
@@ -386,7 +386,7 @@
 		class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
 		disabled={disabled || ms.updating}
 		onclick={() => ms.handleOpenChange(true)}
-		style="max-width: min(calc(100vw-4rem), 32rem)"
+		style="max-width: min(calc(100vw - 4rem), 32rem)"
 		type="button"
 	>
 		{@render selectorTriggerInner()}
