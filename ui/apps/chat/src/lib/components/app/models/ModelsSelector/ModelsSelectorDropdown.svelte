@@ -91,6 +91,9 @@
 	const cardAnchor = $derived(open ? chatFormCardAnchor(triggerRef) : null);
 
 	const selectedOption = $derived(ms.getDisplayOption());
+	const empty = $derived(
+		ms.isEmpty && !modelsStore.status.getDownloadEntries().some((entry) => !entry.isPaused)
+	);
 	const triggerModel = $derived(selectedOption?.model ?? null);
 
 	let triggerStatus = $derived(
@@ -247,7 +250,7 @@
 		<DropdownMenuSearchable
 			emptyMessage={ms.emptyMessage}
 			footer={showReasoning || uiStore.isModelsManagerShown ? pickerFooter : undefined}
-			isEmpty={ms.isEmpty && ms.isCurrentModelInCache}
+			isEmpty={empty && ms.isCurrentModelInCache}
 			onSearchChange={(v) => ms.setSearchTerm(v)}
 			{onSearchKeyDown}
 			placeholder="Search models..."
@@ -281,7 +284,7 @@ manager's other entry points -->
 
 {#snippet pickerContent(listClass: string)}
 	<div class={['models-list', listClass]}>
-		{#if !ms.isCurrentModelInCache && currentModel}
+		{#if !ms.isCurrentModelInCache && currentModel && !modelsStore.status.isDownloadInProgress(currentModel)}
 			<!-- Show unavailable model as first option (disabled) -->
 			<button
 				aria-disabled="true"
@@ -302,7 +305,7 @@ manager's other entry points -->
 			</button>
 		{/if}
 
-		{#if ms.isEmpty}
+		{#if empty}
 			<p class="px-4 py-3 text-body-sm text-muted-foreground">{ms.emptyMessage}</p>
 		{/if}
 
@@ -314,7 +317,6 @@ manager's other entry points -->
 			loaded={ms.loadedItems}
 			onSelect={ms.handleSelect}
 			renderOption={modelOption}
-			sectionHeaderClass="[&:not(:first-child)]:mt-1 md:[&:not(:first-child)]:mt-1.5 mb-1 px-2 py-2 text-body-sm font-semibold text-foreground/80 select-none"
 			{showOrgName}
 		/>
 	</div>
