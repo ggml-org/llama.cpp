@@ -32,6 +32,8 @@ The table shows the default runtime limits. The runtime handles tiling and paddi
 | ---------------- | ------------- | --------------------------------- |
 | `GGML_FREERKNPU` | `OFF`         | Compile llama.cpp with FreeRKNPU  |
 
+When OpenMP is enabled and available, the adapter requests four workers for F32 to F16 conversion of at least 65536 activations. Smaller inputs and builds with `GGML_OPENMP=OFF` use the serial conversion.
+
 ## Environment Variables
 
 | Environment Variable | Default Value | Description                                                                                 |
