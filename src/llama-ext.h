@@ -135,6 +135,7 @@ struct llama_device_memory_data {
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+LLAMA_API bool llama_model_has_expert_override(const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
