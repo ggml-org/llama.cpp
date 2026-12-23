@@ -30,7 +30,7 @@ LLAMA_BENCH_DB_FIELDS = [
     "split_mode",   "main_gpu",     "no_kv_offload",  "flash_attn", "tensor_split", "tensor_buft_overrides",
     "load_mode",    "embeddings",   "no_op_offload",  "n_prompt",   "n_gen",        "n_depth",
     "test_time",    "avg_ns",       "stddev_ns",      "avg_ts",     "stddev_ts",    "n_cpu_moe",
-    "fit_target",   "fit_min_ctx"
+    "fit_target",   "fit_min_ctx",  "devices",        "lazy_mode",  "no_host",      "repack"
 ]
 
 LLAMA_BENCH_DB_TYPES = [
@@ -40,7 +40,7 @@ LLAMA_BENCH_DB_TYPES = [
     "TEXT",    "INTEGER", "INTEGER", "INTEGER", "TEXT",    "TEXT",
     "TEXT", "INTEGER", "INTEGER", "INTEGER", "INTEGER", "INTEGER",
     "TEXT",    "INTEGER", "INTEGER", "REAL",    "REAL",    "INTEGER",
-    "INTEGER", "INTEGER"
+    "INTEGER", "INTEGER", "TEXT",    "TEXT",    "INTEGER", "INTEGER"
 ]
 
 # All test-backend-ops SQL fields
@@ -64,7 +64,7 @@ LLAMA_BENCH_KEY_PROPERTIES = [
     "cpu_info", "gpu_info", "backends", "n_gpu_layers", "n_cpu_moe", "tensor_buft_overrides", "model_filename", "model_type",
     "n_batch", "n_ubatch", "embeddings", "cpu_mask", "cpu_strict", "poll", "n_threads", "type_k", "type_v",
     "load_mode", "no_kv_offload", "split_mode", "main_gpu", "tensor_split", "flash_attn", "n_prompt", "n_gen", "n_depth",
-    "fit_target", "fit_min_ctx"
+    "fit_target", "fit_min_ctx", "devices", "lazy_mode", "no_op_offload", "no_host", "repack"
 ]
 
 # Properties that can be passed to --show for llama-bench, the test itself (n_prompt, n_gen, n_depth) is always shown:
@@ -76,7 +76,7 @@ TEST_BACKEND_OPS_KEY_PROPERTIES = [
 ]
 
 # Properties that are boolean and are converted to Yes/No for the table:
-LLAMA_BENCH_BOOL_PROPERTIES = ["embeddings", "cpu_strict", "no_kv_offload", "flash_attn"]
+LLAMA_BENCH_BOOL_PROPERTIES = ["embeddings", "cpu_strict", "no_kv_offload", "flash_attn", "no_op_offload", "no_host", "repack"]
 TEST_BACKEND_OPS_BOOL_PROPERTIES = ["supported", "passed"]
 
 # Header names for the table (llama-bench):
@@ -87,6 +87,7 @@ LLAMA_BENCH_PRETTY_NAMES = {
     "cpu_mask": "CPU mask", "cpu_strict": "CPU strict", "poll": "Poll", "n_threads": "Threads", "type_k": "K type", "type_v": "V type",
     "load_mode": "Load mode", "no_kv_offload": "NKVO", "split_mode": "Split mode", "main_gpu": "Main GPU", "tensor_split": "Tensor split",
     "flash_attn": "FlashAttention",
+    "devices": "Devices", "lazy_mode": "Lazy mode", "no_op_offload": "NOPO", "no_host": "No host", "repack": "Repack",
 }
 
 # Header names for the table (test-backend-ops):
