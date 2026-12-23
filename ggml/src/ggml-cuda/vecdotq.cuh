@@ -12,6 +12,8 @@
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
+#define VDR_Q3_8_Q8_1_MMVQ 1
+#define VDR_Q2_8_Q8_1_MMVQ 1
 
 #define VDR_TQ1_0_Q8_1_MMVQ 1
 
@@ -1286,3 +1288,79 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     return d * sumi;
 }
 
+
+static __device__ __forceinline__ float vec_dot_q3_8_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q3_8 * bq = (const block_q3_8 *) vbq + kbx;
+    const block_q8_1 * bq8 = bq8_1 + iqs;
+
+    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4) * (1.0f / 127.0f);
+    const uint32_t sc16 = (uint32_t) bq->scales[iqs * 2 + 0] | ((uint32_t) bq->scales[iqs * 2 + 1] << 8);
+    const uint8_t * qp_base = bq->qs + iqs * 12;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t sc   = (sc16 >> (4 * j)) & 0x0Fu;
+        const int      kv   = (int) (sc & 7u);
+        const uint32_t flip = sc >> 3;
+
+        const uint8_t * qp  = qp_base + j * 3;
+        const uint32_t u24  = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
+        const uint32_t u12  = u24 >> 12;
+
+        const uint32_t lo   = flip ? 0xE9D0AF81u : 0x00E8CBAAu;
+        const uint32_t hi   = flip ? 0x56351800u : 0x7F513017u;
+        const uint32_t sel0 = (u24 & 7u) | ((u24 & 0x38u) << 1) | ((u24 & 0x1C0u) << 2) | ((u24 & 0xE00u) << 3);
+        const uint32_t sel1 = (u12 & 7u) | ((u12 & 0x38u) << 1) | ((u12 & 0x1C0u) << 2) | ((u12 & 0xE00u) << 3);
+
+        const int qx = (int) __byte_perm(lo, hi, sel0);
+        const int qy = (int) __byte_perm(lo, hi, sel1);
+        const int u  = get_int_b4(bq8->qs, j * 2 + 0);
+        const int v  = get_int_b4(bq8->qs, j * 2 + 1);
+
+        int dot8 = ggml_cuda_dp4a(qx, u, 0);
+        dot8     = ggml_cuda_dp4a(qy, v, dot8);
+        sumi    += kv * dot8;
+    }
+
+    return d_super * __low2float(bq8->ds) * (float) sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_q2_8_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q2_8 * bq = (const block_q2_8 *) vbq + kbx;
+    const block_q8_1 * bq8 = bq8_1 + iqs;
+
+    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4) * (1.0f / 254.0f);
+    const uint32_t sc16 = (uint32_t) bq->scales[iqs * 2 + 0] | ((uint32_t) bq->scales[iqs * 2 + 1] << 8);
+    const uint8_t * qp_base = bq->qs + iqs * 8;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t sc   = (sc16 >> (4 * j)) & 0x0Fu;
+        const int      k2   = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
+        const uint32_t flip = sc >> 3;
+
+        const uint32_t q0   = qp_base[j * 2 + 0];
+        const uint32_t q1   = qp_base[j * 2 + 1];
+
+        const uint32_t lut  = flip ? 0x4000D481u : 0x7F2C00C0u;
+        const uint32_t sel0 = (q0 & 0x03u) | ((q0 & 0x0Cu) << 2) | ((q0 & 0x30u) << 4) | ((q0 & 0xC0u) << 6);
+        const uint32_t sel1 = (q1 & 0x03u) | ((q1 & 0x0Cu) << 2) | ((q1 & 0x30u) << 4) | ((q1 & 0xC0u) << 6);
+
+        const int qx = (int) __byte_perm(lut, lut, sel0);
+        const int qy = (int) __byte_perm(lut, lut, sel1);
+        const int u  = get_int_b4(bq8->qs, j * 2 + 0);
+        const int v  = get_int_b4(bq8->qs, j * 2 + 1);
+
+        int dot8 = ggml_cuda_dp4a(qx, u, 0);
+        dot8     = ggml_cuda_dp4a(qy, v, dot8);
+        sumi    += k2 * dot8;
+    }
+
+    return d_super * __low2float(bq8->ds) * (float) sumi;
+}

@@ -20,6 +20,15 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #endif // CUDART_VERSION >= 12050
 }
 
+static __device__ __forceinline__ float ggml_cuda_ue4m4_to_fp32(const uint8_t b) {
+    const uint32_t e4 = b >> 4;
+    const uint32_t m4 = b & 0x0Fu;
+    if (e4 == 0u) {
+        return (float) m4 * (1.0f / 65536.0f);
+    }
+    return __uint_as_float(((e4 + 114u) << 23) | (m4 << 19));
+}
+
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 #if defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
     // ROCm does not support fp8 in software on devices with fp8 hardware,
