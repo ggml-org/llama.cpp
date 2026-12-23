@@ -2557,11 +2557,6 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
-
-    if (!backend_ctx->program_cache_initialized) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialized = true;
-    }
     load_cl_kernels(backend_ctx);
 
     // clCreateBuffer returns -61 for size 0

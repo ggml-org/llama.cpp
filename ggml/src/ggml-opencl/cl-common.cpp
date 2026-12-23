@@ -76,17 +76,19 @@ static cl_program build_program_from_source_cached(ggml_backend_opencl_context *
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
+    const cl_program_cache_state & cache = backend_ctx->get_program_cache();
+
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
     cl_program p = cl_program_cache_try_load(
-        backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
+        cache, ctx, dev, program_buffer, compile_opts);
     const bool hit = p != nullptr;
     if (!hit) {
         p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal, tag, retry_queue);
 
         // Best-effort save of the freshly-built binary (no-op if cache disabled).
         if (p != nullptr) {
-            cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+            cl_program_cache_try_save(cache, p, dev, program_buffer, compile_opts);
         }
     }
     if (cache_hit != nullptr) {
