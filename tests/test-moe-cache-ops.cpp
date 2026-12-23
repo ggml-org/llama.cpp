@@ -1053,7 +1053,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, size_t
     // every expert that the lookups on the host upload went through the host tier, also those of the borrowed layers
     if (host_size > 0) {
         const auto info = llama_test_get_moe_cache_host_info(ctx.get());
-        if (info.n_slots == 0 || info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
+        if (info.n_slots == 0 || info.hits + info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
             err = "host tier: " + std::to_string(info.n_slots) + " slots, " + std::to_string(info.device_misses) + " device misses, " +
                 std::to_string(info.hits) + " hits, " + std::to_string(info.misses) + " misses, " + std::to_string(info.fallback) + " fallback";
             return TEST_FAIL;
