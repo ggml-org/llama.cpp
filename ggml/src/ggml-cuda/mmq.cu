@@ -184,10 +184,12 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     cudaStream_t stream = ctx.stream();
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
 
-    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0);
-    const ggml_type type_x = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
-    const char * src0_d = src0_is_tq1_58
+    const bool src0_uses_tq1_shadow = ggml_cuda_use_tq1_shadow(src0->type, cc) && ggml_is_contiguous(src0);
+    const ggml_type type_x = src0_uses_tq1_shadow ? GGML_TYPE_TQ2_0 : src0->type;
+    const char * src0_d = src0_uses_tq1_shadow
         ? (const char *) ggml_cuda_tq1_get_shadow_tq2_0(src0, stream)
         : (const char *) src0->data;
 
@@ -205,7 +207,7 @@ void ggml_cuda_mul_mat_q(
         if (gate) {
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
-            fusion_device.gate       = gate->type == GGML_TYPE_TQ1_58
+            fusion_device.gate       = ggml_cuda_use_tq1_shadow(gate->type, cc) && ggml_is_contiguous(gate)
                 ? ggml_cuda_tq1_get_shadow_tq2_0(gate, stream)
                 : gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
@@ -219,8 +221,6 @@ void ggml_cuda_mul_mat_q(
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    const int    id    = ggml_cuda_get_device();
-    const int    cc    = ggml_cuda_info().devices[id].cc;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
     const size_t ts_src0 = ggml_type_size(src0->type);

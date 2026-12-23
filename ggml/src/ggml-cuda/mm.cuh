@@ -42,6 +42,11 @@ static constexpr __host__ bool ggml_cuda_mmq_needs_fallback(const int64_t nrows_
     return nrows_x % 128 != 0;
 }
 
+static inline bool ggml_cuda_use_tq1_shadow(const ggml_type type, const int cc) {
+    return type == GGML_TYPE_TQ1_58 ||
+        (type == GGML_TYPE_TQ1_0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)));
+}
+
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||

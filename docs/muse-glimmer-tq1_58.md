@@ -41,10 +41,10 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   paired dot-product helpers share activation loads across the two rows.
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
-  On RDNA3.5 and RDNA4_M, TQ1_0 FFN weights also use the TQ2_0 shadow for the
-  dedicated single-token gate/up and single-output kernels, so upstream-style
-  TQ1_0 models get the same decode path. Other architectures keep the native
-  TQ1_0 kernels.
+  On RDNA3.5 and RDNA4_M, TQ1_0 FFN weights also use the TQ2_0 shadow for MMQ
+  prompt processing, the fused gate/up/GLU path, and the dedicated single-token
+  gate/up and single-output kernels, so upstream-style TQ1_0 models get the
+  same fast paths. Other architectures keep the native TQ1_0 kernels.
 - RDNA3.5 single-token Q4_1 single-output MMVQ: a dedicated kernel
   (mul_mat_vec_q_q4_1_1out) handles the O projection, LM head, and the
   last-layer attention gate with one warp per output row, mirroring the
@@ -352,9 +352,20 @@ per-chunk verification. The fork produced identical greedy 16-token output from
 the TQ1_58 original and the TQ1_0 repack. The repacked file also loaded and ran
 on an unmodified upstream llama.cpp build at base commit b580dc1 (CPU, text-only
 model), producing the same tokens. On the fork, llama-bench tg64 with FP4 KV and
-FlashAttention measured 22.37 +/- 0.40 t/s for the TQ1_58 original and
-22.24 +/- 0.34 t/s for the TQ1_0 repack, so the standard layout runs at the same
+FlashAttention measured 22.50 +/- 0.07 t/s for the TQ1_58 original and
+22.32 +/- 0.02 t/s for the TQ1_0 repack, so the standard layout runs at the same
 speed within run-to-run variance.
+
+The integrated VL files use the same lossless repack. All non-FFN tensors,
+including the vision encoder and projector, are copied unchanged: the pure VL
+file grows from 10,425,454,592 to 10,506,444,800 bytes and the hybrid VL file
+from 13,314,105,344 to 13,368,098,816 bytes. Both VL TQ1_0 files were run on
+the fork with `llama-mtmd-cli` and a vision prompt; the hybrid VL file produced
+a coherent description. With F16 KV the hybrid VL TQ1_0 output matched the
+TQ1_58 original exactly; with FP4 KV the continuation can differ because FP4 KV
+is lossy and sensitive to small kernel accumulation-order differences. The
+integrated VL loader is fork-specific, so the unmodified upstream check above
+uses the text-only files.
 
 Tooling notes:
 
