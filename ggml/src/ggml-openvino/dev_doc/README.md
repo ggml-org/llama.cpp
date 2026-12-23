@@ -357,12 +357,12 @@ On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), mod
 
 ## Multimodal
 
-Image input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
+Image and audio input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
 
 - Qwen3.5 reuses its vision graph across image resolutions. `GgmlOvDecoder::is_dynamic_vision_graph()` accepts the graph: image patches (`IM2COL`), vision RoPE and attention, with only inputs and weights at the graph boundary.
 - Gemma 4 uses resolution-specific encoder graphs. For such graphs, `graph_key` holds the image input shape.
 - The small preprocessing graph has no weights. It takes the naive path, which compiles it on every call (`naive_compute()` in `utils.cpp`).
-- Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
+- Audio encoders (for example Gemma 4) read overlapping 1D windows. `is_sliding_window_view()` accepts such a view, and `process_view_input_new()` translates it.
 
 ## Reading graph dumps
 

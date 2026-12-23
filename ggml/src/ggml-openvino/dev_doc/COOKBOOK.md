@@ -1176,7 +1176,7 @@ export GGML_OPENVINO_ROPE_SINCOS=device_f32     # long prompts
 
 ## Image input
 
-Use when: you send an image with the prompt to a vision model. Image input is experimental. It runs on CPU and GPU.
+Use when: you send an image or an audio file with the prompt. Image and audio input is experimental. Use the CPU or the GPU; the NPU is a work in progress.
 
 - Internals: [Multimodal](README.md#multimodal). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - The projector (mmproj) file is in the same Hugging Face repository as the model. See [Models used](#models-used).
@@ -1192,6 +1192,16 @@ export GGML_OPENVINO_DEVICE=GPU
     --image tools/mtmd/test-1.jpeg -p "What is the headline of this newspaper?"
 ```
 
+Gemma 4 E2B audio input on the GPU (or the CPU):
+
+```bash
+# Needs a 32 GB system.
+export GGML_OPENVINO_DEVICE=GPU
+./build/ReleaseOV/bin/llama-mtmd-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf \
+    --mmproj ~/models/mmproj-google_gemma-4-E2B-it-f16.gguf --jinja -c 4096 \
+    --audio tools/mtmd/test-2.mp3 -p "Transcribe the audio."
+```
+
 Qwen3-VL-4B image input on GPU:
 
 ```bash
@@ -1202,7 +1212,7 @@ export GGML_OPENVINO_DEVICE=GPU
     --image tools/mtmd/test-1.jpeg -p "Describe this image in one sentence."
 ```
 
-Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK ON MOON". The answer names the headline or the moon landing.
+Verify: `tools/mtmd/test-1.jpeg` is a newspaper page with the headline "MEN WALK ON MOON". The answer names the headline or the moon landing. `tools/mtmd/test-2.mp3` starts with "The New York Times from July 21st, 1969".
 
 ## Embeddings and perplexity
 

@@ -208,7 +208,7 @@ The OpenVINO backend works with the standard llama.cpp tools below. Tool coverag
 - llama-cli
 - llama-completion
 - llama-embedding
-- llama-mtmd-cli (image input on CPU and GPU, experimental)
+- llama-mtmd-cli (image and audio input, experimental)
 - llama-perplexity
 - llama-server
 - llama-simple
@@ -220,7 +220,7 @@ The table shows the test status of each model on each device. The backend is exp
 **Legend and test configuration:**
 - **Status:** ✓ = Passed | ~ = Accuracy issues | ✗ = Failed or Unsupported
 - **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files, and pass at a cosine similarity of at least 0.99 with the ggml CPU backend. The reranking models run with `llama-embedding --pooling rank` and `llama-server --rerank`, and pass when the scores rank the documents as the ggml CPU backend does.
-- **Vision models:** each cell shows the status with text input. Image input fails on the NPU, see [Known Limitations](#known-limitations).
+- **Vision models:** each cell shows the status with text input. For image and audio input, see [Known Limitations](#known-limitations).
 - **Execution mode:** stateless (default) on every device.
 - **Validation system:** Intel(R) Core(TM) Ultra 7 258V (Lunar Lake) | 32 GB RAM | Ubuntu 26.04.1 | OpenVINO 2026.5.1 | Intel Graphics Compiler 2.43.9 | Intel OpenCL GPU Driver 26.44.40734.8-0 | Intel NPU Driver 1.39.1.
 - **Embedding and reranking models:** Intel(R) Core(TM) Ultra 7 356H (Panther Lake) | 16 GB RAM | OpenVINO 2026.5.0, with the same drivers.
@@ -435,7 +435,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - The backend supports a subset of GGML ops: see the `OPENVINO` column of [docs/ops.md](../ops.md). An unsupported op, or an unsupported shape or case of an op, fails during OpenVINO translation.
   - To log the unsupported ops, see [Profiling and debug dumps](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#profiling-and-debug-dumps).
 - Image input is experimental. Qwen3.5, Qwen3-VL and Gemma 4 E2B image input runs on the CPU and the GPU, with the matching projector of each model. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input). Internals: [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal).
-- Gemma 4 audio input is not supported.
+- Audio input is experimental. Gemma 4 E2B audio input runs on the CPU and the GPU, and needs a 32 GB system. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
 - Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
@@ -444,6 +444,8 @@ Debug output, switches that turn a default optimization off, experimental option
 
 - Qwen3-VL image input on a 16 GB system: the default `-ub 512` runs out of memory.
   - **Workaround:** `--image-max-tokens 256`. With `-ub 128` alone, a large image can still run out of memory. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
+- Mamba-2 models (Falcon-H1, granite-4.0-h) in llama-server with a split KV cache (`-np N` without `--kv-unified`): the memory use grows with each request, until requests fail.
+  - **Workaround:** keep the default number of slots, or add `--kv-unified`.
 - Multiple GPUs (`GGML_OPENVINO_DEVICE=GPU.0,GPU.1` with `-sm layer`):
   - `-sm tensor` is slower than `-sm layer`. The GPUs run one after the other, and each layer is 2 graphs on each GPU.
   - Copies between GPUs go through RAM. There is no asynchronous copy and no peer-to-peer copy.
@@ -462,7 +464,7 @@ Debug output, switches that turn a default optimization off, experimental option
 
 - A large context can run out of memory or fail on the NPU. On the Lunar Lake NPU, decode also slows down sharply when the context is large; the size at which this starts depends on the model. The default context is the training context of the model (for example 131072 for Llama 3.2 1B). `-lv 4` shows the value in use, on the `llama_context: n_ctx` line.
   - **Workaround:** pass the smallest context that fits the use, for example `-c 512`, or `-c 256` for larger models. See [NPU context and prefill chunk](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-context-and-prefill-chunk).
-- Image input fails on the NPU because of dynamic shapes. NPU image input, also for Qwen3-VL, is a work in progress.
+- Image and audio input on the NPU is a work in progress. With Gemma 4 E2B, the answer can repeat or drop words.
   - **Workaround:** use the CPU or the GPU. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - `llama-server -np N` with N greater than 1 needs the unified KV cache (`--kv-unified`). Without it, requests fail with `n_seq > 1 is not supported on NPU`. Without `-np`, llama-server uses 4 slots with the unified KV cache. See [llama-server](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#llama-server).
 - `llama-perplexity` can give a wrong result unless `-ub` equals the prefill chunk size and `-b` is at most `-c`. For example, the default `-ub 512` is wrong at `-c 1024` and above, and `-ub 128` with a chunk size of 256 is wrong on some models.
