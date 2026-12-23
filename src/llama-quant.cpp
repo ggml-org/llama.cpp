@@ -479,6 +479,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ1_58:
         case GGML_TYPE_PTQ1_0: return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
@@ -535,6 +536,12 @@ static double bits_per_weight(ggml_type t) {
 // select the target tensor type based on tensor category, ftype, and model arch
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
+
+    if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_58 || ftype == LLAMA_FTYPE_MOSTLY_TQ1_58_HYBRID) {
+        const bool is_ffn = category == TENSOR_CATEGORY_FFN_GATE || category == TENSOR_CATEGORY_FFN_UP || category == TENSOR_CATEGORY_FFN_DOWN;
+        const bool ternary = is_ffn && (ftype == LLAMA_FTYPE_MOSTLY_TQ1_58 || category != TENSOR_CATEGORY_FFN_DOWN);
+        return ternary ? GGML_TYPE_TQ1_58 : GGML_TYPE_Q4_1;
+    }
 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
@@ -3366,6 +3373,8 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0:  return GGML_TYPE_PTQ1_0;
+        case LLAMA_FTYPE_MOSTLY_TQ1_58:  return GGML_TYPE_TQ1_58;
+        case LLAMA_FTYPE_MOSTLY_TQ1_58_HYBRID: return GGML_TYPE_TQ1_58;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;

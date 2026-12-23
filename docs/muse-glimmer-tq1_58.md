@@ -41,6 +41,10 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   paired dot-product helpers share activation loads across the two rows.
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
+  On RDNA3.5 and RDNA4_M, TQ1_0 FFN weights also use the TQ2_0 shadow for the
+  dedicated single-token gate/up and single-output kernels, so upstream-style
+  TQ1_0 models get the same decode path. Other architectures keep the native
+  TQ1_0 kernels.
 - RDNA3.5 single-token Q4_1 single-output MMVQ: a dedicated kernel
   (mul_mat_vec_q_q4_1_1out) handles the O projection, LM head, and the
   last-layer attention gate with one warp per output row, mirroring the
@@ -72,6 +76,10 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   RoPE/cache, and sigmoid/multiply fusions remain active.
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
+- GGUF tooling: gguf-py knows the TQ1_58 file types, implements TQ1_58 and FP4
+  quantization matching the C reference, and llama-quantize accepts TQ1_58 and
+  TQ1_58_HYBRID. The CUDA/HIP GET_ROWS path supports TQ1_58, and the CPU FP4
+  dot product matches the E2M1 layout used by the GPU kernels.
 
 ## Build (Windows, AMD Radeon 8060S / gfx1151, ROCm SDK 7.15)
 
@@ -314,6 +322,55 @@ https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-Hybrid-GGUF.
   base-3 decoding lowered TG from about 22.1 to 8.97 tok/s. A fused RoPE + FP4
   SET_ROWS kernel was also tested; it produced identical output and neutral
   end-to-end performance within run-to-run noise.
+
+## Compatibility with TQ1_0 and upstream tooling
+
+`scripts/muse-glimmer/repack_tq1_0.py` converts TQ1_58 tensors to the standard
+TQ1_0 layout and back without changing any trit or FP16 scale. Both types use
+256-weight blocks with one FP16 scale; only the byte packing differs. The script
+rewrites GGUF offsets and sizes in a streaming pass, updates `general.file_type`
+and the Muse Glimmer layout metadata, and verifies the trit and scale round trip
+for every chunk.
+
+    python scripts/muse-glimmer/repack_tq1_0.py \
+      --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf \
+      --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
+
+    python scripts/muse-glimmer/repack_tq1_0.py \
+      --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
+      --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
+
+The default direction adds one byte per 256 weights: the pure text model grows
+from 8,748,034,048 to 8,829,024,256 bytes (+80,990,208 bytes) and the default
+`general.file_type` becomes TQ1_0 (36). `--file-type keep`, `tq1_58` and
+`tq1_58_hybrid` are also available, and `--dry-run` prints the plan without
+writing.
+
+Verification on this machine: converting the pure text GGUF took 284.5 s with
+per-chunk verification. The fork produced identical greedy 16-token output from
+the TQ1_58 original and the TQ1_0 repack. The repacked file also loaded and ran
+on an unmodified upstream llama.cpp build at base commit b580dc1 (CPU, text-only
+model), producing the same tokens. On the fork, llama-bench tg64 with FP4 KV and
+FlashAttention measured 22.37 +/- 0.40 t/s for the TQ1_58 original and
+22.24 +/- 0.34 t/s for the TQ1_0 repack, so the standard layout runs at the same
+speed within run-to-run variance.
+
+Tooling notes:
+
+- `llama-quantize` accepts `TQ1_58` (ternary gate/up/down, Q4_1 elsewhere) and
+  `TQ1_58_HYBRID` (ternary gate/up, Q4_1 down and elsewhere). Without `--pure`,
+  both reproduce the published tensor layout; `--pure` quantizes all eligible
+  tensors to the selected type. The model loader also recognizes TQ1_58 when
+  guessing a missing file type.
+- gguf-py exposes `GGMLQuantizationType.FP4 = 145` and the TQ1_58 file types
+  144/145. Its TQ1_58 quantizer matches the C reference byte-for-byte, and its
+  FP4 quantizer/dequantizer matches the C E2M1 block layout.
+- CPU FP4 `vec_dot` now maps the two Q8_0 sub-blocks to the matching half of the
+  64-value FP4 block. This fixes the CPU fallback path used with `-ctk fp4
+  -ctv fp4 -fa on`; test-quantize-fns FP4 dot error dropped from 1.06 to 0.023.
+- The CUDA/HIP TQ1 -> TQ2_0 shadow cache is keyed by device, address, size and
+  type, and entries are freed when the owning device buffer is released. This
+  avoids stale shadows when a model is reloaded or buffers reuse an address.
 
 ## License and attribution
 

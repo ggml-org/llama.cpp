@@ -26,7 +26,7 @@ def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     np.testing.assert_array_equal(tensors[1].data, data + 200)
 
 
-@pytest.mark.parametrize("qtype", [GGMLQuantizationType.PTQ1_0, GGMLQuantizationType.TQ1_0])
+@pytest.mark.parametrize("qtype", [GGMLQuantizationType.PTQ1_0, GGMLQuantizationType.TQ1_0, GGMLQuantizationType.TQ1_58])
 def test_ternary_tensor_payload_roundtrip(tmp_path, qtype):
     path = tmp_path / "ternary.gguf"
     data = (np.arange(512, dtype=np.int32) % 3 - 1).astype(np.float32).reshape(2, 256)
@@ -46,12 +46,32 @@ def test_ternary_tensor_payload_roundtrip(tmp_path, qtype):
     np.testing.assert_array_equal(dequantize(tensor.data, qtype), data)
 
 
-@pytest.mark.parametrize("width,qtype", [
-    (256, GGMLQuantizationType.PTQ1_0),
-    (96, GGMLQuantizationType.Q4_0),
-    (127, GGMLQuantizationType.F16),
+def test_fp4_tensor_payload_roundtrip(tmp_path):
+    path = tmp_path / "fp4.gguf"
+    values = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                       0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
+    data = np.tile(values, (2, 4))
+    payload = quantize(data, GGMLQuantizationType.FP4)
+    writer = GGUFWriter(path, "llama")
+    writer.add_tensor("blk.0.attn_v.weight", payload, raw_dtype=GGMLQuantizationType.FP4)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    tensor = GGUFReader(path).tensors[0]
+    assert tensor.tensor_type == GGMLQuantizationType.FP4
+    np.testing.assert_array_equal(tensor.shape, [64, 2])
+    np.testing.assert_array_equal(tensor.data, payload)
+    np.testing.assert_array_equal(dequantize(tensor.data, GGMLQuantizationType.FP4), data)
+
+
+@pytest.mark.parametrize("width,qtype,ftype", [
+    (256, GGMLQuantizationType.PTQ1_0, 143),
+    (256, GGMLQuantizationType.TQ1_58, 144),
+    (96, GGMLQuantizationType.Q4_0, 2),
+    (127, GGMLQuantizationType.F16, 1),
 ])
-def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
+def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype, ftype):
     binary = os.environ.get("LLAMA_TEST_QUANTIZE_BIN")
     if binary is None:
         pytest.skip("set LLAMA_TEST_QUANTIZE_BIN to a CPU llama-quantize executable")  # ty: ignore[too-many-positional-arguments]
@@ -72,14 +92,15 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    subprocess.run([binary, "--pure", str(source), str(target), "PTQ1_0", "1"], check=True, capture_output=True)
+    subprocess.run([binary, "--pure", str(source), str(target), qtype.name, "1"], check=True, capture_output=True)
     subprocess.run([binary, str(target), str(copied), "COPY", "1"], check=True, capture_output=True)
     expected = quantize(data, qtype)
     for path in (target, copied):
         reader = GGUFReader(path)
-        assert reader.fields["general.file_type"].contents() == 143
+        assert reader.fields["general.file_type"].contents() == ftype
         assert reader.tensors[0].tensor_type == qtype
-        np.testing.assert_array_equal(reader.tensors[0].data, expected)
-        np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
+        actual = np.asarray(reader.tensors[0].data).reshape(expected.shape)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(dequantize(actual, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
-            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), data)
+            np.testing.assert_array_equal(dequantize(actual, qtype), data)

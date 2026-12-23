@@ -50,6 +50,8 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "TQ1_0",    LLAMA_FTYPE_MOSTLY_TQ1_0,    " 1.69 bpw ternarization",           },
     { "TQ2_0",    LLAMA_FTYPE_MOSTLY_TQ2_0,    " 2.06 bpw ternarization",           },
     { "PTQ1_0",   LLAMA_FTYPE_MOSTLY_PTQ1_0,   " 1.75 bpw ternarization (group 128)", },
+    { "TQ1_58",   LLAMA_FTYPE_MOSTLY_TQ1_58,   " 1.66 bpw ternary FFN (base-3, group 256)", },
+    { "TQ1_58_HYBRID", LLAMA_FTYPE_MOSTLY_TQ1_58_HYBRID, " ternary gate/up + Q4_1 down", },
     { "Q2_K",     LLAMA_FTYPE_MOSTLY_Q2_K,     " 2.96G, +3.5199 ppl @ Llama-3-8B",  },
     { "Q2_K_S",   LLAMA_FTYPE_MOSTLY_Q2_K_S,   " 2.96G, +3.1836 ppl @ Llama-3-8B",  },
     { "IQ3_XXS",  LLAMA_FTYPE_MOSTLY_IQ3_XXS,  " 3.06 bpw quantization",            },

@@ -66,7 +66,7 @@ class GGMLQuants:
         for t in (
             "q4_0", "q4_1", "q5_0", "q5_1", "q8_0",
             "q2_K", "q3_K", "q4_K", "q5_K", "q6_K",
-            "tq1_0", "tq2_0", "ptq1_0",
+            "tq1_0", "tq2_0", "ptq1_0", "tq1_58", "fp4",
             "mxfp4",
             "nvfp4",
             "q1_0", "q2_0",

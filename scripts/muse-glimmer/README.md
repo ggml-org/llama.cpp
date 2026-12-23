@@ -97,6 +97,26 @@ python scripts/muse-glimmer/patch_gguf_metadata.py --path pure-qat.gguf --varian
 python scripts/muse-glimmer/patch_gguf_metadata.py --path hybrid-qat.gguf --variant hybrid
 ```
 
+## TQ1_0 compatibility repack
+
+`repack_tq1_0.py` losslessly converts the published TQ1_58 FFN tensors to the
+standard TQ1_0 layout (54-byte blocks, `general.file_type = 36`) so the model can
+run on upstream llama.cpp builds, and can convert TQ1_0 back to TQ1_58:
+
+```bash
+python scripts/muse-glimmer/repack_tq1_0.py \
+  --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit.gguf \
+  --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf
+python scripts/muse-glimmer/repack_tq1_0.py \
+  --src Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_0.gguf \
+  --dst Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-TQ1_58.gguf --to tq1_58
+```
+
+Every trit and FP16 scale is preserved and checked per chunk. Use `--dry-run`
+to inspect the size and tensor changes, or `--file-type` to override the output
+metadata. The fork's `llama-quantize` also accepts `TQ1_58` and
+`TQ1_58_HYBRID` directly.
+
 ## Windows quick start
 
 The GitHub release contains prebuilt `bin/` binaries and the minimal ROCm
