@@ -630,6 +630,8 @@ struct common_params {
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
+    std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+
     // parameters set by the user, which moe_cache_fit keeps
     struct {
         bool load_mode     = false;
@@ -707,6 +709,7 @@ struct common_params {
     bool cors_origins_explicit = false; // for --agent option
 
     bool enable_chat_template = true;
+    bool prompt_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
@@ -989,9 +992,15 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// what the user edits: ${XDG_CONFIG_HOME:-~/.config}/llama (%APPDATA%\llama on windows)
 std::filesystem::path fs_get_config_directory();
+// the config directory of older builds, to migrate from: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp (%APPDATA%\llama.cpp on windows)
+std::filesystem::path fs_get_legacy_config_directory();
+// what llama writes on its own: $LLAMA_HOME, else ~/.llama (%LOCALAPPDATA%\llama on windows)
+std::filesystem::path fs_get_data_directory();
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
+// owner_only: other users cannot read the file (no effect on windows)
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only = false);
 
 //
 // TTY utils

@@ -1390,9 +1390,9 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1930,7 +1930,8 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* prompt_hints          */ params_base.prompt_hints,
             };
 
             {
@@ -1962,9 +1963,6 @@ private:
     }
 
     server_slot * get_slot_by_id(int id_slot) {
-        // note: allow id_slot to be out of bounds (wrap around)
-        id_slot = id_slot % slots.size();
-
         for (server_slot & slot : slots) {
             if (slot.id == id_slot) {
                 return &slot;
@@ -6560,7 +6558,8 @@ void server_routes::init_routes() {
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            meta->chat_params.force_pure_content);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

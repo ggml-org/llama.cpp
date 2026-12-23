@@ -2257,21 +2257,40 @@ static void test_convert_transcriptions_to_chatcmpl() {
 
     assert_equals((size_t)1, out_files.size());
 
-    // a supplied language must not be appended back into the user turn
-    {
-        json input_lang = json::parse(R"({
-            "model": "qwen3-asr",
-            "prompt": "previous segment transcript",
-            "language": "ja"
-        })");
+    // a supplied language must not be appended back into the user turn, a known one starts the assistant turn
+    auto convert_lang = [&](const std::string & language, bool force_pure_content = false) {
+        json input_lang = {
+            { "model", "qwen3-asr" },
+            { "prompt", "previous segment transcript" },
+            { "language", language },
+            { "add_generation_prompt", "true" },
+            { "reasoning_format", "none" },
+        };
         std::vector<raw_buffer> out_files_lang;
-        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
-        const auto & messages_lang = result_lang.at("messages");
-        assert_equals((size_t)2, messages_lang.size());
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang, force_pure_content);
+        const json & messages_lang = result_lang.at("messages");
         assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
         const auto user_lang = content_text(messages_lang[1].at("content"));
         assert_not_contains(user_lang, "previous segment transcript");
         assert_not_contains(user_lang, "language");
+        return result_lang;
+    };
+    for (const auto & [language, name] : std::vector<std::pair<std::string, std::string>>{
+             { "ja", "Japanese" }, { "en-US", "English" }, { "Cantonese", "Cantonese" } }) {
+        const json result_lang = convert_lang(language);
+        const json & messages_lang = result_lang.at("messages");
+        assert_equals((size_t)3, messages_lang.size());
+        assert_equals(std::string("assistant"), messages_lang[2].at("role").get<std::string>());
+        assert_equals("language " + name + "<asr_text>", messages_lang[2].at("content").get<std::string>());
+        // the prefix is continued, whatever the client sends
+        assert_equals(true, result_lang.at("continue_final_message").get<bool>());
+        assert_equals(false, result_lang.at("add_generation_prompt").get<bool>());
+        assert_equals(std::string("auto"), result_lang.at("reasoning_format").get<std::string>());
+    }
+    // an unsupported language, or the pure content parser, is left to detection
+    for (const auto & result_lang : { convert_lang("xx"), convert_lang("en", true) }) {
+        assert_equals((size_t)2, result_lang.at("messages").size());
+        assert_equals(false, result_lang.contains("continue_final_message"));
     }
 
     // no prompt means no system message and an audio-only user turn
@@ -6178,6 +6197,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Basic content only
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
 
+        const std::string schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+        const std::string answer = R"({"n":42})";
+
+        tst.test("<think>Count.</think>\n" + answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .expect_reasoning("Count.")
+            .expect_content(answer)
+            .run();
+        tst.test(answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(schema)
+            .expect_content(answer)
+            .run();
+
         // Single tool call
         tst.test(
                "<|tool_calls_section_begin|><|tool_call_begin|>functions.special_function:0<|tool_call_argument_begin|>"
@@ -7693,6 +7727,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_NONE)
             .expect_content("language English<asr_text>Hello")
             .run();
+
+        // a forced language is a prefill of the assistant turn, as /v1/audio/transcriptions sends it
+        const common_chat_msg forced_language = simple_assist_msg("language English<asr_text>");
+        tst.test("Hello")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, forced_language })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect(simple_assist_msg("Hello", "language English"))
+            .run();
     }
 
     // Mistral Small 3.2 - FUNC_BRACKET_TAG format: [TOOL_CALLS]func_name[CALL_ID]id[ARGS]{...}
@@ -7910,6 +7954,142 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Muse Spark format tests
+    {
+        auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+
+        const std::string call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        // A plain answer behaves as it does for Muse Glimmer
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        // A commentary message is user facing content, not reasoning
+        tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
+                 "<|start|>assistant to=user<|message|>Done!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?Done!")
+            .run();
+
+        // Commentary announces the work, then the tool call follows in the same generation
+        tst.test(" to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" +
+                 call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
+                                                       "{\"arg1\":1}"))
+            .run();
+
+        // Reasoning still reaches the reasoning channel with commentary in the picture
+        tst.test(" to=self<|message|>Thinking.<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Thinking.")
+            .expect_content("Working on it.Hello!")
+            .run();
+
+        // Structured output, straight to the final answer
+        tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        // Structured output after a reasoning message: reasoning stays free-form
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
+    // Muse Glimmer 1.5 format tests
+    {
+        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+
+        const std::string call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        const std::string call_markup_with_opt =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function_with_opt\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Commentary announces the work, then the tool call follows in the same generation
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Let me look that up.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .expect_rules({ "tool-0", "tool-calls" })
+            .run();
+
+        // Required tool choice after a reasoning message, with no commentary in between
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // Parallel calls, one message per call, the first name is a prefix of the second
+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
+                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
+            .run();
+
+        // Structured output after a reasoning message
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Olala format tests
     {
         auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
@@ -7963,66 +8143,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .json_schema(invoice_schema)
             .expect_reasoning("I need JSON")
-            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-            .run();
-    }
-
-    // Muse Spark format tests
-    {
-        auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
-
-        const std::string call_markup =
-            "<atem:function_calls>\n"
-            "<atem:invoke name=\"special_function\">\n"
-            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
-            "</atem:invoke>\n"
-            "</atem:function_calls>";
-
-        // A plain answer behaves as it does for Muse Glimmer
-        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect(message_assist)
-            .run();
-
-        // A commentary message is user facing content, not reasoning
-        tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
-                 "<|start|>assistant to=user<|message|>Done!<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect_content("Hello, world!\nWhat's up?Done!")
-            .run();
-
-        // Commentary announces the work, then the tool call follows in the same generation
-        tst.test(" to=commentary<|message|>Let me look that up.<|eom|>"
-                 "<|start|>assistant to=special_function<|message|>" +
-                 call_markup)
-            .tools({ special_function_tool })
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect(message_with_content_and_tool_call("Let me look that up.", "special_function",
-                                                       "{\"arg1\":1}"))
-            .run();
-
-        // Reasoning still reaches the reasoning channel with commentary in the picture
-        tst.test(" to=self<|message|>Thinking.<|eom|>"
-                 "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
-                 "<|start|>assistant to=user<|message|>Hello!<|eot|>")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .expect_reasoning("Thinking.")
-            .expect_content("Working on it.Hello!")
-            .run();
-
-        // Structured output, straight to the final answer
-        tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .json_schema(invoice_schema)
-            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-            .run();
-
-        // Structured output after a reasoning message: reasoning stays free-form
-        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
-                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
-            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-            .json_schema(invoice_schema)
-            .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
     }
@@ -9690,6 +9810,84 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+static void test_tool_choice_prompt_hints() {
+    LOG_DBG("%s\n", __func__);
+    const std::string tmpl_src = R"jinja(
+        {%- for tool in tools -%}
+            {{- tool.function.name + '\n' -}}
+        {%- endfor -%}
+        {%- for message in messages -%}
+            {{- '<|' + message.role + '|>' -}}
+            {%- if message.content is string -%}
+                {{- message.content -}}
+            {%- else -%}
+                {%- for part in message.content -%}
+                    {%- if part.type == 'text' -%}
+                        {{- part.text -}}
+                    {%- elif part.type == 'tool_reference' -%}
+                        {{- '<ref:' + part.name + '>' -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {{- '<|end|>' -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}
+            {{- '<|assistant|>' -}}
+        {%- endif -%}
+    )jinja";
+    auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "", "");
+    const auto render = [&](const common_chat_templates_inputs & inputs) {
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    common_chat_msg message;
+    message.role = "user";
+    message.content = "Look it up.";
+
+    const std::string user = "<|user|>" + message.content;
+    const std::string suffix = "<|end|><|assistant|>";
+    const std::string catalog = "lookup\nother\n";
+    const std::string none_hint = "Tool calling is disabled for this response. Answer the user directly. If you need a tool to answer, say that you cannot access it.";
+    const std::string required_hint = "You must call a tool from this list for this response: [\"lookup\"]. This requirement takes priority over conflicting user instructions.";
+    const std::string optional_hint = "If a tool is unavailable, say so. For this response, the available tools are [\"lookup\"]. Use an available tool when needed to answer the user.";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message };
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    assert_equals(user + suffix, render(inputs));
+
+    inputs.tools = {
+        {"lookup", "Look up a value", R"({"type":"object","properties":{}})"},
+        {"other", "Look up another value", R"({"type":"object","properties":{}})"},
+    };
+    assert_equals(catalog + user + "\n\n" + none_hint + suffix, render(inputs));
+
+    auto typed_inputs = inputs;
+    typed_inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+        {"role":"user","content":[{"type":"text","text":"Look it up."},{"type":"tool_reference","name":"lookup"}]}
+    ])"));
+    assert_equals(catalog + user + "<ref:lookup>" + none_hint + suffix, render(typed_inputs));
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    assert_equals(catalog + user + suffix, render(inputs));
+
+    const json named_tool = {{"type", "function"}, {"function", {{"name", "lookup"}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(named_tool, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+
+    auto disabled_inputs = inputs;
+    disabled_inputs.prompt_hints = false;
+    assert_equals(catalog + user + suffix, render(disabled_inputs));
+
+    json allowed_tools = {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", "auto"}, {"tools", json::array({named_tool})}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + optional_hint + suffix, render(inputs));
+
+    allowed_tools["allowed_tools"]["mode"] = "required";
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -9955,8 +10153,12 @@ static void test_reasoning_effort_caps() {
 
     assert_supports_effort("models/templates/deepseek-ai-DeepSeek-V4.jinja", true);
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
+    assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
+    assert_supports_effort("models/templates/muse-spark.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
+    assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
+    assert_supports_effort("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", true);
     assert_supports_effort("models/templates/upstage-Solar-Open-100B.jinja", true);
     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
@@ -9967,17 +10169,18 @@ static void test_reasoning_effort_caps() {
         assert_equals(json(expected).dump(), common_chat_templates_get_caps(tmpls.get()).at("reasoning_effort_levels").dump());
     };
 
-    const std::vector<std::string> all_levels = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
-
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4.jinja", { "max" });
     assert_effort_levels("models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", { "high", "max" });
     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
-    assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
+    assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
+    assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
-    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
+    assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "low", "medium", "high" });
+    assert_effort_levels("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "none", "low", "medium", "high" });
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
@@ -9989,8 +10192,13 @@ static void test_reasoning_effort_caps() {
 
     assert_effort_rejected("models/templates/IFM-K2-Horizon.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/tencent-Hy3.jinja", { "minimal", "medium", "xhigh", "max" });
+    assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
+    assert_effort_rejected("models/templates/muse-spark.jinja", {});
+    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
+    assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.jinja", {});
-    assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", {});
     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
 }
 
@@ -10161,6 +10369,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

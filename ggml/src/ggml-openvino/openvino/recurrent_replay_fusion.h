@@ -5,14 +5,24 @@
 #include <set>
 #include <string_view>
 
+namespace ov::recurrent_replay {
+struct ActiveReplayInputs;
+}
+
 namespace ov::frontend::ggml {
-// Assign variables with this prefix opt a caller-owned remote bank into writable-input fusion.
-inline constexpr std::string_view replay_cache_state_prefix = "__ggml_replay_cache_";
+inline constexpr std::string_view replay_bank_input_prefix = "__ggml_replay_input_";
+inline constexpr std::string_view replay_cache_rows_prefix = "__ggml_replay_rows_";
+
+namespace op {
+OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context,
+                                                        const OutputVector & banks,
+                                                        const recurrent_replay::ActiveReplayInputs & active);
+}
 
 class RecurrentReplayFusion {
 public:
     RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> &, const std::shared_ptr<TensorMap> &);
-    OutputVector translate(int index, const NodeContext & context);
+    OutputVector translate(int index, const NodeContext & context, ParameterVector & params);
 
     const std::map<std::string, Output<Node>> & updated_banks() const { return m_updated_banks; }
 private:
@@ -24,7 +34,6 @@ private:
         std::set<const ggml_tensor *> consumed;
     };
 
-    std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> m_tensors;
     const ggml_cgraph * m_graph = nullptr;
     std::vector<Group> m_groups;

@@ -12,6 +12,27 @@
 #else
 #define KERNEL_LIB_NAME "libadreno-opencl-kernels.so"
 #endif // _WIN32
+
+// directory of the module this code is in: the ggml-opencl library, or the executable in a static build
+static fs::path ggml_opencl_module_dir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR) &ggml_opencl_module_dir, &module)) {
+        wchar_t path[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return fs::path(path).parent_path();
+        }
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *) &ggml_opencl_module_dir, &info) && info.dli_fname && strchr(info.dli_fname, '/')) {
+        return fs::path(info.dli_fname).parent_path();
+    }
+#endif // _WIN32
+    return {};
+}
 #endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 
 #ifdef __linux__
@@ -786,6 +807,34 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->driver_version = driver_version.data();
 
     backend_ctx->adreno_cl_compiler_version = get_adreno_cl_compiler_version(driver_version.data());
+    // Newer Adreno 850 drivers report the compiler as a changelist ("build: 900.0
+    // Compiler 7327125/3") rather than "E17.51.xx", which leaves the version unparsed and
+    // every E17 workaround off. It is the same compiler family, so treat an unparsed 850
+    // as E17.
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->adreno_cl_compiler_version.major < 0 &&
+        strstr(backend_ctx->device_name.c_str(), "850")) {
+        backend_ctx->adreno_cl_compiler_version = { ADRENO_CL_COMPILER_TYPE::E17, -1, -1, -1 };
+    }
+
+    // The Adreno 642L compiler (E031.38.01) fails (CL_OUT_OF_HOST_MEMORY or a segfault) on a program
+    // where any kernel follows one that calls a subgroup builtin, so build one program per kernel.
+    // Same version boundary as the mul_mv_q4_0_f32_1d_8x_flat skip in ops/mul_mat.cpp.
+    backend_ctx->split_kernel_programs =
+        backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_cl_compiler_version.type == E031 &&
+        !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0);
+
+    // Forces the per-kernel program split on any device, so a wrong GGML_CL_ONLY index (which
+    // surfaces as -46 at clCreateKernel) can be caught without the hardware that needs the split.
+    // No effect on a normal run.
+    if (const char * e = getenv("GGML_OPENCL_SPLIT_PROGRAMS")) {
+        if (e[0] != '\0') {
+            backend_ctx->split_kernel_programs = (atoi(e) != 0);
+            GGML_LOG_INFO("ggml_opencl: split_kernel_programs forced %s by "
+                          "GGML_OPENCL_SPLIT_PROGRAMS\n",
+                          backend_ctx->split_kernel_programs ? "on" : "off");
+        }
+    }
     backend_ctx->has_vector_subgroup_broadcast =
         (backend_ctx->adreno_cl_compiler_version.type == E031 && backend_ctx->adreno_cl_compiler_version.major >= 47) ||
         (backend_ctx->adreno_cl_compiler_version.type == DX   && backend_ctx->adreno_cl_compiler_version.major >= 17) ||
@@ -917,7 +966,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // try loading adreno binary kernels if enabled
     // if fails to load, builtin kernels will be used
     {
-        dl_handle * kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        dl_handle * kernel_lib_handle = nullptr;
+        // a bare name is not searched for next to the backend (dlopen: not at all; LoadLibrary: only
+        // next to the executable), so try that directory first
+        const fs::path module_dir = ggml_opencl_module_dir();
+        if (!module_dir.empty()) {
+            kernel_lib_handle = dl_load_library(module_dir / KERNEL_LIB_NAME);
+        }
+        if (!kernel_lib_handle) {
+            kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        }
         backend_ctx->adreno_use_bin_kernels = false;
 
         if (kernel_lib_handle) {
@@ -972,6 +1030,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     }
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
+        backend_ctx->fuse_gdn_cache = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_STATE")) {
+        backend_ctx->fuse_gdn_state = atoi(env) != 0;
     }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
@@ -1516,8 +1580,17 @@ static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    // a routing tensor of an earlier graph may share an address with one of this graph
+    backend_ctx->moe_reorder_ids = nullptr;
 
     ggml_cl_pin_self pin;
+
+    // nodes folded into a later node's dispatch: the get_rows that gathers a
+    // gated_delta_net input state runs before the gdn, so it is marked up front
+    std::vector<char> skip_node(cgraph->n_nodes, 0);
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_state) {
+        ggml_opencl_mark_gdn_state_fusions(backend_ctx, cgraph, skip_node);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -1532,6 +1605,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+
+        if (skip_node[i]) {
             continue;
         }
 
@@ -1590,6 +1667,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             }
         }
 
+        // add + rms_norm + mul(weight): the residual add before every pre-norm. Opt out with
+        // GGML_OPENCL_FUSE_ADD_RMS=0.
+        static const bool fuse_add_rms = []{
+            const char * e = std::getenv("GGML_OPENCL_FUSE_ADD_RMS");
+            return !(e && e[0] == '0');
+        }();
+        if (fuse_add_rms && !backend_ctx->disable_fusion && ggml_opencl_can_fuse_add_rms_norm(backend_ctx, cgraph, i)) {
+            ggml_opencl_op_add_rms_norm_mul_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
+        }
+
         // Fuse rms_norm + mul(weight) + add(residual). Checked before the
         // rms_norm+mul fuse so the 3-op pattern wins over its 2-op prefix.
         // Default on, opt-out GGML_OPENCL_FUSE_RMS_ADD=0.
@@ -1619,6 +1708,29 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             continue;
         }
 #endif
+        // gated_delta_net + the cpy that scatters its state snapshots into the recurrent cache:
+        // the kernel writes them there itself and the cpy is skipped. Input side: the kernel
+        // reads the state from the cache and the get_rows marked above is skipped.
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_GATED_DELTA_NET &&
+            (backend_ctx->fuse_gdn_cache || backend_ctx->fuse_gdn_state)) {
+            ggml_opencl_gdn_fused fused;
+            const int skip = backend_ctx->fuse_gdn_cache ? ggml_opencl_try_gdn_cache_fusion(backend_ctx, cgraph, i, fused) : 0;
+            bool state_fused = false;
+            if (backend_ctx->fuse_gdn_state) {
+                const int gr_idx = ggml_opencl_try_gdn_state_fusion(backend_ctx, cgraph, i, fused);
+                state_fused = gr_idx >= 0 && skip_node[gr_idx];
+            }
+            if (!state_fused) {
+                fused.state_rows       = nullptr;
+                fused.state_ids        = nullptr;
+                fused.state_row_stride = 0;
+            }
+            if (skip > 0 || state_fused) {
+                ggml_cl_gated_delta_net_recurrent(backend, node, &fused, 0, nullptr, 0);
+                i += skip;
+                continue;
+            }
+        }
 
         bool ok = ggml_cl_compute_forward(backend, node);
         if (!ok) {
@@ -1689,6 +1801,21 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         case GGML_TYPE_F16:
                         case GGML_TYPE_F32:
                             return true;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0: {
+                            // whole blocks from contiguous source rows into a contiguous destination
+                            const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                            // a whole q4_0 tensor uploaded with set_tensor has the Adreno weight layout, which ggml_cl_cpy cannot write
+                            if (op->type == GGML_TYPE_Q4_0 && ggml_cl_is_q4_0_soa(dst)) {
+                                const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+                                if (use_adreno_kernels(backend_ctx, base) || use_adreno_moe_kernels(backend_ctx, base)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            return op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous(dst);
+                        }
                         default:
                             return false;
                     }
@@ -1737,6 +1864,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LOG:
             return op->src[0]->type == op->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+        case GGML_OP_LEAKY_RELU:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
@@ -1891,6 +2021,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
             }
+            // an IQ expert stack stays AoS for MUL_MAT_ID; MUL_MAT runs the dense AoS GEMV on it
+            if (ggml_cl_iq_moe_aos(op->src[0])) {
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[1]);
+            }
             if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, op)) {
                 return true;
             }
@@ -2027,6 +2161,22 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
             }
+            // IQ experts: per-slot GEMV (and a tiled prefill GEMM on Adreno) over AoS expert blocks
+            if (op->src[0]->type == GGML_TYPE_IQ4_XS  || op->src[0]->type == GGML_TYPE_IQ2_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ2_XS  || op->src[0]->type == GGML_TYPE_IQ2_S   ||
+                op->src[0]->type == GGML_TYPE_IQ1_M   || op->src[0]->type == GGML_TYPE_IQ3_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ3_S) {
+#ifndef GGML_OPENCL_USE_ADRENO_KERNELS
+                // the 2-3 bit GEMVs read the codebook through the grid images the Adreno IQ
+                // GEMV loaders build
+                if (op->src[0]->type != GGML_TYPE_IQ4_XS && op->src[0]->type != GGML_TYPE_IQ1_M) {
+                    return false;
+                }
+#endif
+                return ggml_cl_iq_moe_aos(op->src[0]) &&
+                       op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+            }
             // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
             // the quantizations here currently do not - they are only supported by Adreno with certain shapes
             if (op->src[0]->type == GGML_TYPE_Q4_1 ||
@@ -2084,6 +2234,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_IM2COL:
         case GGML_OP_IM2COL_3D:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_COL2IM_1D:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   op->src[0]->type == op->type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_ARGMAX:
             ggml_cl_load_kernels_argmax(backend_ctx);
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
@@ -2119,8 +2272,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_CUMSUM: {
+            if (op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
+                return false;
+            }
+            // the two-pass scan covers at most nth*nth elements per row, nth being the largest
+            // power of two within the kernel's work-group limit (512 on the Adreno 642L); before
+            // the kernels are built, fall back to the device limit
+            const int max_wg = backend_ctx->cumsum.kernel_cumsum_blk != nullptr
+                ? (int) backend_ctx->get_kernel_workgroup_size(backend_ctx->cumsum.kernel_cumsum_blk)
+                : (int) backend_ctx->max_workgroup_size;
+            int nth = 1;
+            while (2*nth <= max_wg) {
+                nth *= 2;
+            }
+            return op->src[0]->ne[0] <= (int64_t) nth*nth;
+        }
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             for (int i = 0; i < (op->op == GGML_OP_DSV4_HC_PRE ? 2 : 4); ++i) {
@@ -2147,6 +2315,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             // Some E17 compilers crash while building FA kernels.
             if (adreno_e17_compiler_quirks(backend_ctx)) {
+                return false;
+            }
+
+            // The flash_attn programs hold many kernels each and are not split the way the
+            // single-purpose programs are. Decline the op where a program may hold only one
+            // kernel; attention falls back to the unfused path, which is correct.
+            if (backend_ctx->split_kernel_programs) {
                 return false;
             }
             const ggml_tensor * q = op->src[0];
@@ -2940,6 +3115,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
             }
             func = ggml_cl_mean;
             break;
+        case GGML_OP_LEAKY_RELU:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_relu;
+            break;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(tensor)) {
                 case GGML_UNARY_OP_GELU:
@@ -3243,6 +3424,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_im2col_3d;
+            break;
+        case GGML_OP_COL2IM_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_col2im_1d;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {

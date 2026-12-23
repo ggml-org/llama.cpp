@@ -95,6 +95,7 @@
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
+#include "ggml-sycl/inkling2.hpp"
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -7413,6 +7414,9 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 
     const ggml_backend_buffer_type_t device_buft = ggml_backend_sycl_buffer_type(ctx->device);
 
+    // the last node of a fused Inkling 2 depth mix, which runs its OUT_PROD in a SYCL kernel instead of oneMKL
+    int depth_mix_end = -1;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
@@ -7433,6 +7437,15 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
             opt_for_reorder_id(ctx, node->src[0]);
+        }
+
+        if (g_ggml_sycl_enable_fusion && i > depth_mix_end) {
+            if (const int n = ggml_sycl_inkling2_depth_mix_nodes(cgraph, i)) {
+                depth_mix_end = i + n - 1;
+            }
+        }
+        if (i <= depth_mix_end) {
+            continue;
         }
 
         switch (node_op) {

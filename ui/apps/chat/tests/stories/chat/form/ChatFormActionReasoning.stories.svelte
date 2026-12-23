@@ -31,7 +31,7 @@
 	});
 </script>
 
-<Story beforeEach={seedEffort(ReasoningEffort.DEFAULT)} name="Default" />
+<Story beforeEach={seedEffort(ReasoningEffort.MEDIUM)} name="Medium" />
 
 <Story beforeEach={seedEffort(ReasoningEffort.OFF)} name="Off" />
 
