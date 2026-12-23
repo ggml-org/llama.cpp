@@ -2247,6 +2247,12 @@ static void test_string_methods(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "string.isalnum()",
+        "{% for s in items %}{{ 'y' if s.isalnum() else 'n' }}{% endfor %}",
+        {{"items", json::array({"abc123", "Z", "0", "a_b", "a b", "a.b", "-", ""})}},
+        "yyynnnnn"
+    );
+
     test_template(t, "string.startswith() true",
         "{% if s.startswith('hel') %}yes{% endif %}",
         {{"s", "hello"}},
