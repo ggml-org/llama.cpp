@@ -582,6 +582,46 @@ static void test_intercept_all_compatible_drafters() {
         assert(std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end());
     }
 
+    // draft-dflash2 (Nanbeige block_size 8 -> n_max clamps to 7, same as dspark)
+    {
+        common_params params;
+        char arg0[] = "test";
+        char arg1[] = "--det-draft-model";
+        char arg2[] = "/test/plugin.so";
+        char arg3[] = "--spec-type";
+        char arg4[] = "draft-dflash2";
+        char arg5[] = "--det-draft-intercept-all";
+        char arg6[] = "--det-draft-n-max";
+        char arg7[] = "7";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, nullptr };
+        assert(common_params_parse(8, argv, params, LLAMA_EXAMPLE_SERVER));
+
+        assert(params.speculative.deterministic_draft.det_intercept_all);
+
+        const auto & types = params.speculative.types;
+        assert(std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end());
+    }
+
+    // draft-lilicorr (no test model yet; parse-level coverage only)
+    {
+        common_params params;
+        char arg0[] = "test";
+        char arg1[] = "--det-draft-model";
+        char arg2[] = "/test/plugin.so";
+        char arg3[] = "--spec-type";
+        char arg4[] = "draft-lilicorr";
+        char arg5[] = "--det-draft-intercept-all";
+        char arg6[] = "--det-draft-n-max";
+        char arg7[] = "7";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, nullptr };
+        assert(common_params_parse(8, argv, params, LLAMA_EXAMPLE_SERVER));
+
+        assert(params.speculative.deterministic_draft.det_intercept_all);
+
+        const auto & types = params.speculative.types;
+        assert(std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != types.end());
+    }
+
     printf("OK\n");
 }
 

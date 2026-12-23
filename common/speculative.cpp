@@ -3422,7 +3422,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         has_compatible_type = ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) && params.draft.ctx_dft != nullptr)
             || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3)) && params.draft.ctx_dft != nullptr)
             || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr)
-            || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr);
+            || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr)
+            || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) && params.draft.ctx_dft != nullptr)
+            || ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR)) && params.draft.ctx_dft != nullptr);
         has_det_filter = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DETERMINISTIC));
 
         // when adding a new type - update here the logic above
@@ -3608,7 +3610,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     if (has_det_filter) {
         if (!has_compatible_type) {
-            LOG_ERR("%s: deterministic draft requires a compatible drafter (draft-mtp, draft-eagle3, draft-dspark, or draft-dflash)\n", __func__);
+            LOG_ERR("%s: deterministic draft requires a compatible drafter (draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr)\n", __func__);
             return nullptr;
         }
 

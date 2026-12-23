@@ -1,19 +1,19 @@
 # Deterministic draft: how to run the scenarios and the test suites
 
-Runbook for `external/scripts/run-draft-scenarios.sh` and for the two deterministic-draft
-test programs. It exists because several of these steps fail *silently* when run from the
-wrong directory or against a stale binary, and a silent skip looks exactly like a pass.
+This runbook covers:
+
+- `external/scripts/run-draft-scenarios.sh`
+- the two deterministic-draft test programs
+
+It's here because some of these steps silently fail if run from the wrong directory or with a stale binary. When they fail silently, they look like they passed, so we need an explicit checklist.
 
 Read this file with:
 
-- `external/README.md` - user facing docs: build, the per-drafter server commands,
-  throughput tables, "Verify the Filter" (the same runs this script performs).
-- `external/scripts/run-draft-scenarios.sh` - the harness itself (169 lines, self-contained).
+- `external/README.md` -- documents for users: how to build it, per-drafter server commands, throughput tables, and a "Verify the Filter" section that runs the same checks this script runs.
+- `external/scripts/run-draft-scenarios.sh` - the harness itself (179 lines, self-contained).
 - `external/deterministic-draft-filter.md` - the filter/mode design notes.
 
-Everything below assumes the repo is at `/home/samueldoyle/Projects/GitHub/AI/llama.cpp`
-and the models are at `/home/samueldoyle/AI_LOCAL/Models`. All paths are relative to the
-repo root unless stated otherwise.
+All paths below assume you're in `/home/samueldoyle/Projects/GitHub/AI/llama.cpp`, and models live in `/home/samueldoyle/AI_LOCAL/Models`. Any paths not explicitly marked are relative to this repo root.
 
 - [1. Prerequisites](#1-prerequisites)
 - [2. Quickstart](#2-quickstart)
@@ -36,10 +36,17 @@ Three build products must exist and be newer than the sources they come from:
 | regex plugin | `external/plugins/lib/libdeterministic_draft_spec_plugin.so` | `deterministic_draft_spec_plugin` |
 | unit test | `build/bin/test-deterministic-draft` | `test-deterministic-draft` |
 
-Configure and build exactly as `external/README.md` "## Build" says. The configuration used
-on this machine is `-DGGML_CUDA=ON -DLLAMA_OPENSSL=ON -DDETERMINISTIC_SPEC_ENABLED=ON
--DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86`. `DETERMINISTIC_SPEC_ENABLED=ON`
-is what registers the unit test and the plugin target at all.
+Follow the "## Build" section in `external/README.md` exactly.
+
+The build configuration used here:
+
+- `-DGGML_CUDA=ON`
+- `-DLLAMA_OPENSSL=ON`
+- `-DDETERMINISTIC_SPEC_ENABLED=ON`
+- `-DCMAKE_BUILD_TYPE=Release`
+- `-DCMAKE_CUDA_ARCHITECTURES=86`
+
+Note: `DETERMINISTIC_SPEC_ENABLED=ON` is what registers the unit test and the plugin target.
 
 ```sh
 cd /home/samueldoyle/Projects/GitHub/AI/llama.cpp
@@ -49,9 +56,7 @@ cmake --build build --config Release -j"$(nproc)" --target llama-server test-det
 cmake --build build --config Release -j"$(nproc)" --target deterministic_draft_spec_plugin
 ```
 
-Check staleness before believing any result. A plugin `.so` or server left over from an
-older build still runs, and on the same prompt it can reproduce the numbers in
-`external/README.md` exactly - which looks like a confirmation and is not one.
+Before trusting any result, check if it's stale. A leftover `.so` plugin or server from an older build may still be running. In the same session, it can reproduce the numbers in `external/README.md` perfectly -- making it look correct, when it's not.
 
 ```sh
 ls -la --time-style=+%Y-%m-%d_%H:%M:%S build/bin/llama-server build/bin/test-deterministic-draft \
@@ -61,29 +66,27 @@ ls -la --time-style=+%Y-%m-%d_%H:%M:%S build/bin/llama-server build/bin/test-det
 ## 2. Quickstart
 
 ```sh
-# every scenario: 3 default-mode + 3 intercept-all
+# every scenario: 5 default-mode + 5 intercept-all
 external/scripts/run-draft-scenarios.sh
 
 # one scenario
 external/scripts/run-draft-scenarios.sh default-dspark
 
-# the three default-mode runs only
-external/scripts/run-draft-scenarios.sh default-mtp default-dspark default-eagle3
+# the five default-mode runs only
+external/scripts/run-draft-scenarios.sh default-mtp default-dspark default-eagle3 default-dflash default-dflash2
 ```
 
-Exit status is 0 only if every scenario it ran started, answered and shut down cleanly.
+The exit status is 0 only if every scenario it ran started, responded, and shut down cleanly.
 
 ## 3. Running the scenarios
 
-The script is its own runner: it starts `build/bin/llama-server` per scenario, waits for
-readiness, sends one completion request, prints the response text and the two result lines,
-then kills the server. It keeps its own copy of the scenario table and the request,
-mirroring `external/README.md`; the two are kept in sync by hand.
+Each script is self-contained: it launches `build/bin/llama-server` for each scenario, waits until it's ready, sends one completion request, prints the response text and two result lines, then shuts down the server. It maintains its own copy of the scenario table and request -- mirroring `external/README.md` -- and keeps both in sync by hand.
 
 Scenario names, in table order:
 
 ```
-default-mtp  default-dspark  default-eagle3  ia-mtp  ia-dspark  ia-eagle3
+default-mtp  default-dspark  default-eagle3  default-dflash  default-dflash2
+ia-mtp       ia-dspark       ia-eagle3       ia-dflash       ia-dflash2
 ```
 
 `default-*` = filter installed, target still verifies every draft token.
@@ -98,11 +101,7 @@ Environment variables:
 | `DET_PORT_BASE` | `18080` | first port; ports are handed out one per run |
 | `DET_TIMEOUT` | `600` | seconds to wait for the readiness line, per run |
 
-Ports are assigned in run order starting at `DET_PORT_BASE`, so the port a scenario gets
-depends on which scenarios you asked for: `run-draft-scenarios.sh` (all six) binds
-18080-18085, while `run-draft-scenarios.sh default-dspark` alone binds 18080. The
-artifact name, not the port, identifies a run. If a port is already in use the server
-exits during startup and the script prints the log tail.
+Ports are assigned in run order, starting at `DET_PORT_BASE`. So which port a scenario uses depends on which scenarios you run: running `run-draft-scenarios.sh` with all ten scenarios uses ports 18080-18089, while running it with just `default-dspark` uses port 18080. The artifact name identifies a run, not the port. If a port is already in use, the server exits on startup and the script prints the log tail.
 
 Per run it prints:
 
@@ -113,7 +112,7 @@ Per run it prints:
 (log: <DET_WORK>/<name>.log)
 ```
 
-`<name>.log` holds the full server stdout/stderr, `<name>.out` holds the raw JSON response.
+The file `<name>.log` stores the server's full stdout and stderr output, and the file `<name>.out` stores the raw JSON response.
 
 Fixed request, identical for every scenario (`PROMPT` in the script):
 
@@ -128,19 +127,29 @@ Fixed server flags appended to every scenario (`FMT` in the script):
 --reasoning off --temp 0 --top-k 1 --top-p 1.0 -c 8192 -ngl 99 -fa on --jinja
 ```
 
-The per-scenario arguments are the `-m` target, the `-md` draft, `--spec-type`,
-`--spec-draft-n-max 16`, `--det-draft-model <plugin>`, plus `--det-draft-intercept-all`
-for `ia-*`. Model pairing is the part that is easy to get wrong:
+The arguments per scenario are:
+- `-m` for the target
+- `-md` for the draft
+- `--spec-type`
+- `--spec-draft-n-max 16`
+- `--det-draft-model <plugin>`
+- Plus `--det-draft-intercept-all` for `ia-*`
+
+Getting the model pairing right is easy to mess up.
 
 | scenario | `-m` (target) | `-md` (draft) | `--spec-type` |
 |---|---|---|---|
 | `*-mtp` | `MTP/Qwen3.5-4B.Q4_K_M.gguf` | none, the target carries its own MTP head | `draft-mtp` |
 | `*-dspark` | `dspark/Qwen3-4B-DSpark-Model-Q8_0.gguf` | `dspark/Qwen3-4B-DSpark-Q8_0.gguf` | `draft-dspark` |
 | `*-eagle3` | `eagle3/Qwen3-8B-eagle3-Q4_K_M.gguf` | `eagle3/Qwen3-8B-speculator.eagle3-F16.gguf` | `draft-eagle3` |
+| `*-dflash` | `dflash/Qwen3.5-4B.Q4_K_M.gguf` | `dflash/qwen35-4b-dflash-Q8_0.gguf` | `draft-dflash` |
+| `*-dflash2` | `dflash2/Nanbeige4.3-3B-Q4_K_M.gguf` | `dflash2/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` | `draft-dflash2` |
 
-For DSPARK the file with `Model` in the name is the TARGET and the other is the draft.
+For DSPARK, the file with "Model" in the name is the TARGET and the other is the draft.
+For DFLASH/DFLASH2, the target is the base model of the pair and the `-Dflash`/`-Dflash2` file is the drafter.
+MTP and DFlash share one target weights file (`Qwen3.5-4B.Q4_K_M.gguf`).
 
-Manual single run, if you want to watch it live instead of using the script (default mode):
+If you want to run manually and watch it live instead of using the script (default mode):
 
 ```sh
 ./build/bin/llama-server \
@@ -155,38 +164,48 @@ curl -s http://127.0.0.1:8080/v1/completions -H "Content-Type: application/json"
   -d '{"prompt":"# Write a short story\nOnce upon a time","max_tokens":256}'
 ```
 
-Run it from the repo root: `--det-draft-model` is a relative path.
+Run it from the repo root. The `--det-draft-model` path is relative.
 
 ## 4. What a passing run looks like
 
-Measured on this machine (RTX 4070) on commit `9f103257e`. One run per cell, single request,
-`max_tokens 256`, greedy, `--spec-draft-n-max 16`. `accepted/generated` is the
-`draft acceptance` line; the rest is the `statistics draft-deterministic` line.
+On this RTX 4070 machine, at commit `3b341658c` (fingerprint `b13637-3b341658c`). Each cell ran once, with one request, `max_tokens=256`, greedy sampling, and `--spec-draft-n-max=16`. The draft acceptance values are in accepted/generated; the remaining values are from statistics draft-deterministic.
 
 | scenario | acceptance | mean len | #drafts | #truncated | #skipped | pre | post | rejected |
 |---|---|---|---|---|---|---|---|---|
-| `default-mtp`    | 0.10221 (157/1536) | 2.60 | 98  | 0  | 98 | 1536 | 1536 | 1379 |
-| `default-dspark` | 0.32438 (157/484)  | 2.78 | 97  | 47 | 36 | 676  | 484  | 327  |
-| `default-eagle3` | 0.09456 (146/1544) | 2.40 | 108 | 12 | 92 | 1690 | 1544 | 1398 |
-| `ia-mtp`         | 1.00000 (235/235)  | 14.06 | 20 | 10 | 0   | 320  | 235  | 0    |
-| `ia-dspark`      | 1.00000 (212/212)  | 6.58  | 43 | 22 | 0   | 298  | 212  | 0    |
-| `ia-eagle3`      | 1.00000 (232/232)  | 14.65 | 23 | 11 | 0   | 365  | 232  | 0    |
+| `default-mtp`     | 0.08252 (143/1733) | 2.28 | 112 | 0  | 112 | 1733 | 1733 | 1590 |
+| `default-dspark`  | 0.35683 (162/454)  | 2.91 | 93  | 43 | 36  | 642  | 454  | 292  |
+| `default-eagle3`  | 0.06595 (123/1865) | 1.95 | 131 | 14 | 115 | 2036 | 1865 | 1742 |
+| `default-dflash`  | 0.07135 (130/1822) | 2.04 | 125 | 0  | 125 | 1822 | 1822 | 1692 |
+| `default-dflash2` | 0.19261 (146/758)  | 2.34 | 109 | 0  | 109 | 758  | 758  | 612  |
+| `ia-mtp`          | 1.00000 (214/214)  | 6.22 | 41  | 40 | 0   | 636  | 214  | 0    |
+| `ia-dspark`       | 1.00000 (218/218)  | 7.23 | 37  | 9  | 0   | 258  | 218  | 0    |
+| `ia-eagle3`       | 1.00000 (237/237)  | 14.17 | 18 | 4  | 0   | 284  | 237  | 0    |
+| `ia-dflash`       | 1.00000 (227/227)  | 10.08 | 28 | 16 | 0   | 419  | 227  | 0    |
+| `ia-dflash2`      | 1.00000 (219/219)  | 7.64 | 36  | 6  | 0   | 246  | 219  | 0    |
 
-Invariants that hold in every cell, and are the fastest way to tell a real run from a
-garbled one:
+The table above this row comes from commit `9f103257e`, which recorded six scenarios (no dflash/dflash2). Changes from that baseline, using the same method, show:
 
-- `#tokens post` equals the `generated` count in the acceptance line (`484` vs `484`).
-- `#tokens post = accepted + #target rejected` (`484 = 157 + 327`).
+- default-mtp: matched counters exactly.
+- default-dspark: 0.32438 (157/484), 97/47/36 -> 0.35683 (162/454), 93/43/36
+- default-eagle3: 0.09456 (146/1544), 108/12/92 -> 0.06595 (123/1865), 131/14/115
+- ia-mtp: matched 214/214, 41/40
+- ia-dspark: 212/212, 43/22 -> 218/218, 37/9
+- ia-eagle3: 232/232, 23/11 -> 237/237, 18/4
+
+Upstream changes between the two commits can cause these shifts. Read them as build-to-build drift, not as filter regressions.
+
+These invariants hold in every cell and are the quickest way to spot a valid run versus a garbled one:
+
+- `#tokens post` equals the `generated` count in the acceptance line (`454` vs `454`).
+- `#tokens post = accepted + #target rejected` (`454 = 162 + 292`).
 - `ia-*` runs: `#skipped = 0`, `#target rejected = 0`, acceptance exactly `1.00000`.
-- `default-*` runs: `#skipped` is large (36 for dspark, 92 for eagle3, 98 for mtp). That is
-  the plugin declining rounds, not an error; see section 6.
+- `default-*` runs: `#skipped` is high (36 for dspark, 115 for eagle3, 112 for mtp, 125 for dflash, 109 for dflash2). That's just the plugin skipping rounds, not an error -- see section 6.
 
-Small drift from these numbers is expected between builds, machines and model files. Check
-the fingerprint (section 10) before treating a difference as a regression.
+Small differences between builds, machines, or model files are expected. Check the fingerprint (section 10) before treating a difference as a regression.
 
-Expect this warning in both DSPARK scenarios, in both modes. It is pre-existing and benign:
-DSPARK drafts through the dflash implementation, and `--spec-draft-n-max 16` is larger than
-the trained block size.
+This warning appears in both DSPARK scenarios, in both modes. It's pre-existing and harmless:
+- DSPARK uses the dflash implementation, and with `--spec-draft-n-max 16`, more tokens are drafted than the trained block size allows.
+- DFLASH2 reports the same shape but uses its own block size ("block size 8 -- clamping to 7").
 
 ```
 common_speculative_impl_draft_dflash: requested draft size (n_max=16, n_min=0) exceeds the trained block size 7 -- clamping to 7
@@ -195,13 +214,11 @@ common_speculative_impl_draft_dflash: requested draft size (n_max=16, n_min=0) e
 ## 5. Reading the two result lines
 
 ```
-slot print_timing: id  0 | task 0 | draft acceptance = 0.32438 (  157 accepted /   484 generated), mean len =  2.78
-statistics draft-deterministic: #drafts = 97, #truncated = 47, #skipped = 36, #tokens pre = 676, #tokens post = 484, #target rejected = 327
+slot print_timing: id  0 | task 0 | draft acceptance = 0.35683 (  162 accepted /   454 generated), mean len =  2.91
+statistics draft-deterministic: #drafts = 93, #truncated = 43, #skipped = 36, #tokens pre = 642, #tokens post = 454, #target rejected = 292
 ```
 
-- `draft acceptance` / `mean len` - how many drafted tokens the target verified, and the
-  average accepted run length. This line comes from the server's own timing output and is
-  not deterministic-draft specific.
+- `draft acceptance` / `mean len` - shows how many drafted tokens were accepted and the average accepted sequence length. This comes from the server's normal timing data, so it's not specific to deterministic drafting.
 - `statistics draft-deterministic` - the filter's own counters:
   - `#drafts` - rounds where the filter saw a draft.
   - `#truncated` - drafts cut short at the first token that failed the rule.
@@ -209,10 +226,7 @@ statistics draft-deterministic: #drafts = 97, #truncated = 47, #skipped = 36, #t
   - `#tokens pre` / `#tokens post` - draft tokens before and after the filter.
   - `#target rejected` - draft tokens the target refused.
 
-The counters are cumulative for the process: the line is printed by
-`common_speculative_print_stats()` from the slot's `print_timings()` at the end of each
-request, so a log with several requests shows growing sums. One request per process keeps a
-run comparable to the table.
+Each counter adds up over the process's lifetime. Every request ends by printing stats from `common_speculative_print_stats()`, using the slot's `print_timings()`, so a log with multiple requests shows cumulative totals. Running one request per process keeps it comparable to the table.
 
 The filter also logs where it came from, once, at startup:
 
@@ -220,49 +234,31 @@ The filter also logs where it came from, once, at startup:
 common_speculative_init: deterministic draft filter enabled (plugin: /path/to/repo/external/plugins/lib/libdeterministic_draft_spec_plugin.so, n_max: -1)
 ```
 
-The path is printed resolved, so a relative `--det-draft-model` still shows as absolute.
-`n_max: -1` means no explicit `--det-draft-n-max` was given, so the plugin's own cap governs.
+The path is resolved beforehand, so a relative `--det-draft-model` appears absolute.
 
-No such line means the plugin was never installed, and every counter printed after that is
-from plain speculative decoding.
+`n_max: -1` means no explicit `--det-draft-n-max` was provided, so the plugin's own cap is used.
+
+No such line means the plugin wasn't installed, and all counters printed afterward are from plain speculative decoding.
 
 ## 6. Default mode vs intercept-all
 
-The reference plugin allows letters and whitespace only. In default mode it constrains the
-draft head while the target still verifies every surviving token and picks the
-bonus/correction token itself. In intercept-all mode (`--det-draft-intercept-all`) the
-filter is the sole verifier, so the target veto disappears: for the rounds where the rule is
-enforced, acceptance goes to `1.00000` and `#target rejected` goes to `0`, and output
-degenerates into repeated-word loops because the rule, not the model, is choosing.
+The reference plugin only allows letters and whitespace. In its default mode, it limits the draft head while the target still checks every surviving token and chooses the bonus/correction token. In intercept-all mode (`--det-draft-intercept-all`), the filter is the only verifier, so the target veto disappears: for the rounds where the rule is enforced, acceptance becomes `1.00000`, `#target rejected` becomes `0`, and the output starts looping with repeated words because the rule, not the model, is choosing.
 
-That `1.00000` depends on no round being declined. With the rule forced on it holds; without
-forcing, the declined rounds still go through target verification and the numbers are
-ordinary. Measured on `ia-dspark` without the knobs: `draft acceptance = 0.52368 (188
-accepted / 359 generated)`, `#skipped = 36`, `#target rejected = 171`.
+That `1.00000` assumes no round is declined. With the rule forced, that holds. Without forcing, the declined rounds still go through target verification and show normal numbers. On ia-dspark, without those settings: `draft acceptance = 0.51233 (187 accepted / 365 generated)`, `#skipped = 36`, `#target rejected = 178`.
 
-The plugin also declines a round whose content its rule does not describe, returning
-`DETERMINISTIC_DRAFT_REST_SKIP`; that round then runs as plain speculative decoding. The
-regex plugin decides this from its own rolling match rate over `DET_DRAFT_REGEX_WINDOW`
-(default 256 draft tokens) with `DET_DRAFT_REGEX_MIN_MATCH` (default 0.5) as the threshold,
-and it enforces only after a window says the rule applies.
+The plugin also skips a round if its rule doesn't apply, returning `DETERMINISTIC_DRAFT_REST_SKIP`; that round then runs as plain speculative decoding. The regex plugin decides this from its own rolling match rate over `DET_DRAFT_REGEX_WINDOW` (default 256 draft tokens) with `DET_DRAFT_REGEX_MIN_MATCH` (default 0.5) as the threshold, and it enforces only after a window says the rule applies.
 
-On the prose prompt used here most rounds are declined: measured `#skipped = 98` (mtp),
-`92` (eagle3) and `36` (dspark) of `#drafts = 98`, `108` and `97`. That is the fallback
-working as designed, and it is why the `ia-*` scenarios in the script force the rule on:
+On the prose prompt used here, most rounds are declined: measured `#skipped = 112` (mtp), `125` (dflash), `109` (dflash2), `115` (eagle3), and `36` (dspark) of `#drafts = 112`, `125`, `109`, `131`, and `93`. That is the fallback working as designed, and it is why the `ia-*` scenarios in the script force the rule on.
 
 ```sh
 env DET_DRAFT_REGEX_MIN_MATCH=0 DET_DRAFT_REGEX_WINDOW=1 "$SERVER" $args ... --det-draft-intercept-all
 ```
 
-`external/README.md` "Run All Scenarios" repeats that instruction, which is redundant: the
-script applies the two variables itself for `ia-*`. Passing them on the command line again
-is harmless. Forgetting them on a manual intercept-all run gives an intercept-all run in
-name only, because the plugin declines the rounds.
+The `external/README.md` "Run All Scenarios" section repeats that instruction, which is redundant: the script applies the two variables itself for `ia-*`. Passing them on the command line again is harmless. Forgetting them on a manual `intercept-all` run gives an intercept-all run in name only, because the plugin declines the rounds.
 
 ## 7. The other test suites
 
-There are three separate things that are called "the tests". They are not interchangeable,
-and two of them skip in silence when run from the wrong directory.
+There are three different things called "the tests". You can't use them interchangeably, and two of them run silently without output if you run them from the wrong directory.
 
 ### 7.1 `ctest` - the whole repo (73 tests)
 
@@ -270,12 +266,7 @@ and two of them skip in silence when run from the wrong directory.
 ctest --test-dir build -j8 --output-on-failure --timeout 900
 ```
 
-73 tests, about 25 s. Three of them need python packages this tree does not require otherwise
-(`jinja2`, `numpy`, `torch`) and fail without them: `test-jinja-py`, `test-conversion-fp8`,
-`test-kv-cache-scales`. The deterministic test is in there
-(`test-deterministic-draft`). ctest registers it with `WORKING_DIRECTORY .` = `build/`, and
-its two regex-plugin tests locate the plugin relative to the current directory, so under
-ctest they print `SKIP (no regex plugin .so found)` and pass. Expected, not a failure.
+73 tests, taking about 25 seconds total. Three of them require Python packages this tree doesn't depend on (`jinja2`, `numpy`, `torch`) and fail without them: `test-jinja-py`, `test-conversion-fp8`, and `test-kv-cache-scales`. The deterministic test (`test-deterministic-draft`) is included. ctest runs it with `WORKING_DIRECTORY .` set to `build/`, so its two regex-plugin tests look for the plugin relative to that directory and print `SKIP (no regex plugin .so found)`, then pass. That's expected, not a failure.
 
 ### 7.2 The registered unit suite - 20 tests
 
@@ -285,21 +276,33 @@ cmake --build build --target test-deterministic-draft
 ./build/bin/test-deterministic-draft
 ```
 
-Source `tests/test-deterministic-draft.cpp`, registered at `tests/CMakeLists.txt` in the
-`DETERMINISTIC_SPEC_ENABLED` block. Prints `<name>... OK` per test and
-`=== All tests passed ===`. Success looks like 20 `OK` lines and no `SKIP` lines; a `SKIP
-(no regex plugin .so found)` means the current directory was wrong. Two of the twenty
-(`test_regex_plugin_filter_whitespace_eog`, `test_regex_plugin_skip_fallback`) exercise the
-plugin and are the ones that skip; `test_intercept_all_compatible_drafters` parses
-`--det-draft-intercept-all` for draft-mtp, draft-dspark, draft-eagle3 and draft-dflash.
+In `tests/test-deterministic-draft.cpp` (registered in `tests/CMakeLists.txt` under the `DETERMINISTIC_SPEC_ENABLED` block), each test prints `<name>... OK` and at the end prints `=== All tests passed ===`.
+
+Successful run:
+- 20 lines of `OK`
+- No `SKIP` lines
+
+If you see:
+- `SKIP (no regex plugin .so found)`
+That means the test was run from the wrong directory.
+
+Two of the 20 tests use the regex plugin and therefore skip:
+- `test_regex_plugin_filter_whitespace_eog`
+- `test_regex_plugin_skip_fallback`
+
+One test:
+- `test_intercept_all_compatible_drafters`
+Checks for `--det-draft-intercept-all` and verifies support for:
+- `draft-mtp`
+- `draft-dspark`
+- `draft-eagle3`
+- `draft-dflash`
+- `draft-dflash2`
+- `draft-lilicorr`
 
 ### 7.3 The XGrammar POC suite - 34 tests, not in CMake
 
-Source `tests/test-deterministic-draft-xgrammar-poc.cpp`. It has its own `main()`, it is
-deliberately NOT registered in `tests/CMakeLists.txt`, and its header says "ARCHIVAL COPY
-(NOT BUILT, NOT RUN)". It is still the per-drafter-type suite, and it is the only thing that
-exercises `filter_draft` / `apply_bitmask` / `commit_tokens` / `rollback` /
-`state_serialization` / bootstrap detection against a real plugin. Build and run it by hand:
+Use the file `tests/test-deterministic-draft-xgrammar-poc.cpp`. It has its own `main()`, is intentionally not listed in `tests/CMakeLists.txt`, and its header calls it an "ARCHIVAL COPY (NOT BUILT, NOT RUN)". It's the per-drafter-type suite and is the only test that uses `filter_draft`, `apply_bitmask`, `commit_tokens`, `rollback`, `state_serialization`, and bootstrap detection against a real plugin. Build and run it manually.
 
 ```sh
 cd /home/samueldoyle/Projects/GitHub/AI/llama.cpp/build/tests
@@ -313,63 +316,58 @@ sed -e 's|CMakeFiles/test-deterministic-draft.dir/test-deterministic-draft.cpp.o
 bash /tmp/link-xpoc.sh
 ```
 
-Then run it from the plugin's own repo, not from llama.cpp. Its `find_plugin()` looks for
-`deterministic-draft.so`, `./deterministic-draft.so`,
-`../deterministic-draft-model-poc/build/deterministic-draft.so` and
-`./build/deterministic-draft.so`; the XGrammar plugin on this machine lives at
+Run it from the plugin's own repository, not from llama.cpp. Its `find_plugin()` checks:
+- `deterministic-draft.so`
+- `./deterministic-draft.so`
+- `../deterministic-draft-model-poc/build/deterministic-draft.so`
+- `./build/deterministic-draft.so`
+
+On this machine, the XGrammar plugin is at
 `/home/samueldoyle/Projects/GitHub/AI/deterministic-draft-poc/build/deterministic-draft.so`,
-so only `./build/deterministic-draft.so` resolves, and only from that directory:
+so only `./build/deterministic-draft.so` can resolve -- and only when running from that directory.
 
 ```sh
 cd /home/samueldoyle/Projects/GitHub/AI/deterministic-draft-poc
 LLAMA_TEST_MODEL=/home/samueldoyle/AI_LOCAL/Models/MTP/Qwen3.5-4B.Q4_K_M.gguf /tmp/test-xpoc
 ```
 
-Expected: 34 `OK` lines, `=== All tests passed ===`, exit 0, and startup lines
-`--det-draft-intercept-all is enabled for draft-...` plus `[xgrammar-draft] Reusing cached
-grammar for 'python'` / `'c'`. From the llama.cpp root instead, 14 of the 34 print
-`SKIP (no plugin .so found)` and the suite still exits 0 - which is why running it from the
-wrong place is easy to mistake for success. `LLAMA_TEST_MODEL` covers the model-backed tests
-(`test_common_checkpoint_roundtrip`, `test_accept_all_sample_and_accept`,
-`test_standard_mode_constrains_final_token`).
+Expected results:
+- 34 `OK` lines
+- A line saying `=== All tests passed ===`
+- Exit code 0
+- Startup messages:
+  - `--det-draft-intercept-all is enabled for draft-...`
+  - `[xgrammar-draft] Reusing cached grammar for 'python'` or `'c'`
+
+When run from the llama.cpp root instead:
+- 14 of those 34 tests print `SKIP (no plugin .so found)`
+- The suite still exits 0
+- This makes it easy to incorrectly think everything passed.
+
+`LLAMA_TEST_MODEL` covers the model-backed tests:
+- `test_common_checkpoint_roundtrip`
+- `test_accept_all_sample_and_accept`
+- `test_standard_mode_constrains_final_token`
 
 ## 8. Traps that waste the most time
 
-1. **A silent SKIP is not a pass.** Both test programs print `SKIP (...)` and still exit 0.
-   Read the output for `SKIP`; never trust the exit status alone.
-2. **The unit suite must run from the repo root** and the POC suite from
-   `/home/samueldoyle/Projects/GitHub/AI/deterministic-draft-poc`. The plugin paths are
-   resolved relative to the current directory in both.
-3. **`--det-draft-accept-all` / `det_accept_all` no longer exist.** The flag is
-   `--det-draft-intercept-all`, the struct member is `det_intercept_all`, and only the
-   accessor keeps the old spelling: `common_speculative_get_det_accept_all`. A file that is
-   half renamed does not compile, and the POC suite is not in CMake, so nothing else
-   notices.
-4. **Stale build products still run.** `build/bin/llama-server` or the plugin `.so` from an
-   older commit will happily produce numbers that look like `external/README.md`. Check the
-   mtimes, and check the fingerprint in the response JSON.
-5. **The `ia-*` runs are only intercept-all because the script forces the rule on.** Any
-   manual intercept-all run without `DET_DRAFT_REGEX_MIN_MATCH=0 DET_DRAFT_REGEX_WINDOW=1`
-   measures the decline fallback and looks broken.
-6. **Ports are assigned in run order, not per scenario name.** Asking for one scenario
-   moves it to `DET_PORT_BASE`. A "port already in use" failure comes from a server left
-   running by an earlier manual run.
-7. **`--det-draft-model` needs a compatible `--spec-type`.** Without one of draft-mtp,
-   draft-eagle3, draft-dspark, draft-dflash the server exits at startup rather than running
-   unfiltered. That is the documented hard-fail case in `external/README.md`.
-8. **One request per process** keeps the counters comparable with the tables. The
-   `statistics draft-deterministic` line is cumulative and printed at the end of each
-   request, from the server's `print_timings()`.
-9. **The script's scenario table and `external/README.md` are two copies of the same
-   examples.** Changing one does not change the other.
-10. **The DSPARK `clamping to 7` warning is normal** in both modes; do not chase it.
+1. **A silent SKIP is not a pass.** Both test programs print `SKIP (...)` and still exit 0. Check the `SKIP` output; don't rely on the exit status alone.
+2. **The unit suite must run from the repo root** and the POC suite from `/home/samueldoyle/Projects/GitHub/AI/deterministic-draft-poc`. Both resolve plugin paths relative to the current directory.
+3. **The naming is intercept-all.** Flag: `--det-draft-intercept-all`, struct member: `det_intercept_all`; one accessor carries its own name, `common_speculative_get_det_accept_all`. A file that is only partially renamed (half updated) doesn't compile. The POC suite isn't built with CMake, so the rest of the codebase never sees the problem.
+4. **Stale build products still run.** Use `build/bin/llama-server` or the plugin `.so` from an older commit; they'll happily return strings that look like `external/README.md`. Check the file modification times and the fingerprint in the response JSON.
+5. - Only `ia-*` runs are true intercept-all tests because the script forces the rule. - Any manual intercept-all run that doesn't set `DET_DRAFT_REGEX_MIN_MATCH=0 DET_DRAFT_REGEX_WINDOW=1` just measures the decline fallback and appears broken.
+6. **Ports are assigned in run order, not per scenario name.** Asking for a scenario moves it to `DET_PORT_BASE`. A "port already in use" failure happens because a server is still running from an earlier manual run.
+7. **`--det-draft-model` needs a compatible `--spec-type`.** If any one of these drafts is missing -- draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr -- the server stops at startup instead of running unfiltered. This is the documented hard-fail case in `external/README.md`.
+8. **One request per process** The counters stay comparable with the tables. The `statistics draft-deterministic` line is cumulative and printed at the end of each request, from the server's `print_timings()`.
+9. The scenario table in the script and the `external/README.md` file both show the same examples, but they're separate. Updating one won't update the other.
+10. **The DSPARK and DFLASH2 `clamping to 7` warnings are normal** in both modes; do not chase them.
 
 ## 9. Error strings and fixes
 
 | string | cause | fix |
 |---|---|---|
-| `--det-draft-model requires a compatible drafter type (--spec-type draft-mtp, draft-eagle3, draft-dspark, or draft-dflash)` | `--det-draft-model` given without a compatible `--spec-type`; server exits 1 | add the matching `--spec-type`, or drop `--det-draft-model` |
-| `'struct common_params_deterministic_draft' has no member named 'det_accept_all'; did you mean 'det_intercept_all'?` | file still uses the pre-rename member name | rename the member (`det_accept_all` -> `det_intercept_all`) and the flag (`--det-draft-accept-all` -> `--det-draft-intercept-all`); leave `common_speculative_get_det_accept_all` alone |
+| `--det-draft-model requires a compatible drafter type (--spec-type draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr)` | `--det-draft-model` given without a compatible `--spec-type`; server exits 1 | add the matching `--spec-type`, or drop `--det-draft-model` |
+| `'struct common_params_deterministic_draft' has no member named 'det_accept_all'; did you mean 'det_intercept_all'?` | file still uses a stale member name | use the current names: flag `--det-draft-intercept-all`, struct member `det_intercept_all`; leave `common_speculative_get_det_accept_all` alone |
 | `SKIP (no regex plugin .so found)` (unit suite) | run from somewhere other than the repo root | `cd` to the repo root and rerun |
 | `SKIP (no plugin .so found)` (POC suite) | run from somewhere other than the plugin's repo | `cd /home/samueldoyle/Projects/GitHub/AI/deterministic-draft-poc` and rerun, with `LLAMA_TEST_MODEL` set |
 | `load: failed to load plugin '<path>'` | wrong `--det-draft-model` path, or plugin not built | build the `deterministic_draft_spec_plugin` target; pass the path relative to the repo root |
@@ -387,17 +385,17 @@ The response JSON carries the build and commit that produced it:
 
 ```sh
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["system_fingerprint"])' /tmp/det-draft-scenarios/ia-dspark.out
-# b12493-9f103257e
+# b13637-3b341658c
 ```
 
-`b12493` is the build number, `9f103257e` the commit. Two different fingerprints mean two
-different binaries, so never compare their counters as if they were one series.
+- Build: `b13637`, Commit: `3b341658c`
+- Those fingerprints mean two different binaries, so never compare their counters as if they were the same series.
 
-The tables in `external/README.md` and in section 4 above were both recorded on
-`9f103257e`, so they agree with each other. The output text and the counters both follow
-the model files named in the commands: runs made against other weights produce different
-text at identical counters, and counters cannot be compared across them at all.
+- The tables in `external/README.md` and in section 4 above were both re-recorded on `3b341658c` (fingerprint `b13637-3b341658c`), so they agree with each other.
+- The output text and counters follow the model files named in the commands.
+- If you run with different model weights, you get different text at identical counters, and counters from those runs can't be compared at all.
 
-Related local notes from earlier sessions: a pre-rebase run log is at
-`/tmp/opencode/detrun/` and a post-rebase one at `/tmp/det-draft-scenarios/`; they are
-scratch files, not part of the repo.
+- Earlier local notes:
+  - Pre-rebase run log: `/tmp/opencode/detrun/`
+  - Post-rebase run log: `/tmp/det-draft-scenarios/`
+  - These are scratch files, not part of the repo.

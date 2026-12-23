@@ -970,11 +970,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
                        t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
                        t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
-                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
             });
         if (!has_shared_kv_draft) {
             throw std::invalid_argument(
-                "--det-draft-model requires a compatible drafter type (--spec-type draft-mtp, draft-eagle3, draft-dspark, or draft-dflash)");
+                "--det-draft-model requires a compatible drafter type (--spec-type draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr)");
         }
     }
 
@@ -986,15 +988,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const char * type_name = "unknown";
         bool has_intercept_all_type = false;
         for (auto t : params.speculative.types) {
-            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP)    { type_name = "draft-mtp";    has_intercept_all_type = true; break; }
-            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3)  { type_name = "draft-eagle3"; has_intercept_all_type = true; break; }
-            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)  { type_name = "draft-dspark"; has_intercept_all_type = true; break; }
-            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  { type_name = "draft-dflash"; has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP)      { type_name = "draft-mtp";      has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3)   { type_name = "draft-eagle3";   has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)   { type_name = "draft-dspark";   has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)   { type_name = "draft-dflash";   has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)  { type_name = "draft-dflash2";  has_intercept_all_type = true; break; }
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) { type_name = "draft-lilicorr"; has_intercept_all_type = true; break; }
         }
         if (has_intercept_all_type) {
             LOG_INF("--det-draft-intercept-all is enabled for %s\n", type_name);
         } else {
-            LOG_WRN("--det-draft-intercept-all requires a compatible drafter (--spec-type draft-mtp, draft-eagle3, draft-dspark, or draft-dflash)\n");
+            LOG_WRN("--det-draft-intercept-all requires a compatible drafter (--spec-type draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr)\n");
             params.speculative.deterministic_draft.det_intercept_all = false;
         }
     }
@@ -4697,7 +4701,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--det-draft-model", "--deterministic-draft-model"}, "FNAME",
         "path to the deterministic draft filter plugin (.so/.dylib/.dll)\n"
         " (default: unused)\n"
-        "requires a compatible drafter (--spec-type draft-mtp, draft-eagle3, draft-dspark, or draft-dflash)",
+        "requires a compatible drafter (--spec-type draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, or draft-lilicorr)",
         [](common_params & params, const std::string & value) {
             params.speculative.deterministic_draft.plugin_path = value;
             params.speculative.deterministic_draft.enabled = true;
@@ -4721,7 +4725,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "intercept all filter-passed tokens without target model verification (default: false)\n"
         "WARNING: output follows the filter-constrained draft distribution, not the target\n"
         "model's - the filter verifies structure only, not semantics\n"
-        "works with any compatible drafter (draft-mtp, draft-eagle3, draft-dspark, draft-dflash)",
+        "works with any compatible drafter (draft-mtp, draft-eagle3, draft-dspark, draft-dflash, draft-dflash2, draft-lilicorr)",
         [](common_params & params) {
             params.speculative.deterministic_draft.det_intercept_all = true;
         }

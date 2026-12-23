@@ -12,11 +12,11 @@
 #   external/scripts/run-draft-scenarios.sh [name ...]
 #
 # Examples:
-#   # all six scenarios (3 default-mode + 3 intercept-all), models at the default root
+#   # all ten scenarios (5 default-mode + 5 intercept-all), models at the default root
 #   external/scripts/run-draft-scenarios.sh
 #
 #   # only the default-mode (no --det-draft-intercept-all) runs
-#   external/scripts/run-draft-scenarios.sh default-mtp default-dspark default-eagle3
+#   external/scripts/run-draft-scenarios.sh default-mtp default-dspark default-eagle3 default-dflash default-dflash2
 #
 #   # a single default-mode run
 #   external/scripts/run-draft-scenarios.sh default-eagle3
@@ -25,7 +25,7 @@
 #   DET_MODELS=/mnt/models external/scripts/run-draft-scenarios.sh
 #
 #   # only the intercept-all runs
-#   external/scripts/run-draft-scenarios.sh ia-mtp ia-dspark ia-eagle3
+#   external/scripts/run-draft-scenarios.sh ia-mtp ia-dspark ia-eagle3 ia-dflash ia-dflash2
 #
 # The ia-* runs force the reference rule on (DET_DRAFT_REGEX_MIN_MATCH=0,
 # DET_DRAFT_REGEX_WINDOW=1). Without that the plugin declines nearly every
@@ -43,10 +43,12 @@
 #   eagle3/Qwen3-8B-speculator.eagle3-F16.gguf   (draft)
 #   dflash/Qwen3.5-4B.Q4_K_M.gguf                (target)
 #   dflash/qwen35-4b-dflash-Q8_0.gguf            (draft)
+#   dflash2/Nanbeige4.3-3B-Q4_K_M.gguf           (target)
+#   dflash2/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf   (draft)
 #
 # Without arguments all scenarios run. Names:
-#   default-mtp default-dspark default-eagle3 default-dflash
-#   ia-mtp ia-dspark ia-eagle3 ia-dflash
+#   default-mtp default-dspark default-eagle3 default-dflash default-dflash2
+#   ia-mtp ia-dspark ia-eagle3 ia-dflash ia-dflash2
 #
 # Requires: a built llama-server and plugin .so (see README.md "Build").
 
@@ -83,10 +85,12 @@ scenarios=(
     "default-dspark|-m $MODELS/dspark/Qwen3-4B-DSpark-Model-Q8_0.gguf -md $MODELS/dspark/Qwen3-4B-DSpark-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 16 --det-draft-model $PLUGIN"
     "default-eagle3|-m $MODELS/eagle3/Qwen3-8B-eagle3-Q4_K_M.gguf -md $MODELS/eagle3/Qwen3-8B-speculator.eagle3-F16.gguf --spec-type draft-eagle3 --spec-draft-n-max 16 --det-draft-model $PLUGIN"
     "default-dflash|-m $MODELS/dflash/Qwen3.5-4B.Q4_K_M.gguf -md $MODELS/dflash/qwen35-4b-dflash-Q8_0.gguf --spec-type draft-dflash --spec-draft-n-max 16 --det-draft-model $PLUGIN"
+    "default-dflash2|-m $MODELS/dflash2/Nanbeige4.3-3B-Q4_K_M.gguf -md $MODELS/dflash2/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf --spec-type draft-dflash2 --spec-draft-n-max 16 --det-draft-model $PLUGIN"
     "ia-mtp|-m $MODELS/MTP/Qwen3.5-4B.Q4_K_M.gguf -md $MODELS/MTP/mtp-Qwen3.5-4B-Q4_0.gguf --spec-type draft-mtp --spec-draft-n-max 16 --det-draft-model $PLUGIN --det-draft-intercept-all"
     "ia-dspark|-m $MODELS/dspark/Qwen3-4B-DSpark-Model-Q8_0.gguf -md $MODELS/dspark/Qwen3-4B-DSpark-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 16 --det-draft-model $PLUGIN --det-draft-intercept-all"
     "ia-eagle3|-m $MODELS/eagle3/Qwen3-8B-eagle3-Q4_K_M.gguf -md $MODELS/eagle3/Qwen3-8B-speculator.eagle3-F16.gguf --spec-type draft-eagle3 --spec-draft-n-max 16 --det-draft-model $PLUGIN --det-draft-intercept-all"
     "ia-dflash|-m $MODELS/dflash/Qwen3.5-4B.Q4_K_M.gguf -md $MODELS/dflash/qwen35-4b-dflash-Q8_0.gguf --spec-type draft-dflash --spec-draft-n-max 16 --det-draft-model $PLUGIN --det-draft-intercept-all"
+    "ia-dflash2|-m $MODELS/dflash2/Nanbeige4.3-3B-Q4_K_M.gguf -md $MODELS/dflash2/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf --spec-type draft-dflash2 --spec-draft-n-max 16 --det-draft-model $PLUGIN --det-draft-intercept-all"
 )
 
 if [ "$#" -gt 0 ]; then
