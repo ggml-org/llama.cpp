@@ -5161,9 +5161,13 @@ static void create_webgpu_device(ggml_backend_webgpu_device_context * ctx) {
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
     // registered once the driver is loaded, so that the device is destroyed before the driver cleans up at exit
-    static auto * const global_ctx = ctx->webgpu_global_ctx.get();
-    static const int    registered = std::atexit([] { global_ctx->device.Destroy(); });
-    GGML_UNUSED(registered);
+    // exit handlers run in reverse order, each one destroys the last device left
+    static std::vector<wgpu::Device> devices;
+    devices.push_back(ctx->webgpu_global_ctx->device);
+    std::atexit([] {
+        devices.back().Destroy();
+        devices.pop_back();
+    });
 #endif
 
     GGML_LOG_INFO(
