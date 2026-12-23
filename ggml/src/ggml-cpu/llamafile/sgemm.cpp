@@ -3995,8 +3995,9 @@ class tinyBLAS_PPC {
                     } while (i > 0);
                 }
                 if (cols & 4) {
-                    for (int it = 0; it < 8; it++)
+                    for (int it = 0; it < 8; it++) {
                         c1[it] = load_4(aoffsets[it]);
+                    }
                     vector_permute_store_8(c1, boffset);
                 }
                 j--;
