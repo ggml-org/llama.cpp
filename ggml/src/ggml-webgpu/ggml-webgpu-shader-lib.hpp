@@ -2817,6 +2817,7 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("SRC0_INNER_TYPE=f32");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                defines.push_back("SHMEM_F32");  // small activations underflow in f16
                 defines.push_back("TYPE_F32");
                 variant += "_f32";
                 break;
