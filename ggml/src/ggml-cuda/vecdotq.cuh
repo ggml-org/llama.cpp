@@ -881,6 +881,50 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
     return (float) bq->d * sumf;
 }
 
+static __device__ __forceinline__ void vec_dot_tq2_0_q8_1_2weights(
+        const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+        const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,
+        float & out0, float & out1) {
+    const int c    = iqs >> 2;
+    const int lane = iqs & 3;
+    const int j    = 2 * iqs;
+    const block_q8_1 * bq8_half = bq8_1 + 4 * c;
+
+    const block_tq2_0 * bq0 = (const block_tq2_0 *) vbq0 + kbx0;
+    const block_tq2_0 * bq1 = (const block_tq2_0 *) vbq1 + kbx1;
+
+    const int odd0 = ((uintptr_t) bq0->qs >> 1) & 1;
+    const int odd1 = ((uintptr_t) bq1->qs >> 1) & 1;
+    const uint32_t * p0 = (const uint32_t *)((const char *) bq0->qs - 2 * odd0);
+    const uint32_t * p1 = (const uint32_t *)((const char *) bq1->qs - 2 * odd1);
+
+    const int w00 = ggml_cuda_tq_funnelshift_r(p0[j + 0], p0[j + 1], odd0);
+    const int w01 = ggml_cuda_tq_funnelshift_r(p0[j + 1], odd0 ? p0[j + 2] : 0u, odd0);
+    const int w10 = ggml_cuda_tq_funnelshift_r(p1[j + 0], p1[j + 1], odd1);
+    const int w11 = ggml_cuda_tq_funnelshift_r(p1[j + 1], odd1 ? p1[j + 2] : 0u, odd1);
+
+    float sumf0 = 0.0f;
+    float sumf1 = 0.0f;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(bq8_half[l].qs, 2 * lane + 0);
+        const int u1 = get_int_b4(bq8_half[l].qs, 2 * lane + 1);
+        const float d8 = __low2float(bq8_half[l].ds);
+
+        int sumi0 = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w00, 2 * l), u0, 0);
+        sumi0     = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w01, 2 * l), u1, sumi0);
+        sumf0    += d8 * sumi0;
+
+        int sumi1 = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w10, 2 * l), u0, 0);
+        sumi1     = ggml_cuda_dp4a(ggml_cuda_tq2_0_unpack4(w11, 2 * l), u1, sumi1);
+        sumf1    += d8 * sumi1;
+    }
+
+    out0 = (float) bq0->d * sumf0;
+    out1 = (float) bq1->d * sumf1;
+}
+
 static __device__ __forceinline__ void vec_dot_tq2_0_q8_1_2rows(
         const void * __restrict__ vbq0, const void * __restrict__ vbq1,
         const block_q8_1 * __restrict__ bq8_1, const int & kbx0, const int & kbx1, const int & iqs,

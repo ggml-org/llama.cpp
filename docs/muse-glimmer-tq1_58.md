@@ -42,10 +42,23 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
 - RDNA3.5 single-token Q4_1 single-output MMVQ: a dedicated kernel
-  (mul_mat_vec_q_q4_1_1out) handles the O projection, K/V projections, LM head,
-  and the last-layer attention gate with one warp per output row, mirroring the
+  (mul_mat_vec_q_q4_1_1out) handles the O projection, LM head, and the
+  last-layer attention gate with one warp per output row, mirroring the
   paired Q/gate kernel. The generic two-row helper remains in use for other
   Q4_1 paths and batch sizes.
+- K/V projection fusion: the Muse Glimmer graph expands the raw Q/K/V
+  projections before their norms, RoPE, and KV-cache rotation, and the Q4_1
+  pair fusion skips the view/reshape nodes between them. K and V then share one
+  paired MMVQ launch with one activation quantization per layer. Greedy text
+  output matches the unfused path.
+- TQ2_0 single-token MMVQ: dedicated kernels handle the fused gate/up/GLU path
+  and the single-output FFN-down projection with one warp per output row. The
+  gate/up kernel reads a pair shadow where each gate block is followed by its
+  up block, so the two weights share the q8_1 loads and form one contiguous
+  device stream. The pair shadow stores the same exact trits and FP16 scales as
+  the per-tensor TQ2_0 shadows; prompt processing still uses the per-tensor
+  shadows, so both can coexist (about 3.56 GiB extra device memory for the 52
+  gate/up pairs).
 - Attention Q/gate fusion: the Muse Glimmer graph places the gate projection
   next to Q for all layers except the last, and a dedicated RDNA3.5 MMVQ kernel
   computes both Q4_1 projections in one launch with one q8_1 activation load.
@@ -157,6 +170,32 @@ Measured on the same Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads,
   (about 0.4 ms/token less in TG); end-to-end TG is within run-to-run noise.
 - Verification on the final build: test-backend-ops Q4_1 102/102 and TQ2_0 51/51
   MUL_MAT tests passed; text-only FP4 KV generation produced coherent output.
+
+### Single-token decode pass (K/V fusion and dedicated TQ2_0 MMVQ)
+
+The decode pass fuses the K and V Q4_1 projections into one paired launch and
+adds dedicated TQ2_0 MMVQ kernels for the fused FFN gate/up/GLU and FFN down
+projections. The gate/up pair uses an interleaved pair shadow (gate block then
+up block). All changes are in the GPU decode path; prompt processing still uses
+the MMQ and TQ2_0 tile paths above.
+
+Measured on the same Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 8 CPU threads,
+-ngl 99, FP4 KV + FlashAttention, text-only pure ternary GGUF, short context
+(-p 0 -n 64 -r 2, six alternating runs in both orders):
+
+- Baseline ee35ffb: tg64 = 21.90 t/s (21.93, 21.87, 21.91).
+- New build: tg64 = 22.11 t/s (22.20, 22.02, 22.10), about +1.0% TG.
+- Prompt processing is unchanged within run-to-run noise (about 365-385 t/s
+  for pp128); the decode changes do not alter the MMQ path.
+- Hybrid GGUF short TG: baseline 17.42 t/s (17.58, 17.26, 17.42), new build
+  17.49 t/s (17.59, 17.58, 17.31), about +0.4% (within noise).
+
+The TG variance is about +/-0.2 t/s between runs, so the gain is small. The
+dedicated TQ2_0 gate/up and down kernels and the K/V pair fusion were each also
+checked separately with alternating A/B runs and were kept because every
+comparison was neutral or positive. Verification on the final build:
+test-backend-ops Q4_1 102/102, TQ2_0 51/51, FLASH_ATTN_EXT 4740/4740, and
+SET_ROWS 212/212 passed; greedy 16-token output matched the baseline exactly.
 
 Measured device copy bandwidth on this machine is about 209 GB/s total
 (read+write), and a read-only kernel reaches about 239 GB/s, consistent with the

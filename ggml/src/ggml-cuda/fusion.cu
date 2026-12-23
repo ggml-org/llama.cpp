@@ -2180,7 +2180,14 @@ static int ggml_cuda_try_fuse_mul_mat_pair(ggml_backend_cuda_context * cuda_ctx,
     }
 
     ggml_tensor * a = cgraph->nodes[i];
-    ggml_tensor * b = cgraph->nodes[i + 1];
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * b = cgraph->nodes[j];
     if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || !a->src[0] || !b->src[0] ||
         !a->src[1] || a->src[1] != b->src[1]) {
         return 0;
@@ -2202,15 +2209,13 @@ static int ggml_cuda_try_fuse_mul_mat_pair(ggml_backend_cuda_context * cuda_ctx,
         return 0;
     }
 
-    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-    const int     outs[] = { i, i + 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, outs, 2) ||
-        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outs, 2, a->src[1])) {
+    const int outs[] = { i, j };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, outs, 2, a->src[1])) {
         return 0;
     }
 
     ggml_cuda_mul_mat_vec_q_2out(*cuda_ctx, a->src[0], b->src[0], a->src[1], a, b);
-    return 1;
+    return j - i;
 }
 
 // try and fuse nodes and return the number of nodes to skip

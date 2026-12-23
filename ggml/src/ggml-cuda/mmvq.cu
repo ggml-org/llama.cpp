@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -1928,6 +1929,22 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+static __device__ __forceinline__ block_tq2_0 tq1_58_pack_tq2_0(const int8_t * q, const ggml_half d) {
+    block_tq2_0 out;
+    for (int c = 0; c < 2; ++c) {
+        for (int m = 0; m < 32; ++m) {
+            uint8_t packed = 0;
+            for (int n = 0; n < 4; ++n) {
+                const int idx = c*128 + n*32 + m;
+                packed |= (uint8_t) ((q[idx] + 1) & 3) << (2*n);
+            }
+            out.qs[c*32 + m] = packed;
+        }
+    }
+    out.d = d;
+    return out;
+}
+
 // TQ1_58 -> TQ2_0 device shadow conversion: same trits and fp16 scales, repacked from base-3 (53 bytes) to TQ2_0's 2-bit layout (66 bytes).
 static __global__ void tq1_58_to_tq2_0_kernel(
         const block_tq1_58 * __restrict__ src, block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
@@ -1935,20 +1952,7 @@ static __global__ void tq1_58_to_tq2_0_kernel(
             i += (int64_t) gridDim.x * blockDim.x) {
         int8_t q[QK_TQ1_58];
         tq1_58_decode_block_dev(&src[i], q);
-
-        block_tq2_0 out;
-        for (int c = 0; c < 2; ++c) {
-            for (int m = 0; m < 32; ++m) {
-                uint8_t packed = 0;
-                for (int n = 0; n < 4; ++n) {
-                    const int idx = c*128 + n*32 + m;
-                    packed |= (uint8_t) ((q[idx] + 1) & 3) << (2*n);
-                }
-                out.qs[c*32 + m] = packed;
-            }
-        }
-        out.d = src[i].d;
-        dst[i] = out;
+        dst[i] = tq1_58_pack_tq2_0(q, src[i].d);
     }
 }
 
@@ -1970,6 +1974,44 @@ const void * ggml_cuda_tq1_58_get_shadow_tq2_0(const ggml_tensor * tensor, cudaS
     const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
     tq1_58_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
         (const block_tq1_58 *) tensor->data, (block_tq2_0 *) dst, n_blocks);
+    CUDA_CHECK(cudaGetLastError());
+    cache.emplace(key, dst);
+    return dst;
+}
+
+static __global__ void tq1_58_pair_to_tq2_0_kernel(
+        const block_tq1_58 * __restrict__ gate, const block_tq1_58 * __restrict__ up,
+        block_tq2_0 * __restrict__ dst, const int64_t n_blocks) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n_blocks;
+            i += (int64_t) gridDim.x * blockDim.x) {
+        int8_t qg[QK_TQ1_58];
+        int8_t qu[QK_TQ1_58];
+        tq1_58_decode_block_dev(&gate[i], qg);
+        tq1_58_decode_block_dev(&up[i], qu);
+        dst[2*i + 0] = tq1_58_pack_tq2_0(qg, gate[i].d);
+        dst[2*i + 1] = tq1_58_pack_tq2_0(qu, up[i].d);
+    }
+}
+
+static const void * ggml_cuda_tq1_58_get_shadow_pair_tq2_0(const ggml_tensor * gate, const ggml_tensor * up, cudaStream_t stream) {
+    static std::mutex mutex;
+    static std::map<std::pair<const void *, const void *>, void *> cache;
+
+    const std::pair<const void *, const void *> key(gate->data, up->data);
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+
+    GGML_ASSERT(ggml_nelements(gate) == ggml_nelements(up));
+    const int64_t n_blocks = ggml_nelements(gate) / QK_TQ1_58;
+    void * dst = nullptr;
+    CUDA_CHECK(cudaMalloc(&dst, (size_t) n_blocks * 2 * sizeof(block_tq2_0)));
+    const int threads = 256;
+    const int blocks = (int) std::min<int64_t>((n_blocks + threads - 1) / threads, 65535);
+    tq1_58_pair_to_tq2_0_kernel<<<blocks, threads, 0, stream>>>(
+        (const block_tq1_58 *) gate->data, (const block_tq1_58 *) up->data, (block_tq2_0 *) dst, n_blocks);
     CUDA_CHECK(cudaGetLastError());
     cache.emplace(key, dst);
     return dst;
@@ -2060,6 +2102,81 @@ static __global__ void mul_mat_vec_q_q4_1_2out(
     }
 }
 
+// Single-output TQ2_0 mat-vec for a single token: one warp per output row.
+static __global__ void mul_mat_vec_tq2_0_1out(
+        const void * __restrict__ vx_ptr, const block_q8_1 * __restrict__ vy,
+        void * __restrict__ dst_ptr, const uint32_t ncols_x, const int nrows_dst,
+        const uint32_t stride_row_x, const ggml_type type_dst) {
+    constexpr int qk = QK_K;
+    constexpr int qi = QI_TQ2_0;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = warp_size / qi;
+
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float sum = 0.0f;
+
+    for (int kbx = tid / qi; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int iqs = tid % qi;
+        const int kbx0 = row0 * stride_row_x + kbx;
+        sum += vec_dot_tq2_0_q8_1(vx_ptr, &vy[kby], kbx0, iqs);
+    }
+
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    if (tid == 0 && row0 < nrows_dst) {
+        if (type_dst == GGML_TYPE_F32) {
+            ((float *) dst_ptr)[row0] = sum;
+        } else {
+            ((nv_bfloat16 *) dst_ptr)[row0] = ggml_cuda_cast<nv_bfloat16>(sum);
+        }
+    }
+}
+
+// Fused TQ2_0 gate/up mat-vec reading a pair shadow where each gate block is followed by its up block.
+static __global__ void mul_mat_vec_tq2_0_2out_pair(
+        const void * __restrict__ pair_ptr, const block_q8_1 * __restrict__ vy,
+        void * __restrict__ dst_ptr, const uint32_t ncols_x, const int nrows_dst,
+        const uint32_t stride_row_x, const ggml_type type_dst) {
+    constexpr int qk = QK_K;
+    constexpr int qi = QI_TQ2_0;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = warp_size / qi;
+
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float sum_gate = 0.0f;
+    float sum_up   = 0.0f;
+
+    for (int kbx = tid / qi; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int iqs = tid % qi;
+        const int idx = row0 * stride_row_x + kbx;
+
+        float dg, du;
+        vec_dot_tq2_0_q8_1_2weights(pair_ptr, pair_ptr, &vy[kby], 2*idx, 2*idx + 1, iqs, dg, du);
+        sum_gate += dg;
+        sum_up   += du;
+    }
+
+    sum_gate = warp_reduce_sum<warp_size>(sum_gate);
+    sum_up   = warp_reduce_sum<warp_size>(sum_up);
+
+    if (tid == 0 && row0 < nrows_dst) {
+        const float result = sum_up * ggml_cuda_op_silu_single(sum_gate);
+        if (type_dst == GGML_TYPE_F32) {
+            ((float *) dst_ptr)[row0] = result;
+        } else {
+            ((nv_bfloat16 *) dst_ptr)[row0] = ggml_cuda_cast<nv_bfloat16>(result);
+        }
+    }
+}
+
 void ggml_cuda_mul_mat_vec_q_2out(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
@@ -2109,6 +2226,48 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+
+    if (src0->type == GGML_TYPE_TQ1_58 && fusion && fusion->gate && !ids &&
+        fusion->glu_op == GGML_GLU_OP_SWIGLU && !fusion->x_bias && !fusion->gate_bias &&
+        !fusion->x_scale && !fusion->gate_scale &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
+        fusion->gate->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(fusion->gate) &&
+        fusion->gate->ne[0] == src0->ne[0] && fusion->gate->ne[1] == src0->ne[1] &&
+        fusion->gate->nb[1] == src0->nb[1] &&
+        (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && ggml_is_contiguous(dst)) {
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+        const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+
+        const uint32_t stride_row_x = (uint32_t) (src0->nb[1] / ggml_type_size(src0->type));
+        const int nrows = (int) src0->ne[1];
+        const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+        const void * pair_shadow = ggml_cuda_tq1_58_get_shadow_pair_tq2_0(fusion->gate, src0, stream);
+        mul_mat_vec_tq2_0_2out_pair<<<dim3(nrows), dim3(warp_size), 0, stream>>>(
+            pair_shadow, (const block_q8_1 *) src1_q8_1_d,
+            dst->data, (uint32_t) src0->ne[0], nrows, stride_row_x, dst->type);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (src0->type == GGML_TYPE_TQ1_58 && !ids && !fusion &&
+        src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
+        (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && ggml_is_contiguous(dst)) {
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+        const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+        const void * shadow = ggml_cuda_tq1_58_get_shadow_tq2_0(src0, stream);
+        const uint32_t stride_row_x = (uint32_t) (src0->nb[1] / ggml_type_size(src0->type));
+        const int nrows = (int) src0->ne[1];
+        const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+        mul_mat_vec_tq2_0_1out<<<dim3(nrows), dim3(warp_size), 0, stream>>>(
+            shadow, (const block_q8_1 *) src1_q8_1_d, dst->data,
+            (uint32_t) src0->ne[0], nrows, stride_row_x, dst->type);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     if (src0->type == GGML_TYPE_Q4_1 && !ids && !fusion &&
         src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
