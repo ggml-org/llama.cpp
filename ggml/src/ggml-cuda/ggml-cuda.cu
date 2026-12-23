@@ -501,6 +501,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // NVLink between the physical devices, for the P2P AllReduce of -sm tensor
+    const auto get_p2p_status = reinterpret_cast<decltype(&nvmlDeviceGetP2PStatus)>(get_symbol("nvmlDeviceGetP2PStatus"));
+    if (nvml_initialized && get_p2p_status) {
+        const int n_nvml = std::min(info.physical_device_count, GGML_CUDA_MAX_DEVICES);
+        std::vector<nvmlDevice_t> nvml_devices(n_nvml, nullptr);
+        for (int id = 0; id < n_nvml; ++id) {
+            char pci_bus_id[32];
+            if (cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), id) != cudaSuccess || get_device(pci_bus_id, &nvml_devices[id]) != NVML_SUCCESS) {
+                (void) cudaGetLastError();
+                nvml_devices[id] = nullptr;
+            }
+        }
+        for (int i = 0; i < n_nvml; ++i) {
+            for (int j = 0; j < n_nvml; ++j) {
+                nvmlGpuP2PStatus_t status = NVML_P2P_STATUS_UNKNOWN;
+                info.nvlink[i][j] = i != j && nvml_devices[i] != nullptr && nvml_devices[j] != nullptr &&
+                    get_p2p_status(nvml_devices[i], nvml_devices[j], NVML_P2P_CAPS_INDEX_NVLINK, &status) == NVML_SUCCESS && status == NVML_P2P_STATUS_OK;
+            }
+        }
+    }
+
     if (nvml_initialized) {
         (void) shutdown();
     }
@@ -1523,7 +1544,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
 // Created once per meta backend instance.  Resources for the selected mode
-// (NCCL communicators or the internal AllReduce pipeline) are initialised
+// (NCCL communicators with the optional P2P AllReduce, or the internal AllReduce pipeline) are initialised
 // eagerly during comm_init so any init failure surfaces at startup rather
 // than mid-run.
 struct ggml_backend_cuda_comm_context {
@@ -1540,6 +1561,9 @@ struct ggml_backend_cuda_comm_context {
     try_allreduce_fn            try_allreduce = nullptr;
 
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
+
+    // One-shot AllReduce over peer-to-peer access for small tensors, next to NCCL. nullptr unless GGML_CUDA_P2P is set and all GPUs are connected by NVLink.
+    ggml_cuda_ar_oneshot *      ar_oneshot = nullptr;
 
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
@@ -1564,12 +1588,19 @@ struct ggml_backend_cuda_comm_context {
         }
 #endif // GGML_USE_NCCL
         ggml_cuda_ar_pipeline_free(ar_pipeline);
+        if (ar_oneshot != nullptr) {
+            // it synchronizes the devices, which is an error while another thread captures a CUDA graph
+            std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+            ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+            ggml_cuda_ar_oneshot_free(ar_oneshot);
+        }
     }
 };
 
 #ifdef GGML_USE_NCCL
 // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
 // (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
+// With ar_oneshot set, small F32 tensors use the P2P AllReduce instead.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
     const ggml_type type = tensors[0]->type;
@@ -1603,6 +1634,10 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         GGML_ASSERT(tensors[i]->type == type);
         GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
+    }
+
+    if (comm_ctx->ar_oneshot != nullptr && ggml_cuda_ar_oneshot_allreduce(comm_ctx->ar_oneshot, comm_ctx->backends.data(), tensors)) {
+        return true;
     }
 
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
@@ -1764,6 +1799,33 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
     ggml_backend_cuda_comm_init_none(ret);
 }
 
+#ifdef GGML_USE_NCCL
+// The P2P AllReduce takes over the small AllReduces of the warmup, which make NCCL set up its connections at startup.
+// One small NCCL AllReduce here keeps that setup, and the memory it allocates, at startup.
+static void ggml_backend_cuda_comm_nccl_connect(ggml_backend_cuda_comm_context * ret) {
+    const size_t n  = ret->dev_ids.size();
+    const size_t ne = 4096;
+    std::vector<float *> bufs(n, nullptr);
+    for (size_t i = 0; i < n; ++i) {
+        ggml_cuda_set_device(ret->dev_ids[i]);
+        CUDA_CHECK(cudaMalloc((void **) &bufs[i], ne * sizeof(float)));
+        CUDA_CHECK(cudaMemset(bufs[i], 0, ne * sizeof(float)));
+    }
+    NCCL_CHECK(ncclGroupStart());
+    for (size_t i = 0; i < n; ++i) {
+        ggml_cuda_set_device(ret->dev_ids[i]);
+        cudaStream_t stream = static_cast<ggml_backend_cuda_context *>(ret->backends[i]->context)->stream();
+        NCCL_CHECK(ncclAllReduce(bufs[i], bufs[i], ne, ncclFloat, ncclSum, ret->comms[i], stream));
+    }
+    NCCL_CHECK(ncclGroupEnd());
+    for (size_t i = 0; i < n; ++i) {
+        ggml_cuda_set_device(ret->dev_ids[i]);
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<ggml_backend_cuda_context *>(ret->backends[i]->context)->stream()));
+        CUDA_CHECK(cudaFree(bufs[i]));
+    }
+}
+#endif // GGML_USE_NCCL
+
 static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
 #ifdef GGML_USE_NCCL
     // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
@@ -1780,6 +1842,15 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+        if (ggml_cuda_p2p_enabled()) {
+            // the setup synchronizes the devices, which is an error while another thread captures a CUDA graph
+            std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+            ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+            ret->ar_oneshot = ggml_cuda_ar_oneshot_init(ret->dev_ids.data(), n);
+            if (ret->ar_oneshot != nullptr) {
+                ggml_backend_cuda_comm_nccl_connect(ret);
+            }
+        }
         return;
     }
 
