@@ -10,6 +10,9 @@
 
 #include <cstring>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 struct ggml_backend_zendnn_context {
     int n_threads = GGML_DEFAULT_N_THREADS;
@@ -604,6 +607,11 @@ static void ggml_backend_zendnn_free(ggml_backend_t backend) {
 static ggml_status ggml_backend_zendnn_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_zendnn_context * ctx = (ggml_backend_zendnn_context *)backend->context;
 
+#ifdef _OPENMP
+    // ZenDNN needs every thread it asks for, so OpenMP must not shrink the teams
+    omp_set_dynamic(0);
+#endif
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
 
@@ -801,6 +809,11 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
                 return false;
             }
 
+            // ZenDNN caches weights by address, so src0 must be a constant model weight
+            if (weights->op != GGML_OP_NONE || weights->view_src != nullptr || (weights->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM))) {
+                return false;
+            }
+
             // ZenDNN reads only some CPU_REPACK layouts
             if (weights->buffer && ggml_zendnn_buft_is_cpu_repack(weights->buffer->buft) &&
                 !ggml_zendnn_supports_cpu_repack(weights->type)) {
@@ -846,7 +859,7 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
                     return inputs->type == GGML_TYPE_F32 || inputs->type == GGML_TYPE_BF16;
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
-                    return inputs->type == GGML_TYPE_F32;
+                    return inputs->type == GGML_TYPE_F32 && zendnnl::common::zendnnl_platform_info().get_avx512_vnni_status();
                 default:
                     return false;
             }
