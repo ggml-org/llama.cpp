@@ -629,6 +629,13 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+    std::string moe_router_delta;      // path of a ReMoE router delta applied to the MoE router logits, empty = disabled
+
+    // MoE placement planner on top of --fit (advisory unless --fit-apply)
+    bool    moe_fit_plan       = false; // probe and persist an MoE placement plan (advisory)
+    bool    moe_fit_apply      = false; // apply the plan's cache size and host-expert placement for this run only
+    bool    moe_fit_remeasure  = false; // ignore a stored plan and measure again
+    std::string moe_fit_plan_dir;      // where plans are stored, the server sets <runtime data>/fit-plans
 
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
 

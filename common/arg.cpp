@@ -2881,6 +2881,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-router-delta"}, "PATH",
+        "path of a ReMoE router delta (MRDXDLT1) applied to the MoE router logits; the delta is bound to the model it was trained for (default: none, the base router)",
+        [](common_params & params, const std::string & value) {
+            params.moe_router_delta = value;
+        }
+    ).set_env("LLAMA_MOE_ROUTER_DELTA"));
+    add_opt(common_arg(
         {"--moe-cache-fit"},
         "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
@@ -3038,6 +3045,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fit_params_min_ctx = value;
         }
     ).set_env("LLAMA_ARG_FIT_CTX"));
+    add_opt(common_arg(
+        { "--fit-plan" }, "[on|off]",
+        string_format("probe the machine and the model, persist an MoE placement plan under the runtime data directory and log it; advisory, never edits a preset ('on' or 'off', default: '%s')", params.moe_fit_plan ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.moe_fit_plan = true;
+            } else if (is_falsey(value)) {
+                params.moe_fit_plan = false;
+            } else {
+                throw std::runtime_error(
+                    string_format("error: unknown value for --fit-plan: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_FIT_PLAN"));
+    add_opt(common_arg(
+        { "--fit-apply" },
+        "apply the MoE placement plan's cache size and host-expert placement for this run only (implies --fit-plan)",
+        [](common_params & params) {
+            params.moe_fit_plan = true;
+            params.moe_fit_apply = true;
+        }
+    ).set_env("LLAMA_ARG_FIT_APPLY"));
+    add_opt(common_arg(
+        { "--fit-remeasure" },
+        "ignore a stored placement plan and measure again (implies --fit-plan)",
+        [](common_params & params) {
+            params.moe_fit_plan = true;
+            params.moe_fit_remeasure = true;
+        }
+    ).set_env("LLAMA_ARG_FIT_REMEASURE"));
     add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),

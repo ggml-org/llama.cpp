@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-router.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -675,6 +676,17 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        // the ReMoE router delta is optional and off unless a path is configured.
+        // Its tensors live next to the router weights, so a no_alloc context skips it.
+        if (params.moe_router_delta != nullptr && params.moe_router_delta[0] != '\0') {
+            if (model.no_alloc()) {
+                LLAMA_LOG_WARN("%s: router delta '%s' is not loaded in a no_alloc context\n", __func__, params.moe_router_delta);
+            } else {
+                moe_router = std::make_unique<llama_moe_router>(model, params.moe_router_delta);
+                cparams.moe_router = moe_router.get();
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -705,6 +717,7 @@ llama_context::~llama_context() {
     synchronize();
 
     // the MoE cache reads its counters from the devices
+    moe_router.reset();
     moe_cache.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
@@ -4929,6 +4942,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_router_delta            =*/ nullptr,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

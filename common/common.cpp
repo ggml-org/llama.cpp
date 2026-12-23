@@ -8,6 +8,7 @@
 #include "../src/llama-ext.h"
 
 #include "fit.h"
+#include "moe-fit.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
@@ -1798,6 +1799,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    common_moe_fit_run(params, mparams, cparams);
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -2298,6 +2300,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_router_delta    = params.moe_router_delta.empty() ? nullptr : params.moe_router_delta.c_str();
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 

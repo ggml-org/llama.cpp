@@ -390,6 +390,12 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 
+# MoE routing utilities, the ReMoE router delta and the MoE placement planner
+llama_build_and_test(rdna2/test-moe-routing.cpp LINK llama-common Threads::Threads)
+llama_build_and_test(rdna2/test-moe-fit.cpp LINK llama-common Threads::Threads)
+llama_build_and_test(rdna2/test-moe-router-delta.cpp ${PROJECT_SOURCE_DIR}/src/moe-router-delta.cpp ${PROJECT_SOURCE_DIR}/vendor/hash/sha256/sha256.c LINK llama-common Threads::Threads)
+target_include_directories(test-moe-router-delta PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

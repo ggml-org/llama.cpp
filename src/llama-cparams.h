@@ -8,6 +8,8 @@
 
 #define LLAMA_MAX_SEQ 256
 
+class llama_moe_router;
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -83,4 +85,8 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // ReMoE router delta tensors (owned by the llama_context), nullptr when no
+    // delta is configured. The graph applies it to the router logits.
+    llama_moe_router * moe_router = nullptr;
 };

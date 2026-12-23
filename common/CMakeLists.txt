@@ -80,6 +80,10 @@ add_library(${TARGET}
     download.h
     fit.cpp
     fit.h
+    moe-fit.cpp
+    moe-fit.h
+    moe-routing.cpp
+    moe-routing.h
     file-lock.cpp
     file-lock.h
     hf-cache.cpp

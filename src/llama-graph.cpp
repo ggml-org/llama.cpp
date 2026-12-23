@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-router.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -2467,6 +2468,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_logits", il);
+
+        // an optional ReMoE router delta corrects the logits before any
+        // gating or top-k selection. Off by default; the tensors are weights on
+        // the router's device, so this is a plain matmul, not a device copy.
+        if (cparams.moe_router != nullptr) {
+            ggml_tensor * da = cparams.moe_router->a(il);
+            if (da != nullptr) {
+                // a Hadamard-folded router weight reads the transformed input;
+                // the delta was trained in the same basis
+                ggml_tensor * cur_router = build_hadamard_input(gate_inp, cur);
+                ggml_tensor * dlogits = ggml_mul_mat(ctx0, da, cur_router); // [n_expert, n_tokens] or [rank, n_tokens]
+                if (ggml_tensor * db = cparams.moe_router->b(il)) {
+                    dlogits = ggml_mul_mat(ctx0, db, dlogits); // low-rank: B (A x)
+                }
+                logits = ggml_add(ctx0, logits, dlogits);
+                cb(logits, "ffn_moe_logits_router_delta", il);
+            }
+        }
     } else {
         logits = probs_in;
     }
