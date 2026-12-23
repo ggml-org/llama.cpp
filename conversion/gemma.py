@@ -159,6 +159,8 @@ class Gemma3Model(TextModel):
             self.gguf_writer.add_final_logit_softcapping(final_logit_softcap)
         if hparams.get("sliding_window_pattern") != 1:
             self.gguf_writer.add_sliding_window(hparams["sliding_window"])
+            if layer_types := hparams.get("layer_types"):
+                self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
         self.gguf_writer.add_head_count_kv(hparams.get("num_key_value_heads", 4))
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:

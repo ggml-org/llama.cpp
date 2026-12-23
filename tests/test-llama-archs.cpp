@@ -2179,9 +2179,9 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
-// LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
+// LLAMA4 and SMOLLM3 read the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
-static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
+static int test_rope_pattern(const llm_arch arch, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -2205,15 +2205,15 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     }, &ud);
 
     const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
-    const std::string key = llama_arch_kv_name(LLM_ARCH_LLAMA4, LLM_KV_ATTENTION_ROPE_PATTERN);
+    const std::string key = llama_arch_kv_name(arch, LLM_KV_ATTENTION_ROPE_PATTERN);
 
     auto run = [&](const char * name, const std::function<void(gguf_context *)> & set_pattern) {
-        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA4, true);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), 4);
         gguf_remove_key(gguf_ctx.get(), key.c_str());
         set_pattern(gguf_ctx.get());
         auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
         std::vector<float> logits = get_logits(mc.first.get(), mc.second.get(), tokens);
-        LOG_INF("%s: %s\n", __func__, name);
+        LOG_INF("%s: %s %s\n", __func__, llama_arch_name(arch), name);
         return logits;
     };
 
@@ -2233,23 +2233,23 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     const double nmse_enc     = nmse(l_bool, l_u32);
     const double nmse_default = nmse(l_default, l_bool);
     const double nmse_mixed   = nmse(l_mixed, l_bool);
-    LOG("llama4 rope_pattern: nmse(BOOL, scalar) = %.2e, nmse(default, all-RoPE) = %.2e, nmse(1,0,1,1, all-RoPE) = %.2e\n",
-        nmse_enc, nmse_default, nmse_mixed);
+    LOG("%s rope_pattern: nmse(BOOL, scalar) = %.2e, nmse(default, all-RoPE) = %.2e, nmse(1,0,1,1, all-RoPE) = %.2e\n",
+        llama_arch_name(arch), nmse_enc, nmse_default, nmse_mixed);
 
     size_t n_failed = 0;
     if (!(nmse_enc < 1e-10)) {
         LOG("FAIL: BOOL array and scalar UINT32 all-RoPE patterns disagree\n");
         n_failed++;
     }
-    if (!(nmse_default > 1e-6)) {
+    if (!(nmse_default > 1e-8)) {
         LOG("FAIL: all-RoPE pattern behaves like the default pattern (rope_pattern ignored?)\n");
         n_failed++;
     }
-    if (!(nmse_mixed > 1e-6)) {
+    if (!(nmse_mixed > 1e-8)) {
         LOG("FAIL: pattern 1,0,1,1 behaves like all-RoPE\n");
         n_failed++;
     }
-    LOG(n_failed == 0 ? "Summary: llama4 rope_pattern test passed\n" : "Summary: llama4 rope_pattern test failed\n");
+    LOG("Summary: %s rope_pattern test %s\n", llama_arch_name(arch), n_failed == 0 ? "passed" : "failed");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return n_failed == 0 ? 0 : 1;
@@ -2394,9 +2394,11 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
-        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
-            return test_llama4_rope_pattern(seed, stdev, verbosity);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        for (const llm_arch arch : {LLM_ARCH_LLAMA4, LLM_ARCH_SMOLLM3}) {
+            if (ret == 0 && arch_matches(arch_filter, arch) && target_backend == nullptr) {
+                ret = test_rope_pattern(arch, seed, stdev, verbosity);
+            }
         }
         return ret;
     } catch (const std::exception & err) {

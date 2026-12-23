@@ -6,6 +6,7 @@ void llama_model_smollm3::load_arch_hparams(llama_model_loader & ml) {
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
         hparams.rope_pattern[il] = (il + 1) % hparams.n_no_rope_layer_step != 0;
     }
+    ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
     switch (hparams.n_layer()) {
         case 36: type = LLM_TYPE_3B; break;
@@ -57,8 +58,13 @@ llama_model_smollm3::graph::graph(const llm_graph_params & params) : llm_graph_c
 
     inpL = build_inp_embd(model.tok_embd);
 
+    bool has_rope_layer = false;
+    for (int il = 0; il < n_layer; ++il) {
+        has_rope_layer |= hparams.has_rope(il);
+    }
+
     // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_pos = has_rope_layer ? build_inp_pos() : nullptr;
 
     auto * inp_attn = build_attn_inp_kv();
 

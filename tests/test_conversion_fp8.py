@@ -20,7 +20,10 @@ import torch
 from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
+from conversion.command_r import Cohere2Model
 from conversion.deepseek import DeepseekV2Model
+from conversion.gemma import Gemma3Model
+from conversion.gpt_oss import GptOssModel
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -1058,6 +1061,43 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+
+class TestSlidingWindowPattern(unittest.TestCase):
+    def get_pattern(self, model_class, architecture, layer_types):
+        hparams = {
+            "architectures": [architecture],
+            "num_hidden_layers": 3,
+            "hidden_size": 8,
+            "intermediate_size": 8,
+            "num_attention_heads": 1,
+            "vocab_size": 8,
+            "sliding_window": 4,
+            "logit_scale": 1.0,
+            "rotary_pct": 1.0,
+        }
+        if layer_types is not None:
+            hparams["layer_types"] = layer_types
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "config.json").write_text(json.dumps(hparams))
+            save_file({"model.norm.weight": torch.zeros(8)}, str(path / "model.safetensors"))
+            model = model_class(path, gguf.LlamaFileType.ALL_F32, path / "out.gguf", hparams=hparams)
+            model.set_gguf_parameters()
+            key = gguf.Keys.Attention.SLIDING_WINDOW_PATTERN.format(arch=model.gguf_writer.arch)
+            value = model.gguf_writer.kv_data[0].get(key)
+            return None if value is None else value.value
+
+    def test_layer_types_are_written(self):
+        layer_types = ["full_attention", "sliding_attention", "full_attention"]
+        for model_class, architecture in (
+            (Cohere2Model, "Cohere2ForCausalLM"),
+            (Gemma3Model, "Gemma3ForCausalLM"),
+            (GptOssModel, "GptOssForCausalLM"),
+        ):
+            with self.subTest(architecture=architecture):
+                self.assertEqual(self.get_pattern(model_class, architecture, layer_types), [False, True, False])
+                self.assertIsNone(self.get_pattern(model_class, architecture, None))
 
 
 if __name__ == "__main__":
