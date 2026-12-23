@@ -1963,9 +1963,6 @@ private:
     }
 
     server_slot * get_slot_by_id(int id_slot) {
-        // note: allow id_slot to be out of bounds (wrap around)
-        id_slot = id_slot % slots.size();
-
         for (server_slot & slot : slots) {
             if (slot.id == id_slot) {
                 return &slot;
