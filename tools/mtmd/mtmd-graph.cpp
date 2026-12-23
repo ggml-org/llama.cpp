@@ -575,28 +575,28 @@ ggml_tensor * mtmd_graph::build_attn(
     ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
     //cb(q, "q", il);
 
-    ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
-    //cb(k, "k", il);
-
     ggml_tensor * cur;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-        ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
-
-        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        ggml_tensor * k = k_cur->type == GGML_TYPE_F16 ? k_cur : ggml_cast(ctx0, k_cur, GGML_TYPE_F16);
+        ggml_tensor * v = v_cur->type == GGML_TYPE_F16 ? v_cur : ggml_cast(ctx0, v_cur, GGML_TYPE_F16);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
         // mask must be f16 here, use build_inp_attn_mask()
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         if (sinks != nullptr) {
-            ggml_flash_attn_ext_add_sinks(cur, sinks);
+            ggml_flash_attn_ext_set_sinks(cur, sinks);
         }
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 
     } else {
+        ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
+        //cb(k, "k", il);
+
         ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
         v = ggml_cont(ctx0, v);
 
@@ -830,6 +830,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 builder = std::make_unique<mtmd_graph_inkling2v>(ctx, img);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 builder = std::make_unique<mtmd_graph_muse_glimmer>(ctx, img);
             } break;
@@ -961,6 +962,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_qwen3a>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_FISH_RT_A:
+            {
+                builder = std::make_unique<mtmd_graph_fish_rt_a>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_MIMO_AUDIO:
             {
                 builder = std::make_unique<mtmd_graph_mimo_audio>(ctx, img);
@@ -984,6 +989,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
             {
                 builder = std::make_unique<mtmd_graph_voxcpm2_spkenc>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_REVERB_SPKENC:
+            {
+                builder = std::make_unique<mtmd_graph_reverb_spkenc>(ctx, img);
             } break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
@@ -1082,6 +1091,21 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const float cfg_scale = params && params->cfg_scale > 0.0f ? params->cfg_scale : g::cfg_default;
                 builder = std::make_unique<mtmd_graph_voxcpm2_gen>(ctx, img, gen_process, n_rows, audio_row, n_steps, cfg_scale);
             } break;
+        case PROJECTOR_TYPE_REVERB_GEN:
+            {
+                using g = mtmd_graph_reverb_gen;
+                const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
+                int n_rows = 1;
+                if (gen_process == MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT && params->feats) {
+                    const size_t n_col = (size_t) ctx->model.reverb.code_head->ne[0];
+                    GGML_ASSERT(!params->feats->empty() && params->feats->size() % n_col == 0);
+                    n_rows = (int) (params->feats->size() / n_col);
+                } else if (params && params->codes) {
+                    GGML_ASSERT(!params->codes->empty() && params->codes->size() % g::n_codebooks == 0);
+                    n_rows = (int) (params->codes->size() / g::n_codebooks);
+                }
+                builder = std::make_unique<mtmd_graph_reverb_gen>(ctx, img, gen_process, n_rows);
+            } break;
         case PROJECTOR_TYPE_YUE2_GEN:
             {
                 const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_LATENT_IN;
@@ -1170,6 +1194,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_PARAKEET:
             {
                 builder = std::make_unique<mtmd_graph_parakeet>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                builder = std::make_unique<mtmd_graph_cohere_asr_v2>(ctx, img);
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {

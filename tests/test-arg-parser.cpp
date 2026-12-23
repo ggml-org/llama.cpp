@@ -5,7 +5,10 @@
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -14,7 +17,101 @@
 #undef NDEBUG
 #include <cassert>
 
+static void test_config_and_data_dirs() {
+    namespace fs = std::filesystem;
+
+    struct env_guard {
+        std::string name;
+        std::string prev;
+        env_guard(const std::string & n) : name(n), prev(common_get_env(n)) {}
+        ~env_guard() { common_set_env(name, prev); }
+    };
+
+    std::random_device rd;
+    const fs::path root = fs::temp_directory_path() / ("llama-test-dirs-" + std::to_string(rd()));
+    fs::create_directories(root);
+    struct dir_guard {
+        fs::path path;
+        ~dir_guard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    env_guard g_xdg("XDG_CONFIG_HOME");
+    env_guard g_appdata("APPDATA");
+    env_guard g_llama_home("LLAMA_HOME");
+
+    const fs::path cfg_root = root / "cfg";
+    common_set_env("XDG_CONFIG_HOME", cfg_root.string());
+    common_set_env("APPDATA",         cfg_root.string());
+
+    // getters are pure and do not create directories or move files
+    const fs::path legacy_dir = fs_get_legacy_config_directory();
+    const fs::path new_dir    = fs_get_config_directory();
+    assert(legacy_dir == cfg_root / "llama.cpp");
+    assert(new_dir    == cfg_root / "llama");
+    assert(!fs::exists(new_dir));
+
+    // LLAMA_HOME overrides the data directory
+    const fs::path custom_home = root / "custom-home";
+    common_set_env("LLAMA_HOME", custom_home.string());
+    assert(fs_get_data_directory() == custom_home);
+    common_set_env("LLAMA_HOME", "");
+
+    auto parse_only_config = []() {
+        common_params p;
+        std::vector<std::string> argv_s = {"binary_name", "-m", "model_file.gguf"};
+        std::vector<char *> argv;
+        for (auto & s : argv_s) {
+            argv.push_back(s.data());
+        }
+        assert(common_params_parse((int) argv.size(), argv.data(), p, LLAMA_EXAMPLE_COMMON));
+        return p;
+    };
+
+    // legacy config.ini is moved to the new directory on first parse and applied
+    fs::create_directories(legacy_dir);
+    {
+        std::ofstream f(legacy_dir / "config.ini");
+        f << "threads = 77\n";
+    }
+    assert(fs_get_config_directory() == new_dir);
+    assert(fs::exists(legacy_dir / "config.ini")); // getter alone did not move it
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 77);
+        assert(!fs::exists(legacy_dir / "config.ini"));
+        assert(fs::exists(new_dir / "config.ini"));
+    }
+
+    // when both exist, the new config.ini is kept and wins
+    {
+        std::ofstream f(legacy_dir / "config.ini");
+        f << "threads = 55\n";
+    }
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 77);
+        assert(fs::exists(legacy_dir / "config.ini"));
+    }
+
+#if !defined(_WIN32)
+    // a dangling symlink at the destination is not overwritten, and legacy is still read
+    fs::remove(new_dir / "config.ini");
+    fs::create_symlink(root / "does-not-exist.ini", new_dir / "config.ini");
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 55);
+        assert(fs::is_symlink(fs::symlink_status(new_dir / "config.ini")));
+        assert(fs::exists(legacy_dir / "config.ini"));
+    }
+#endif
+}
+
 static void test(void) {
+    test_config_and_data_dirs();
+
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
@@ -108,6 +205,12 @@ static void test(void) {
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_ubatch == 8);
+        }
+
+        base.moe_cache_fit = true;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
         }
     }
 
@@ -334,6 +437,25 @@ static void test(void) {
     argv = {"binary_name", "-lm", "dio"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+
+    // --moe-cache-fit keeps the arguments that are given
+    {
+        common_params fit_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-fit", "-t", "4", "-ub", "256"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(fit_params.moe_cache_fit);
+        assert(fit_params.moe_cache_fit_keep.threads && fit_params.moe_cache_fit_keep.n_ubatch);
+        assert(!fit_params.moe_cache_fit_keep.threads_batch && !fit_params.moe_cache_fit_keep.load_mode && !fit_params.moe_cache_fit_keep.cpu_share);
+        assert(!fit_params.moe_cache_fit_keep.n_batch);
+
+        common_params lm_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "-tb", "4", "-lm", "dio", "--moe-cache-cpu-share", "0.5", "-b", "1024"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lm_params, LLAMA_EXAMPLE_COMMON));
+        assert(!lm_params.moe_cache_fit);
+        assert(lm_params.moe_cache_fit_keep.threads_batch && lm_params.moe_cache_fit_keep.load_mode && lm_params.moe_cache_fit_keep.cpu_share);
+        assert(lm_params.moe_cache_fit_keep.n_batch);
+        assert(!lm_params.moe_cache_fit_keep.threads && !lm_params.moe_cache_fit_keep.n_ubatch);
+    }
 
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};

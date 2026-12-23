@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <algorithm>
+#include <memory>
+
 // streaming encoder state: base position, conv left context, short-conv taps and attention window
 // a zero state gives the same result as encoding the whole clip
 std::vector<c2w_state_slot> list_lfm3a_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
@@ -59,17 +62,17 @@ ggml_cgraph * mtmd_graph_lfm3a::build() {
 
     // downsampler, same layout as the lfm2a pre-encoder but with SiLU
     cur = conv_down(cur, "ds0", model.pre_encode_conv_X_w[0], model.pre_encode_conv_X_b[0], false);
-    cur = ggml_silu_inplace(ctx0, cur);
+    cur = ggml_silu(ctx0, cur);
 
     cur = conv_down(cur, "ds1", model.pre_encode_conv_X_w[2], model.pre_encode_conv_X_b[2], true);
     cur = ggml_conv_2d_direct(ctx0, model.pre_encode_conv_X_w[3], cur, 1, 1, 0, 0, 1, 1);
     cur = ggml_add(ctx0, cur, model.pre_encode_conv_X_b[3]);
-    cur = ggml_silu_inplace(ctx0, cur);
+    cur = ggml_silu(ctx0, cur);
 
     cur = conv_down(cur, "ds2", model.pre_encode_conv_X_w[5], model.pre_encode_conv_X_b[5], true);
     cur = ggml_conv_2d_direct(ctx0, model.pre_encode_conv_X_w[6], cur, 1, 1, 0, 0, 1, 1);
     cur = ggml_add(ctx0, cur, model.pre_encode_conv_X_b[6]);
-    cur = ggml_silu_inplace(ctx0, cur);
+    cur = ggml_silu(ctx0, cur);
     cb(cur, "downsample.conv", -1);
 
     // [n_pos, n_mel/8, n_ch] -> [n_ch * n_mel/8, n_pos]

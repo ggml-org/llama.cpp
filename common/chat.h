@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,9 +29,19 @@ struct autoparser;
 struct common_chat_params;
 struct common_chat_template;
 
-// Builds the prompt and parser for a template that has a dedicated handler (see common/parsers)
-using common_chat_params_init_fn = common_chat_params (*)(const common_chat_template & tmpl,
-                                                          const autoparser::generation_params & inputs);
+// Base class for dedicated chat template dialects (see common/parsers).
+struct common_chat_dialect {
+    virtual ~common_chat_dialect() = default;
+
+    virtual const char * name() const = 0;
+
+    virtual common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const = 0;
+
+    // Adjusts inferred template capabilities when a template does not encode them directly.
+    virtual void adjust_caps(chat_template_caps & /* caps */) const {}
+};
 
 struct common_chat_tool_call {
     std::string name;
@@ -63,10 +74,10 @@ struct common_chat_template {
     std::string eos_tok;
     std::string src;
     chat_template_caps caps;
-    // Dedicated handler picked once from the source, null when the differential autoparser is used
-    common_chat_params_init_fn params_init = nullptr;
+    // Dedicated dialect picked once from the template, null when the differential autoparser is used
+    std::unique_ptr<common_chat_dialect> dialect;
 
-    // Differential analysis, run once here when there is no dedicated handler. Null when there
+    // Differential analysis, run once here when there is no dedicated dialect. Null when there
     // is one, or when the analysis failed, in which case analysis_error says why.
     std::unique_ptr<autoparser::autoparser> analysis;
     std::string analysis_error;
@@ -252,6 +263,9 @@ struct common_chat_tool_choice {
 
     bool allows(const std::string & name) const;
 
+    std::string prompt_hint() const;
+    void apply_prompt_hint(common_json & messages) const;
+
     bool is_auto() const { return mode == COMMON_CHAT_TOOL_CHOICE_AUTO; }
     bool is_required() const { return mode == COMMON_CHAT_TOOL_CHOICE_REQUIRED; }
     bool is_none() const { return mode == COMMON_CHAT_TOOL_CHOICE_NONE; }
@@ -292,6 +306,7 @@ struct common_chat_templates_inputs {
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
     bool                                  enable_thinking     = true;
@@ -302,9 +317,16 @@ struct common_chat_templates_inputs {
     bool                                  force_pure_content = false;
 };
 
+// marks of common_chat_prompt_part, bit 0 is the same as jinja::MARK_INPUT
+constexpr uint32_t COMMON_CHAT_MARK_INPUT = 1u << 0; // from user input, special tokens inside must not be parsed
+constexpr uint32_t COMMON_CHAT_MARK_MEDIA = 1u << 1; // one or more media markers from media_marker content parts
+
 struct common_chat_prompt_part {
     std::string text;
-    bool        is_input = false; // from user input, special tokens inside must not be parsed
+    uint32_t    mark = 0; // 0 means template text
+
+    bool is_input() const { return mark != 0; }
+    bool is_media() const { return (mark & COMMON_CHAT_MARK_MEDIA) != 0; }
 };
 
 // rendered chat template, split into template parts and user input parts
@@ -314,11 +336,11 @@ struct common_chat_prompt {
     common_chat_prompt() = default;
 
     // single part of template text
-    explicit common_chat_prompt(std::string text) { parts.push_back({std::move(text), false}); }
+    explicit common_chat_prompt(std::string text) { parts.push_back({std::move(text), 0}); }
 
     std::string str() const;
 
-    void append(const std::string & text, bool is_input = false);
+    void append(const std::string & text, uint32_t mark = 0);
 
     // replace the last occurrence of `from`, user input parts are skipped
     void replace_last(const std::string & from, const std::string & to);
@@ -424,6 +446,8 @@ struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
 
+    std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
+
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
 };
@@ -441,6 +465,7 @@ class common_chat_session {
     common_chat_format       format()   const { return parser_params.format; }
     const common_chat_msg &  msg()      const { return result; }
     const common_peg_arena & parser()   const { return parser_params.parser; }
+    const std::string &      media_marker() const { return media_marker_text; }
 
     const std::string &              grammar()            const { return grammar_text; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
@@ -468,6 +493,7 @@ class common_chat_session {
     std::string                         generation_prompt_text;
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
+    std::string                         media_marker_text;
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;
@@ -511,19 +537,16 @@ std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
     const autoparser::generation_params & inputs);
 
-std::optional<common_chat_params> common_chat_try_specialized_template(
-        const common_chat_template &          tmpl,
-        const autoparser::generation_params & params);
-
 
 // specialized per-task preset
 struct common_chat_prompt_preset {
     std::string system;
     std::string user;
-    bool has_language       = false; // the preset already names the requested language
-    bool has_context        = false; // the user text already holds the context
+    bool has_language       = false; // the preset already handles the language, do not append it
+    bool has_context        = false; // the preset already handles the context, use preset.user
     bool media_first        = false; // the media goes before the user text
     bool needs_audio_length = false; // the user text depends on the audio length, call again with it
+    std::string assistant_prefix;    // start of the assistant turn, put in the prompt
 };
 
 // audio_length: in seconds, 0 if unknown

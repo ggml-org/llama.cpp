@@ -1,6 +1,5 @@
 find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
 find_library(METAL_FRAMEWORK    Metal      REQUIRED)
-find_library(METALKIT_FRAMEWORK MetalKit   REQUIRED)
 
 message(STATUS "Metal framework found")
 
@@ -18,7 +17,6 @@ ggml_add_backend_library(ggml-metal
 target_link_libraries(ggml-metal PRIVATE
                       ${FOUNDATION_LIBRARY}
                       ${METAL_FRAMEWORK}
-                      ${METALKIT_FRAMEWORK}
                       )
 
 if (GGML_METAL_NDEBUG)
@@ -38,6 +36,7 @@ set(METALLIB_KERNELS_FA_SHARED
 
 set(METALLIB_KERNEL_SOURCES
     kernels/fa_aux.metal
+    kernels/fa_f8_e4m3.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal
     kernels/fa_q4_0.metal
@@ -46,6 +45,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_q5_1.metal
     kernels/fa_q8_0.metal
     kernels/fa_tensor.metal
+    kernels/fa_vec_f8_e4m3.metal
     kernels/fa_vec_f16.metal
     kernels/fa_vec_f32.metal
     kernels/fa_vec_q4_0.metal

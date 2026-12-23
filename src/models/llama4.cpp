@@ -8,7 +8,7 @@ void llama_model_llama4::load_arch_hparams(llama_model_loader & ml) {
     const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
     if (found_swa && hparams.n_swa == 0) {
         hparams.swa_type             = LLAMA_SWA_TYPE_NONE;
-        hparams.n_no_rope_layer_step = hparams.n_layer(); // always use rope
+        hparams.n_no_rope_layer_step = 0; // always use rope
     } else {
         hparams.swa_type                = LLAMA_SWA_TYPE_CHUNKED;
         hparams.n_swa                   = 8192;
@@ -24,8 +24,10 @@ void llama_model_llama4::load_arch_hparams(llama_model_loader & ml) {
     }
 
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-        hparams.rope_pattern[il] = (il + 1) % hparams.n_no_rope_layer_step != 0;
+        hparams.rope_pattern[il] = hparams.n_no_rope_layer_step == 0 || (il + 1) % hparams.n_no_rope_layer_step != 0;
     }
+
+    ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
     switch (hparams.n_expert) {
         case 0: {
@@ -121,8 +123,15 @@ llama_model_llama4::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
     ggml_tensor * inp_pos = build_inp_pos();
 
     // temperature tuning
+    // without f_attn_temp_scale (e.g. sliding_window = 0) the scale is exactly 1.0, so skipping the multiply is equivalent
     ggml_tensor * inp_attn_scale = nullptr;
-    inp_attn_scale = build_inp_attn_scale();
+    bool has_nope_layer = false;
+    for (int il = 0; il < n_layer; ++il) {
+        has_nope_layer |= !hparams.has_rope(il);
+    }
+    if (has_nope_layer && hparams.f_attn_temp_scale != 0.0f) {
+        inp_attn_scale = build_inp_attn_scale();
+    }
 
     using inp_attn_type = std::conditional_t<iswa, llm_graph_input_attn_kv_iswa, llm_graph_input_attn_kv>;
     inp_attn_type * inp_attn = nullptr;
@@ -141,9 +150,7 @@ llama_model_llama4::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
 
         ggml_tensor * inpSA = inpL;
 
-        // This overlaps with SWA layers in current models, so get_rope_freq_base/scale may be superfluous
-        const bool use_rope = hparams.n_no_rope_layer_step > 0 &&
-                              (il + 1) % hparams.n_no_rope_layer_step != 0;
+        const bool use_rope = hparams.has_rope(il);
 
         // norm
         cur = build_norm(inpL,

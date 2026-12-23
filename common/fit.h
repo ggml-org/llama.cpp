@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include <string>
 #include <vector>
@@ -15,11 +16,14 @@ enum common_params_fit_status {
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
+//   - shares_compute tells the fit that its context is created with the context of the main model as its ctx_other: the two
+//     then use the same compute buffers if both can (see llama_get_compute_shareable), and only the larger ones are counted
 struct common_fit_extra_model {
     std::vector<std::string> paths_model;
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool shares_compute;
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -93,11 +97,24 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
+    size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
+    uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
+    size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+    bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+// the model and the context of a measurement, loaded with no_alloc
+// for a caller that measures a second context which is created with this one as its ctx_other:
+// the context of some draft models (e.g. DFlash) cannot be created without the context of its target
+struct common_fit_loaded {
+    llama_model_ptr   model;
+    llama_context_ptr ctx; // declared last, so it is freed before the model
+};
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
+// loaded: if not null, it receives the model and the context, which are freed otherwise
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -107,4 +124,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level);
+                  common_fit_loaded * loaded,
+                     ggml_log_level   log_level); // log_level goes last
