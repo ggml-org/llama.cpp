@@ -267,7 +267,7 @@ bool ggml_openvino_npu_is_4000();
 // graphs (prefill), one step for single-token graphs (decode).
 // The NPU4000 GDN prefill kernel drives the DPU from SHAVE, which the LNL firmware does not support. On Linux the
 // decode kernel loses the device too (ZE_RESULT_ERROR_DEVICE_LOST).
-// Default: on for NPU4000 only. GGML_OPENVINO_GDN_DECOMPOSE=0 turns it off, a positive integer forces it on.
+// On by default for NPU4000. GGML_OPENVINO_GDN_DECOMPOSE=1 enables it on any NPU.
 // Snapshot (MTP) graphs still use the op.
 bool ggml_openvino_gdn_decompose_enabled();
 

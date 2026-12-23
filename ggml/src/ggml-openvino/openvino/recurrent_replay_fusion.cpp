@@ -20,32 +20,6 @@ const ggml_tensor * cache_root(const ggml_tensor * node) {
 }
 }  // namespace
 
-bool gdn_replay_pair_supported() {
-    if (!ggml_openvino_getenv_int("GGML_OPENVINO_STANDALONE_REPLAY", 1)) {
-        return false;
-    }
-    static const bool supported = [] {
-        ParameterVector parameters;
-        auto param = [&](const element::Type & type, const PartialShape & shape) {
-            auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
-            parameters.push_back(input);
-            return input;
-        };
-        const auto f32 = element::f32;
-        try {
-            auto node = std::make_shared<ov::op::internal::GatedDeltaNet>(
-                param(f32, {-1, -1, 2, 128}), param(f32, {-1, -1, 2, 128}), param(f32, {-1, -1, 2, 128}),
-                param(f32, {-1, 2, 128, 128}), param(f32, {-1, -1, 2}), param(f32, {-1, -1, 2}));
-            auto model = std::make_shared<Model>(node->outputs(), parameters);
-            auto ops = ov_singleton_core().query_model(model, ggml_openvino_get_device_name());
-            return ops.count(node->get_friendly_name()) != 0;
-        } catch (const ov::Exception &) {
-            return false;
-        }
-    }();
-    return supported;
-}
-
 RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> & decoder,
                                              const std::shared_ptr<TensorMap> & tensors) :
     m_tensors(tensors) {
@@ -183,10 +157,6 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
             std::count_if(m_groups.begin(), m_groups.end(), [](const Group & group) { return group.conv; });
         GGML_LOG_INFO("ggml-openvino: replay fusion: %zu convolution, %zu GDN groups\n", size_t(conv),
                       m_groups.size() - conv);
-        if (!m_groups.empty()) {
-            GGML_LOG_INFO("ggml-openvino: compact replay uses standard convolution, %s GDN\n",
-                          gdn_replay_pair_supported() ? "paired" : "arithmetic");
-        }
     }
 }
 
@@ -242,7 +212,7 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = replay[1];
         return {replay[0]};
     }
-    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active, gdn_replay_pair_supported());
+    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active);
     for (size_t i = 0; i < group.banks.size(); ++i) {
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[i])] = outputs[i + 1];
     }

@@ -1121,7 +1121,7 @@ Notes:
 
 ### Qwen MTP on the GPU
 
-- OpenVINO runs the replay only on the GPU, with dynamic stateless execution. On the CPU and the NPU, the ggml CPU backend runs the replay ops.
+- OpenVINO runs replay on CPU and GPU with dynamic stateless execution. On the NPU, the ggml CPU backend runs the replay ops.
 - Why the commands set `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 - Internals: [Qwen MTP and recurrent replay](QWEN-MTP.md).
 

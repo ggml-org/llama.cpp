@@ -2672,7 +2672,8 @@ static bool tensor_view_fits_src_buffer(const ggml_tensor * tensor) {
 }
 
 static bool supports_replay_cache_banks() {
-    return ggml_openvino_is_gpu() && !ggml_openvino_is_static() && !is_stateful_enabled();
+    return (ggml_openvino_is_gpu() || ggml_openvino_get_device_name() == "CPU") &&
+           !ggml_openvino_is_static() && !is_stateful_enabled();
 }
 
 static bool is_replay_input_store(const ggml_tensor * op) {
@@ -3225,7 +3226,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
                 banks &= GgmlOvDecoder::is_recurrent_cache(source);
             }
             if (!banks || !supports_replay_cache_banks()) {
-                return {false, "GATED_DELTA_NET replay requires the dynamic stateless GPU cache-bank translation"};
+                return {false, "GATED_DELTA_NET replay requires the dynamic stateless CPU or GPU cache-bank translation"};
             }
         }
         break;

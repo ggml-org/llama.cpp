@@ -56,6 +56,8 @@ namespace op {
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context);
 
+// TODO: Remove the per-key gate Loop paths once supported OpenVINO releases include KDA.
+// https://github.com/openvinotoolkit/openvino/pull/40362
 // Asks the device: OpenVINO releases without the per-key gate reject a rank-4 gate when the node is built, and a plugin
 // without a per-key kernel leaves the node out of query_model
 bool gdn_per_key_gate_supported() {
@@ -619,8 +621,7 @@ OutputVector translate_paged_gated_delta_net(const NodeContext & context, const 
 
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context,
                                                         const OutputVector & banks,
-                                                        const recurrent_replay::ActiveReplayInputs & active,
-                                                        bool use_gdn_pair) {
+                                                        const recurrent_replay::ActiveReplayInputs & active) {
     auto q = context.get_input(0);
     auto k = context.get_input(1);
     const auto v = get_gdn_value_input(context);
@@ -643,7 +644,7 @@ OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & cont
             true);
     };
     return ov::recurrent_replay::build_gdn(
-        {q, k, v, static_heads(3), static_heads(4), banks[0], banks[1], banks[2], banks[3]}, active, use_gdn_pair);
+        {q, k, v, static_heads(3), static_heads(4), banks[0], banks[1], banks[2], banks[3]}, active);
 }
 
 static OutputVector translate_gated_delta_net_ref(const NodeContext & context) {

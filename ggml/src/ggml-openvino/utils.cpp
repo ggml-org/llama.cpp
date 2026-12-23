@@ -1993,8 +1993,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 uint64_t extra_cfg =
                     ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
                 if (ggml_decoder->get_compute_params().replay) {
-                    // The paired graph has different replay blob inputs and results.
-                    extra_cfg = extra_cfg * 131 + (ov::frontend::ggml::gdn_replay_pair_supported() ? 15 : 16);
+                    // Preserve the fingerprint of the compact replay graph with six-input GDN support.
+                    extra_cfg = extra_cfg * 131 + 15;
                 } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }
@@ -2241,9 +2241,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             entry->paged_gdn_banks =
                 ov::frontend::ggml::get_paged_gdn_banks(*ggml_decoder, ov_input_names, ov_output_names);
             entry->replay_state_alias_supported =
-                reused_shared_model ? shared_it->second.replay_state_alias_supported :
-                                      ggml_decoder->get_compute_params().replay.has_value() &&
-                                          compact_replay_state_alias_supported(shared_model, ov_output_names);
+                ggml_openvino_is_gpu() &&
+                (reused_shared_model ? shared_it->second.replay_state_alias_supported :
+                                       ggml_decoder->get_compute_params().replay.has_value() &&
+                                           compact_replay_state_alias_supported(shared_model, ov_output_names));
             entry->ptr = ggml_decoder;
             entry->shared_key = shared_key;
             if (!shared_key.empty() && shared_it == shared_cache->graphs.end()) {

@@ -13,13 +13,10 @@ namespace ov::frontend::ggml {
 inline constexpr std::string_view replay_bank_input_prefix = "__ggml_replay_input_";
 inline constexpr std::string_view replay_cache_rows_prefix = "__ggml_replay_rows_";
 
-bool gdn_replay_pair_supported();
-
 namespace op {
 OutputVector translate_recurrent_gated_delta_net_replay(const NodeContext & context,
                                                         const OutputVector & banks,
-                                                        const recurrent_replay::ActiveReplayInputs & active,
-                                                        bool use_gdn_pair);
+                                                        const recurrent_replay::ActiveReplayInputs & active);
 }
 
 class RecurrentReplayFusion {

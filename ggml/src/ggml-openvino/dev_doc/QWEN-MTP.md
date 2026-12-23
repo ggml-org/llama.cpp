@@ -1,6 +1,6 @@
 # Qwen MTP and recurrent replay
 
-This page covers how the OpenVINO backend runs Qwen3.5/Qwen3.6 multi-token prediction (MTP): recurrent replay on the GPU and the multi-slot draft sampling graph. Commands: [Speculative decoding](COOKBOOK.md#speculative-decoding). Terms: [Glossary](README.md#glossary).
+This page covers how the OpenVINO backend runs Qwen3.5/Qwen3.6 multi-token prediction (MTP): recurrent replay on CPU and GPU and the multi-slot draft sampling graph. Commands: [Speculative decoding](COOKBOOK.md#speculative-decoding). Terms: [Glossary](README.md#glossary).
 
 - The default Qwen3.5/Qwen3.6 MTP path uses pending-token replay, dynamic stateless execution and stable pure-top-k sampling.
 - When MTP discards a suffix, the next batch replays the retained tokens before it processes new tokens.
@@ -24,7 +24,7 @@ Contents:
 ## Requirements
 
 - A GGUF model file that contains MTP weights.
-- OpenVINO runs the replay only on the GPU, with dynamic stateless execution (`GGML_OPENVINO_DEVICE=GPU`). On the CPU and the NPU, the ggml CPU backend runs the replay ops. See [Replay graph contract](#replay-graph-contract).
+- OpenVINO runs replay on CPU and GPU with dynamic stateless execution. On the NPU, the ggml CPU backend runs the replay ops. See [Replay graph contract](#replay-graph-contract).
 - For several slots, the unified KV cache (`--kv-unified`) is the recommended layout. See [KV cache binding](README.md#kv-cache-binding).
 - The recommended weight layout for Qwen3.6-35B-A3B Q4_K_M: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
@@ -43,34 +43,34 @@ The backend binds the active rows of the GGML recurrent banks and writes the res
 
 | State | Storage and lifetime | Update path |
 |---|---|---|
-| Attention K/V | Full caller-owned USM allocation, sized by context and KV layout | Native stateless KV fusion when eligible; SDPA reads the live prefix |
+| Attention K/V | Full caller-owned allocation, sized by context and KV layout | SDPA reads the live prefix. GPU uses native stateless KV fusion when eligible |
 | Convolution `cache_r` | Caller-owned bank with history and pending columns | Active rows in and out |
 | GDN `cache_s`, `cache_sp*` | Caller-owned banks with committed state and pending inputs | Active rows in and out |
-| Runtime controls | Reused USM host storage on GPU | The backend uses row maps and reset offsets. The graph reads replay counts and the keep flag |
-| Protected source rows | Private device scratch | Staged before writes to protect cycles, duplicate sources and overlaps |
-| Inactive sampling results | Private device-USM scratch | Discarded without touching inactive GGML output buffers |
+| Runtime controls | Host tensors with USM staging on GPU where eligible | The backend uses row maps and reset offsets. The graph reads replay counts and the keep flag |
+| Protected source rows | Private host or device scratch | Staged before writes to protect cycles, duplicate sources and overlaps |
+| Inactive sampling results | Private host or device scratch | Discarded without touching inactive GGML output buffers |
 
 The GDN pending banks are `cache_spk`, `cache_spv` and `cache_spgb`. Slot capacity and pending-token capacity determine the recurrent allocation sizes.
 
 ## Replay graph contract
 
-The backend recognizes complete GGML replay groups on dynamic stateless GPU graphs. The group must have contiguous FP32 banks and a complete set of readers and writes for each bank. `RecurrentReplayFusion` replaces the bank operations with active-row Parameters and Results. Q/K normalization and packing of the next pending inputs stay in the surrounding graph. Replay state and its computations use FP32.
+The backend recognizes complete GGML replay groups on dynamic stateless CPU and GPU graphs. The group must have contiguous FP32 banks and a complete set of readers and writes for each bank. `RecurrentReplayFusion` replaces the bank operations with active-row Parameters and Results. Q/K normalization and packing of the next pending inputs stay in the surrounding graph. Replay state and its computations use FP32.
 
-The backend clears reset rows, stages inputs when required and schedules slot moves before inference. With writable GPU USM, these operations run on the shared in-order queue and the Results bind to GGML cache slices. If a bank cannot use a remote binding, the backend stages and writes back just its active rows and still applies the same ordered row moves.
+The backend clears reset rows, stages inputs when required and schedules slot moves before inference. With writable GPU USM, these operations run on the shared in-order queue and the Results bind to GGML cache slices. On CPU and for GPU banks without remote bindings, the backend stages and writes back active rows through host tensors and applies the same ordered row moves.
 
 Convolution gathers the history window selected by the replay counts and uses standard grouped convolution. Its commit flag selects the next history window, and its Result includes the pending columns.
 
-On other devices and on the static or stateful path, `supports_replay_cache_banks()` rejects the replay group for OpenVINO. If the GGML model graph changes, verify that the backend still recognizes every replay group and test both compute paths with a retained prefix and mixed slots.
+On other devices and on the static or stateful path, `supports_replay_cache_banks()` rejects the replay group for OpenVINO. If the GGML model graph changes, use retained prefixes and mixed slots to verify that the backend still recognizes every replay group.
 
 ## Paired GDN replay
 
-The backend queries for the existing six-input OpenVINO `GatedDeltaNet`. Where supported, it emits one GDN to replay the retained prefix and a second GDN to process the live tokens. A per-sequence mask zeros pending K, V, gate and beta after the retained prefix. The first GDN produces the replayed state and the second uses that state to compute attention and the live state. A scalar commit flag selects which state to write back. Transposes adapt the compact cache layout `[B,H,Dv,Dk]` to the standard op layout `[B,H,Dk,Dv]`.
+For scalar gates, the backend emits one six-input OpenVINO `GatedDeltaNet` to replay the retained prefix and a second to process the live tokens. A per-sequence mask zeros pending K, V, gate and beta after the retained prefix. The first GDN produces the replayed state and the second uses that state to compute attention and the live state. A scalar commit flag selects which state to write back. Transposes adapt the compact cache layout `[B,H,Dv,Dk]` to the standard op layout `[B,H,Dk,Dv]`.
 
-The Intel GPU pass recognizes this graph and lowers it to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. The two GDN nodes can also execute on an OpenVINO runtime without the fusion. The backend uses arithmetic for pending replay and a `Loop` for live tokens if the runtime lacks six-input GDN, for per-key gates, or with `GGML_OPENVINO_STANDALONE_REPLAY=0`. All paths use the same compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
+The Intel GPU pass recognizes this graph and lowers it to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. OpenVINO runtimes without the fusion execute the two GDN nodes separately. For per-key gates, the backend uses arithmetic for pending replay and a `Loop` for live tokens. Both translations use compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
 
-Before inference the backend enqueues resets, active input staging and inactive row moves on the shared in-order GPU queue. It binds contiguous input rows directly where the read is safe. At compilation or blob import, it checks that every compact GDN state Result has a replay kernel and caches the decision with the compiled model. In that case, committed state can use the same contiguous source and destination rows when no preceding move overwrites them. Scratch protects other overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
+On GPU with remote banks, the backend enqueues resets, active input staging and inactive row moves on the shared in-order queue. It binds contiguous input rows directly where the read is safe. At compilation or blob import, it checks that every compact GDN state Result has a replay kernel and caches the decision with the compiled model. In that case, committed state can use the same contiguous source and destination rows when no preceding move overwrites them. Scratch protects other overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
 
-The graph assembles the updated active rows and binds each bank Result to the destination slice of the GGML USM bank. The GPU plugin can still materialize its internal output and copy it to the bound slice before `infer()` returns. For GDN state the source is output 1. For convolution it is the `Concat` of next history and pending columns. Pending K/V and gate/beta have their own active-row outputs.
+The graph assembles the updated active rows. With remote GPU bindings, each bank Result targets the destination slice of the GGML USM bank. The GPU plugin can still materialize its internal output and copy it to the bound slice before `infer()` returns. For GDN state the source is output 1. For convolution it is the `Concat` of next history and pending columns. Pending K/V and gate/beta have their own active-row outputs.
 
 The remaining writeback optimization is generic GPU output binding through layout-preserving views, including the actual producer output index. Propagating the user's USM binding to that producer could remove the active-row copy where shape, layout and buffer lifetimes permit it. The convolution kernel reads history across workgroups, so overlapping history must be protected before writing the updated row.
 
@@ -165,7 +165,7 @@ slot 3 -> row 0 -> private scratch, ignored
 - `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key without a cache directory, and for a graph that does not match the dynamic entry. Split graphs get no shared key. Its disk-cache form names the exact disk entry. A change of the active subset hits `graph_key` first.
 - The trunk and other graph stages still have their own entries. Genuinely different graph stages and configurations remain separate.
 - Different sampler configurations, recurrent capacities, rollback modes or incompatible KV layouts can require additional models.
-- The replay cache key distinguishes the paired GDN graph from the arithmetic fallback. Prepare blobs with the current backend and the runtime used for inference.
+- The compact replay graph has its own cache entry. Prepare blobs with the current backend and the runtime used for inference.
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).

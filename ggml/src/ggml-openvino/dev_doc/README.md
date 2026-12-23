@@ -131,7 +131,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `openvino/recurrent_state_rows.cpp` | Active-row translation for ordinary convolution history and GDN state |
 | `openvino/paged_gdn_fusion.cpp` | Plain GDN on `PagedGatedDeltaNet` with direct state-table writes |
 | `openvino/utils.cpp` | Helpers for the translators: view inputs, KQ masks, RoPE sin/cos, compressed row gather |
-| `openvino/op/` | GGML op translators. `recurrent_replay_graph.hpp` builds the standalone and standard replay computation. |
+| `openvino/op/` | GGML op translators. `recurrent_replay_graph.hpp` builds the convolution and GDN replay graphs. |
 | `openvino/pass/` | OpenVINO graph passes, for example `keep_cache_results.cpp` for the KV-only prefill |
 | `openvino/pass_registry/pipeline.h` | Pass pipeline order: common passes, device passes, execution passes |
 | `openvino/pass_registry/common.cpp` | Passes for every device, and the execution passes (stateful KV, static shapes) |
@@ -152,7 +152,7 @@ Local copies of internal OpenVINO declarations. The linked OpenVINO runtime prov
 | `openvino/pass/mark_decompression_convert_constant_folding.h` | `<tf>/transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp` |
 | `openvino/rt_info/weightless_caching_attributes.hpp` | `src/core/dev_api/openvino/core/rt_info/weightless_caching_attributes.hpp` |
 
-The backend uses two six-input `GatedDeltaNet` nodes for replay when supported by the runtime. The Intel GPU plugin can fuse them into one kernel. [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay)
+The backend uses two six-input `GatedDeltaNet` nodes for scalar-gated replay. The Intel GPU plugin can fuse them into one kernel. [Paired GDN replay](QWEN-MTP.md#paired-gdn-replay)
 
 ## Weight layouts
 

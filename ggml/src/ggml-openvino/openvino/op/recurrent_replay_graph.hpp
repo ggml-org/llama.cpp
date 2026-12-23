@@ -187,7 +187,7 @@ struct GdnReplayInputs {
     Value pending_gb_bank;
 };
 
-inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplayInputs & active, bool use_gdn_pair) {
+inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplayInputs & active) {
     const auto & [q, k, v, gate, beta, state_bank, pending_k_bank, pending_v_bank, pending_gb_bank] = inputs;
     const auto qshape = q.get_partial_shape(), kshape = k.get_partial_shape(), vshape = v.get_partial_shape();
     const int64_t Hq = qshape[2].get_length(), Hk = kshape[2].get_length(), Hv = vshape[2].get_length();
@@ -198,7 +198,7 @@ inline OutputVector build_gdn(const GdnReplayInputs & inputs, const ActiveReplay
     auto pv = reshape(pending_v_bank, {-1, P, Hv, V});
     auto pgb = reshape(pending_gb_bank, {-1, 2 * P, Hv, G});
     Value output, committed;
-    if (use_gdn_pair && G == 1 && P > 0) {
+    if (G == 1) {
         const auto layout = vec({0, 1, 3, 2});
         auto standard_state = std::make_shared<ops::Transpose>(state, layout);
         auto batch_shape = gather(std::make_shared<ops::ShapeOf>(state), vec({0}), 0);

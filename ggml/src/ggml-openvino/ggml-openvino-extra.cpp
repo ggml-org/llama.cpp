@@ -159,7 +159,6 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
     // Switches
-    {"GGML_OPENVINO_STANDALONE_REPLAY", env_type::BOOL},
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},
     {"GGML_OPENVINO_NPU_BLOB_PREBUILD", env_type::BOOL},
     {"GGML_OPENVINO_NPU_KV_ON_DEMAND", env_type::BOOL},
@@ -690,7 +689,8 @@ bool ggml_openvino_npu_is_4000() {
 }
 
 bool ggml_openvino_gdn_decompose_enabled() {
-    return ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE", ggml_openvino_npu_is_4000() ? 1 : 0) > 0;
+    return ggml_openvino_is_npu() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE", ggml_openvino_npu_is_4000() ? 1 : 0) > 0;
 }
 
 bool ggml_openvino_moe_tiled_enabled() {

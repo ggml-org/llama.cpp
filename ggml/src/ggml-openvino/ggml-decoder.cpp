@@ -2234,7 +2234,7 @@ void GgmlOvDecoder::add_extra_inputs() {
         }
     }
     m_compute_params.replay.reset();
-    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted && ggml_openvino_is_gpu()) {
+    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted) {
         for (int i = 0; i < m_cgraph->n_nodes; ++i) {
             const auto gdn = m_cgraph->nodes[i];
             if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->op_params[1] <= 0) continue;
