@@ -2616,6 +2616,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->coopmat_support) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+            // Two 64x64 coopmat warps do not fit in 32 KB of shared memory, which disables mul_mat_id
+            m_warptile_id    = { 64, 64, 64, 16, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+            m_warptile_mmqid = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
@@ -18913,6 +18916,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         } else if (ctx->device->architecture != AMD_GCN && ctx->device->shader_core_count < 24) {
             flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
         }
+    }
+    // Adreno resets the GPU when a single submission runs for about two seconds
+    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        flops_cap = 4'000'000'000ULL;
     }
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :

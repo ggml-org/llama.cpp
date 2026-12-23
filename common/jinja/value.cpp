@@ -849,6 +849,12 @@ const func_builtins & value_string_t::get_builtins() const {
             jinja::string str = args.get_pos(0)->as_string().capitalize();
             return mk_val<value_string>(str);
         }},
+        {"isalnum", [](const func_args & args) -> value {
+            args.ensure_kwargs();
+            args.ensure_count(1, 1);
+            args.ensure_vals<value_string>();
+            return mk_val<value_bool>(args.get_pos(0)->as_string().is_alphanumeric());
+        }},
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             jinja::string str = args.get_pos(0)->as_string();
