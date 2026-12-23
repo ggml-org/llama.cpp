@@ -706,10 +706,14 @@ int ggml_openvino_gdn_decompose_chunk() {
 }
 
 int ggml_openvino_npu_moe_token_chunk() {
-    // 0: NPUW compiles 8 sizes and picks one per expert call
-    constexpr int default_chunk = 0;
-    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", default_chunk);
-    return chunk > 0 ? chunk : default_chunk;
+    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
+    if (chunk > 0) {
+        return chunk;
+    }
+    // 0: NPUW compiles 8 sizes and picks one per expert call. With the DRIVER compiler, inference fails when these models come from a cache ("Cannot find tensor for port"), so a cache gets one fixed size.
+    const bool has_cache = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR") != nullptr ||
+                           ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR") != nullptr;
+    return has_cache ? 64 : 0;
 }
 
 float ggml_openvino_gdn_q_scale() {
