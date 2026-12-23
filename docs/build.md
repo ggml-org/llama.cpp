@@ -443,7 +443,7 @@ This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gf
 
 The backend statically links the HRX runtime and Loom compiler. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
 
-Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
+Building requires Python 3 and a C++20 compiler. Windows hosts require CMake 4.2 or newer. Other hosts require CMake 3.26 or newer. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
 
 ```bash
 cmake -B build -DGGML_HRX=ON

@@ -52,21 +52,55 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Strix Halo (iGPU, RDNA3.5)
+          # Strix Halo (iGPU, RDNA3.5), Linux
           - gpu: gfx1151
             runner: [self-hosted, Linux, strix-halo, devlab-dispatch]
-          # Radeon AI PRO R9700 (dGPU, RDNA4)
+          # Radeon AI PRO R9700 (dGPU, RDNA4), Linux
           - gpu: gfx1201
             runner: [self-hosted, Linux, radeon-r9700, devlab-dispatch]
 
-    name: gpu-hrx (${{ matrix.gpu }})
+          # Strix Halo (iGPU, RDNA3.5), Windows
+          - gpu: gfx1151
+            runner: [self-hosted, Windows, strix-halo, devlab-dispatch]
+          # Radeon AI PRO R9700 (dGPU, RDNA4), Windows
+          - gpu: gfx1201
+            runner: [self-hosted, Windows, radeon-r9700, devlab-dispatch]
+
+    name: gpu-hrx (${{ matrix.runner[1] }}, ${{ matrix.gpu }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
 
     steps:
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+
+      # MSYS2 provides Bash and the Unix tools that ci/run.sh needs on Windows.
+      - name: Set up MSYS2 utilities
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@cafece8e6baf9247cf9b1bf95097b0b983cc558d # v2
+        with:
+          msystem: UCRT64
+          install: bc time unzip wget
+
+      - name: Set up Python
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up CMake and Ninja
+        if: runner.os == 'Windows'
+        run: python -m pip install "cmake>=4.2" ninja
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
@@ -77,14 +111,29 @@ jobs:
       - name: ccache-buckets-restore
         uses: ./.github/actions/ccache-buckets
         with:
-          key: self-hosted-gpu-hrx-${{ matrix.gpu }}
+          key: self-hosted-gpu-hrx-${{ runner.os }}-${{ matrix.gpu }}
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
       - name: Test
+        if: runner.os == 'Linux'
         id: ggml-ci
         run: |
           GG_BUILD_HRX=1 bash ./ci/run.sh "$RUNNER_TEMP/results/llama.cpp" "$RUNNER_TEMP/mnt/llama.cpp"
+
+      - name: Test with MSVC and MSYS2
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          # MSVC warns on GCC pragmas in the CPU kernels.
+          LLAMA_FATAL_WARNINGS: 'OFF'
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+          GG_BUILD_NINJA: 1
+          GG_BUILD_HRX: 1
+        run: |
+          rem Prefer MSVC link.exe over MSYS2's and MSYS2 timeout.exe over Windows'.
+          set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%MSYS2_ROOT%\usr\bin;%PATH%"
+          "%MSYS2_ROOT%\usr\bin\bash.exe" ./ci/run.sh "%RUNNER_TEMP%/results/llama.cpp" "%RUNNER_TEMP%/mnt/llama.cpp"
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -92,7 +141,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: self-hosted-gpu-hrx-${{ matrix.gpu }}
+          key: self-hosted-gpu-hrx-${{ runner.os }}-${{ matrix.gpu }}
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache

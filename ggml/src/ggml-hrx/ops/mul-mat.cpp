@@ -34,6 +34,10 @@ static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGM
 }
 
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    // Neither kernel applies the optional weight and activation scales.
+    if (op->src[2] || op->src[3]) {
+        return false;
+    }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
