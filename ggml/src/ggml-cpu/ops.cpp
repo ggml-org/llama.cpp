@@ -6931,7 +6931,7 @@ static void ggml_compute_forward_im2col_impl(
 
                         // micro kernel
                         TDST * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const TSRC * const src_data = (const TSRC *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+                        const char * const src_data = (const char *) src1->data + in*ofs0 + iic*ofs1; // [IH, IW]
 
                         for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -6941,15 +6941,16 @@ static void ggml_compute_forward_im2col_impl(
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = TDST();
                                 } else {
+                                    const TSRC val = ((const TSRC *)(src_data + iih*nb11))[iiw];
                                     if constexpr (std::is_same_v<TSRC, TDST>) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data[iih*IW + iiw];
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = val;
                                     } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_fp16_t>) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data[iih*IW + iiw]);
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(val);
                                     } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_bf16_t>) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(val);
                                     } else {
                                         dst_data[iic*(KH*KW) + ikh*KW + ikw] = type_conversion_table<TDST>::from_f32(
-                                            type_conversion_table<TSRC>::to_f32(src_data[iih*IW + iiw]));
+                                            type_conversion_table<TSRC>::to_f32(val));
                                     }
                                 }
                             }
