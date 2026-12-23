@@ -493,7 +493,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
             res.regexes = {
                 llama_vocab_regex(
                     // [<hangul>]+
-                    plus(ranges("가-힣ㄱ-ㆎ"))
+                    plus(ranges("가-힣ㄱ-ㆎᄀ-ᇿ"))
                         // [<punctuation>]+
                         | plus(ranges("！…“”‘’—：；，、-〿︰-﹏"))
                         // [<bopomofo>]+

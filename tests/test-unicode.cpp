@@ -252,7 +252,9 @@ int main(int argc, char ** argv) {
     }
 
     // text made of many scripts, to compare the hand-written splitters with the regex engine
-    std::vector<std::vector<uint32_t>> texts;
+    std::vector<std::vector<uint32_t>> texts = {
+        unicode_cpts_from_utf8("a\u1100\u1161\u11A8b"),
+    };
     {
         const std::vector<std::string> pool = {
             "a", "b", "z", "A", "B", "Z", "0", "1", "9", " ", " ", " ", "\t", "\n", "\r\n", "\n\n", "  ", ".", ",", "!", "?", "'", "\"", "-", "_", "/", "(", ")", "$", "+", "<", "|", "~",

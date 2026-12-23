@@ -1268,7 +1268,7 @@ std::vector<size_t> unicode_split_youtu(const std::vector<uint32_t> & cpts, cons
         if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
             return 0;
         }
-        if ((cpt >= 0xAC00 && cpt <= 0xD7A3) || (cpt >= 0x3131 && cpt <= 0x318E)) {
+        if ((cpt >= 0xAC00 && cpt <= 0xD7A3) || (cpt >= 0x3131 && cpt <= 0x318E) || (cpt >= 0x1100 && cpt <= 0x11FF)) {
             return 1;
         }
         if (cpt == 0xFF01 || cpt == 0x2026 || cpt == 0x201C || cpt == 0x201D ||
