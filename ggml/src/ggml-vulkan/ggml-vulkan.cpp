@@ -2443,6 +2443,25 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
+// weight rows per workgroup and activation rows per expert tile of mul_mat_id_rows.comp
+static constexpr uint32_t mmid_rows_wg = 128;
+static constexpr uint32_t mmid_rows_tile = 16;
+
+// tuned on RDNA3.5; forced on an RTX 4070 SUPER it gave no consistent gain
+static bool ggml_vk_mmid_rows_default_on(const vk_device & device) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 && device->uma;
+}
+
+// Max average rows per expert. The kernel reads the weights once per 16 rows, so the tiled matmul wins above this.
+static uint32_t ggml_vk_mmid_rows_max_rpe(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return 128;
+        case GGML_TYPE_Q5_K: return 64;
+        case GGML_TYPE_Q6_K: return 32;
+        default:             return 0;
+    }
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -4972,6 +4991,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts_bf16, "count_experts_bf16", count_experts_bf16_len, count_experts_bf16_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
 
+    if (device->integer_dot_product && device->integer_dot_signed && device->mmid_rows_mode >= 0 &&
+        (device->mmid_rows_mode > 0 || ggml_vk_mmid_rows_default_on(device))) {
+        const std::vector<uint32_t> spec = { mmid_rows_wg, mmid_rows_tile };
+        const std::array<uint32_t, 3> wg_denoms = { mmid_rows_wg, mmid_rows_tile, 1 };
+        const uint32_t mmid_rows_bindings = 5;
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+    }
+
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
     // needs at least 16 lanes, pinned to a known size.
     if (device->subgroup_basic && device->subgroup_shuffle && device->subgroup_require_full_support && device->subgroup_size >= 16) {
@@ -6644,6 +6673,13 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && (device->uma || ggml_vk_intel_alchemist(device))))) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
+
+        // must be set before the pipelines are created
+        if (getenv("GGML_VK_DISABLE_MMID_ROWS")) {
+            device->mmid_rows_mode = -1;
+        } else if (getenv("GGML_VK_FORCE_MMID_ROWS")) {
+            device->mmid_rows_mode = 1;
+        }
 
         ggml_vk_load_shaders(device);
 
@@ -10111,6 +10147,15 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
 
+    // With few rows per expert the tiled matmuls are mostly padding, so use one lane per weight row instead.
+    // That kernel writes f32 only and has no weight scale.
+    if (quantize_y && !qx_needs_dequant && dst->type == GGML_TYPE_F32 && ctx->device->pipeline_mmid_rows[src0->type] &&
+        ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+        CEIL_DIV(ne01, mmid_rows_wg) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+        (ctx->device->mmid_rows_mode > 0 || (nei0 * nei1) <= (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * n_as)) {
+        pipeline = ctx->device->pipeline_mmid_rows[src0->type];
+    }
+
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
     const uint64_t row_ids_offset = 1 + 2 * max_tiles;
@@ -10327,8 +10372,12 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
-    const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
+    uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
+    // mul_mat_id_rows.comp reads q6_K as dwords, and an odd number of 210 byte blocks ends half way into one
+    if (pipeline == ctx->device->pipeline_mmid_rows[GGML_TYPE_Q6_K]) {
+        x_range = std::min<uint64_t>(ggml_vk_align_size(x_range, 4), d_X->size - x_buf_offset);
+    }
 
     if (quantize_y_fp8) {
         stride_batch_y = fp8_stride * fp8_cols;
