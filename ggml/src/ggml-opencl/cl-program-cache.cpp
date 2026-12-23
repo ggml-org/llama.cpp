@@ -393,19 +393,26 @@ cl_program cl_program_cache_try_load(
 
     const std::string key  = compute_key(state.key_suffix, source, compile_opts);
     const std::string path = state.dir + "/" + key + ".clbin";
+    auto miss = [&](const char * kind) -> cl_program {
+        ++g_cache_misses;
+        cache_debug_line(kind, key, source, compile_opts);
+        return nullptr;
+    };
 
     std::vector<uint8_t> file;
     if (!read_all(path, file)) {
-        ++g_cache_misses;
-        cache_debug_line("MISS", key, source, compile_opts);
-        return nullptr;
+        return miss("MISS");
     }
-    if (file.size() < 16 || std::memcmp(file.data(), MAGIC, 8) != 0) { return nullptr; }
+    if (file.size() < 16 || std::memcmp(file.data(), MAGIC, 8) != 0) {
+        return miss("BADHDR");
+    }
 
     uint32_t fmt =
         ((uint32_t) file[ 8]) | ((uint32_t) file[ 9] <<  8) |
         ((uint32_t) file[10] << 16) | ((uint32_t) file[11] << 24);
-    if (fmt != CL_PROGRAM_CACHE_FORMAT_VERSION) { return nullptr; }
+    if (fmt != CL_PROGRAM_CACHE_FORMAT_VERSION) {
+        return miss("BADHDR");
+    }
 
     const size_t hdr_len = 16;
     const unsigned char * bin     = file.data() + hdr_len;
@@ -416,13 +423,13 @@ cl_program cl_program_cache_try_load(
     cl_program p = clCreateProgramWithBinary(context, 1, &device, &bin_len, &bin, &bin_err, &err);
     if (err != CL_SUCCESS || bin_err != CL_SUCCESS || p == nullptr) {
         if (p) { clReleaseProgram(p); }
-        return nullptr;
+        return miss("BADBIN");
     }
 
     err = clBuildProgram(p, 0, nullptr, compile_opts.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS) {
         clReleaseProgram(p);
-        return nullptr;
+        return miss("BADBIN");
     }
     ++g_cache_hits;
     cache_debug_line("HIT", key, source, compile_opts);
