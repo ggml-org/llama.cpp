@@ -1264,6 +1264,16 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 #endif
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // long-context F16 single-token GQA decode (exercises Metal fa_vec GQA-into-Q folding at nsg == 4)
+    for (int ratio : {2, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {ratio, 1}, 4128, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(192, 192, 2, {4, 1}, 4128, 1, true,  false, 0,  0,    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(320, 256, 2, {4, 1}, 4128, 1, true,  false, 0,  0,    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 4104, 1, true,  true,  0, 50.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 4104, 1, false, false, 0,  0,    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 2}, 4128, 1, true,  true,  0,  0,    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+
     std::default_random_engine rng(0);
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -2165,6 +2175,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int ratio : {2, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {ratio, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (int kv : {8192, 16384, 32768, 65536}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (std::pair<int, int> hd : { std::make_pair(192, 192), std::make_pair(320, 256) }) {
+        test_cases.emplace_back(new test_flash_attn_ext(hd.first, hd.second, 4, {8, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
