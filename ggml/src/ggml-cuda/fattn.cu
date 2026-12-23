@@ -1083,6 +1083,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (!quantized) {
                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
+                    // On B200, MMA is faster for 32 query heads at these KV lengths.
+                    const ggml_tensor * sinks = dst->src[4];
+                    const float logit_softcap = ggml_get_op_params_f32(dst, 2);
+                    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+                    const bool mma_sm100 = cc == GGML_CUDA_CC_BLACKWELL_SM100 && gqa_opt_applies &&
+                        Q->ne[0] == 128 && V->ne[0] == 128 && Q->ne[2] == 32 &&
+                        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                        !sinks && logit_softcap == 0.0f && n_kv_max == 0 && n_kv <= 131072 &&
+                        ((gqa_ratio == 4 && n_kv >= 8192) || (gqa_ratio == 8 && n_kv >= 3584));
+                    if (mma_sm100) {
+                        return BEST_FATTN_KERNEL_MMA_F16;
+                    }
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else if (!sparse_decode) {
