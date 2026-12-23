@@ -67,6 +67,9 @@ LLAMA_BENCH_KEY_PROPERTIES = [
     "fit_target", "fit_min_ctx"
 ]
 
+# Properties that can be passed to --show for llama-bench, the test itself (n_prompt, n_gen, n_depth) is always shown:
+LLAMA_BENCH_SHOW_PROPERTIES = [p for p in LLAMA_BENCH_KEY_PROPERTIES if p not in ["n_prompt", "n_gen", "n_depth"]]
+
 # Properties by which to differentiate results per commit for test-backend-ops:
 TEST_BACKEND_OPS_KEY_PROPERTIES = [
     "backend_name", "op_name", "op_params", "test_mode"
@@ -165,7 +168,7 @@ help_s = (
     "Columns to add to the table. "
     "Accepts a comma-separated list of values. "
     f"Legal values for test-backend-ops: {', '.join(TEST_BACKEND_OPS_KEY_PROPERTIES)}. "
-    f"Legal values for llama-bench: {', '.join(LLAMA_BENCH_KEY_PROPERTIES[:-3])}. "
+    f"Legal values for llama-bench: {', '.join(LLAMA_BENCH_SHOW_PROPERTIES)}. "
     "Defaults to model name (model_type) and CPU and/or GPU name (cpu_info, gpu_info) "
     "plus any column where not all data points are the same. "
     "If the columns are manually specified, then the results for each unique combination of the "
@@ -765,7 +768,7 @@ if known_args.show is not None:
     show = known_args.show.split(",")
     unknown_cols = []
     for prop in show:
-        valid_props = key_properties if tool == "test-backend-ops" else key_properties[:-3]  # Exclude n_prompt, n_gen, n_depth for llama-bench
+        valid_props = key_properties if tool == "test-backend-ops" else LLAMA_BENCH_SHOW_PROPERTIES
         if prop not in valid_props:
             unknown_cols.append(prop)
     if unknown_cols:
