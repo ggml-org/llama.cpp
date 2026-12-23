@@ -207,6 +207,52 @@ Muse Glimmer 1.5 has no built-in MTP head or nextn tensors. The separate
 DFlash-2 drafter checkpoint and its local files have been removed; inference
 uses the target model alone.
 
+## Scale QAT and hybrid variant
+
+Naive per-group ternary PTQ gave a WikiText-2 PPL of 64.70 +/- 2.29 (32 chunks of
+512 tokens, FP4 KV + FlashAttention) against 6.305 +/- 0.18 for the official
+Q4_K GGUF. Two QAT scale passes were added using 2,048 WikiText-2 train tokens
+collected from the official Q4_K model:
+
+- Pure ternary QAT: initialize scales with an imatrix-weighted ternary
+  least-squares solution, then run 30 steps per layer of scale-only QAT with
+  fixed trits, minimizing MSE against the official Q4_K FFN output. PPL is
+  19.38 +/- 0.59 and mean KLD vs official logits is 1.325 +/- 0.016.
+- Hybrid QAT: keep `gate_proj` and `up_proj` ternary and fix `down_proj` to the
+  exact source INT4 (GGUF Q4_1). Run 40 steps per layer of gate/up scale-only
+  QAT against the same target. PPL is 9.88 +/- 0.29 and mean KLD is
+  0.572 +/- 0.009. This variant is stable on `llama-server` chat completions;
+  the pure ternary model can repeat or break the channel format on chat prompts.
+
+Reference points on the same chunks: official Q4_K with F16 KV has PPL
+6.241 +/- 0.178; the hybrid model with F16 KV has PPL 9.657 +/- 0.281; replacing
+all FFN weights with exact source Q4_1 gives PPL 6.305 +/- 0.180. FP4 KV
+therefore costs about 1% PPL on the official model and 2.3% on the hybrid model.
+
+The pure ternary model is published at
+https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-GGUF and the
+hybrid model at
+https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-Hybrid-GGUF.
+
+## Deployment and reproducibility
+
+- `scripts/muse-glimmer/` contains CLI-driven versions of the base quantizer,
+  TQ1_58 header upgrade, imatrix + activation calibration, pure and hybrid QAT
+  scripts, metadata patcher, and Windows launcher/download scripts.
+- `tools/calib-dump` dumps `ffn_norm-<layer>` inputs and `ffn_out-<layer>`
+  targets for all 52 layers from the official GGUF. All token logits are
+  requested so the last layer is evaluated for every token.
+- File types `LLAMA_FTYPE_MOSTLY_TQ1_58` (144) and
+  `LLAMA_FTYPE_MOSTLY_TQ1_58_HYBRID` (145) were added so GGUF metadata no longer
+  reports the inherited `Q4_K - Small` label.
+- Windows gfx1151 prebuilt binaries are published on the fork's GitHub
+  Releases. The release includes the minimal ROCm runtime DLLs and launchers
+  using `-ngl 99 --fit off -ctk fp4 -ctv fp4 -fa on`.
+- Direct packed TQ1_58 MMVQ (removing the TQ2_0 shadow) was tested and reverted:
+  base-3 decoding lowered TG from about 22.1 to 8.97 tok/s. A fused RoPE + FP4
+  SET_ROWS kernel was also tested; it produced identical output and neutral
+  end-to-end performance within run-to-run noise.
+
 ## License and attribution
 
 This branch is an unofficial fork of ggml-org/llama.cpp. Upstream code and the
