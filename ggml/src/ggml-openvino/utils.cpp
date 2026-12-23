@@ -3796,7 +3796,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
     // The compiled models hold their own copy of the weights, so drop the host copy. A new compile writes it again
     // from the model file first (static_load_variants). Releasing in the call that compiled keeps the cost in the load.
-    if (ggml_openvino_npu_release_weights_enabled()) {
+    if (!cache_hit && ggml_openvino_npu_release_weights_enabled()) {
         std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
         ggml_openvino_release_weight_buffers();
     }
