@@ -1801,6 +1801,21 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         case GGML_TYPE_F16:
                         case GGML_TYPE_F32:
                             return true;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0: {
+                            // whole blocks from contiguous source rows into a contiguous destination
+                            const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                            // a whole q4_0 tensor uploaded with set_tensor has the Adreno weight layout, which ggml_cl_cpy cannot write
+                            if (op->type == GGML_TYPE_Q4_0 && ggml_cl_is_q4_0_soa(dst)) {
+                                const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+                                if (use_adreno_kernels(backend_ctx, base) || use_adreno_moe_kernels(backend_ctx, base)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            return op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous(dst);
+                        }
                         default:
                             return false;
                     }
@@ -2219,6 +2234,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_IM2COL:
         case GGML_OP_IM2COL_3D:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_COL2IM_1D:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   op->src[0]->type == op->type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_ARGMAX:
             ggml_cl_load_kernels_argmax(backend_ctx);
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
@@ -3406,6 +3424,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_im2col_3d;
+            break;
+        case GGML_OP_COL2IM_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_col2im_1d;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {

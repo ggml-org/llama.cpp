@@ -761,6 +761,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_solve_tri_kernels solve_tri = {};
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -976,6 +977,8 @@ struct ggml_backend_opencl_context {
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
                 relu.kernel_leaky_relu,
+                col2im_1d.kernel_f32,
+                col2im_1d.kernel_f16,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -2558,13 +2561,10 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(
-        cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, bool fatal,
-        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
-        const std::string & compile_opts, bool fatal = true);
+        const std::string & compile_opts, bool fatal = true,
+        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 // Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
 // use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
 // the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
