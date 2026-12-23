@@ -521,8 +521,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint ib = idx / 16;
         const uint iqs = idx & 0xfu;
 
-        const float d = float(a_q1_0.data[ib].d);
-        const uint bits = uint(a_q1_0.data[ib].qs[iqs]);
+        const float d = float(a_q1_0_p16.data[ib].d);
+        const uint bits = uint(a_q1_0_p16.data[ib].qs[iqs / 2]) >> (8 * (iqs & 1));
 
         store_a(col, k_pair, FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : -d, (bits & 0x02u) != 0u ? d : -d));
         store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : -d, (bits & 0x08u) != 0u ? d : -d));
