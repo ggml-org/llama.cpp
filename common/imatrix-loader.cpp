@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 
 static bool common_imatrix_load_legacy(const std::string & fname, common_imatrix & imatrix) {
     std::ifstream in(fname, std::ios::binary);
@@ -14,37 +15,65 @@ static bool common_imatrix_load_legacy(const std::string & fname, common_imatrix
         return false;
     }
 
-    int n_entries;
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_size = in.tellg();
+    if (in.fail() || file_size < 0) {
+        LOG_ERR("%s: failed to determine size of %s\n", __func__, fname.c_str());
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    if (in.fail()) {
+        LOG_ERR("%s: failed to seek %s\n", __func__, fname.c_str());
+        return false;
+    }
+
+    auto remaining_bytes = [&]() -> uint64_t {
+        const std::streamoff pos = in.tellg();
+        if (pos < 0 || pos > file_size) {
+            return 0;
+        }
+        return (uint64_t) (file_size - pos);
+    };
+
+    int32_t n_entries = 0;
     in.read((char *) &n_entries, sizeof(n_entries));
     if (in.fail() || n_entries < 1) {
         LOG_ERR("%s: no data in file %s\n", __func__, fname.c_str());
         return false;
     }
 
-    for (int i = 0; i < n_entries; ++i) {
+    for (int32_t i = 0; i < n_entries; ++i) {
         int32_t len = 0;
         in.read((char *) &len, sizeof(len));
-        std::vector<char> name_as_vec(len + 1);
+        if (in.fail() || len < 1 || (uint64_t) len > remaining_bytes()) {
+            LOG_ERR("%s: failed reading name length for entry %d from %s\n", __func__, i + 1, fname.c_str());
+            return false;
+        }
+        std::vector<char> name_as_vec((size_t) len + 1);
         in.read((char *) name_as_vec.data(), len);
         if (in.fail()) {
             LOG_ERR("%s: failed reading name for entry %d from %s\n", __func__, i + 1, fname.c_str());
             return false;
         }
-        name_as_vec[len] = 0;
+        name_as_vec[(size_t) len] = 0;
         std::string name{ name_as_vec.data() };
 
         int32_t ncall = 0;
         in.read((char *) &ncall, sizeof(ncall));
         int32_t nval = 0;
         in.read((char *) &nval, sizeof(nval));
-        if (in.fail() || nval < 1) {
+        const uint64_t nval_bytes = (uint64_t) nval * sizeof(float);
+        if (in.fail() || nval < 1 ||
+            (uint64_t) nval > (uint64_t) std::numeric_limits<size_t>::max() ||
+            nval_bytes > (uint64_t) std::numeric_limits<std::streamsize>::max() ||
+            nval_bytes > remaining_bytes()) {
             LOG_ERR("%s: failed reading number of values for entry %d\n", __func__, i);
             return false;
         }
 
         auto & e = imatrix.entries[std::move(name)];
-        e.sums.resize(nval);
-        in.read((char *) e.sums.data(), nval * sizeof(float));
+        e.sums.resize((size_t) nval);
+        in.read((char *) e.sums.data(), (std::streamsize) nval_bytes);
         if (in.fail()) {
             LOG_ERR("%s: failed reading data for entry %d\n", __func__, i);
             return false;
@@ -58,13 +87,13 @@ static bool common_imatrix_load_legacy(const std::string & fname, common_imatrix
     if (in.peek() != EOF) {
         int32_t n_calls = 0;
         in.read((char *) &n_calls, sizeof(n_calls));
-        imatrix.chunk_count = n_calls;
-
         if (!in.fail()) {
+            imatrix.chunk_count = n_calls;
+
             int32_t len = 0;
             in.read((char *) &len, sizeof(len));
-            if (!in.fail() && len > 0) {
-                std::vector<char> dataset(len + 1, 0);
+            if (!in.fail() && len > 0 && (uint64_t) len <= remaining_bytes()) {
+                std::vector<char> dataset((size_t) len + 1, 0);
                 in.read(dataset.data(), len);
                 if (!in.fail()) {
                     imatrix.datasets.push_back(dataset.data());
@@ -166,7 +195,7 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
         return common_imatrix_load_legacy(fname, imatrix);
     }
 
-    const int32_t n_entries = gguf_get_n_tensors(ctx_gguf);
+    const int64_t n_entries = gguf_get_n_tensors(ctx_gguf);
     if (n_entries < 1) {
         LOG_ERR("%s: no data in file %s\n", __func__, fname.c_str());
         gguf_free(ctx_gguf);
@@ -178,6 +207,23 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
     const int64_t chunk_count_key = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_CHUNK_COUNT);
     const int64_t chunk_size_key  = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_CHUNK_SIZE);
     const int64_t nextn_key       = gguf_find_key(ctx_gguf, LLM_KV_IMATRIX_N_LAYER_NEXTN);
+
+    const struct {
+        int64_t      id;
+        const char * key;
+    } u32_keys[] = {
+        { chunk_count_key, LLM_KV_IMATRIX_CHUNK_COUNT   },
+        { chunk_size_key,  LLM_KV_IMATRIX_CHUNK_SIZE    },
+        { nextn_key,       LLM_KV_IMATRIX_N_LAYER_NEXTN },
+    };
+    for (const auto & k : u32_keys) {
+        if (k.id != -1 && gguf_get_kv_type(ctx_gguf, k.id) != GGUF_TYPE_UINT32) {
+            LOG_ERR("%s: %s in %s is the wrong type\n", __func__, k.key, fname.c_str());
+            gguf_free(ctx_gguf);
+            ggml_free(ctx);
+            return false;
+        }
+    }
 
     if (datasets_key != -1 && gguf_get_kv_type(ctx_gguf, datasets_key) == GGUF_TYPE_ARRAY &&
         gguf_get_arr_type(ctx_gguf, datasets_key) == GGUF_TYPE_STRING) {
@@ -257,17 +303,25 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
             return false;
         }
 
-        if (in_sum2->type != GGML_TYPE_F32 || counts->type != GGML_TYPE_F32) {
+        if (in_sum2->type != GGML_TYPE_F32 || counts->type != GGML_TYPE_F32 ||
+            (in_sum != nullptr && in_sum->type != GGML_TYPE_F32)) {
             LOG_ERR("%s: sums and counts for %s must be F32\n", __func__, name.c_str());
             gguf_free(ctx_gguf);
             ggml_free(ctx);
             return false;
         }
 
-        auto & e = imatrix.entries[name];
-
         const int64_t nval    = ggml_nelements(in_sum2);
         const int64_t ncounts = ggml_nelements(counts);
+        if (nval < 1 || ncounts < 1 || nval % ncounts != 0) {
+            LOG_ERR("%s: invalid sums or counts dimensions for %s (%lld, %lld)\n",
+                __func__, name.c_str(), (long long) nval, (long long) ncounts);
+            gguf_free(ctx_gguf);
+            ggml_free(ctx);
+            return false;
+        }
+
+        auto & e = imatrix.entries[name];
 
         e.sums.resize(nval);
         for (int64_t j = 0; j < nval; ++j) {
