@@ -3866,6 +3866,14 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4_global =
             clCreateKernel(prog_g, "kernel_gemv_noshuffle_q6_K_f32_o4_global", &err), err));
         CL_CHECK(clReleaseProgram(prog_g));
+        // both run 64x4 work-groups; a compiler that caps them lower (642L: 128) gets the 2-output kernel
+        for (cl_kernel * k : { &backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4,
+                               &backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4_global }) {
+            if (backend_ctx->get_kernel_workgroup_size(*k) < 256) {
+                CL_CHECK(clReleaseKernel(*k));
+                *k = nullptr;
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -10180,8 +10188,9 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             return !e || e[0] == '\0' || e[0] != '0';
         }();
         const bool use_tiled     = !use_q6k_mc3 && use_q6k_tiled(backend_ctx, src0);
-        const bool use_o4        = !use_tiled && !use_q6k_mc3 && gemv_o4_env && (ne01 % 4 == 0) && (ne01 >= 32768);
-        const bool use_o4_global = use_o4 && o4_global_env;
+        const bool use_o4        = !use_tiled && !use_q6k_mc3 && gemv_o4_env && (ne01 % 4 == 0) && (ne01 >= 32768) &&
+                                   backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4 != nullptr;
+        const bool use_o4_global = use_o4 && o4_global_env && backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4_global != nullptr;
 
         // ql/qh image views are only needed when NOT reading weights from global.
         if (!use_o4_global && !use_tiled) {
