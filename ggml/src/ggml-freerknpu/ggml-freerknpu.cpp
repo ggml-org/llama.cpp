@@ -245,7 +245,7 @@ const freerknpu_weight * find_or_prepare_weight(freerknpu_buf_ctx * ctx, const g
     return pw;
 }
 
-bool convert_activations(const float * src, ggml_fp16_t * dst, uint32_t count) {
+bool convert_activation_range(const float * src, ggml_fp16_t * dst, uint32_t count) {
     constexpr uint32_t f16_max_bits = 0x477fe000u; // 65504.0f
     uint32_t i = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -270,6 +270,25 @@ bool convert_activations(const float * src, ggml_fp16_t * dst, uint32_t count) {
         dst[i] = ggml_compute_fp32_to_fp16(src[i]);
     }
     return true;
+}
+
+bool convert_activations(const float * src, ggml_fp16_t * dst, uint32_t count) {
+#ifdef GGML_USE_OPENMP
+    if (count >= 65536) {
+        // Match the four transfer workers and leave the scalar tail to the last range.
+        constexpr int workers = 4;
+        const uint32_t chunk = (count / workers) & ~7u;
+        int invalid = 0;
+        #pragma omp parallel for num_threads(workers) reduction(|:invalid)
+        for (int i = 0; i < workers; ++i) {
+            const uint32_t start = i * chunk;
+            const uint32_t length = i == workers - 1 ? count - start : chunk;
+            invalid |= !convert_activation_range(src + start, dst + start, length);
+        }
+        return invalid == 0;
+    }
+#endif
+    return convert_activation_range(src, dst, count);
 }
 
 static bool freerknpu_supports_mul_mat(const ggml_tensor * op) {
