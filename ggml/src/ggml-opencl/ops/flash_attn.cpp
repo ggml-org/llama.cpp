@@ -1009,6 +1009,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     if (fa_decode_only) {
         opts += " -D FA_DECODE_ONLY -D FA_DECODE_MINIMAL";
     }
+    // split variant only builds the prefill kernel
+    if (variant == FA_VARIANT_F32_F16_SPLIT) {
+        opts += " -D FA_PREFILL_ONLY";
+    }
 
     // c8 cluster width (GGML_OPENCL_FA_CL_C overrides): value = GQA4 cluster
     // width (kernel default 8); the g8 programs use 2x the value (default 16).
@@ -1042,7 +1046,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_Q4_0_SPLIT:      tag = "fa q4_0 split";      break;
         default: break;
     }
-    const std::string opts_main = opts + opts_cl_c_gqa4;
+    const std::string opts_main = (variant == FA_VARIANT_F32_F16_SPLIT) ? opts : (opts + opts_cl_c_gqa4);
     cl_program prog = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_main,
         /*fatal=*/false, tag, backend_ctx->queue);
     if (!prog) {
