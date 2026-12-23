@@ -1,0 +1,88 @@
+name: Muse Glimmer 1.58-bit
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - muse-glimmer-ffn-1.58bit
+    paths:
+      - '.github/workflows/muse-glimmer.yml'
+      - 'ggml/src/ggml-cpu/**'
+      - 'ggml/src/ggml-cuda/**'
+      - 'ggml/src/ggml-vulkan/**'
+      - 'ggml/src/ggml-metal/**'
+      - 'gguf-py/**'
+      - 'scripts/muse-glimmer/**'
+      - 'tests/test-quantize-fns.cpp'
+      - 'ggml/src/ggml-common.h'
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/muse-glimmer.yml'
+      - 'ggml/src/ggml-cpu/**'
+      - 'ggml/src/ggml-cuda/**'
+      - 'ggml/src/ggml-vulkan/**'
+      - 'ggml/src/ggml-metal/**'
+      - 'gguf-py/**'
+      - 'scripts/muse-glimmer/**'
+      - 'tests/test-quantize-fns.cpp'
+      - 'ggml/src/ggml-common.h'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest ./gguf-py
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+      - name: Build
+        run: cmake --build build --target test-quantize-fns llama-quantize test-backend-ops -j 4
+      - name: C quantization tests
+        run: ./build/bin/test-quantize-fns -v
+      - name: Python and repacker tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/gguf-py
+          LLAMA_TEST_QUANTIZE_BIN: ${{ github.workspace }}/build/bin/llama-quantize
+        run: python -m pytest gguf-py/tests -q
+
+  vulkan-compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libvulkan-dev
+      - name: Configure
+        run: |
+          cmake -S . -B build-vulkan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+      - name: Build Vulkan backend and shaders
+        run: cmake --build build-vulkan --target ggml-vulkan -j 4

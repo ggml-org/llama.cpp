@@ -35,8 +35,10 @@ def main():
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--which", choices=["down", "gateup", "all"], default="down")
+    ap.add_argument("--layers", default="0-51", help="inclusive layer range to convert")
     ap.add_argument("--source-dir", default=ROOT)
     args = ap.parse_args()
+    l0, l1 = [int(x) for x in args.layers.split("-")]
 
     t0 = time.time()
     with open(args.src, "rb") as f:
@@ -53,7 +55,9 @@ def main():
         name = n["name"]
         is_gateup = name.startswith("blk.") and (name.endswith(".ffn_gate.weight") or name.endswith(".ffn_up.weight"))
         is_down = name.startswith("blk.") and name.endswith(".ffn_down.weight")
-        use = (args.which == "all" and (is_gateup or is_down)) or (args.which == "gateup" and is_gateup) or (args.which == "down" and is_down)
+        layer = int(name.split(".")[1]) if name.startswith("blk.") else -1
+        in_range = l0 <= layer <= l1
+        use = in_range and ((args.which == "all" and (is_gateup or is_down)) or (args.which == "gateup" and is_gateup) or (args.which == "down" and is_down))
         if use:
             assert n["type"] == q.TQ1_58, (n["name"], n["type"])
             n["type"] = q.Q4_1
@@ -62,7 +66,7 @@ def main():
         else:
             n["nbytes"] = q.nbytes_for(n["dims"], n["type"])
         infos.append(n)
-    expect = {"down": 52, "gateup": 104, "all": 156}[args.which]
+    expect = {"down": 1, "gateup": 2, "all": 3}[args.which] * (l1 - l0 + 1)
     assert len(targets) == expect, len(targets)
 
     kv_raws = [e["raw"] for e in hdr["kvs"]]

@@ -2,6 +2,7 @@
 """Layer-wise QAT of ternary FFN scales for all 52 layers, writing new text and VL GGUFs."""
 import argparse
 import importlib.util
+import math
 import os
 import shutil
 import time
@@ -71,15 +72,25 @@ def load_proj_gpu(shards, layer, mod, s=None):
 
 
 class LayerFFN(torch.nn.Module):
-    def __init__(self, params):
+    def __init__(self, params, trit_ste=False):
         super().__init__()
         self.log_alpha = torch.nn.ParameterDict()
+        self.trit_float = torch.nn.ParameterDict() if trit_ste else None
         for mod, (T, a, _) in params.items():
-            self.register_buffer("T_" + mod, T)
+            if trit_ste:
+                self.register_buffer("T_" + mod, T.round().to(torch.int8))
+                self.trit_float[mod] = torch.nn.Parameter(T.float().contiguous())
+            else:
+                self.register_buffer("T_" + mod, T)
             self.log_alpha[mod] = torch.nn.Parameter(torch.log(a.clamp_min(1e-8)).contiguous())
 
     def weights(self, mod):
-        T = getattr(self, "T_" + mod)
+        if self.trit_float is not None:
+            Tf = self.trit_float[mod]
+            Tq = torch.clamp(torch.round(Tf), -1.0, 1.0)
+            T = Tq + (Tf - Tf.detach())
+        else:
+            T = getattr(self, "T_" + mod)
         a = torch.exp(self.log_alpha[mod])
         N, G, _ = T.shape
         return (T * a[..., None]).reshape(N, G * 256)
@@ -100,10 +111,10 @@ def eval_mse(net, x, y, params=None, alpha_override=None):
         else:
             def mm(a, w):
                 return (a.to(torch.bfloat16) @ w.to(torch.bfloat16).T).float()
-            g = mm(x, (params["gate_proj"][0] * params["gate_proj"][1][..., None]).reshape(19968, -1))
-            u = mm(x, (params["up_proj"][0] * params["up_proj"][1][..., None]).reshape(19968, -1))
+            g = mm(x, (params["gate_proj"][0].float() * params["gate_proj"][1][..., None]).reshape(19968, -1))
+            u = mm(x, (params["up_proj"][0].float() * params["up_proj"][1][..., None]).reshape(19968, -1))
             h = F.silu(g) * u
-            pred = mm(h, (params["down_proj"][0] * params["down_proj"][1][..., None]).reshape(6656, -1))
+            pred = mm(h, (params["down_proj"][0].float() * params["down_proj"][1][..., None]).reshape(6656, -1))
         return float(((pred - y) ** 2).mean().item()), float(((pred - y) ** 2).sum().item() / (y ** 2).sum().item())
 
 
@@ -136,8 +147,16 @@ def main():
     ap.add_argument("--recompute-trits", action="store_true")
     ap.add_argument("--auto-recompute-trits", action="store_true",
                     help="recompute trits after training and keep them only if validation MSE improves")
+    ap.add_argument("--trit-ste", action="store_true",
+                    help="also update ternary weights with straight-through sign steps")
+    ap.add_argument("--trit-lr", type=float, default=0.02,
+                    help="step size for --trit-ste sign updates")
+    ap.add_argument("--trit-freeze-zeros", action="store_true",
+                    help="with --trit-ste, keep originally zero trits fixed")
     ap.add_argument("--skip-copy", action="store_true")
     args = ap.parse_args()
+    if args.auto_recompute_trits:
+        args.recompute_trits = True
 
     l0, l1 = [int(x) for x in args.layers.split("-")]
     torch.cuda.set_device(0)
@@ -175,30 +194,50 @@ def main():
         y_tr = torch.from_numpy(y_all[:ntr].copy()).cuda()
         x_va = torch.from_numpy(x_all[ntr:].copy()).cuda()
         y_va = torch.from_numpy(y_all[ntr:].copy()).cuda()
-        net = LayerFFN(params).cuda()
+        net = LayerFFN(params, trit_ste=args.trit_ste).cuda()
+        if args.trit_ste:
+            for mod in params:
+                T, a, w = params[mod]
+                params[mod] = (T.round().to(torch.int8), a, w)
         init_tr = eval_mse(net, x_tr, y_tr)
         init_va = eval_mse(net, x_va, y_va)
         opt = torch.optim.Adam(net.log_alpha.parameters(), lr=args.lr)
+        trit_params = list(net.trit_float.parameters()) if args.trit_ste else []
         scheduler = None
         if args.lr_schedule == "cosine":
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.steps), eta_min=args.lr * 0.05)
         for step in range(args.steps):
-            opt.zero_grad(set_to_none=True)
+            net.zero_grad(set_to_none=True)
             pred = net(x_tr)
             loss = ((pred - y_tr) ** 2).mean()
             loss.backward()
             if args.grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(net.log_alpha.parameters(), args.grad_clip)
             opt.step()
+            if trit_params:
+                trit_lr_now = args.trit_lr
+                if args.lr_schedule == "cosine" and args.steps > 1:
+                    eta_min = args.trit_lr * 0.05
+                    trit_lr_now = eta_min + 0.5 * (args.trit_lr - eta_min) * (1.0 + math.cos(math.pi * step / (args.steps - 1)))
+                with torch.no_grad():
+                    for mod, p in net.trit_float.items():
+                        if p.grad is not None:
+                            if args.trit_freeze_zeros:
+                                p.grad.mul_((getattr(net, "T_" + mod) != 0).to(p.grad.dtype))
+                            p.add_(p.grad.sign(), alpha=-trit_lr_now)
             if scheduler is not None:
                 scheduler.step()
         final_tr = eval_mse(net, x_tr, y_tr)
         final_va = eval_mse(net, x_va, y_va)
 
+        learned_params = {}
         out_params = {}
         for mod in ("gate_proj", "up_proj", "down_proj"):
             T, _, w = params[mod]
             a16 = torch.exp(net.log_alpha[mod]).detach().half().float()
+            if args.trit_ste:
+                T = torch.clamp(torch.round(net.trit_float[mod].detach()), -1.0, 1.0)
+            learned_params[mod] = (T, a16, w)
             if args.recompute_trits:
                 inv = torch.where(a16 > 0, 1.0 / a16, torch.zeros_like(a16))
                 T_new = torch.clamp(torch.round(w * inv[..., None]), -1.0, 1.0)
@@ -211,11 +250,7 @@ def main():
             if args.auto_recompute_trits and rv[1] >= final_va[1]:
                 use_recomputed = False
                 rt, rv = final_tr, final_va
-                out_params = {}
-                for mod in ("gate_proj", "up_proj", "down_proj"):
-                    T, _, w = params[mod]
-                    a16 = torch.exp(net.log_alpha[mod]).detach().half().float()
-                    out_params[mod] = (T, a16, w)
+                out_params = learned_params
         else:
             rt, rv = final_tr, final_va
 

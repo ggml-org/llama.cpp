@@ -665,6 +665,18 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_TQ1_58)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const block_tq1_58 blk = data_a[a_offset + ib];
+    const uint chunk = tq1_58_chunk_codes(blk, iqs / 16u);
+    const uint shift = 2u * (iqs % 16u);
+    return vec2(float((chunk >> shift) & 3u), float((chunk >> (shift + 2u)) & 3u)) - 1.0;
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(tq1_58_scale(data_a[a_offset + ib]), 0);
+}
+#endif
+
 #if defined(DATA_A_TQ2_0)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // elem e -> byte qs[(e/128)*32 + e%32], bits 2*((e%128)/32); w = q - 1 (d applied via get_dm)

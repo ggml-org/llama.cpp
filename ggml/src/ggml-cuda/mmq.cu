@@ -9,6 +9,10 @@
 #include <cstdint>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
+    if (args.type_x == GGML_CUDA_TYPE_TQ1_B81) {
+        mul_mat_q_case<GGML_CUDA_TYPE_TQ1_B81, GGML_PREC_Q8>(ctx, args, stream);
+        return;
+    }
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);
@@ -187,10 +191,13 @@ void ggml_cuda_mul_mat_q(
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
 
-    const bool src0_uses_tq1_shadow = ggml_cuda_use_tq1_shadow(src0->type, cc) && ggml_is_contiguous(src0);
-    const ggml_type type_x = src0_uses_tq1_shadow ? GGML_TYPE_TQ2_0 : src0->type;
+    const ggml_type shadow_type = ggml_cuda_tq1_shadow_type(src0->type, cc);
+    const bool src0_uses_tq1_shadow = shadow_type != src0->type && ggml_is_contiguous(src0);
+    const ggml_type type_x = src0_uses_tq1_shadow ? shadow_type : src0->type;
     const char * src0_d = src0_uses_tq1_shadow
-        ? (const char *) ggml_cuda_tq1_get_shadow_tq2_0(src0, stream)
+        ? (const char *) (shadow_type == GGML_CUDA_TYPE_TQ1_B81
+            ? ggml_cuda_tq1_get_shadow_b81(src0, stream)
+            : ggml_cuda_tq1_get_shadow_tq2_0(src0, stream))
         : (const char *) src0->data;
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -207,8 +214,11 @@ void ggml_cuda_mul_mat_q(
         if (gate) {
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
-            fusion_device.gate       = ggml_cuda_use_tq1_shadow(gate->type, cc) && ggml_is_contiguous(gate)
-                ? ggml_cuda_tq1_get_shadow_tq2_0(gate, stream)
+            const ggml_type gate_shadow_type = ggml_cuda_tq1_shadow_type(gate->type, cc);
+            fusion_device.gate       = gate_shadow_type != gate->type && ggml_is_contiguous(gate)
+                ? (gate_shadow_type == GGML_CUDA_TYPE_TQ1_B81
+                    ? ggml_cuda_tq1_get_shadow_b81(gate, stream)
+                    : ggml_cuda_tq1_get_shadow_tq2_0(gate, stream))
                 : gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
             fusion_device.glu_op     = fusion->glu_op;
@@ -561,8 +571,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 bool ggml_cuda_mmq_fusion_is_efficient(
         const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
-    const ggml_type type_x = type == GGML_TYPE_TQ1_58 ? GGML_TYPE_TQ2_0 : type;
     const int    cc    = ggml_cuda_info().devices[device].cc;
+    const ggml_type type_x = ggml_cuda_tq1_shadow_type(type, cc);
     const int    nsm   = ggml_cuda_info().devices[device].nsm;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
 

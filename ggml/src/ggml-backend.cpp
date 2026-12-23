@@ -3074,6 +3074,18 @@ bool ggml_backend_compare_graph_backend(ggml_backend_t backend1, ggml_backend_t 
 
 // CPU backend - buffer
 
+static void (* g_cpu_buffer_invalidate_callback)(const void * base, size_t size) = NULL;
+
+void ggml_backend_cpu_set_memory_invalidate_callback(void (* callback)(const void * base, size_t size)) {
+    g_cpu_buffer_invalidate_callback = callback;
+}
+
+static void ggml_backend_cpu_invalidate_memory(const void * base, size_t size) {
+    if (g_cpu_buffer_invalidate_callback != NULL) {
+        g_cpu_buffer_invalidate_callback(base, size);
+    }
+}
+
 static void * ggml_backend_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
     uintptr_t data = (uintptr_t)buffer->context;
@@ -3088,12 +3100,14 @@ static void * ggml_backend_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
 
 static void ggml_backend_cpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
+    ggml_backend_cpu_invalidate_memory(buffer->context, buffer->size);
     ggml_aligned_free(buffer->context, buffer->size);
 }
 
 static void ggml_backend_cpu_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     GGML_ASSERT(tensor);
     memset((char *)tensor->data + offset, value, size);
+    ggml_backend_cpu_invalidate_memory((char *) tensor->data + offset, size);
 
     GGML_UNUSED(buffer);
 }
@@ -3101,6 +3115,7 @@ static void ggml_backend_cpu_buffer_memset_tensor(ggml_backend_buffer_t buffer, 
 static void ggml_backend_cpu_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     GGML_ASSERT(tensor);
     memcpy((char *)tensor->data + offset, data, size);
+    ggml_backend_cpu_invalidate_memory((char *) tensor->data + offset, size);
 
     GGML_UNUSED(buffer);
 }
@@ -3116,6 +3131,7 @@ static bool ggml_backend_cpu_buffer_cpy_tensor(ggml_backend_buffer_t buffer, con
     GGML_ASSERT(src);
     if (ggml_backend_buffer_is_host(src->buffer)) {
         memcpy(dst->data, src->data, ggml_nbytes(src));
+        ggml_backend_cpu_invalidate_memory(dst->data, ggml_nbytes(dst));
         return true;
     }
     return false;
@@ -3126,6 +3142,7 @@ static bool ggml_backend_cpu_buffer_cpy_tensor(ggml_backend_buffer_t buffer, con
 static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     GGML_ASSERT(buffer);
     memset(buffer->context, value, buffer->size);
+    ggml_backend_cpu_invalidate_memory(buffer->context, buffer->size);
 }
 
 static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {

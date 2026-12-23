@@ -97,6 +97,7 @@ layout (binding = 0) readonly buffer BUF_Q4_K     { block_q4_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q5_k;
 layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
+layout (binding = 0) readonly buffer BUF_TQ1_58   { block_tq1_58 data[];   } a_tq1_58;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
 // Packed16 aliases
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
@@ -222,6 +223,11 @@ layout(constant_id = 15) const bool stream_k = false;
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+
+#ifdef MULMAT_QUANT
+shared uint tq1_58_shm_chunks[BM * 2];
+shared float tq1_58_shm_scale[BM];
+#endif
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
@@ -407,6 +413,21 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#if defined(DATA_A_TQ1_58) && defined(MULMAT_QUANT)
+        for (uint t = gl_LocalInvocationID.x; t < BM * 2u; t += gl_WorkGroupSize.x) {
+            const uint m = t >> 1u;
+            const uint c = t & 1u;
+            const uint pair_idx = pos_a + m * (p.stride_a >> 1u);
+            const uint ib = pair_idx / 128u;
+            const uint chunk = ((pair_idx % 128u) >> 3u) + c;
+            const block_tq1_58 blk = a_tq1_58.data[ib];
+            tq1_58_shm_chunks[m * 2u + c] = tq1_58_chunk_codes(blk, chunk);
+            if (c == 0u) {
+                tq1_58_shm_scale[m] = tq1_58_scale(blk);
+            }
+        }
+        barrier();
+#endif
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }

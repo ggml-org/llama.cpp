@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common-context.cuh"
+#include "tq1-b81.cuh"
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
@@ -42,15 +43,24 @@ static constexpr __host__ bool ggml_cuda_mmq_needs_fallback(const int64_t nrows_
     return nrows_x % 128 != 0;
 }
 
+static inline ggml_type ggml_cuda_tq1_shadow_type(const ggml_type type, const int cc) {
+    if (type == GGML_TYPE_TQ1_58) {
+        return (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) ? GGML_CUDA_TYPE_TQ1_B81 : GGML_TYPE_TQ2_0;
+    }
+    if (type == GGML_TYPE_TQ1_0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+        return GGML_CUDA_TYPE_TQ1_B81;
+    }
+    return type;
+}
+
 static inline bool ggml_cuda_use_tq1_shadow(const ggml_type type, const int cc) {
-    return type == GGML_TYPE_TQ1_58 ||
-        (type == GGML_TYPE_TQ1_0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)));
+    return ggml_cuda_tq1_shadow_type(type, cc) != type;
 }
 
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
-        type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_TQ1_58 || type == GGML_TYPE_NVFP4;
+        type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_TQ1_58 || type == GGML_CUDA_TYPE_TQ1_B81 || type == GGML_TYPE_NVFP4;
 }
 
 void ggml_cuda_mul_mat_q(

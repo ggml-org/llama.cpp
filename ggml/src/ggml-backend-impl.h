@@ -10,6 +10,9 @@ extern "C" {
 
     #define GGML_BACKEND_API_VERSION 3
 
+    // Notifies the CPU backend when host buffer memory is freed or modified so row-shadow caches stay coherent.
+    GGML_API void ggml_backend_cpu_set_memory_invalidate_callback(void (*callback)(const void * base, size_t size));
+
     //
     // Backend buffer type
     //

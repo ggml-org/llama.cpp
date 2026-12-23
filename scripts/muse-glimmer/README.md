@@ -13,8 +13,8 @@ precision and scale calibration.
 
 | Variant | FFN layout | Text GGUF | VL GGUF | WikiText-2 PPL | KLD vs official |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Pure QAT | gate/up/down ternary, layer-wise scale QAT | 8,761,160,864 B | 10,425,454,592 B | 19.38 +/- 0.59 | 1.325 |
-| Hybrid QAT | gate/up ternary QAT, down_proj source INT4 Q4_1 | 11,649,811,616 B | 13,314,105,344 B | 9.88 +/- 0.29 | 0.572 |
+| Pure QAT v2 | gate/up/down ternary, layer-wise scale QAT | 8,761,160,864 B | 10,425,454,592 B | 16.93 +/- 0.51 | 1.178 |
+| Hybrid QAT v2 | gate/up ternary QAT, down_proj source INT4 Q4_1 | 11,649,811,616 B | 13,314,105,344 B | 9.25 +/- 0.27 | 0.503 |
 | Official Q4_K reference | all linears Q4_K | 15,686,273,440 B | - | 6.305 +/- 0.18 | 0 |
 
 PPL/KLD were measured on WikiText-2 test, 32 chunks of 512 tokens, FP4 KV +
@@ -68,16 +68,29 @@ llama-calib-dump -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -f wiki.train.raw \
 `ffn_out-<layer>.bin` (FFN output target) for all 52 layers. All token logits are
 requested so the last layer is evaluated for every token.
 
-4a. Pure ternary scale QAT (30 steps, imatrix-weighted initialization):
+4a. Pure ternary scale QAT v2 (60 steps, cosine LR, gradient clipping, 6,144 train / 2,048 validation tokens):
 
 ```bash
 python scripts/muse-glimmer/qat_ffn_scales.py \
   --src-text baseline-text.gguf --src-vl baseline-VL.gguf \
   --out-text pure-qat.gguf --out-vl pure-qat-VL.gguf \
-  --imatrix imatrix.gguf --calib-dir calib --steps 30 --lr 0.02
+  --imatrix imatrix.gguf --calib-dir calib --steps 60 --lr 0.02 \
+  --lr-schedule cosine --grad-clip 1.0 --train-tokens 6144 \
+  --auto-recompute-trits
 ```
 
-4b. Hybrid QAT (down_proj fixed to Q4_1, gate/up scales trained):
+Add `--trit-ste --trit-lr 0.02` to also update ternary weights with
+straight-through sign steps. On a layer-0 validation check the sign steps
+over-fitted the 6,144 training tokens (validation relative MSE 0.6617 vs
+0.0199 without trit updates), so the published pure v2 model keeps fixed trits.
+The option remains available for further tuning. `--trit-freeze-zeros` restricts
+updates to originally nonzero trits.
+
+For an intermediate-quality variant, `convert_ffn_down_q4_1.py --layers 0-12`
+converts only a subset of `down_proj` layers to Q4_1, producing a model between
+the pure and hybrid sizes.
+
+4b. Hybrid QAT v2 (down_proj fixed to Q4_1, gate/up scales trained):
 
 ```bash
 python scripts/muse-glimmer/convert_ffn_down_q4_1.py \
@@ -87,7 +100,9 @@ python scripts/muse-glimmer/convert_ffn_down_q4_1.py \
 python scripts/muse-glimmer/qat_hybrid_scales.py \
   --src-text hybrid-base-text.gguf --src-vl hybrid-base-VL.gguf \
   --out-text hybrid-qat.gguf --out-vl hybrid-qat-VL.gguf \
-  --imatrix imatrix.gguf --calib-dir calib --steps 40 --lr 0.02
+  --imatrix imatrix.gguf --calib-dir calib --steps 60 --lr 0.02 \
+  --lr-schedule cosine --grad-clip 1.0 --train-tokens 6144 \
+  --auto-recompute-trits
 ```
 
 5. Patch file type and quantization metadata in place (keeps tensor offsets):
@@ -127,3 +142,23 @@ runtime for gfx1151. Unzip it, then run `download-text-hybrid.bat` (or
 `download-text.bat` for the pure variant) and `run-text.bat`, `run-server.bat`,
 or `run-vl.bat image.png`. The launchers set `PATH`, `HIP_PATH`, and
 `ROCBLAS_PATH` and use `-ngl 99 --fit off -ctk fp4 -ctv fp4 -fa on` by default.
+The release also includes `download-*-tq1_0.bat` helpers for the upstream-compatible
+TQ1_0 repacks and bundles the repacker/QAT scripts under `scripts/`.
+
+## Backend and verification notes
+
+- RDNA3.5/RDNA4_M uses one compact 58-byte base-81 shadow per TQ1_58 tensor for
+  MMQ, fused gate/up MMQ, and single-token decode, replacing the previous TQ2_0
+  MMQ shadow plus separate decode shadows. Extra device memory drops from about
+  10.0 GB to 4.7 GB for the pure model (6.7 GB to 3.1 GB for the hybrid model).
+- CPU fallback uses a lock-free shared TQ1_0 row cache with pointer/signature
+  checks and range invalidation when CPU buffers are freed or mutated; measured
+  TG on 32 threads improved from 2.98 to 3.44 tok/s.
+- Vulkan implements native TQ1_58 dequantize, get-rows, matvec, and matmul
+  shaders (shared chunk decode per tile); measured PP64 = 335.08 tok/s and
+  TG32 = 6.48 tok/s on Radeon 8060S. Metal matvec/matmul/dequantize kernels are
+  present but were not hardware-tested in the Windows build environment.
+- Tests: `test-quantize-fns` covers TQ1_58 roundtrip, imatrix weighting, and
+  CPU row-cache invalidation; `gguf-py/tests` covers TQ1_58/FP4 quantizers and
+  repacking; `.github/workflows/muse-glimmer.yml` builds and runs the CPU and
+  Vulkan checks.

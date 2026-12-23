@@ -120,6 +120,60 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// Unpack the compact base-81 shadow (64 seven-bit codes + fp16 scale) into Q8_0 SRAM layout.
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tq1_b81(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+
+    constexpr int threads_per_row         = QK_K / 16;
+    constexpr int nrows                   = warp_size / threads_per_row;
+    constexpr int scale_entries_per_block = QK_K / QK8_1;
+    static_assert(MMQ_ITER_K == QK_K, "TQ MMQ assumes one block per iteration");
+    static_assert(threads_per_row <= warp_size, "TQ MMQ needs at least one row per warp");
+    static_assert(threads_per_row * (QI8_0 / 2) == 2 * MMQ_TILE_NE_K, "TQ tile row must hold QK_K bytes");
+
+    const int kqsx = threadIdx.x % threads_per_row;
+    const int dst_offset = kqsx * (QI8_0 / 2);
+    const int bit_base = 28 * kqsx;
+    const int word_off = bit_base >> 3;
+    const int word_shift = bit_base & 7;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const block_tq1_b81 * bxi = ggml_cuda_mmq_x_row<block_tq1_b81, has_fusion>(x, x_gate, kbx0, i, stride);
+        int * row = x_qs + i*sram_stride + dst_offset;
+        const uint8_t * qs = bxi->qs + word_off;
+        const uint32_t w = (uint32_t) qs[0] | ((uint32_t) qs[1] << 8) |
+                           ((uint32_t) qs[2] << 16) | ((uint32_t) qs[3] << 24);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t code = (w >> (word_shift + 7*j)) & 0x7Fu;
+            row[j] = (int) k_tq1_b81_lut[code];
+        }
+    }
+
+    const int ksx = threadIdx.x % scale_entries_per_block;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const block_tq1_b81 * bxi = ggml_cuda_mmq_x_row<block_tq1_b81, has_fusion>(x, x_gate, kbx0, i, stride);
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);

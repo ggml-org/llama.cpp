@@ -4090,6 +4090,8 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        ggml_backend_cpu_set_memory_invalidate_callback(ggml_cpu_tq1_58_cache_invalidate_range);
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);

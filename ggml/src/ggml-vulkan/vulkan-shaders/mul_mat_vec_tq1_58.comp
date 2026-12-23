@@ -1,0 +1,82 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+    const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0u; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint nrow = 0u; nrow < num_rows; ++nrow) {
+        const uint row_base = a_offset + (first_row + nrow) * num_blocks_per_row;
+        for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+            const uint b_col_base = jcol * p.batch_stride_b + b_offset;
+            for (uint ib = tid; ib < num_blocks_per_row; ib += gl_WorkGroupSize.x) {
+                const block_tq1_58 blk = data_a[row_base + ib];
+                const FLOAT_TYPE d = FLOAT_TYPE(tq1_58_scale(blk));
+                uint limbs[13];
+                [[unroll]] for (uint k = 0u; k < 13u; ++k) {
+                    limbs[k] = tq1_58_limb(blk, k);
+                }
+                const uint b_block = b_col_base + ib * QUANT_K;
+                FLOAT_TYPE sum = FLOAT_TYPE(0);
+                for (uint chunk = 0u; chunk < 16u; ++chunk) {
+                    uint rem = 0u;
+                    for (int k = limb_count[chunk] - 1; k >= 0; --k) {
+                        const uint cur_hi = rem;
+                        const uint cur_lo = limbs[k];
+                        uint q = tq1_58_mulhi(cur_hi, cur_lo);
+                        uint prod_hi, prod_lo;
+                        umulExtended(q, 43046721u, prod_hi, prod_lo);
+                        const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+                        uint r_lo = cur_lo - prod_lo;
+                        const uint r_hi = cur_hi - prod_hi - borrow;
+                        if (r_hi != 0u || r_lo >= 43046721u) {
+                            r_lo -= 43046721u;
+                            q += 1u;
+                        }
+                        limbs[k] = q;
+                        rem = r_lo;
+                    }
+                    const uint e0 = chunk * 16u;
+                    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                        const uint code = rem % 3u;
+                        rem /= 3u;
+                        sum += (FLOAT_TYPE(float(code)) - FLOAT_TYPE(1.0)) * FLOAT_TYPE(load_b_scalar(b_block + e0 + i));
+                    }
+                }
+                temp[jcol][nrow] += d * sum;
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

@@ -618,6 +618,44 @@ static int test_tq1_58_imatrix(bool verbose) {
     return failed;
 }
 
+static int test_tq1_58_cpu_cache(bool verbose) {
+    const auto * tq1 = ggml_get_type_traits_cpu(GGML_TYPE_TQ1_58);
+    const auto * q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    if (tq1 == nullptr || q8k == nullptr || tq1->vec_dot == nullptr || q8k->from_float == nullptr) {
+        return 1;
+    }
+
+    const int nblocks = 8;
+    const int n       = nblocks * 256;
+    std::vector<float> xa(n), xb(n), yf(n);
+    for (int i = 0; i < n; ++i) {
+        xa[i] = (i % 3 == 0) ? 0.5f : (i % 3 == 1 ? -0.25f : 0.0f);
+        xb[i] = (i % 3 == 0) ? -0.5f : (i % 3 == 1 ? 0.25f : 0.0f);
+        yf[i] = 0.01f * (float) ((i % 17) - 8);
+    }
+
+    std::vector<uint8_t> qa(ggml_row_size(GGML_TYPE_TQ1_58, n));
+    std::vector<uint8_t> qb(qa.size());
+    std::vector<uint8_t> qy(ggml_row_size(GGML_TYPE_Q8_K, n));
+    tq1->from_float(xa.data(), qa.data(), n);
+    tq1->from_float(xb.data(), qb.data(), n);
+    q8k->from_float(yf.data(), qy.data(), n);
+
+    float s_a = 0.0f, s_b = 0.0f, s_ref = 0.0f;
+    tq1->vec_dot(n, &s_a, sizeof(float), qa.data(), 0, qy.data(), 0, 1);
+    memcpy(qa.data(), qb.data(), qa.size());
+    tq1->vec_dot(n, &s_b, sizeof(float), qa.data(), 0, qy.data(), 0, 1);
+    tq1->vec_dot(n, &s_ref, sizeof(float), qb.data(), 0, qy.data(), 0, 1);
+
+    const float tol = 1e-4f * std::max(1.0f, std::fabs(s_ref));
+    const bool failed = std::fabs(s_b - s_ref) > tol || std::fabs(s_a - s_ref) <= tol;
+    if (failed || verbose) {
+        printf("%5s CPU row cache invalidation:    %s (a=%f, b=%f, ref=%f)\n",
+               ggml_type_name(GGML_TYPE_TQ1_58), RESULT_STR[failed], s_a, s_b, s_ref);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -645,6 +683,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_ptq1_0_roundtrip(verbose);
     num_failed += test_tq1_58_roundtrip(verbose);
     num_failed += test_tq1_58_imatrix(verbose);
+    num_failed += test_tq1_58_cpu_cache(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

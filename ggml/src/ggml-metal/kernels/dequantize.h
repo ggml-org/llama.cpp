@@ -823,6 +823,74 @@ void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & 
     reg = (type4x4) reg_f;
 }
 
+static inline uint tq1_58_mulhi(const uint hi, const uint lo) {
+    const uint R_LO = 3326674826u;
+    const uint R_HI = 99u;
+    const uint64_t p0 = (uint64_t) lo * R_LO;
+    const uint64_t p1 = (uint64_t) lo * R_HI;
+    const uint64_t p2 = (uint64_t) hi * R_LO;
+    const uint64_t mid = p1 + p2;
+    const uint64_t low_hi = (p0 >> 32) + (mid & 0xffffffffu);
+    return (uint) ((uint64_t) hi * R_HI + (mid >> 32) + (low_hi >> 32));
+}
+
+static inline uint tq1_58_chunk_codes(device const block_tq1_58 * xb, const uint chunk) {
+    const int limb_count[16] = {13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1};
+    device const uint8_t * qs = xb->qs;
+    uint limbs[13];
+    for (int k = 0; k < 13; ++k) {
+        const int b = 4 * k;
+        uint v = (uint) qs[b] | ((uint) qs[b + 1] << 8);
+        if (b + 2 < 51) {
+            v |= (uint) qs[b + 2] << 16;
+        }
+        if (b + 3 < 51) {
+            v |= (uint) qs[b + 3] << 24;
+        }
+        limbs[k] = v;
+    }
+    uint rem = 0;
+    for (uint j = 0; j <= chunk; ++j) {
+        rem = 0;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const uint cur_hi = rem;
+            const uint cur_lo = limbs[k];
+            uint q = tq1_58_mulhi(cur_hi, cur_lo);
+            const uint64_t prod = (uint64_t) q * 43046721u;
+            const uint prod_hi = (uint) (prod >> 32);
+            const uint prod_lo = (uint) prod;
+            const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+            uint r_lo = cur_lo - prod_lo;
+            const uint r_hi = cur_hi - prod_hi - borrow;
+            if (r_hi != 0u || r_lo >= 43046721u) {
+                r_lo -= 43046721u;
+                q += 1u;
+            }
+            limbs[k] = q;
+            rem = r_lo;
+        }
+    }
+    uint packed = 0;
+    for (uint i = 0; i < 16; ++i) {
+        const uint c = rem % 3u;
+        rem /= 3u;
+        packed |= c << (2u * i);
+    }
+    return packed;
+}
+
+template <typename type4x4>
+void dequantize_tq1_58(device const block_tq1_58 * xb, short il, thread type4x4 & reg) {
+    const float d = float(xb->d);
+    const uint codes = tq1_58_chunk_codes(xb, (uint) il);
+    float4x4 reg_f;
+    for (int k = 0; k < 16; ++k) {
+        const uint code = (codes >> (2 * k)) & 3u;
+        reg_f[k / 4][k % 4] = d * (float(code) - 1.0f);
+    }
+    reg = (type4x4) reg_f;
+}
+
 template <typename type4x4>
 void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * qs = xb->qs;

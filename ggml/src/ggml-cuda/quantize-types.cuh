@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "tq1-b81.cuh"
 
 template <ggml_type type>
 struct ggml_cuda_type_traits;
@@ -50,6 +51,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQ1_58> {
     static constexpr int qr = 1;
     static constexpr int qi = 1;
     static constexpr int bs = sizeof(block_tq1_58);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_CUDA_TYPE_TQ1_B81> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 1;
+    static constexpr int qi = QI_TQ2_0;
+    static constexpr int bs = sizeof(block_tq1_b81);
 };
 
 template<>

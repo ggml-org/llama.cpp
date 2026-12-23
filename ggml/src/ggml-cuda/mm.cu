@@ -113,7 +113,10 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
-    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0);
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const bool rdna35 = GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc);
+    const bool src0_is_tq1_58 = src0->type == GGML_TYPE_TQ1_58 && ggml_is_contiguous(src0) && !rdna35;
     const ggml_type src0_convert_type = src0_is_tq1_58 ? GGML_TYPE_TQ2_0 : src0->type;
     const void * src0_data = src0_is_tq1_58
         ? ggml_cuda_tq1_get_shadow_tq2_0(src0, main_stream)

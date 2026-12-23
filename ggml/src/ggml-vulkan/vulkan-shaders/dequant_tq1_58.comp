@@ -1,0 +1,28 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_tq1_58 data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x * 4u;
+
+    if (i >= p.nel) {
+        return;
+    }
+
+    const uint ib = i / QUANT_K_TQ1_58;
+    const uint e0 = i % QUANT_K_TQ1_58;
+    const block_tq1_58 blk = data_a[ib];
+    const float d = tq1_58_scale(blk);
+    const uint chunk = tq1_58_chunk_codes(blk, e0 / 16u);
+    const uint shift = 2u * (e0 % 16u);
+
+    [[unroll]] for (uint j = 0u; j < 4u && (i + j) < p.nel; ++j) {
+        const uint code = (chunk >> (shift + 2u * j)) & 3u;
+        data_b[i + j] = D_TYPE(d * (float(code) - 1.0f));
+    }
+}

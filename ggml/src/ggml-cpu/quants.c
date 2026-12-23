@@ -605,7 +605,7 @@ void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
 static inline uint64_t tq1_58_mulhi_u64(uint64_t a, uint64_t b) {
 #if defined(_MSC_VER) && defined(_M_X64)
     uint64_t hi;
-    _umul128(a, b, &hi);
+    (void) _umul128(a, b, &hi);
     return hi;
 #elif defined(__SIZEOF_INT128__)
     return (uint64_t)(((__uint128_t)a * b) >> 64);
@@ -780,12 +780,8 @@ void ggml_vec_dot_fp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void
 // Cached TQ1_58 -> TQ1_0 row shadow for the CPU backend. The standard TQ1_0
 // AVX2/AVX-512 vec_dot is much faster than decoding base-3 blocks for every
 // dot product, while the converted row is only 1 byte per 256 weights larger.
-typedef struct tq1_58_row_entry {
-    const void * key;
-    void * data;
-    uint64_t sig;
-    struct tq1_58_row_entry * next;
-} tq1_58_row_entry;
+// The lookup table is open-addressed and lock-free on hits so the per-row
+// lookup does not serialize worker threads or chase hash chains.
 
 #if defined(_MSC_VER)
 typedef volatile long tq1_58_spinlock_t;
@@ -797,6 +793,18 @@ static void tq1_58_lock(volatile long * l) {
 static void tq1_58_unlock(volatile long * l) {
     _InterlockedExchange(l, 0);
 }
+typedef volatile long long tq1_58_atomic_t;
+static uintptr_t tq1_58_atomic_load(const tq1_58_atomic_t * p) {
+    return (uintptr_t) *p;
+}
+static int tq1_58_atomic_cas(tq1_58_atomic_t * p, uintptr_t expected, uintptr_t desired) {
+    return (uintptr_t) _InterlockedCompareExchange64((volatile long long *) p, (long long) desired, (long long) expected) == expected;
+}
+static void tq1_58_atomic_store(tq1_58_atomic_t * p, uintptr_t value) {
+    _ReadWriteBarrier();
+    *p = (long long) value;
+    _ReadWriteBarrier();
+}
 #else
 typedef volatile int tq1_58_spinlock_t;
 static void tq1_58_lock(volatile int * l) {
@@ -806,26 +814,44 @@ static void tq1_58_lock(volatile int * l) {
 static void tq1_58_unlock(volatile int * l) {
     __atomic_clear(l, __ATOMIC_RELEASE);
 }
+typedef uintptr_t tq1_58_atomic_t;
+static uintptr_t tq1_58_atomic_load(const tq1_58_atomic_t * p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static int tq1_58_atomic_cas(tq1_58_atomic_t * p, uintptr_t expected, uintptr_t desired) {
+    return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static void tq1_58_atomic_store(tq1_58_atomic_t * p, uintptr_t value) {
+    __atomic_store_n(p, value, __ATOMIC_RELEASE);
+}
 #endif
 
 #define TQ1_58_ROW_BUCKETS (1u << 20)
 #define TQ1_58_ROW_STRIPES 4096
 
-static tq1_58_row_entry ** g_tq1_58_row_buckets = NULL;
-static tq1_58_spinlock_t g_tq1_58_row_locks[TQ1_58_ROW_STRIPES] = {0};
-static tq1_58_spinlock_t g_tq1_58_row_init_lock = 0;
+typedef struct tq1_58_row_entry {
+    uintptr_t key;
+    void * data;
+    uint64_t sig;
+    struct tq1_58_row_entry * next;
+} tq1_58_row_entry;
 
+static tq1_58_atomic_t g_tq1_58_row_buckets_atomic = 0;
+static tq1_58_atomic_t g_tq1_58_row_min_key = 0;
+static tq1_58_atomic_t g_tq1_58_row_max_key = 0;
+static tq1_58_spinlock_t g_tq1_58_row_init_lock = 0;
+static tq1_58_spinlock_t g_tq1_58_row_mutate_lock = 0;
+static tq1_58_spinlock_t g_tq1_58_row_locks[TQ1_58_ROW_STRIPES] = {0};
 
 static uint64_t tq1_58_row_sig(const block_tq1_58 * x, int nblocks) {
     const int idx[3] = { 0, nblocks / 2, nblocks - 1 };
     uint64_t h = 1469598103934665603ULL;
     for (int s = 0; s < 3; ++s) {
-        const uint8_t * p = (const uint8_t *) &x[idx[s]];
-        for (int j = 0; j < 53; ++j) {
-            h ^= p[j];
-            h *= 1099511628211ULL;
-        }
-        h ^= h >> 32;
+        uint64_t lo;
+        const uint8_t * p = x[idx[s]].qs;
+        memcpy(&lo, p, sizeof(lo));
+        h ^= lo;
+        h *= 1099511628211ULL;
     }
     return h;
 }
@@ -898,48 +924,155 @@ static size_t tq1_58_row_hash(const void * key) {
     return (size_t) v;
 }
 
-static void tq1_58_row_cache_init(void) {
-    if (g_tq1_58_row_buckets != NULL) {
-        return;
+static tq1_58_atomic_t * tq1_58_row_buckets_get(void) {
+    tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets != NULL) {
+        return buckets;
     }
     tq1_58_lock(&g_tq1_58_row_init_lock);
-    if (g_tq1_58_row_buckets == NULL) {
-        g_tq1_58_row_buckets = (tq1_58_row_entry **) calloc(TQ1_58_ROW_BUCKETS, sizeof(tq1_58_row_entry *));
-        GGML_ASSERT(g_tq1_58_row_buckets != NULL);
+    buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets == NULL) {
+        buckets = (tq1_58_atomic_t *) calloc(TQ1_58_ROW_BUCKETS, sizeof(*buckets));
+        GGML_ASSERT(buckets != NULL);
+        tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, (uintptr_t) buckets);
     }
     tq1_58_unlock(&g_tq1_58_row_init_lock);
+    return buckets;
+}
+
+static void * tq1_58_row_insert(const void * vx, int nblocks, uint64_t sig) {
+    tq1_58_atomic_t * buckets = tq1_58_row_buckets_get();
+    const size_t bucket = tq1_58_row_hash(vx) & (TQ1_58_ROW_BUCKETS - 1);
+    tq1_58_spinlock_t * lock = &g_tq1_58_row_locks[bucket & (TQ1_58_ROW_STRIPES - 1)];
+    tq1_58_lock(lock);
+    tq1_58_row_entry * head = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[bucket]);
+    for (tq1_58_row_entry * e = head; e != NULL; e = e->next) {
+        if (e->key == (uintptr_t) vx && e->sig == sig) {
+            void * data = e->data;
+            tq1_58_unlock(lock);
+            return data;
+        }
+    }
+    tq1_58_row_entry * entry = (tq1_58_row_entry *) malloc(sizeof(*entry));
+    GGML_ASSERT(entry != NULL);
+    void * data = malloc((size_t) nblocks * sizeof(block_tq1_0));
+    GGML_ASSERT(data != NULL);
+    tq1_58_row_to_tq1_0((const block_tq1_58 *) vx, (block_tq1_0 *) data, nblocks);
+    entry->key = (uintptr_t) vx;
+    entry->data = data;
+    entry->sig = sig;
+    entry->next = head;
+    tq1_58_atomic_store(&buckets[bucket], (uintptr_t) entry);
+    uintptr_t key = (uintptr_t) vx;
+    uintptr_t min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
+    if (min_key == 0 || key < min_key) {
+        while (!tq1_58_atomic_cas(&g_tq1_58_row_min_key, min_key, key)) {
+            min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
+            if (min_key != 0 && min_key <= key) {
+                break;
+            }
+        }
+    }
+    uintptr_t max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
+    if (key > max_key) {
+        while (!tq1_58_atomic_cas(&g_tq1_58_row_max_key, max_key, key)) {
+            max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
+            if (max_key >= key) {
+                break;
+            }
+        }
+    }
+    tq1_58_unlock(lock);
+    return data;
 }
 
 static void * tq1_58_get_tq1_0_row(const void * vx, int n) {
     const int nblocks = n / QK_TQ1_58;
     const uint64_t sig = tq1_58_row_sig((const block_tq1_58 *) vx, nblocks);
-    tq1_58_row_cache_init();
+    tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets == NULL) {
+        return tq1_58_row_insert(vx, nblocks, sig);
+    }
     const size_t bucket = tq1_58_row_hash(vx) & (TQ1_58_ROW_BUCKETS - 1);
-    tq1_58_spinlock_t * lock = &g_tq1_58_row_locks[bucket & (TQ1_58_ROW_STRIPES - 1)];
-    tq1_58_lock(lock);
-    tq1_58_row_entry * e = g_tq1_58_row_buckets[bucket];
-    while (e != NULL && e->key != vx) {
+    tq1_58_row_entry * e = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[bucket]);
+    while (e != NULL) {
+        if (e->key == (uintptr_t) vx && e->sig == sig) {
+            return e->data;
+        }
         e = e->next;
     }
-    if (e != NULL && e->key == vx && e->sig == sig) {
-        void * data = e->data;
-        tq1_58_unlock(lock);
-        return data;
+    return tq1_58_row_insert(vx, nblocks, sig);
+}
+
+void ggml_cpu_tq1_58_cache_clear(void) {
+    tq1_58_lock(&g_tq1_58_row_mutate_lock);
+    tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets != NULL) {
+        for (size_t i = 0; i < TQ1_58_ROW_BUCKETS; ++i) {
+            tq1_58_row_entry * e = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[i]);
+            while (e != NULL) {
+                tq1_58_row_entry * next = e->next;
+                free(e->data);
+                free(e);
+                e = next;
+            }
+        }
+        free((void *) (uintptr_t) buckets);
+        tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
     }
-    if (e == NULL) {
-        e = (tq1_58_row_entry *) malloc(sizeof(*e));
-        GGML_ASSERT(e != NULL);
-        e->data = malloc((size_t) nblocks * sizeof(block_tq1_0));
-        GGML_ASSERT(e->data != NULL);
-        e->key = vx;
-        e->next = g_tq1_58_row_buckets[bucket];
-        g_tq1_58_row_buckets[bucket] = e;
+    tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+}
+
+void ggml_cpu_tq1_58_cache_invalidate_range(const void * base, size_t size) {
+    if (base == NULL || size == 0) {
+        return;
     }
-    tq1_58_row_to_tq1_0((const block_tq1_58 *) vx, (block_tq1_0 *) e->data, nblocks);
-    e->sig = sig;
-    void * data = e->data;
-    tq1_58_unlock(lock);
-    return data;
+    tq1_58_atomic_t * buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets == NULL) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + size;
+    const uintptr_t min_key = tq1_58_atomic_load(&g_tq1_58_row_min_key);
+    const uintptr_t max_key = tq1_58_atomic_load(&g_tq1_58_row_max_key);
+    if (min_key == 0 || hi <= min_key || lo > max_key) {
+        return;
+    }
+    tq1_58_lock(&g_tq1_58_row_mutate_lock);
+    buckets = (tq1_58_atomic_t *) tq1_58_atomic_load(&g_tq1_58_row_buckets_atomic);
+    if (buckets == NULL) {
+        tq1_58_unlock(&g_tq1_58_row_mutate_lock);
+        return;
+    }
+    size_t live = 0;
+    for (size_t i = 0; i < TQ1_58_ROW_BUCKETS; ++i) {
+        tq1_58_row_entry * e = (tq1_58_row_entry *) tq1_58_atomic_load(&buckets[i]);
+        tq1_58_row_entry * kept = NULL;
+        while (e != NULL) {
+            tq1_58_row_entry * next = e->next;
+            if (e->key >= lo && e->key < hi) {
+                free(e->data);
+                free(e);
+            } else {
+                e->next = kept;
+                kept = e;
+                ++live;
+            }
+            e = next;
+        }
+        tq1_58_atomic_store(&buckets[i], (uintptr_t) kept);
+    }
+    if (live == 0) {
+        free((void *) (uintptr_t) buckets);
+        tq1_58_atomic_store(&g_tq1_58_row_buckets_atomic, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_min_key, 0);
+        tq1_58_atomic_store(&g_tq1_58_row_max_key, 0);
+    }
+    tq1_58_unlock(&g_tq1_58_row_mutate_lock);
 }
 
 void ggml_vec_dot_tq1_58_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {

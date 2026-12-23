@@ -400,6 +400,93 @@ uint tq1_0_trit(uint qbyte, uint t) {
 #define DATA_A_QUANT_K
 #endif
 
+#define QUANT_K_TQ1_58 256
+
+// TQ1_58: 256 trits stored as a 51-byte little-endian base-3 integer followed
+// by a fp16 scale in the last two bytes. The raw-byte scale keeps the struct
+// size at exactly 53 bytes in std430 layout.
+struct block_tq1_58
+{
+    uint8_t qs[51];
+    uint8_t d0;
+    uint8_t d1;
+};
+
+float tq1_58_scale(const block_tq1_58 blk) {
+    return unpackHalf2x16(uint(blk.d0) | (uint(blk.d1) << 8)).x;
+}
+
+uint tq1_58_limb(const block_tq1_58 blk, const uint k) {
+    const uint b = 4u * k;
+    uint v = uint(blk.qs[b]) | (uint(blk.qs[b + 1u]) << 8);
+    if (b + 2u < 51u) {
+        v |= uint(blk.qs[b + 2u]) << 16;
+    }
+    if (b + 3u < 51u) {
+        v |= uint(blk.qs[b + 3u]) << 24;
+    }
+    return v;
+}
+
+// floor((cur_hi * 2^32 + cur_lo) * 428528437130 / 2^64) without 64-bit math.
+uint tq1_58_mulhi(const uint cur_hi, const uint cur_lo) {
+    const uint R_LO = 3326674826u;
+    const uint R_HI = 99u;
+    uint p0_lo, p0_hi, p1_lo, p1_hi, p2_lo, p2_hi;
+    umulExtended(cur_lo, R_LO, p0_hi, p0_lo);
+    umulExtended(cur_lo, R_HI, p1_hi, p1_lo);
+    umulExtended(cur_hi, R_LO, p2_hi, p2_lo);
+    const uint p3 = cur_hi * R_HI;
+    const uint mid_lo = p1_lo + p2_lo;
+    const uint mid_hi = p1_hi + p2_hi + (mid_lo < p1_lo ? 1u : 0u);
+    const uint low_hi = p0_hi + mid_lo;
+    const uint carry = low_hi < p0_hi ? 1u : 0u;
+    return p3 + mid_hi + carry;
+}
+
+// Extracts base-3^16 chunk `chunk` (16 trits) as packed 2-bit codes.
+uint tq1_58_chunk_codes(const block_tq1_58 blk, const uint chunk) {
+    const int limb_count[16] = int[16](13, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1);
+    uint limbs[13];
+    for (uint k = 0u; k < 13u; ++k) {
+        limbs[k] = tq1_58_limb(blk, k);
+    }
+    uint rem = 0u;
+    for (uint j = 0u; j <= chunk; ++j) {
+        rem = 0u;
+        for (int k = limb_count[j] - 1; k >= 0; --k) {
+            const uint cur_hi = rem;
+            const uint cur_lo = limbs[k];
+            uint q = tq1_58_mulhi(cur_hi, cur_lo);
+            uint prod_hi, prod_lo;
+            umulExtended(q, 43046721u, prod_hi, prod_lo);
+            const uint borrow = cur_lo < prod_lo ? 1u : 0u;
+            uint r_lo = cur_lo - prod_lo;
+            const uint r_hi = cur_hi - prod_hi - borrow;
+            if (r_hi != 0u || r_lo >= 43046721u) {
+                r_lo -= 43046721u;
+                q += 1u;
+            }
+            limbs[k] = q;
+            rem = r_lo;
+        }
+    }
+    uint packed = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        const uint c = rem % 3u;
+        rem /= 3u;
+        packed |= c << (2u * i);
+    }
+    return packed;
+}
+
+#if defined(DATA_A_TQ1_58)
+#define QUANT_K QUANT_K_TQ1_58
+#define QUANT_R 1
+#define A_TYPE block_tq1_58
+#define DATA_A_QUANT_K
+#endif
+
 #define QUANT_K_TQ2_0 256
 
 // ternary (BitNet): 2-bit codes, w = (q - 1) * d; qs layout matches q2_K's

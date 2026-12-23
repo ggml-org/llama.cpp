@@ -18,20 +18,31 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
 - CPU: dequantize_row_tq1_58, quantize_row_tq1_58_ref, and a shared TQ1_0
   row-shadow cache. Each TQ1_58 row is converted once to TQ1_0 (54-byte blocks)
   and then evaluated with the standard AVX2/AVX-512 TQ1_0 q8_K vec_dot. The
-  cache is shared across threads and keyed by row pointer plus a block
-  signature, and uses about 4.4 GB extra RAM for the pure model. CPU text-only
-  generation improved from about 0.54 tok/s with the old direct LUT path to
-  3.57 tok/s on 32 threads. The original
+  cache is shared across threads, lock-free on hits, keyed by row pointer plus
+  a three-block signature, and uses about 4.4 GB extra RAM for the pure model.
+  CPU buffer free/set/clear/copy operations invalidate matching entries through
+  a backend callback, so row shadows are released when models or buffers are
+  freed. CPU text-only generation measured 3.44 tok/s on 32 threads in the
+  latest run, up from 2.98 tok/s for the previous release (3.57 tok/s in the
+  original QAT v2 check). The original
   ggml_vec_dot_tq1_58_q8_0 LUT path remains available for direct q8_0 callers.
 - CUDA/HIP (shared ggml-cuda sources): dequantize_tq1_58 for the
-  conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and a lazy device-side
-  TQ1_58 -> TQ2_0 shadow conversion. TQ2_0 stores the exact ternary values
-  as 2-bit codes in 66-byte blocks (64-byte qs + fp16 scale), so its existing
-  optimized MMVQ/MMQ kernels can consume the shadow without base-3 decoding.
-  The shadow adds about 0.97 GB for the 20.7B FFN weights. The GGUF file itself
-  remains TQ1_58.
+  conversion/cuBLAS path, vec_dot_tq1_58_q8_1, and lazy device-side shadows.
+  On RDNA3.5/RDNA4_M, MMQ, fused gate/up MMQ, and single-token decode all use
+  one 58-byte base-81 shadow per tensor (64 seven-bit codes + fp16 scale).
+  Other architectures keep the 66-byte TQ2_0 shadow for TQ1_58 MMQ and decode.
+  The GGUF file itself remains TQ1_58.
+- RDNA3.5/RDNA4_M shadow memory: before this pass the pure model allocated a
+  per-tensor TQ2_0 MMQ shadow (~5.34 GB), a paired base-81 gate/up decode
+  shadow (~3.13 GB), and a single base-81 down shadow (~1.57 GB), about 10.0 GB
+  total. Sharing the per-tensor base-81 shadow across MMQ and decode removes
+  the TQ2_0 and paired shadows, leaving about 4.70 GB (saving about 5.3 GB for
+  the pure model; the hybrid gate/up weights drop from about 6.7 GB to 3.1 GB).
+  The B81 MMQ loader reads one 32-bit window per thread for its four codes and
+  uses a global L1-cached LUT instead of divergent constant-memory lookups.
 - RDNA3.5 MMQ: added TQ1_0 and TQ2_0 MMQ tile configs for gfx1150-gfx1153 and
-  RDNA4_M, and routed TQ1_58 through the TQ2_0 MMQ path for prompt processing.
+  RDNA4_M, and routes TQ1_58 and TQ1_0 through the base-81 MMQ path for prompt
+  processing (other architectures keep the TQ2_0 MMQ path).
   This avoids expanding the FFN weights to F16 for hipBLAS. The WMMA path keeps
   I = 16 * nwarps (64 rows for 128 threads, 128 rows for 256 threads); the
   TQ2_0 J=16/32/64/128 configs and the Q4_1 J=48..128 configs use the
@@ -45,10 +56,11 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   paired dot-product helpers share activation loads across the two rows.
   TQ1_0 keeps two rows per block, while the TQ2_0 shadow uses one row on this
   part after measurement (two-row TQ2_0 helpers are available for other archs).
-  On RDNA3.5 and RDNA4_M, TQ1_0 FFN weights also use the TQ2_0 shadow for MMQ
-  prompt processing, the fused gate/up/GLU path, and the dedicated single-token
-  gate/up and single-output kernels, so upstream-style TQ1_0 models get the
-  same fast paths. Other architectures keep the native TQ1_0 kernels.
+  On RDNA3.5 and RDNA4_M, TQ1_0 FFN weights use the shared base-81 shadow for
+  MMQ prompt processing, the fused gate/up/GLU path, and the dedicated
+  single-token gate/up and single-output kernels, so upstream-style TQ1_0
+  models get the same fast paths. Other architectures keep the native TQ1_0
+  kernels.
 - RDNA3.5 single-token Q4_1 single-output MMVQ: a dedicated kernel
   (mul_mat_vec_q_q4_1_1out) handles the O projection, LM head, and the
   last-layer attention gate with one warp per output row, mirroring the
@@ -59,22 +71,14 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   pair fusion skips the view/reshape nodes between them. K and V then share one
   paired MMVQ launch with one activation quantization per layer. Greedy text
   output matches the unfused path.
-- TQ2_0 single-token MMVQ: dedicated kernels handle the fused gate/up/GLU path
-  and the single-output FFN-down projection with one warp per output row. The
-  gate/up kernel reads a pair shadow where each gate block is followed by its
-  up block, so the two weights share the q8_1 loads and form one contiguous
-  device stream. The pair shadow stores the same exact trits and FP16 scales as
-  the per-tensor TQ2_0 shadows; prompt processing still uses the per-tensor
-  shadows, so both can coexist (about 3.13 GB extra device memory for the 52
-  gate/up pairs at 58 bytes per block).
-- Compact base-81 decode shadow: the dedicated single-token gate/up and
-  single-output kernels read a 58-byte shadow block (56 bytes of 64 seven-bit
-  base-81 codes plus the FP16 scale) instead of the 66-byte TQ2_0 shadow. Each
-  lane decodes eight codes with a shared 81-entry LUT and dp4a. In balanced
-  alternating A/B runs on the pure text model, the old TQ2_0 shadow measured
-  21.76, 20.98, 21.40 and 21.68 t/s while the base-81 shadow measured 23.11,
-  22.69, 23.16 and 22.79 t/s, about +6.9% TG. Prompt processing still uses the
-  TQ2_0 MMQ shadow, and greedy 16-token output matched the old build.
+- Compact base-81 shadow: single-token MMVQ and (on RDNA3.5/RDNA4_M) MMQ read
+  the same 58-byte shadow block (56 bytes of 64 seven-bit base-81 codes plus
+  the FP16 scale). Each lane decodes eight codes with a shared 81-entry LUT and
+  dp4a; the gate/up kernel reads the separate per-tensor gate and up shadows
+  with one q8_1 load, so no interleaved pair shadow is needed. The two 32-bit
+  load helper replaces the previous seven-byte loop. Greedy 16-token output
+  matched the TQ2_0 build, and test-backend-ops passed 13/13 TQ1_58 and 16/16
+  TQ1_0 MUL_MAT cases.
 - Attention Q/gate fusion: the Muse Glimmer graph places the gate projection
   next to Q for all layers except the last, and a dedicated RDNA3.5 MMVQ kernel
   computes both Q4_1 projections in one launch with one q8_1 activation load.
@@ -88,6 +92,18 @@ language-model FFN weights were quantized to {-1, 0, +1} and packed as base-3:
   RoPE/cache, and sigmoid/multiply fusions remain active.
 - Muse Glimmer integrated GGUF: the LLM loader accepts the extra v.* / mm.*
   vision tensors in the same file (partial tensor load).
+- Vulkan native TQ1_58: added `block_tq1_58` helpers and 32-bit multiply-high
+  base-3 decoding in `types.glsl`, a dedicated `dequant_tq1_58.comp`, generic
+  dequant/get-rows support, a dedicated `mul_mat_vec_tq1_58.comp` kernel, and a
+  shared-memory chunk cache for `mul_mm.comp` (two 16-trit chunks decoded once
+  per row and BK tile). Cooperative-matrix decode functions are also provided.
+  On Radeon 8060S, PP64 = 335.08 t/s and TG32 = 6.48 t/s (previously TQ1_58
+  fell back to CPU at about 1.55 t/s). Greedy output matches the TQ1_0 repack.
+- Metal native TQ1_58: added `dequantize_tq1_58` plus base-3 helpers in
+  `dequantize.h`, `kernel_mul_mv_tq1_58_f32` (and the MUL_MAT_ID template),
+  `kernel_mul_mm_tq1_58_*` / tensor variants, and host pipeline selection. These
+  kernels compile against the shared block definitions but were not
+  hardware-tested in this Windows environment.
 - GGUF tooling: gguf-py knows the TQ1_58 file types, implements TQ1_58 and FP4
   quantization matching the C reference, and llama-quantize accepts TQ1_58 and
   TQ1_58_HYBRID. The CUDA/HIP GET_ROWS path supports TQ1_58, and the CPU FP4
@@ -168,6 +184,35 @@ using the faster TQ2_0 shadow layout, and enabling the fused TQ2_0 gate/up/GLU
 MMQ path. The decode gain comes from the paired two-row MMVQ dot products and
 the VDR=4 Q4_1 path. The Q/gate and softcap fusions reduce launches but have a
 small effect on decode because Q4_1 weight bandwidth dominates.
+
+### Base-81 MMQ integration, CPU cache cleanup, and Vulkan TQ1_58
+
+Measured on the same Radeon 8060S, 8 threads, -ngl 99, FP4 KV + FlashAttention,
+pure text GGUF, short context (-p 128 -n 64 -r 2):
+
+- Previous release (TQ2_0 MMQ shadow + separate base-81 decode shadows):
+  pp128 = 358.29 +/- 2.04 t/s, tg64 = 22.57 +/- 0.26 t/s, about 10.0 GB of
+  lazy shadow buffers.
+- Integrated base-81 MMQ release: pp128 = 361.88 +/- 9.60 t/s,
+  tg64 = 23.23 +/- 0.09 t/s, about 4.7 GB of lazy shadow buffers. Prompt
+  processing and decode are neutral within run-to-run variance (one earlier
+  run showed +2.9% TG; a later run while the machine was shared with other
+  workloads measured 12.58 vs 12.86 t/s TG and 125.05 vs 141.09 t/s PP, so
+  absolute numbers are resource-load dependent). Shadow memory drops by about
+  5.3 GB deterministically.
+- CPU fallback on 32 threads (-p 0 -n 32 -ngl 0): 2.98 +/- 0.02 t/s before the
+  lock-free cache/range-invalidation changes, 3.44 +/- 0.04 t/s after (+15%).
+- Vulkan native TQ1_58 (-p 64 -n 32 -ngl 99 -fa 1): PP64 = 335.08 +/- 3.05 t/s,
+  TG32 = 6.48 +/- 0.08 t/s. The TQ1_0 repack on the same Vulkan build measured
+  PP64 = 245.66 +/- 2.15 t/s and TG32 = 15.38 +/- 0.42 t/s, so the TQ1_0 file
+  remains preferable for Vulkan decode, while the native TQ1_58 shader avoids
+  the CPU fallback and is faster for prompt processing.
+
+The pure text TQ1_58 and TQ1_0 greedy outputs matched on Vulkan and on ROCm0
+(`The capital of France is Paris, and the capital of the United States is
+Washington, DC.`). test-backend-ops passed 13/13 TQ1_58 and 16/16 TQ1_0
+MUL_MAT cases on ROCm0; test-quantize-fns passed all CPU tests including row
+cache invalidation after in-place row mutation.
 
 ### Final RDNA3.5 kernel pass (Stream-K and single-output Q4_1 MMVQ)
 
@@ -293,21 +338,36 @@ uses the target model alone.
 
 Naive per-group ternary PTQ gave a WikiText-2 PPL of 64.70 +/- 2.29 (32 chunks of
 512 tokens, FP4 KV + FlashAttention) against 6.305 +/- 0.18 for the official
-Q4_K GGUF. Two QAT scale passes were added using 2,048 WikiText-2 train tokens
-collected from the official Q4_K model:
+Q4_K GGUF. Two QAT scale passes were added using WikiText-2 tokens collected
+from the official Q4_K model (the initial pass used 2,048 train tokens; v2 uses
+6,144 train and 2,048 validation tokens):
 
 - Pure ternary QAT: initialize scales with an imatrix-weighted ternary
   least-squares solution, then run 60 steps per layer of scale-only QAT with
   cosine LR, gradient clipping and 6,144 train tokens (2,048 validation tokens),
   minimizing MSE against the official Q4_K FFN output. Trits stay fixed during
-  training and are recomputed only when validation MSE improves. PPL is
+  training by default and can be recomputed only when validation MSE improves;
+  a layer-0 check found the recomputed trits equal to the originals. PPL is
   16.93 +/- 0.51 and mean KLD vs official logits is 1.178 +/- 0.015, down from
   19.38 +/- 0.59 and 1.325 +/- 0.016 for the 30-step run.
 - Hybrid QAT: keep `gate_proj` and `up_proj` ternary and fix `down_proj` to the
-  exact source INT4 (GGUF Q4_1). Run 40 steps per layer of gate/up scale-only
-  QAT against the same target. PPL is 9.88 +/- 0.29 and mean KLD is
-  0.572 +/- 0.009. This variant is stable on `llama-server` chat completions;
-  the pure ternary model can repeat or break the channel format on chat prompts.
+  exact source INT4 (GGUF Q4_1). Run 60 steps per layer of gate/up scale-only
+  QAT with cosine LR, gradient clipping and validation-gated trit recomputation
+  against the same target. PPL is 9.25 +/- 0.27 and mean KLD is 0.503 +/- 0.009,
+  down from 9.88 +/- 0.29 and 0.572 +/- 0.009 for the 40-step run; validation
+  kept the original trits in every layer. This variant is stable on
+  `llama-server` chat completions; the pure ternary model can repeat or break
+  the channel format on chat prompts.
+
+The pure QAT script also exposes optional trit training
+(`--trit-ste --trit-lr 0.02`, with `--trit-freeze-zeros` to keep zero trits
+fixed). In a layer-0 validation check, sign-based straight-through updates
+over-fitted the 6,144 training tokens (validation relative MSE 0.6617 vs 0.0199
+without trit updates; recomputed trits gave 0.1224), so the published pure v2
+model keeps fixed trits. For an intermediate-quality variant,
+`convert_ffn_down_q4_1.py --layers L0-L1` converts only the selected layers'
+`down_proj` matrices to Q4_1, providing a size/quality point between the pure
+and hybrid files.
 
 Reference points on the same chunks: official Q4_K with F16 KV has PPL
 6.241 +/- 0.178; the hybrid model with F16 KV has PPL 9.657 +/- 0.281; replacing
@@ -331,8 +391,14 @@ https://huggingface.co/HCHs/Muse-Glimmer-1.5-30B-INT4-FFN-1.58bit-Hybrid-GGUF.
   `LLAMA_FTYPE_MOSTLY_TQ1_58_HYBRID` (145) were added so GGUF metadata no longer
   reports the inherited `Q4_K - Small` label.
 - Windows gfx1151 prebuilt binaries are published on the fork's GitHub
-  Releases. The release includes the minimal ROCm runtime DLLs and launchers
-  using `-ngl 99 --fit off -ctk fp4 -ctv fp4 -fa on`.
+  Releases. The release includes the minimal ROCm runtime DLLs, launchers using
+  `-ngl 99 --fit off -ctk fp4 -ctv fp4 -fa on`, download helpers for the TQ1_0
+  repacks, and the repacker/QAT scripts under `scripts/`.
+- Tests and CI: `test-quantize-fns` now covers TQ1_58 roundtrip, imatrix
+  weighting, and CPU row-cache invalidation after overwriting a cached row;
+  `gguf-py/tests` covers TQ1_58/FP4 quantizers and lossless repacking.
+  `.github/workflows/muse-glimmer.yml` runs the CPU test suite and a Vulkan
+  shader/backend build on Ubuntu runners.
 - Direct packed TQ1_58 MMVQ (removing the TQ2_0 shadow) was tested and reverted:
   base-3 decoding lowered TG from about 22.1 to 8.97 tok/s. A fused RoPE + FP4
   SET_ROWS kernel was also tested; it produced identical output and neutral
@@ -367,7 +433,9 @@ writing.
 Verification on this machine: converting the pure text GGUF took 284.5 s
 sequentially, 146.1 s with `--jobs 8` in the first comparison, and 106.5 s for
 the regenerated v2 file; the parallel outputs were byte-identical to the
-sequential SHA-256 (`58c22c77...`) with per-chunk verification. The fork produced identical greedy 16-token output from
+sequential SHA-256 (`58c22c77...`) with per-chunk verification. The CPU
+row-cache test also verifies that overwriting a TQ1_58 row in place refreshes
+its shadow. The fork produced identical greedy 16-token output from
 the TQ1_58 original and the TQ1_0 repack. The repacked file also loaded and ran
 on an unmodified upstream llama.cpp build at base commit b580dc1 (CPU, text-only
 model), producing the same tokens. On the fork, llama-bench tg64 with FP4 KV and
@@ -402,13 +470,15 @@ Tooling notes:
 - CPU FP4 `vec_dot` now maps the two Q8_0 sub-blocks to the matching half of the
   64-value FP4 block. This fixes the CPU fallback path used with `-ctk fp4
   -ctv fp4 -fa on`; test-quantize-fns FP4 dot error dropped from 1.06 to 0.023.
-- The CUDA/HIP TQ1 -> TQ2_0 shadow cache is keyed by device, address, size and
-  type, and entries are freed when the owning device buffer is released. This
-  avoids stale shadows when a model is reloaded or buffers reuse an address.
-- Vulkan compatibility was verified on the Radeon 8060S: the TQ1_0 repack runs
-  on the Vulkan backend (about 7.6 tok/s in a short run), while the TQ1_58 file
-  falls back to CPU for the ternary FFN (about 1.5 tok/s). Metal and NVIDIA
-  CUDA compilation/execution remain to be checked on their respective systems.
+- The CUDA/HIP TQ1 shadow caches (TQ2_0 and base-81) are keyed by device,
+  address, size and type, and entries are freed when the owning device buffer
+  is released. On RDNA3.5/RDNA4_M only the shared base-81 cache is populated
+  for TQ1_58/TQ1_0; the paired gate/up cache was removed. The CPU row cache is
+  invalidated through the same buffer lifecycle hook plus set/clear/copy paths.
+- Vulkan native TQ1_58 was verified on the Radeon 8060S (PP64 335.08 t/s,
+  TG32 6.48 t/s); the TQ1_0 repack remains faster for Vulkan TG (15.38 t/s).
+  Metal TQ1_58 kernels are implemented but untested on this Windows system;
+  NVIDIA CUDA compilation/execution also remains to be checked on hardware.
 
 ## License and attribution
 

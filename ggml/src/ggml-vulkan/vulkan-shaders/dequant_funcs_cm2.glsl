@@ -289,6 +289,32 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
     return v;
 }
 
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufTQ1_58 {
+   readonly block_tq1_58 block;
+};
+
+float16_t dequantFuncTQ1_58(const in decodeBufTQ1_58 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const uint e = coordInBlock[1];
+    const uint chunk = tq1_58_chunk_codes(bl.block, e / 16u);
+    const uint xi = (chunk >> (2u * (e % 16u))) & 3u;
+    return float16_t(tq1_58_scale(bl.block)) * (float16_t(int(xi)) - float16_t(1.0));
+}
+
+f16vec4 dequantFuncTQ1_58_v(const in decodeBufTQ1_58 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const uint e = coordInBlock[1];
+    const uint chunk = tq1_58_chunk_codes(bl.block, e / 16u);
+    const uint shift = 2u * (e % 16u);
+    const float16_t d = float16_t(tq1_58_scale(bl.block));
+    f16vec4 v;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        const uint xi = (chunk >> (shift + 2u * k)) & 3u;
+        v[k] = d * (float16_t(int(xi)) - float16_t(1.0));
+    }
+    return v;
+}
+
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {
    readonly block_tq2_0 block;
 };
@@ -1464,6 +1490,9 @@ float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCo
 #define dequantFuncA_v dequantFuncQ8_0_v
 #elif defined(DATA_A_TQ1_0)
 #define dequantFuncA dequantFuncTQ1_0
+#elif defined(DATA_A_TQ1_58)
+#define dequantFuncA dequantFuncTQ1_58
+#define dequantFuncA_v dequantFuncTQ1_58_v
 #elif defined(DATA_A_TQ2_0)
 #define dequantFuncA dequantFuncTQ2_0
 #define dequantFuncA_v dequantFuncTQ2_0_v

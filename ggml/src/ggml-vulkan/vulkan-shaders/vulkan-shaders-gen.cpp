@@ -46,6 +46,7 @@ const std::vector<std::string> type_names = {
     "mxfp4",
     "nvfp4",
     "tq1_0",
+    "tq1_58",
     "tq2_0",
     "bf16",
     "f8_e4m3",
@@ -527,10 +528,10 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0" || tname == "tq1_58") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         // The MoE kernels, for every type with a dequantize4, which leaves out the ternary types.
-        if (tname != "tq1_0" && tname != "tq2_0") {
+        if (tname != "tq1_0" && tname != "tq1_58" && tname != "tq2_0") {
             string_to_spv("mul_mat_vec_moe_" + tname + "_f32", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}}));
         }
         if (tname == "mxfp4" || tname == "nvfp4") {
