@@ -471,6 +471,29 @@ def test_tools_builtin_runtime_header(container_engine: str, container_id: str):
     assert "hello container" in exec_res["plain_text_response"]
 
 
+def test_tools_builtin_runtime_expands_home(container_engine: str, container_id: str):
+    global server
+    server.start()
+
+    headers = {"x-tool-runtime": f"{container_engine}-container:{container_id}", "x-tool-cwd": "/tmp"}
+
+    # `~` is the home directory of the container, not the one of the host
+    proc = subprocess.run(
+        [container_engine, "exec", container_id, "sh", "-c", "cd ~ && pwd"],
+        capture_output=True, text=True,
+    )
+    home = proc.stdout.strip()
+    assert home.startswith("/")
+
+    # Llama Chat asks for `~` to learn the home directory
+    res = call_tool("file_glob_search", {"path": "~", "type": "dir", "max_depth": 1}, headers=headers)
+    assert res["base"] == home
+
+    call_tool("write_file", {"path": "~/home dir/test.log", "content": "hello home\n"}, headers=headers)
+    read_res = call_tool("read_file", {"path": f"{home}/home dir/test.log"}, headers=headers)
+    assert read_res["plain_text_response"] == "hello home\n"
+
+
 @pytest.mark.fresh_server
 def test_tools_builtin_runtime_header_refused_with_configured_runtime(container_engine: str, container_id: str):
     global server
