@@ -136,10 +136,6 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
                     const float variance = et_fdiv(var_sum, (float) (int32_t) ne0);
                     const float scale    = et_powf(variance + eps, -0.5f);
 
-                    if (!(scale > 0.0f)) {
-                        return -1;
-                    }
-
                     // Step 3: apply scale to centered values in dst
                     for (int32_t i0 = 0; i0 < (int32_t) ne0; i0 += 8) {
                         __asm__ volatile(
@@ -298,11 +294,6 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
 
         const float variance = et_fdiv(total_var, (float) (int32_t) ne0);
         const float scale    = et_powf(variance + eps, -0.5f);
-
-        if (!(scale > 0.0f)) {
-            __asm__ volatile("mova.m.x %0" ::"r"(saved_mask));
-            return -1;
-        }
 
         // Apply scale to centered values (already in dst from reduction 2)
         if (my_start < my_end) {

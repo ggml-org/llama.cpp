@@ -32,8 +32,8 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
 #else
         const std::string kernel_src = read_file("mul_mm_f16_f32_kq_p8.cl");
 #endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                    compile_opts, /*fatal=*/false);
         if (prog != nullptr) {
             CL_CHECK((backend_ctx->fa.kernel_mul_mm_f16_f32_kq_p8 = clCreateKernel(prog, "mul_mm_f16_f32_kq_p8", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -51,8 +51,8 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
 #else
         const std::string kernel_src = read_file("flash_attn_pv_direct.cl");
 #endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                    compile_opts, /*fatal=*/false);
         if (prog != nullptr) {
             CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_f16 = clCreateKernel(prog, "kernel_fa_kqv_direct_f16", &err), err));
             CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_reduce = clCreateKernel(prog, "kernel_fa_kqv_direct_reduce", &err), err));
@@ -69,8 +69,8 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
 #else
         const std::string kernel_src = read_file("mul_mm_q8_f32_kqv.cl");
 #endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                      compile_opts, /*fatal=*/false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                    compile_opts, /*fatal=*/false);
         if (prog != nullptr) {
             CL_CHECK((backend_ctx->fa.kernel_mul_mm_q8_f32_kqv = clCreateKernel(prog, "kernel_mul_mm_q8_f32_kqv", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -456,7 +456,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
     if (stable_reject) { *stable_reject = false; }
     if (kernel == NULL) { return false; }
     if (src && opts &&
-        cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, *opts, name, required_wg)) {
+        cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, *opts, name, required_wg)) {
         if (stable_reject) { *stable_reject = true; }
         return false;
     }
@@ -465,7 +465,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d requires WG %zu > device max %zu; skipping registration (will fall back)\n",
                       name, dk, dv, required_wg, dev_max);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -483,7 +483,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d per-kernel max %zu < required %zu; skipping registration (will fall back)\n",
                       name, dk, dv, kwg, required_wg);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -495,7 +495,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
 // A previous run that registered none of them left a marker; skip the build.
 static cl_program ggml_opencl_fa_build_optional(ggml_backend_opencl_context * backend_ctx,
                                                 const char * src, const std::string & opts, const char * tag) {
-    if (cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, opts, "", 0)) {
+    if (cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, opts, "", 0)) {
         static const bool debug = [] {
             const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG");
             return e && *e;
@@ -531,7 +531,7 @@ static void ggml_opencl_fa_cache_unused_program(ggml_backend_opencl_context * ba
                                                 const char * src, const std::string & opts,
                                                 bool any_kept, bool any_stable_reject) {
     if (!any_kept && any_stable_reject) {
-        cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, opts, "", 0);
+        cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, opts, "", 0);
     }
 }
 
@@ -727,10 +727,8 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_co
     const char * kernel_name = "flash_attn_f32_f16_q1_vec_mq_split_k_img";
     for (int nsg = 4; nsg >= 1; nsg /= 2) {
         const size_t wg = 64 * nsg;
-        cl_program prog = build_program_from_source_ex(
-            backend_ctx->context, backend_ctx->device, src.c_str(),
-            opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg),
-            /*fatal=*/false, "fa f32_f16 mq decode k_img", backend_ctx->queue);
+        const std::string opts_nsg = opts + " -D MQ_NSG_SPLIT=" + std::to_string(nsg);
+        cl_program prog = ggml_opencl_fa_build_optional(backend_ctx, src.c_str(), opts_nsg, "fa f32_f16 mq decode k_img");
         if (!prog) {
             continue;
         }
@@ -740,8 +738,10 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode_k_img(ggml_backend_opencl_co
         if (err != CL_SUCCESS) {
             continue;
         }
-        if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, kernel, wg, kernel_name, dk, dv)) {
-            clReleaseKernel(kernel);
+        ggml_opencl_fa_wg_keep keep;
+        kernel = ggml_opencl_fa_keep_if_fits(keep, backend_ctx, kernel, wg, kernel_name, dk, dv, src.c_str(), opts_nsg);
+        if (!kernel) {
+            ggml_opencl_fa_cache_unused_program(backend_ctx, src.c_str(), opts_nsg, keep.kept, keep.stable);
             continue;
         }
         fa.f32_f16_mq_decode_k_img[key] = kernel;
@@ -1009,6 +1009,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     if (fa_decode_only) {
         opts += " -D FA_DECODE_ONLY -D FA_DECODE_MINIMAL";
     }
+    // split variant only builds the prefill kernel
+    if (variant == FA_VARIANT_F32_F16_SPLIT) {
+        opts += " -D FA_PREFILL_ONLY";
+    }
 
     // c8 cluster width (GGML_OPENCL_FA_CL_C overrides): value = GQA4 cluster
     // width (kernel default 8); the g8 programs use 2x the value (default 16).
@@ -1042,7 +1046,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_Q4_0_SPLIT:      tag = "fa q4_0 split";      break;
         default: break;
     }
-    const std::string opts_main = opts + opts_cl_c_gqa4;
+    const std::string opts_main = (variant == FA_VARIANT_F32_F16_SPLIT) ? opts : (opts + opts_cl_c_gqa4);
     cl_program prog = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_main,
         /*fatal=*/false, tag, backend_ctx->queue);
     if (!prog) {
@@ -3826,8 +3830,8 @@ static void ggml_opencl_ensure_fa_sparse_kernels(ggml_backend_opencl_context * b
 #else
     const std::string kernel_src = read_file("flash_attn_sparse.cl");
 #endif
-    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(),
-                                                  compile_opts, /*fatal=*/false);
+    cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                compile_opts, /*fatal=*/false);
     if (prog != nullptr) {
         CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_compact = clCreateKernel(prog, "kernel_flash_attn_sparse_compact", &err), err));
         CL_CHECK((backend_ctx->fa.kernel_flash_attn_sparse_gather = clCreateKernel(prog, "kernel_flash_attn_sparse_gather", &err), err));

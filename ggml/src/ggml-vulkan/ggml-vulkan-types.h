@@ -372,8 +372,17 @@ struct vk_tile_config {
     uint32_t narrow_n_max = 0;
 };
 
+// Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
+enum vk_xe2_mmq_tile : uint32_t {
+    XE2_MMQ_TILE_S,
+    XE2_MMQ_TILE_M,
+    XE2_MMQ_TILE_L,
+    XE2_MMQ_TILE_L_HALF_N,       // half the columns of L
+    XE2_MMQ_TILE_L_2X_SUBGROUPS, // same size as L, twice the subgroups
+};
+
 using matmul_tile_selector_t = std::function<uint32_t(
-    uint32_t m, uint32_t n, uint32_t k, uint32_t shader_core_count,
+    ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
@@ -882,6 +891,7 @@ struct vk_device_struct {
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
+    uint32_t max_workgroup_subgroups {};
     bool subgroup_require_full_support;
 
     // floor(log2(maxComputeWorkGroupInvocations))
