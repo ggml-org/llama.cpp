@@ -1826,7 +1826,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 if (r_ctx->stateful) {
                     r_ctx->clear_caches_locked();
                 }
-                entry = r_ctx->add_locked(key);
+                entry = r_ctx->add_locked(key, is_static);
             }
         } else {
             auto mutex = std::make_shared<std::mutex>();
@@ -3348,7 +3348,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
         entry = r_ctx->find_locked(key);
         if (!entry) {
-            entry = r_ctx->add_locked(key);
+            entry = r_ctx->add_locked(key, is_static);
         }
     } else {
         entry = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());

@@ -289,8 +289,10 @@ struct ov_runtime_context {
     // injection graphs every round -- needs a slot per shape open at once; a single-entry cache
     // would evict and recompile all of them, every call, forever.
     std::list<graph_key> lru_keys;
-    // -sm tensor gives each device 2 * n_layer + 1 graphs per token. 256 holds them for up to 127 layers.
-    static constexpr size_t max_cached_graphs = 256;
+    // A static entry can retain a full NPU encoder and its request for each image grid.
+    static constexpr size_t max_static_graphs = 8;
+    // On the dynamic path, -sm tensor needs 2 * n_layer + 1 fragments per device.
+    static constexpr size_t max_dynamic_graphs = 256;
     size_t stateful_kv_size;
     std::map<std::string, std::string> kv_state_input_name_map;
     // compute-only copies of graphs that carry unselected ggml_build_forward_select() branches
@@ -313,8 +315,9 @@ struct ov_runtime_context {
     }
 
     // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
-    std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key) {
-        while (!lru_keys.empty() && decoder_cache.size() >= max_cached_graphs) {
+    std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key, bool is_static) {
+        const size_t limit = is_static ? max_static_graphs : max_dynamic_graphs;
+        while (!lru_keys.empty() && decoder_cache.size() >= limit) {
             decoder_cache.erase(lru_keys.front());
             lru_keys.pop_front();
         }
