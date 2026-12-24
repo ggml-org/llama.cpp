@@ -23,6 +23,7 @@ struct qwen4exp_compute_type {
 };
 
 // the hc ops take one type for all their activation inputs
+// ggml_cast could return a view when the type does not change, then this helper is not needed [TAG_GGML_VERSION_MAJOR_UPDATE]
 static ggml_tensor * qwen4exp_to_type(ggml_context * ctx, ggml_tensor * x, ggml_type type) {
     return x->type == type ? x : ggml_cast(ctx, x, type);
 }
@@ -1437,8 +1438,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    // the BF16 gate goes first, the attention output is F32
-    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 

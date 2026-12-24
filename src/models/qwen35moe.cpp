@@ -383,8 +383,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    // the BF16 gate goes first, the attention output is F32
-    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
@@ -704,8 +703,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     // the sigmoid reads the strided gate view in place: gate the attention output per head
     cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    // the BF16 gate goes first, the attention output is F32
-    cur = gate_sigmoid->type == GGML_TYPE_BF16 ? ggml_mul(ctx0, gate_sigmoid, cur) : ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
