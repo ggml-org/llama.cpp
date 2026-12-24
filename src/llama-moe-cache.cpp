@@ -1323,7 +1323,7 @@ struct llama_moe_cache::impl {
     static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
-            if (g.n_slots == 0) {
+            if (g.n_slots < n_expert_used) {
                 continue;
             }
             ggml_backend_buffer_type_t buft = devices[g.id].buft;
@@ -1569,6 +1569,16 @@ struct llama_moe_cache::impl {
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
+            if (g.n_slots < n_expert_used) {
+                if (!g.host) {
+                    throw std::runtime_error("MoE cache budget is too small for the experts that are not in host memory");
+                }
+                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
+                g.n_slots = 0;
+            }
+        }
+        if (std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.n_slots == 0; })) {
+            throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
         split_groups(groups, devices, n_expert_used, n_zero);
@@ -1587,15 +1597,11 @@ struct llama_moe_cache::impl {
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
         for (group & g : groups) {
-            const int32_t n_expert  = g.ref[0]->ne[2];
-            if (g.n_slots < n_expert_used) {
-                if (!g.host) {
-                    throw std::runtime_error("MoE cache budget is too small for the experts that are not in host memory");
-                }
-                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
-                g.n_slots = 0;
+            if (g.n_slots == 0) {
                 continue;
             }
+            GGML_ASSERT(g.n_slots >= n_expert_used);
+            const int32_t n_expert = g.ref[0]->ne[2];
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
