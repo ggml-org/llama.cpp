@@ -327,17 +327,17 @@ static void dequantize_row_q3_K_cuda(const void * vx, dst_t * y, const int64_t k
 
 template<typename dst_t>
 static __global__ void dequantize_block_q3_8_vec(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
-    const int64_t ib = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    const int64_t ib = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
     if (ib >= nb) {
         return;
     }
-    const int m = threadIdx.x & 15;
+    const int m = threadIdx.x & 31;
     const block_q3_8 * bxi = (const block_q3_8 *) vx + ib;
 
     const uint8_t sc   = (bxi->scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
     const int     kv   = sc & 7;
     const int     flip = sc >> 3;
-    const float   dm   = ggml_cuda_ue4m4_to_fp32(bxi->ue4m4) * (float) kv * (1.0f / 127.0f);
+    const float   dm   = ggml_cuda_ue4m4_to_fp32(bxi->ue4m4[m >> 4]) * (float) kv * (1.0f / 127.0f);
 
     const uint8_t * qp = bxi->qs + m * 3;
     const uint32_t u24 = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
@@ -385,17 +385,17 @@ static __global__ void dequantize_block_q3_8_vec(const void * __restrict__ vx, d
 
 template<typename dst_t>
 static __global__ void dequantize_block_q2_8_vec(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
-    const int64_t ib = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 4);
+    const int64_t ib = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
     if (ib >= nb) {
         return;
     }
-    const int m = threadIdx.x & 15;
+    const int m = threadIdx.x & 31;
     const block_q2_8 * bxi = (const block_q2_8 *) vx + ib;
 
     const uint8_t sc   = (bxi->scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
     const int     k2   = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
     const int     flip = sc >> 3;
-    const float   dm   = ggml_cuda_ue4m4_to_fp32(bxi->ue4m4) * (float) k2 * (1.0f / 254.0f);
+    const float   dm   = ggml_cuda_ue4m4_to_fp32(bxi->ue4m4[m >> 4]) * (float) k2 * (1.0f / 254.0f);
 
     const uint32_t q0   = bxi->qs[m * 2 + 0];
     const uint32_t q1   = bxi->qs[m * 2 + 1];
@@ -441,14 +441,14 @@ static __global__ void dequantize_block_q2_8_vec(const void * __restrict__ vx, d
 template<typename dst_t>
 static void dequantize_row_q3_8_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int64_t nb = k / QK_Q3_8;
-    const int64_t num_blocks = (nb + 15) / 16;
+    const int64_t num_blocks = (nb + 7) / 8;
     dequantize_block_q3_8_vec<<<num_blocks, 256, 0, stream>>>(vx, y, nb);
 }
 
 template<typename dst_t>
 static void dequantize_row_q2_8_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int64_t nb = k / QK_Q2_8;
-    const int64_t num_blocks = (nb + 15) / 16;
+    const int64_t num_blocks = (nb + 7) / 8;
     dequantize_block_q2_8_vec<<<num_blocks, 256, 0, stream>>>(vx, y, nb);
 }
 

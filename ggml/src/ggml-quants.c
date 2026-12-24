@@ -5902,7 +5902,7 @@ static inline int q3_8_level_idx(float u, const float * th) {
          + (u >= th[4]) + (u >= th[5]) + (u >= th[6]);
 }
 
-static void quantize_q3_8_block(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, block_q3_8 * GGML_RESTRICT dst, int sf_radius) {
+static void quantize_q3_8_half(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, uint8_t * GGML_RESTRICT dst_ue, uint8_t * GGML_RESTRICT dst_sc, uint8_t * GGML_RESTRICT dst_qs, int sf_radius) {
     static const float cb0[8] = {
         -86.0f/127.0f, -53.0f/127.0f, -24.0f/127.0f, 0.0f,
          23.0f/127.0f,  48.0f/127.0f,  81.0f/127.0f, 1.0f
@@ -5993,16 +5993,21 @@ static void quantize_q3_8_block(const float * GGML_RESTRICT w, const float * GGM
         }
     }
 
-    dst->ue4m4 = best_ue;
+    *dst_ue = best_ue;
     for (int m = 0; m < 8; ++m) {
-        dst->scales[m] = (uint8_t) (best_sc[2 * m] | (best_sc[2 * m + 1] << 4));
+        dst_sc[m] = (uint8_t) (best_sc[2 * m] | (best_sc[2 * m + 1] << 4));
     }
     for (int m = 0; m < 16; ++m) {
         uint32_t u = best_u24[m];
-        dst->qs[3 * m + 0] = (uint8_t) (u & 0xFFu);
-        dst->qs[3 * m + 1] = (uint8_t) ((u >> 8) & 0xFFu);
-        dst->qs[3 * m + 2] = (uint8_t) ((u >> 16) & 0xFFu);
+        dst_qs[3 * m + 0] = (uint8_t) (u & 0xFFu);
+        dst_qs[3 * m + 1] = (uint8_t) ((u >> 8) & 0xFFu);
+        dst_qs[3 * m + 2] = (uint8_t) ((u >> 16) & 0xFFu);
     }
+}
+
+static void quantize_q3_8_block(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, block_q3_8 * GGML_RESTRICT dst, int sf_radius) {
+    quantize_q3_8_half(w +   0, imp ? (imp +   0) : NULL, &dst->ue4m4[0], dst->scales + 0, dst->qs +  0, sf_radius);
+    quantize_q3_8_half(w + 128, imp ? (imp + 128) : NULL, &dst->ue4m4[1], dst->scales + 8, dst->qs + 48, sf_radius);
 }
 
 void quantize_row_q3_8_ref(const float * GGML_RESTRICT x, block_q3_8 * GGML_RESTRICT y, int64_t k) {
@@ -6017,18 +6022,21 @@ void dequantize_row_q3_8(const block_q3_8 * GGML_RESTRICT x, float * GGML_RESTRI
     assert(k % QK_Q3_8 == 0);
     const int64_t nb = k / QK_Q3_8;
     for (int64_t i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 127.0f);
         float * yo = y + i * QK_Q3_8;
-        for (int m = 0; m < 16; ++m) {
-            const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
-            const int kv = (int) (sc & 7u);
-            const int8_t * cb = kvalues_q3_8_cb + ((sc & 8u) ? 8 : 0);
-            const float dm = d_super * (float) kv;
-            const uint32_t u = (uint32_t) x[i].qs[3 * m + 0]
-                             | ((uint32_t) x[i].qs[3 * m + 1] << 8)
-                             | ((uint32_t) x[i].qs[3 * m + 2] << 16);
-            for (int j = 0; j < 8; ++j) {
-                yo[m * 8 + j] = dm * (float) cb[(u >> (3 * j)) & 7u];
+        for (int h = 0; h < 2; ++h) {
+            const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4[h]) * (1.0f / 127.0f);
+            for (int lm = 0; lm < 16; ++lm) {
+                const int m = h * 16 + lm;
+                const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
+                const int kv = (int) (sc & 7u);
+                const int8_t * cb = kvalues_q3_8_cb + ((sc & 8u) ? 8 : 0);
+                const float dm = d_super * (float) kv;
+                const uint32_t u = (uint32_t) x[i].qs[3 * m + 0]
+                                 | ((uint32_t) x[i].qs[3 * m + 1] << 8)
+                                 | ((uint32_t) x[i].qs[3 * m + 2] << 16);
+                for (int j = 0; j < 8; ++j) {
+                    yo[m * 8 + j] = dm * (float) cb[(u >> (3 * j)) & 7u];
+                }
             }
         }
     }
@@ -6068,7 +6076,7 @@ size_t quantize_q3_8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return (size_t) nrows * (size_t) nb_row * sizeof(block_q3_8);
 }
 
-static void quantize_q2_8_block(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, block_q2_8 * GGML_RESTRICT dst, int sf_radius) {
+static void quantize_q2_8_half(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, uint8_t * GGML_RESTRICT dst_ue, uint8_t * GGML_RESTRICT dst_sc, uint8_t * GGML_RESTRICT dst_qs, int sf_radius) {
     static const float cb0[4] = { -64.0f/127.0f, 0.0f, 44.0f/127.0f, 1.0f };
     static const float cb1[4] = { -1.0f, -44.0f/127.0f, 0.0f, 64.0f/127.0f };
     static const float th0[3] = { -32.0f/127.0f, 22.0f/127.0f, 85.5f/127.0f };
@@ -6148,15 +6156,20 @@ static void quantize_q2_8_block(const float * GGML_RESTRICT w, const float * GGM
         }
     }
 
-    dst->ue4m4 = best_ue;
+    *dst_ue = best_ue;
     for (int m = 0; m < 8; ++m) {
-        dst->scales[m] = (uint8_t) (best_sc[2 * m] | (best_sc[2 * m + 1] << 4));
+        dst_sc[m] = (uint8_t) (best_sc[2 * m] | (best_sc[2 * m + 1] << 4));
     }
     for (int m = 0; m < 16; ++m) {
         uint16_t u = best_u16[m];
-        dst->qs[2 * m + 0] = (uint8_t) (u & 0xFFu);
-        dst->qs[2 * m + 1] = (uint8_t) ((u >> 8) & 0xFFu);
+        dst_qs[2 * m + 0] = (uint8_t) (u & 0xFFu);
+        dst_qs[2 * m + 1] = (uint8_t) ((u >> 8) & 0xFFu);
     }
+}
+
+static void quantize_q2_8_block(const float * GGML_RESTRICT w, const float * GGML_RESTRICT imp, block_q2_8 * GGML_RESTRICT dst, int sf_radius) {
+    quantize_q2_8_half(w +   0, imp ? (imp +   0) : NULL, &dst->ue4m4[0], dst->scales + 0, dst->qs +  0, sf_radius);
+    quantize_q2_8_half(w + 128, imp ? (imp + 128) : NULL, &dst->ue4m4[1], dst->scales + 8, dst->qs + 32, sf_radius);
 }
 
 void quantize_row_q2_8_ref(const float * GGML_RESTRICT x, block_q2_8 * GGML_RESTRICT y, int64_t k) {
@@ -6171,16 +6184,19 @@ void dequantize_row_q2_8(const block_q2_8 * GGML_RESTRICT x, float * GGML_RESTRI
     assert(k % QK_Q2_8 == 0);
     const int64_t nb = k / QK_Q2_8;
     for (int64_t i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 254.0f);
         float * yo = y + i * QK_Q2_8;
-        for (int m = 0; m < 16; ++m) {
-            const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
-            const int k2 = (int) kscales_q2_8_x2[sc & 7u];
-            const int8_t * cb = kvalues_q2_8_cb + ((sc & 8u) ? 4 : 0);
-            const float dm = d_super * (float) k2;
-            const uint16_t u = (uint16_t) x[i].qs[2 * m + 0] | ((uint16_t) x[i].qs[2 * m + 1] << 8);
-            for (int j = 0; j < 8; ++j) {
-                yo[m * 8 + j] = dm * (float) cb[(u >> (2 * j)) & 3u];
+        for (int h = 0; h < 2; ++h) {
+            const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4[h]) * (1.0f / 254.0f);
+            for (int lm = 0; lm < 16; ++lm) {
+                const int m = h * 16 + lm;
+                const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
+                const int k2 = (int) kscales_q2_8_x2[sc & 7u];
+                const int8_t * cb = kvalues_q2_8_cb + ((sc & 8u) ? 4 : 0);
+                const float dm = d_super * (float) k2;
+                const uint16_t u = (uint16_t) x[i].qs[2 * m + 0] | ((uint16_t) x[i].qs[2 * m + 1] << 8);
+                for (int j = 0; j < 8; ++j) {
+                    yo[m * 8 + j] = dm * (float) cb[(u >> (2 * j)) & 3u];
+                }
             }
         }
     }

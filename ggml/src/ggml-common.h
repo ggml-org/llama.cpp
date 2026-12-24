@@ -215,29 +215,29 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
-// Q3_8: 3-bit 8w micro-block asymmetric quant (57 bytes / 128 weights = 3.5625 bpw)
-// - ue4m4: UE4M4 (bias=13) positive super-block scale
-// - scales[8]: 16 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = INT4 k in 0..7)
-// - qs[48]: 16 micro-blocks x 3 bytes (24b LSB-first = 8 x 3-bit codes)
-#define QK_Q3_8 128
+// Q3_8: 3-bit 8w micro-block asymmetric quant (2x SoA: 114 bytes / 256 weights = 3.5625 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[16]: 32 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = INT4 k in 0..7)
+// - qs[96]: 32 micro-blocks x 3 bytes (24b LSB-first = 8 x 3-bit codes)
+#define QK_Q3_8 256
 typedef struct {
-    uint8_t ue4m4;
+    uint8_t ue4m4[2];
     uint8_t scales[QK_Q3_8 / 16];
     uint8_t qs[(QK_Q3_8 * 3) / 8];
 } block_q3_8;
-static_assert(sizeof(block_q3_8) == 57, "wrong q3_8 block size/padding");
+static_assert(sizeof(block_q3_8) == 114, "wrong q3_8 block size/padding");
 
-// Q2_8: 2-bit 8w micro-block asymmetric quant (41 bytes / 128 weights = 2.5625 bpw)
-// - ue4m4: UE4M4 (bias=13) positive super-block scale
-// - scales[8]: 16 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = E2M1 idx in 0..7)
-// - qs[32]: 16 micro-blocks x 2 bytes (4 x 2-bit codes per byte, LSB-first)
-#define QK_Q2_8 128
+// Q2_8: 2-bit 8w micro-block asymmetric quant (2x SoA: 82 bytes / 256 weights = 2.5625 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[16]: 32 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = E2M1 idx in 0..7)
+// - qs[64]: 32 micro-blocks x 2 bytes (4 x 2-bit codes per byte, LSB-first)
+#define QK_Q2_8 256
 typedef struct {
-    uint8_t ue4m4;
+    uint8_t ue4m4[2];
     uint8_t scales[QK_Q2_8 / 16];
     uint8_t qs[QK_Q2_8 / 4];
 } block_q2_8;
-static_assert(sizeof(block_q2_8) == 41, "wrong q2_8 block size/padding");
+static_assert(sizeof(block_q2_8) == 82, "wrong q2_8 block size/padding");
 
 static const int8_t kvalues_q3_8_cb[16] = {
     -86, -53, -24,   0,  23,  48,  81, 127,

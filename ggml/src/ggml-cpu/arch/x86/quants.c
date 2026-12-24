@@ -4262,12 +4262,15 @@ void ggml_vec_dot_q3_8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 127.0f);
         const uint8_t * qp_blk = x[i].qs;
         const uint8_t * sc_blk = x[i].scales;
-        const block_q8_0 * y_blk = y + i * 4;
+        const block_q8_0 * y_blk = y + i * 8;
+        const float d_super[2] = {
+            ggml_ue4m4_to_fp32(x[i].ue4m4[0]) * (1.0f / 127.0f),
+            ggml_ue4m4_to_fp32(x[i].ue4m4[1]) * (1.0f / 127.0f)
+        };
 
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 8; ++g) {
             const uint8_t * qp = qp_blk + g * 12;
             uint32_t w0, w1, w2;
             memcpy(&w0, qp + 0, 4);
@@ -4307,7 +4310,7 @@ void ggml_vec_dot_q3_8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
             const __m256i p32 = _mm256_madd_epi16(p16, kvec);
 
-            const __m256 d = _mm256_set1_ps(d_super * GGML_CPU_FP16_TO_FP32(yq->d));
+            const __m256 d = _mm256_set1_ps(d_super[g >> 2] * GGML_CPU_FP16_TO_FP32(yq->d));
             acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p32), acc);
         }
     }
@@ -4341,12 +4344,15 @@ void ggml_vec_dot_q2_8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 254.0f);
         const uint8_t * qp_blk = x[i].qs;
         const uint8_t * sc_blk = x[i].scales;
-        const block_q8_0 * y_blk = y + i * 4;
+        const block_q8_0 * y_blk = y + i * 8;
+        const float d_super[2] = {
+            ggml_ue4m4_to_fp32(x[i].ue4m4[0]) * (1.0f / 254.0f),
+            ggml_ue4m4_to_fp32(x[i].ue4m4[1]) * (1.0f / 254.0f)
+        };
 
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 8; ++g) {
             const __m128i q8  = _mm_loadl_epi64((const __m128i *) (qp_blk + g * 8));
             const __m128i t0  = _mm_and_si128(q8, m3_128);
             const __m128i t1  = _mm_and_si128(_mm_srli_epi16(q8, 2), m3_128);
@@ -4378,7 +4384,7 @@ void ggml_vec_dot_q2_8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
             const __m256i p32 = _mm256_madd_epi16(p16, kvec);
 
-            const __m256 d = _mm256_set1_ps(d_super * GGML_CPU_FP16_TO_FP32(yq->d));
+            const __m256 d = _mm256_set1_ps(d_super[g >> 2] * GGML_CPU_FP16_TO_FP32(yq->d));
             acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p32), acc);
         }
     }

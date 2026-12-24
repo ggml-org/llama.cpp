@@ -1295,9 +1295,19 @@ static __device__ __forceinline__ float vec_dot_q3_8_q8_1(
     const block_q3_8 * bq = (const block_q3_8 *) vbq + kbx;
     const block_q8_1 * bq8 = bq8_1 + iqs;
 
-    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4) * (1.0f / 127.0f);
-    const uint32_t sc16 = (uint32_t) bq->scales[iqs * 2 + 0] | ((uint32_t) bq->scales[iqs * 2 + 1] << 8);
+    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4[iqs >> 2]) * (1.0f / 127.0f);
+    const uint32_t sc16 = (uint32_t) (*(const uint16_t *) (bq->scales + iqs * 2));
     const uint8_t * qp_base = bq->qs + iqs * 12;
+
+    const uint32_t w0 = (uint32_t) get_int_b2(qp_base, 0);
+    const uint32_t w1 = (uint32_t) get_int_b2(qp_base, 1);
+    const uint32_t w2 = (uint32_t) get_int_b2(qp_base, 2);
+    const uint32_t u_arr[4] = {
+        w0,
+        (w0 >> 24) | (w1 << 8),
+        (w1 >> 16) | (w2 << 16),
+        w2 >> 8
+    };
 
     int sumi = 0;
 #pragma unroll
@@ -1306,8 +1316,7 @@ static __device__ __forceinline__ float vec_dot_q3_8_q8_1(
         const int      kv   = (int) (sc & 7u);
         const uint32_t flip = sc >> 3;
 
-        const uint8_t * qp  = qp_base + j * 3;
-        const uint32_t u24  = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
+        const uint32_t u24  = u_arr[j];
         const uint32_t u12  = u24 >> 12;
 
         const uint32_t lo   = flip ? 0xE9D0AF81u : 0x00E8CBAAu;
@@ -1334,9 +1343,13 @@ static __device__ __forceinline__ float vec_dot_q2_8_q8_1(
     const block_q2_8 * bq = (const block_q2_8 *) vbq + kbx;
     const block_q8_1 * bq8 = bq8_1 + iqs;
 
-    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4) * (1.0f / 254.0f);
-    const uint32_t sc16 = (uint32_t) bq->scales[iqs * 2 + 0] | ((uint32_t) bq->scales[iqs * 2 + 1] << 8);
+    const float d_super = ggml_cuda_ue4m4_to_fp32(bq->ue4m4[iqs >> 2]) * (1.0f / 254.0f);
+    const uint32_t sc16 = (uint32_t) (*(const uint16_t *) (bq->scales + iqs * 2));
     const uint8_t * qp_base = bq->qs + iqs * 8;
+
+    const uint32_t q_lo = (uint32_t) get_int_b2(qp_base, 0);
+    const uint32_t q_hi = (uint32_t) get_int_b2(qp_base, 1);
+    const uint32_t q16[4] = { q_lo & 0xFFFFu, q_lo >> 16, q_hi & 0xFFFFu, q_hi >> 16 };
 
     int sumi = 0;
 #pragma unroll
@@ -1345,8 +1358,8 @@ static __device__ __forceinline__ float vec_dot_q2_8_q8_1(
         const int      k2   = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
         const uint32_t flip = sc >> 3;
 
-        const uint32_t q0   = qp_base[j * 2 + 0];
-        const uint32_t q1   = qp_base[j * 2 + 1];
+        const uint32_t q0   = q16[j] & 0xFFu;
+        const uint32_t q1   = q16[j] >> 8;
 
         const uint32_t lut  = flip ? 0x4000D481u : 0x7F2C00C0u;
         const uint32_t sel0 = (q0 & 0x03u) | ((q0 & 0x0Cu) << 2) | ((q0 & 0x30u) << 4) | ((q0 & 0xC0u) << 6);

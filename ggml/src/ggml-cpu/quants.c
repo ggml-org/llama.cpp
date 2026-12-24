@@ -1468,13 +1468,15 @@ void ggml_vec_dot_q3_8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     float sumf = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 127.0f);
-        for (int g = 0; g < 4; ++g) {
-            const block_q8_0 * yq = y + i * 4 + g;
-            const float dy = GGML_CPU_FP16_TO_FP32(yq->d);
-            int32_t sumi = 0;
-            for (int sub = 0; sub < 4; ++sub) {
-                const int m = g * 4 + sub;
+        for (int h = 0; h < 2; ++h) {
+            const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4[h]) * (1.0f / 127.0f);
+            for (int lg = 0; lg < 4; ++lg) {
+                const int g = h * 4 + lg;
+                const block_q8_0 * yq = y + i * 8 + g;
+                const float dy = GGML_CPU_FP16_TO_FP32(yq->d);
+                int32_t sumi = 0;
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int m = g * 4 + sub;
                 const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
                 const int kv = (int) (sc & 7u);
                 if (kv == 0) continue;
@@ -1487,9 +1489,10 @@ void ggml_vec_dot_q3_8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
                 for (int j = 0; j < 8; ++j) {
                     dot8 += (int32_t) cb[(u >> (3 * j)) & 7u] * (int32_t) yqs[j];
                 }
-                sumi += kv * dot8;
+                    sumi += kv * dot8;
+                }
+                sumf += (d_super * dy) * (float) sumi;
             }
-            sumf += (d_super * dy) * (float) sumi;
         }
     }
     *s = sumf;
@@ -1506,13 +1509,15 @@ void ggml_vec_dot_q2_8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     float sumf = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
-        const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4) * (1.0f / 254.0f);
-        for (int g = 0; g < 4; ++g) {
-            const block_q8_0 * yq = y + i * 4 + g;
-            const float dy = GGML_CPU_FP16_TO_FP32(yq->d);
-            int32_t sumi = 0;
-            for (int sub = 0; sub < 4; ++sub) {
-                const int m = g * 4 + sub;
+        for (int h = 0; h < 2; ++h) {
+            const float d_super = ggml_ue4m4_to_fp32(x[i].ue4m4[h]) * (1.0f / 254.0f);
+            for (int lg = 0; lg < 4; ++lg) {
+                const int g = h * 4 + lg;
+                const block_q8_0 * yq = y + i * 8 + g;
+                const float dy = GGML_CPU_FP16_TO_FP32(yq->d);
+                int32_t sumi = 0;
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int m = g * 4 + sub;
                 const uint8_t sc = (x[i].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
                 const int k2 = (int) kscales_q2_8_x2[sc & 7u];
                 if (k2 == 0) continue;
@@ -1523,9 +1528,10 @@ void ggml_vec_dot_q2_8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
                 for (int j = 0; j < 8; ++j) {
                     dot8 += (int32_t) cb[(u >> (2 * j)) & 3u] * (int32_t) yqs[j];
                 }
-                sumi += k2 * dot8;
+                    sumi += k2 * dot8;
+                }
+                sumf += (d_super * dy) * (float) sumi;
             }
-            sumf += (d_super * dy) * (float) sumi;
         }
     }
     *s = sumf;
