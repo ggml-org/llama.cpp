@@ -1045,6 +1045,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
+        std::vector<size_t> layer_n_scalar; // per-tensor scales of each layer
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
@@ -1377,6 +1378,7 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
+            GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
             std::vector<group> parts;
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
@@ -1386,8 +1388,11 @@ struct llama_moe_cache::impl {
                 p.scale_rows = g.scale_rows;
                 const int32_t l0 = layer_bounds(i);
                 const int32_t l1 = layer_bounds(i + 1);
-                p.n_scalar = g.n_scalar*(l1 - l0)/n_layers;
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
+                p.layer_n_scalar.assign(g.layer_n_scalar.begin() + l0, g.layer_n_scalar.begin() + l1);
+                for (size_t s : p.layer_n_scalar) {
+                    p.n_scalar += s;
+                }
                 p.n_slots = part_slots[i];
                 p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
@@ -1490,6 +1495,7 @@ struct llama_moe_cache::impl {
             layers[il].phys_il = (int32_t) il;
             owners.push_back({ (int32_t) il, id, experts, scales });
             it->layers.push_back(il);
+            it->layer_n_scalar.push_back(n_scalar);
             it->n_scalar += n_scalar;
             it->host = it->host && std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return ggml_backend_buffer_is_host(t->buffer); });
             for (size_t ip = 0; ip < experts.size(); ++ip) {
