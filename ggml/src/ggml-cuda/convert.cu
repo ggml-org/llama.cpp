@@ -348,8 +348,8 @@ static __global__ void dequantize_block_q3_8_vec(const void * __restrict__ vx, d
     const uint32_t sel0 = (u24 & 7u) | ((u24 & 0x38u) << 1) | ((u24 & 0x1C0u) << 2) | ((u24 & 0xE00u) << 3);
     const uint32_t sel1 = (u12 & 7u) | ((u12 & 0x38u) << 1) | ((u12 & 0x1C0u) << 2) | ((u12 & 0xE00u) << 3);
 
-    const uint32_t p0 = __byte_perm(lo, hi, sel0);
-    const uint32_t p1 = __byte_perm(lo, hi, sel1);
+    const uint32_t p0 = ggml_cuda_byte_perm(lo, hi, sel0);
+    const uint32_t p1 = ggml_cuda_byte_perm(lo, hi, sel1);
 
     const float v0 = dm * (float) (int8_t) (p0 & 0xFFu);
     const float v1 = dm * (float) (int8_t) ((p0 >>  8) & 0xFFu);
@@ -393,7 +393,7 @@ static __global__ void dequantize_block_q2_8_vec(const void * __restrict__ vx, d
     const block_q2_8 * bxi = (const block_q2_8 *) vx + ib;
 
     const uint8_t sc   = (bxi->scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
-    const int     k2   = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
+    const int     k2   = (int) (ggml_cuda_byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
     const int     flip = sc >> 3;
     const float   dm   = ggml_cuda_ue4m4_to_fp32(bxi->ue4m4[m >> 4]) * (float) k2 * (1.0f / 254.0f);
 
@@ -403,8 +403,8 @@ static __global__ void dequantize_block_q2_8_vec(const void * __restrict__ vx, d
     const uint32_t sel0 = (q0 & 0x03u) | ((q0 & 0x0Cu) << 2) | ((q0 & 0x30u) << 4) | ((q0 & 0xC0u) << 6);
     const uint32_t sel1 = (q1 & 0x03u) | ((q1 & 0x0Cu) << 2) | ((q1 & 0x30u) << 4) | ((q1 & 0xC0u) << 6);
 
-    const uint32_t p0 = __byte_perm(lut, lut, sel0);
-    const uint32_t p1 = __byte_perm(lut, lut, sel1);
+    const uint32_t p0 = ggml_cuda_byte_perm(lut, lut, sel0);
+    const uint32_t p1 = ggml_cuda_byte_perm(lut, lut, sel1);
 
     const float v0 = dm * (float) (int8_t) (p0 & 0xFFu);
     const float v1 = dm * (float) (int8_t) ((p0 >>  8) & 0xFFu);

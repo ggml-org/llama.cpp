@@ -1170,10 +1170,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             // Since each i_k only uses bits 0..2:
             //   idx | (idx >> 4) -> [..., (i3<<4)|i2, ..., (i1<<4)|i0] in bytes [3, 2, 1, 0]
             //   __byte_perm(..., 0, 0x0020) extracts bytes 0 and 2 -> 0x0000[i3][i2][i1][i0].
-            const int sel0 = __byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
-            const int sel1 = __byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = __byte_perm(lut_pos, lut_neg, sel0);
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
+            const int sel0 = ggml_cuda_byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
+            const int sel1 = ggml_cuda_byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_cuda_byte_perm(lut_pos, lut_neg, sel0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_cuda_byte_perm(lut_pos, lut_neg, sel1);
 #endif // GGML_USE_HIP
         }
     }
@@ -1281,10 +1281,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             // Since each i_k only uses bits 0..2:
             //   idx | (idx >> 4) -> [..., (i3<<4)|i2, ..., (i1<<4)|i0] in bytes [3, 2, 1, 0]
             //   __byte_perm(..., 0, 0x0020) extracts bytes 0 and 2 -> 0x0000[i3][i2][i1][i0].
-            const int sel0 = __byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
-            const int sel1 = __byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = __byte_perm(lut_pos, lut_neg, sel0);
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
+            const int sel0 = ggml_cuda_byte_perm(idx0 | (idx0 >> 4), 0, 0x0020);
+            const int sel1 = ggml_cuda_byte_perm(idx1 | (idx1 >> 4), 0, 0x0020);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = ggml_cuda_byte_perm(lut_pos, lut_neg, sel0);
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = ggml_cuda_byte_perm(lut_pos, lut_neg, sel1);
 #endif // GGML_USE_HIP
         }
     }
@@ -2164,8 +2164,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint32_t sel0 = (u24 & 7u) | ((u24 & 0x38u) << 1) | ((u24 & 0x1C0u) << 2) | ((u24 & 0xE00u) << 3);
             const uint32_t sel1 = (u12 & 7u) | ((u12 & 0x38u) << 1) | ((u12 & 0x1C0u) << 2) | ((u12 & 0xE00u) << 3);
 
-            dst_qs[sub * 2 + 0] = (int) __byte_perm(lh.x, lh.y, sel0);
-            dst_qs[sub * 2 + 1] = (int) __byte_perm(lh.x, lh.y, sel1);
+            dst_qs[sub * 2 + 0] = (int) ggml_cuda_byte_perm(lh.x, lh.y, sel0);
+            dst_qs[sub * 2 + 1] = (int) ggml_cuda_byte_perm(lh.x, lh.y, sel1);
         }
     }
 }
@@ -2206,7 +2206,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int s2 = (int) ((sc16 >>  8) & 7u);
         const int s3 = (int) ((sc16 >> 12) & 7u);
         const int sc_max = max(max(s0, s1), max(s2, s3));
-        const int k2_max = (int) (__byte_perm(0x03020100u, 0x0C080604u, (uint32_t) sc_max) & 0xFFu);
+        const int k2_max = (int) (ggml_cuda_byte_perm(0x03020100u, 0x0C080604u, (uint32_t) sc_max) & 0xFFu);
 
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i * sram_stride + g + (staggered ? (i / 8) % 4 : 0)] =
@@ -2233,8 +2233,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint32_t sel0 = (q_b0 & 0x03u) | ((q_b0 & 0x0Cu) << 2) | ((q_b0 & 0x30u) << 4) | ((q_b0 & 0xC0u) << 6);
             const uint32_t sel1 = (q_b1 & 0x03u) | ((q_b1 & 0x0Cu) << 2) | ((q_b1 & 0x30u) << 4) | ((q_b1 & 0xC0u) << 6);
 
-            dst_qs[sub * 2 + 0] = (int) __byte_perm(lut, lut, sel0);
-            dst_qs[sub * 2 + 1] = (int) __byte_perm(lut, lut, sel1);
+            dst_qs[sub * 2 + 0] = (int) ggml_cuda_byte_perm(lut, lut, sel0);
+            dst_qs[sub * 2 + 1] = (int) ggml_cuda_byte_perm(lut, lut, sel1);
         }
     }
 }

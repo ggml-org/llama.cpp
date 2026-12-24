@@ -67,7 +67,7 @@ static __device__ __forceinline__ void dequantize_q3_8(const void * vx, const in
 
     const uint32_t lo = flip ? 0xE9D0AF81u : 0x00E8CBAAu;
     const uint32_t hi = flip ? 0x56351800u : 0x7F513017u;
-    const uint32_t pair = __byte_perm(lo, hi, c0 | (c1 << 4));
+    const uint32_t pair = ggml_cuda_byte_perm(lo, hi, c0 | (c1 << 4));
     const float dm = ggml_cuda_ue4m4_to_fp32(x[ib].ue4m4[m >> 4]) * (float) kv * (1.0f / 127.0f);
 
     v.x = dm * (float) (int8_t) (pair & 0xFFu);
@@ -79,7 +79,7 @@ static __device__ __forceinline__ void dequantize_q2_8(const void * vx, const in
     const int m = iqs >> 3;
     const int j = iqs & 7;
     const uint8_t sc = (x[ib].scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
-    const int k2 = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
+    const int k2 = (int) (ggml_cuda_byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
     const int flip = sc >> 3;
 
     const uint8_t b = x[ib].qs[m * 2 + (j >> 2)];
@@ -88,7 +88,7 @@ static __device__ __forceinline__ void dequantize_q2_8(const void * vx, const in
     const uint32_t c1 = (b >> (sh + 2)) & 3u;
 
     const uint32_t lut = flip ? 0x4000D481u : 0x7F2C00C0u;
-    const uint32_t pair = __byte_perm(lut, lut, c0 | (c1 << 4));
+    const uint32_t pair = ggml_cuda_byte_perm(lut, lut, c0 | (c1 << 4));
     const float dm = ggml_cuda_ue4m4_to_fp32(x[ib].ue4m4[m >> 4]) * (float) k2 * (1.0f / 254.0f);
 
     v.x = dm * (float) (int8_t) (pair & 0xFFu);

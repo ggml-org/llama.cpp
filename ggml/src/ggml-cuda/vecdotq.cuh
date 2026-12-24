@@ -1324,8 +1324,8 @@ static __device__ __forceinline__ float vec_dot_q3_8_q8_1(
         const uint32_t sel0 = (u24 & 7u) | ((u24 & 0x38u) << 1) | ((u24 & 0x1C0u) << 2) | ((u24 & 0xE00u) << 3);
         const uint32_t sel1 = (u12 & 7u) | ((u12 & 0x38u) << 1) | ((u12 & 0x1C0u) << 2) | ((u12 & 0xE00u) << 3);
 
-        const int qx = (int) __byte_perm(lo, hi, sel0);
-        const int qy = (int) __byte_perm(lo, hi, sel1);
+        const int qx = (int) ggml_cuda_byte_perm(lo, hi, sel0);
+        const int qy = (int) ggml_cuda_byte_perm(lo, hi, sel1);
         const int u  = get_int_b4(bq8->qs, j * 2 + 0);
         const int v  = get_int_b4(bq8->qs, j * 2 + 1);
 
@@ -1355,7 +1355,7 @@ static __device__ __forceinline__ float vec_dot_q2_8_q8_1(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t sc   = (sc16 >> (4 * j)) & 0x0Fu;
-        const int      k2   = (int) (__byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
+        const int      k2   = (int) (ggml_cuda_byte_perm(0x03020100u, 0x0C080604u, sc & 7u) & 0xFFu);
         const uint32_t flip = sc >> 3;
 
         const uint32_t q0   = q16[j] & 0xFFu;
@@ -1365,8 +1365,8 @@ static __device__ __forceinline__ float vec_dot_q2_8_q8_1(
         const uint32_t sel0 = (q0 & 0x03u) | ((q0 & 0x0Cu) << 2) | ((q0 & 0x30u) << 4) | ((q0 & 0xC0u) << 6);
         const uint32_t sel1 = (q1 & 0x03u) | ((q1 & 0x0Cu) << 2) | ((q1 & 0x30u) << 4) | ((q1 & 0xC0u) << 6);
 
-        const int qx = (int) __byte_perm(lut, lut, sel0);
-        const int qy = (int) __byte_perm(lut, lut, sel1);
+        const int qx = (int) ggml_cuda_byte_perm(lut, lut, sel0);
+        const int qy = (int) ggml_cuda_byte_perm(lut, lut, sel1);
         const int u  = get_int_b4(bq8->qs, j * 2 + 0);
         const int v  = get_int_b4(bq8->qs, j * 2 + 1);
 

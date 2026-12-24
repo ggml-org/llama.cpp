@@ -20,6 +20,15 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #endif // CUDART_VERSION >= 12050
 }
 
+static __device__ __forceinline__ uint32_t ggml_cuda_byte_perm(const uint32_t lo, const uint32_t hi, const uint32_t sel) {
+#ifdef GGML_USE_HIP
+    const uint32_t s = (sel & 0x0Fu) | ((sel & 0xF0u) << 4) | ((sel & 0xF00u) << 8) | ((sel & 0xF000u) << 12);
+    return ggml_hip_perm(hi, lo, s);
+#else
+    return __byte_perm(lo, hi, sel);
+#endif
+}
+
 static __device__ __forceinline__ float ggml_cuda_ue4m4_to_fp32(const uint8_t b) {
     const uint32_t e4 = b >> 4;
     const uint32_t m4 = b & 0x0Fu;
