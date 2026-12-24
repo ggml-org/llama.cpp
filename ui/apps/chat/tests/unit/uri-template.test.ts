@@ -133,6 +133,18 @@ describe('expandTemplate', () => {
 		expect(result).toBe('http://example.com?q=search%20term&sort=descending');
 	});
 
+	it('keeps parameter names aligned when leading or middle query variables are empty', () => {
+		expect(expandTemplate('http://x{?a,b,c}', { a: '', b: '2', c: '3' })).toBe('http://x?b=2&c=3');
+		expect(expandTemplate('http://x{?a,b,c}', { a: '1', b: '', c: '3' })).toBe('http://x?a=1&c=3');
+		expect(expandTemplate('http://x{?a,b,c}', { c: '3' })).toBe('http://x?c=3');
+	});
+
+	it('keeps parameter names aligned for path and form-continuation parameters with empty variables', () => {
+		expect(expandTemplate('http://x{;a,b,c}', { a: '', b: '2', c: '3' })).toBe('http://x;b=2;c=3');
+		expect(expandTemplate('http://x{;a,b,c}', { a: '1', b: '', c: '3' })).toBe('http://x;a=1;c=3');
+		expect(expandTemplate('http://x?k=0{&a,b,c}', { a: '', b: '2' })).toBe('http://x?k=0&b=2');
+	});
+
 	it('keeps static parts unchanged', () => {
 		const result = expandTemplate('http://example.com/static', {});
 
