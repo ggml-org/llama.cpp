@@ -361,6 +361,7 @@ class MiniCPMO5_5TextModel(Qwen3_5TextModel):
         # tokenizer_config.json names a remote-code MiniCPMOTokenizerFast class that only wraps
         # Qwen2TokenizerFast; the bundled tokenizer.json carries the full vocab, so load it directly
         tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / "tokenizer.json"))
+        assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
 
