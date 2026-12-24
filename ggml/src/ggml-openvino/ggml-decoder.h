@@ -36,6 +36,8 @@ struct ModelParams {
     bool has_rs_rollback = false;
     bool mixed_rope_params = false;
     bool is_cacheless_attn = false;
+    // rows of the last node of a cacheless graph: with pooling, the length of the pooling index (cls)
+    int cacheless_output_rows = -1;
     bool is_dynamic_vision = false;
     // the graph writes a transposed V cache (`-fa off`: one value element per row, tokens along the row)
     bool v_trans = false;
@@ -75,7 +77,8 @@ struct ModelParams {
 
     bool can_reuse_statically(const ModelParams & other) const {
         return same_rope_params(other) && ctx == other.ctx && n_rs_slots == other.n_rs_slots &&
-               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers;
+               has_rs_rollback == other.has_rs_rollback && swa_layers == other.swa_layers &&
+               cacheless_output_rows == other.cacheless_output_rows;
     }
 
     bool kv_buffer_changed(const ModelParams & other) const { return kv_buffer_ctx_id != other.kv_buffer_ctx_id; }
