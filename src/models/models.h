@@ -1774,17 +1774,53 @@ struct llama_model_nemochonk : public llama_model_base {
     using llama_model_base::llama_model_base;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return loop_enabled ? 16u * std::max<uint32_t>(2u, n_loops) : 16u; }
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
+    struct linear {
+        ggml_tensor * weight = nullptr;
+        ggml_tensor * bias   = nullptr;
+    };
+    struct conditioning {
+        linear        gamma, beta, gate, adapter_gate;
+        ggml_tensor * adapter_down = nullptr;
+        ggml_tensor * adapter_up   = nullptr;
+    };
+
+    bool     loop_enabled = false;
+    bool     last_loop_kv = false;
+    bool     input_mixing = true;
+    uint32_t n_phys_trunk = 0;
+    uint32_t n_slot_trunk = 0;
+    uint32_t n_input      = 0;
+    uint32_t n_recurrent  = 0;
+    uint32_t n_output     = 0;
+    uint32_t n_loops      = 1;
+    uint32_t n_cond       = 256;
+    uint32_t max_loops    = 4;
+    uint32_t adapter_rank = 0;
+
+    int layer_phys(int il) const {
+        return il < (int) n_phys_trunk ? il : (int) (n_input + (il - n_phys_trunk) % n_recurrent);
+    }
+
+    linear        cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
+    ggml_tensor * entry_norm  = nullptr;
+    ggml_tensor * state_alpha = nullptr;
+    std::vector<conditioning> cond;
+
     struct graph : public llm_build_delta_net_base {
-        graph(const llm_graph_params & params);
+        const llama_model_nemochonk & nmodel;
+        graph(const llama_model_nemochonk & nmodel, const llm_graph_params & params);
+        ggml_tensor * build_linear(const linear & l, ggml_tensor * cur);
+        ggml_tensor * build_condition(float progress, float budget);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int cache_il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
-        // the cells picked by the indexer, nullptr while the whole cache fits in top_k
-        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int cache_il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };
