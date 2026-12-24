@@ -4,9 +4,9 @@ Only the text and vision parts of MiniCPM-o 5.5 are supported for now; the audio
 
 ### Prepare models and code
 
-Download [MiniCPM-o-5.5](https://huggingface.co/openbmb/MiniCPM-o-5.5) PyTorch model from huggingface to "MiniCPM-o-5.5" folder.
+Download [MiniCPM-o-5_5](https://huggingface.co/openbmb/MiniCPM-o-5_5) PyTorch model from huggingface to "MiniCPM-o-5_5" folder.
 
-The language model is a Qwen3.5 MoE tower stored under `llm.*`; the vision tower is the same stack as MiniCPM-V 4.6/4.7: a SigLIP encoder, a window-attention `vit_merger` inserted at layer 6 and a final `DownsampleMLP` merger. In the checkpoint `config.json` the architecture is `MiniCPMO5_5ForConditionalGeneration`, with `vision_config` describing the SigLIP tower and `preprocessor_config.json` carrying `scale_resolution` and `max_slice_nums`.
+The language model is a Qwen3.5 MoE tower stored under `llm.*`; the vision tower is the same stack as MiniCPM-V 4.6/4.7: a SigLIP encoder, a window-attention `vit_merger` inserted at layer 6 and a final `DownsampleMLP` merger. In the checkpoint `config.json` the architecture is `MiniCPMO`, with `vision_config` describing the SigLIP tower and `preprocessor_config.json` carrying `scale_resolution` and `max_slice_nums`.
 
 ### Build llama.cpp
 
@@ -31,13 +31,13 @@ MiniCPM-o 5.5 is converted directly through `convert_hf_to_gguf.py`. The same sc
 
 ```bash
 # language model
-python ./convert_hf_to_gguf.py ../MiniCPM-o-5.5 --outfile ../MiniCPM-o-5.5/ggml-model-f16.gguf
+python ./convert_hf_to_gguf.py ../MiniCPM-o-5_5 --outfile ../MiniCPM-o-5_5/ggml-model-f16.gguf
 
 # multimodal projector (vision tower + window-attention vit_merger + DownsampleMLP merger)
-python ./convert_hf_to_gguf.py ../MiniCPM-o-5.5 --mmproj --outfile ../MiniCPM-o-5.5/mmproj-model-f16.gguf
+python ./convert_hf_to_gguf.py ../MiniCPM-o-5_5 --mmproj --outfile ../MiniCPM-o-5_5/mmproj-model-f16.gguf
 
 # optional: quantize to Q4_K_M
-./build/bin/llama-quantize ../MiniCPM-o-5.5/ggml-model-f16.gguf ../MiniCPM-o-5.5/ggml-model-Q4_K_M.gguf Q4_K_M
+./build/bin/llama-quantize ../MiniCPM-o-5_5/ggml-model-f16.gguf ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf Q4_K_M
 ```
 
 The default projector merges 16x (4x4 patches into one token). To keep 4x more visual tokens, copy the model dir and set `"downsample_mode": "4x"` in the copy's `preprocessor_config.json` before running the `--mmproj` conversion; the loader reads `clip.vision.projector.scale_factor` to pick the graph.
@@ -49,10 +49,10 @@ The canvas layout keeps the KV cache position in slot t and puts the image time 
 Inference on Linux or Mac
 ```bash
 # run in single-turn mode
-./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5.5/ggml-model-f16.gguf --mmproj ../MiniCPM-o-5.5/mmproj-model-f16.gguf -c 4096 --jinja --image xx.jpg -p "What is in the image?"
+./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5_5/ggml-model-f16.gguf --mmproj ../MiniCPM-o-5_5/mmproj-model-f16.gguf -c 4096 --jinja --image xx.jpg -p "What is in the image?"
 
 # run in conversation mode
-./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5.5/ggml-model-Q4_K_M.gguf --mmproj ../MiniCPM-o-5.5/mmproj-model-f16.gguf --jinja
+./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf --mmproj ../MiniCPM-o-5_5/mmproj-model-f16.gguf --jinja
 ```
 
 The chat template disables thinking by default. Pass `--chat-template-kwargs '{"enable_thinking": true}'` to turn it on.

@@ -346,8 +346,8 @@ class MiniCPMOCR1_0VisionModel(MiniCPMV4_6VisionModel):
 
 # MiniCPM-o 5.5 shares the v4.7 stack: Qwen3.5 MoE under `llm.`, the same SigLIP + vit_merger + merger vision tower, and the 4.7 canvas layout.
 
-@ModelBase.register("MiniCPMO5_5ForConditionalGeneration")
-@ModelBase.example("openbmb/MiniCPM-o-5.5")
+@ModelBase.register("MiniCPMO")
+@ModelBase.example("openbmb/MiniCPM-o-5_5")
 class MiniCPMO5_5TextModel(Qwen3_5TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
     no_mtp = True  # the checkpoint has no MTP weights
@@ -376,8 +376,8 @@ class MiniCPMO5_5TextModel(Qwen3_5TextModel):
         return super().filter_tensors((name[len("llm."):], gen))
 
 
-@ModelBase.register("MiniCPMO5_5ForConditionalGeneration")
-@ModelBase.example("openbmb/MiniCPM-o-5.5")
+@ModelBase.register("MiniCPMO")
+@ModelBase.example("openbmb/MiniCPM-o-5_5")
 class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
     projector_type = gguf.VisionProjectorType.MINICPMO5_5
     default_scale_resolution = 448
