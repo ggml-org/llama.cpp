@@ -1376,7 +1376,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -1385,6 +1385,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_OUT_PROD:
+            return { sizeof(vk_op_binary_push_constants), 3 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:

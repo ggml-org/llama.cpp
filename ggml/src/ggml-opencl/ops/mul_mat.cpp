@@ -6327,8 +6327,9 @@ static void ggml_cl_fwht(ggml_backend_t backend, const ggml_tensor * src, ggml_t
     const cl_ulong offset_src = extra_src->offset + src->view_offs;
     const cl_ulong offset_dst = extra_dst->offset + dst->view_offs;
 
-    const cl_ulong ne1 = src->ne[1];
-    const cl_ulong ne2 = src->ne[2];
+    GGML_ASSERT(ggml_nrows(src) <= UINT32_MAX); // the kernel indexes rows with 32-bit math
+    const cl_uint  ne1 = src->ne[1];
+    const cl_uint  ne2 = src->ne[2];
     const cl_ulong nb1 = src->nb[1];
     const cl_ulong nb2 = src->nb[2];
     const cl_ulong nb3 = src->nb[3];
@@ -6345,8 +6346,8 @@ static void ggml_cl_fwht(ggml_backend_t backend, const ggml_tensor * src, ggml_t
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra_dst->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset_dst));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(int),      &n));
-    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &ne1));
-    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &ne2));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_uint),  &ne1));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_uint),  &ne2));
     CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &nb1));
     CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &nb2));
     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb3));

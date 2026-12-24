@@ -8,6 +8,7 @@
 // and bypasses the dequant path entirely. Quants follow their ggml block sizes.
 #define fa_block_elems(ty) (                        \
     (ty) == GGML_TYPE_F32    ? 4u :                 \
+    (ty) == GGML_TYPE_F8_E4M3 ? 4u :                \
     (ty) == GGML_TYPE_Q4_0   ? uint(QUANT_K_Q4_0) : \
     (ty) == GGML_TYPE_Q4_1   ? uint(QUANT_K_Q4_1) : \
     (ty) == GGML_TYPE_Q5_0   ? uint(QUANT_K_Q5_0) : \

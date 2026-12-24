@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -532,6 +533,7 @@ struct ggml_backend_opencl_context {
     // argmax and argsort are loaded in supports_op; argsort availability depends on the compiled kernel's workgroup limit.
     bool kernels_loaded_argmax = false;
     bool kernels_loaded_argsort = false;
+    bool kernels_loaded_pad = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
@@ -590,6 +592,12 @@ struct ggml_backend_opencl_context {
     bool adreno_has_large_buffer;
     bool fa_coopmat_possible = false;
     bool adreno_use_large_buffer;
+#if GGML_OPENCL_TARGET_VERSION >= 210
+    decltype(&clGetKernelSubGroupInfo) get_kernel_sub_group_info = nullptr;
+#endif
+#if GGML_OPENCL_TARGET_VERSION >= 300
+    decltype(&clCreateBufferWithProperties) create_buffer_with_properties = nullptr;
+#endif
     bool adreno_use_bin_kernels;
     get_adreno_bin_kernel_func_t get_adreno_bin_kernel_func = nullptr;
     ggml_cl_compiler_version adreno_cl_compiler_version;
@@ -612,10 +620,6 @@ struct ggml_backend_opencl_context {
 
     cl_context context;
     cl_command_queue queue;
-
-    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialized = false;
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
@@ -761,6 +765,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_solve_tri_kernels solve_tri = {};
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -976,6 +981,8 @@ struct ggml_backend_opencl_context {
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
                 relu.kernel_leaky_relu,
+                col2im_1d.kernel_f32,
+                col2im_1d.kernel_f16,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -1068,6 +1075,18 @@ struct ggml_backend_opencl_context {
 #endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
@@ -2558,13 +2577,10 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(
-        cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, bool fatal,
-        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
-        const std::string & compile_opts, bool fatal = true);
+        const std::string & compile_opts, bool fatal = true,
+        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 // Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
 // use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
 // the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and

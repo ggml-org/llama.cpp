@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from glob import glob
 from typing import Any, Optional, Union
 
@@ -66,6 +66,9 @@ LLAMA_BENCH_KEY_PROPERTIES = [
     "load_mode", "no_kv_offload", "split_mode", "main_gpu", "tensor_split", "flash_attn", "n_prompt", "n_gen", "n_depth",
     "fit_target", "fit_min_ctx"
 ]
+
+# Properties that can be passed to --show for llama-bench, the test itself (n_prompt, n_gen, n_depth) is always shown:
+LLAMA_BENCH_SHOW_PROPERTIES = [p for p in LLAMA_BENCH_KEY_PROPERTIES if p not in ["n_prompt", "n_gen", "n_depth"]]
 
 # Properties by which to differentiate results per commit for test-backend-ops:
 TEST_BACKEND_OPS_KEY_PROPERTIES = [
@@ -165,7 +168,7 @@ help_s = (
     "Columns to add to the table. "
     "Accepts a comma-separated list of values. "
     f"Legal values for test-backend-ops: {', '.join(TEST_BACKEND_OPS_KEY_PROPERTIES)}. "
-    f"Legal values for llama-bench: {', '.join(LLAMA_BENCH_KEY_PROPERTIES[:-3])}. "
+    f"Legal values for llama-bench: {', '.join(LLAMA_BENCH_SHOW_PROPERTIES)}. "
     "Defaults to model name (model_type) and CPU and/or GPU name (cpu_info, gpu_info) "
     "plus any column where not all data points are the same. "
     "If the columns are manually specified, then the results for each unique combination of the "
@@ -237,6 +240,14 @@ class LlamaBenchData:
 
     def _builds_init(self):
         self.build_len = self.build_len_min
+
+    @staticmethod
+    def detect_tool(keys: Iterable[str]) -> str:
+        """Helper method that determines the tool from the keys of a data entry."""
+        # Only test-backend-ops data has fields that llama-bench does not know
+        if set(keys) & (set(TEST_BACKEND_OPS_DB_FIELDS) - set(LLAMA_BENCH_DB_FIELDS)):
+            return "test-backend-ops"
+        return "llama-bench"
 
     def _check_keys(self, keys: set) -> Optional[set]:
         """Private helper method that checks against required data keys and returns missing ones."""
@@ -455,7 +466,11 @@ class LlamaBenchDataSQLite3File(LlamaBenchDataSQLite3):
 
 
 class LlamaBenchDataJSONL(LlamaBenchDataSQLite3):
-    def __init__(self, data_file: str, tool: str = "llama-bench"):
+    def __init__(self, data_file: str, tool: Optional[str] = None):
+        if tool is None:
+            with open(data_file, "r", encoding="utf-8") as fp:
+                tool = self.detect_tool(json.loads(next(fp, "{}")).keys())
+
         super().__init__(tool)
 
         # Get the appropriate field list based on tool
@@ -490,7 +505,11 @@ class LlamaBenchDataJSONL(LlamaBenchDataSQLite3):
 
 
 class LlamaBenchDataJSON(LlamaBenchDataSQLite3):
-    def __init__(self, data_files: list[str], tool: str = "llama-bench"):
+    def __init__(self, data_files: list[str], tool: Optional[str] = None):
+        if tool is None:
+            with open(data_files[0], "r", encoding="utf-8") as fp:
+                tool = self.detect_tool(next(iter(json.load(fp)), {}).keys())
+
         super().__init__(tool)
 
         # Get the appropriate field list based on tool
@@ -528,7 +547,11 @@ class LlamaBenchDataJSON(LlamaBenchDataSQLite3):
 
 
 class LlamaBenchDataCSV(LlamaBenchDataSQLite3):
-    def __init__(self, data_files: list[str], tool: str = "llama-bench"):
+    def __init__(self, data_files: list[str], tool: Optional[str] = None):
+        if tool is None:
+            with open(data_files[0], "r", encoding="utf-8") as fp:
+                tool = self.detect_tool(csv.DictReader(fp).fieldnames or [])
+
         super().__init__(tool)
 
         # Get the appropriate field list based on tool
@@ -745,7 +768,7 @@ if known_args.show is not None:
     show = known_args.show.split(",")
     unknown_cols = []
     for prop in show:
-        valid_props = key_properties if tool == "test-backend-ops" else key_properties[:-3]  # Exclude n_prompt, n_gen, n_depth for llama-bench
+        valid_props = key_properties if tool == "test-backend-ops" else LLAMA_BENCH_SHOW_PROPERTIES
         if prop not in valid_props:
             unknown_cols.append(prop)
     if unknown_cols:

@@ -198,6 +198,61 @@ describe('MCP OAuth sign-in', () => {
 		unsubscribe();
 	});
 
+	it('asks for the scopes the server lists', async () => {
+		stubBrowser(fixture);
+
+		expect((await startSignIn()).searchParams.get('scope')).toBe('mcp');
+	});
+
+	it('asks the Hugging Face MCP server for less than it lists', async () => {
+		const hub = 'https://huggingface.co';
+		const metadata: Record<string, unknown> = {
+			[`${hub}/.well-known/oauth-authorization-server`]: {
+				authorization_endpoint: `${hub}/oauth/authorize`,
+				code_challenge_methods_supported: ['S256'],
+				issuer: hub,
+				registration_endpoint: `${hub}/oauth/register`,
+				response_types_supported: ['code'],
+				token_endpoint: `${hub}/oauth/token`
+			},
+			[`${hub}/.well-known/oauth-protected-resource/mcp`]: {
+				authorization_servers: [hub],
+				resource: `${hub}/mcp`,
+				scopes_supported: [
+					'openid',
+					'profile',
+					'read-mcp',
+					'contribute-repos',
+					'write-repos',
+					'jobs'
+				]
+			}
+		};
+
+		let registered: { scope?: string } = {};
+
+		stubBrowser({
+			...fixture,
+			handle: async (request) => {
+				if (request.url === `${hub}/oauth/register`) {
+					registered = await request.json();
+
+					return Response.json({ ...registered, client_id: 'hub-client' }, { status: 201 });
+				}
+
+				const body = metadata[request.url];
+
+				return body ? Response.json(body) : new Response('{}', { status: 404 });
+			}
+		});
+
+		const scope = 'openid profile contribute-repos read-mcp';
+		const authorizationUrl = await startSignIn({ ...CONFIG, url: `${hub}/mcp?login` });
+
+		expect(authorizationUrl.searchParams.get('scope')).toBe(scope);
+		expect(registered.scope).toBe(scope);
+	});
+
 	it('refreshes an expired token on its own', async () => {
 		stubBrowser(fixture);
 		await signIn(fixture);
