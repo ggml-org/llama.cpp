@@ -424,7 +424,7 @@ std::string var_to_str(ggml_op_pool pool) {
     }
 }
 
-std::string var_to_str(ggml_scale_mode mode) {
+std::string scale_mode_to_str(uint32_t mode) {
     std::string str;
     switch (mode & 0xFF) {
         case GGML_SCALE_MODE_NEAREST:  str = "nearest"; break;

@@ -2597,15 +2597,17 @@ struct test_upscale : public test_case {
     const std::array<int64_t, 4> ne;
     const int32_t scale_factor;
     const bool transpose;
-    const ggml_scale_mode mode;
+    const uint32_t mode;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne, scale_factor, mode, transpose);
+        return VARS_TO_STR3(type, ne, scale_factor)
+            + ",mode=" + scale_mode_to_str(mode)
+            + "," + VAR_TO_STR(transpose);
     }
 
     test_upscale(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {512, 512, 3, 1},
-            int32_t scale_factor = 2, ggml_scale_mode mode = GGML_SCALE_MODE_NEAREST, bool transpose = false)
+            int32_t scale_factor = 2, uint32_t mode = GGML_SCALE_MODE_NEAREST, bool transpose = false)
         : type(type), ne(ne), scale_factor(scale_factor), transpose(transpose), mode(mode) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2617,7 +2619,20 @@ struct test_upscale : public test_case {
             ggml_set_name(a, "a_transposed");
         }
 
-        ggml_tensor * out = ggml_upscale(ctx, a, scale_factor, mode);
+        ggml_tensor * out;
+
+        if (mode & ~0xFFu) {
+            out = ggml_interpolate(ctx, a,
+                    a->ne[0] * scale_factor,
+                    a->ne[1] * scale_factor,
+                    a->ne[2],
+                    a->ne[3],
+                    mode);
+        } else {
+            GGML_ASSERT(mode < GGML_SCALE_MODE_COUNT);
+            out = ggml_upscale(ctx, a, scale_factor, static_cast<ggml_scale_mode>(mode));
+        }
+
         ggml_set_name(out, "out");
 
         return out;
@@ -2629,12 +2644,13 @@ struct test_interpolate : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const std::array<int64_t, 4> ne_tgt;
-    const ggml_scale_mode mode = GGML_SCALE_MODE_NEAREST;
+    const uint32_t mode = GGML_SCALE_MODE_NEAREST;
     const std::array<int64_t, 4> permute;
     bool _use_permute;
 
     std::string vars() override {
-        std::string v = VARS_TO_STR4(type, ne, ne_tgt, mode);
+        std::string v = VARS_TO_STR3(type, ne, ne_tgt)
+            + ",mode=" + scale_mode_to_str(mode);
         if (_use_permute) v += "," + VAR_TO_STR(permute);
         return v;
     }
@@ -2642,7 +2658,7 @@ struct test_interpolate : public test_case {
     test_interpolate(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne      = {2, 5,  7, 11},
             std::array<int64_t, 4> ne_tgt  = {5, 7, 11, 13},
-            ggml_scale_mode mode           = GGML_SCALE_MODE_NEAREST,
+            uint32_t mode                  = GGML_SCALE_MODE_NEAREST,
             std::array<int64_t, 4> permute = {0, 0, 0, 0})
         : type(type), ne(ne), ne_tgt(ne_tgt), mode(mode), permute(permute),
           _use_permute(permute[0] + permute[1] + permute[2] + permute[3] > 0) {}
@@ -4778,17 +4794,23 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     //    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {i, 2, 1, 3}, rand() % i + 1));
     //}
 
-    for (ggml_scale_mode mode : {GGML_SCALE_MODE_NEAREST, GGML_SCALE_MODE_BILINEAR, GGML_SCALE_MODE_BICUBIC, ggml_scale_mode(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)}) {
+    for (uint32_t mode : {
+            uint32_t(GGML_SCALE_MODE_NEAREST),
+            uint32_t(GGML_SCALE_MODE_BILINEAR),
+            uint32_t(GGML_SCALE_MODE_BICUBIC),
+            uint32_t(GGML_SCALE_MODE_BILINEAR) | uint32_t(GGML_SCALE_FLAG_ANTIALIAS)}) {
         test_cases.emplace_back(new test_upscale(GGML_TYPE_F32, {512, 512, 3, 2}, 2, mode));
         test_cases.emplace_back(new test_upscale(GGML_TYPE_F32, {512, 512, 3, 2}, 2, mode, true));
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {2, 5,  7, 11}, {5, 7, 11, 13}, mode));
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {5, 7, 11, 13}, {2, 5,  7, 11}, mode));
     }
     for (ggml_scale_mode mode : {GGML_SCALE_MODE_BILINEAR, GGML_SCALE_MODE_BICUBIC}) {
-        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {2, 5, 7, 11}, {5, 7, 11, 13}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS)));
-        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {1, 4, 3, 2}, {2, 8, 3, 2}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS)));
-        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {4, 1, 3, 2}, {1, 1, 3, 2}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS)));
-        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {64, 48, 48, 1}, {156, 104, 64, 1}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS), {2, 0, 1, 3}));
+        const uint32_t mode_flags = uint32_t(mode) | uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS);
+
+        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {2, 5, 7, 11}, {5, 7, 11, 13}, mode_flags));
+        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {1, 4, 3, 2}, {2, 8, 3, 2}, mode_flags));
+        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {4, 1, 3, 2}, {1, 1, 3, 2}, mode_flags));
+        test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {64, 48, 48, 1}, {156, 104, 64, 1}, mode_flags, {2, 0, 1, 3}));
     }
 
     test_cases.emplace_back(new test_sum());

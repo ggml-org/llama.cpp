@@ -43,8 +43,9 @@ std::string var_to_str(const std::string & x);
 std::string var_to_str(ggml_type type);
 std::string var_to_str(ggml_prec prec);
 std::string var_to_str(ggml_op_pool pool);
-std::string var_to_str(ggml_scale_mode mode);
 std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int32_t)> & params);
+
+std::string scale_mode_to_str(uint32_t mode);
 
 template<typename T>
 static inline std::string var_to_str(const T & x) {
