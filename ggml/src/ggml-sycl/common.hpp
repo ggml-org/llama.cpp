@@ -481,6 +481,9 @@ void ggml_sycl_free_device(void *ptr, sycl::queue &q);
 
 void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> streams={});
 
+// dst[i] = sum of row i of x, x is contiguous
+void sum_rows_f32_sycl(const float * x, float * dst, const int ncols, const int nrows, queue_ptr stream);
+
 struct mmid_row_mapping {
     int32_t i1;
     int32_t i2;
