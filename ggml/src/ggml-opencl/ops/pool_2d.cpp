@@ -55,7 +55,11 @@ void ggml_cl_pool_2d(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_int),   &is_avg));
 
     const size_t local_x = std::min<size_t>(64, dst_w);
-    size_t local_work_size[]  = { local_x, 1, 1 };
+    size_t local_y = std::max<size_t>(1, 64 / local_x);
+    while (dst->ne[1] % local_y != 0) {
+        local_y--;
+    }
+    size_t local_work_size[]  = { local_x, local_y, 1 };
     size_t global_work_size[] = { ((size_t) dst_w + local_x - 1) / local_x * local_x, (size_t) dst->ne[1], (size_t) (dst->ne[2] * dst->ne[3]) };
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }

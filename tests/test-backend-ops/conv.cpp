@@ -557,6 +557,8 @@ struct test_conv_3d : public test_case {
 void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {36, 36, 64, 2}, 3, 3, 3, 3, 0, 0));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {21, 15, 2, 1}, 3, 3, 3, 3, 0, 0));
     test_cases.emplace_back(new test_pool2d_masked_view());
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
 
