@@ -1026,7 +1026,6 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_type_t buft;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
-        size_t alloc_limit = SIZE_MAX; // largest single allocation, see probe_alloc_limit
 
         // banks and their views
         ggml_context_ptr ctx;
@@ -1219,171 +1218,158 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    // SIZE_MAX if limit_size is within the max allocation size reported by the buffer type (no limit),
-    // otherwise the largest single allocation of the device that is not larger than limit_size and not larger than 4 GiB
-    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
-    // only Vulkan devices are probed, the other devices use the max size reported by the buffer type
-    // the result is cached for the process per buffer type (the buffer types of the backends live as long as the process),
-    // together with the limit it was probed with: a later call with a larger limit_size only probes the new larger sizes
-    // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
+    // returns true if one allocation of size bytes fits
+    // sizes <= max_size are packed into shared buffers by ggml_backend_buft_alloc_buffer_n_default and never probed
+    // only Vulkan devices are probed; probed results are cached per buffer type as [max_ok, min_fail)
+    // TODO: replace probe_fits with ggml_backend_buft_get_max_alloc_size needs ggml interface change
     //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
-    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
+    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size) {
         const size_t max_size = ggml_backend_buft_get_max_size(buft);
-        if (limit_size <= max_size) {
-            return SIZE_MAX; // the banks fit in one allocation of the reported max size
+        if (size <= max_size) {
+            return true;
         }
 
         static std::mutex mutex;
-        struct probe_result {
-            size_t res;   // largest allocation known to succeed
-            size_t limit; // all sizes above res up to limit were probed (or not probed at all for non-Vulkan devices)
+        struct probe_state {
+            size_t max_ok;   // largest allocation known to succeed
+            size_t min_fail; // smallest allocation known to fail
         };
-        static std::unordered_map<ggml_backend_buffer_type_t, probe_result> alloc_limit;
+        static std::unordered_map<ggml_backend_buffer_type_t, probe_state> states;
 
         std::lock_guard<std::mutex> lock(mutex);
 
-        const auto it_cached = alloc_limit.find(buft);
-        if (it_cached != alloc_limit.end() && it_cached->second.limit == SIZE_MAX) {
-            return it_cached->second.res;
+        auto it = states.find(buft);
+        if (it == states.end()) {
+            const char * env_disable_probe = getenv("LLAMA_MOE_CACHE_DISABLE_MEMORY_PROBE_ALLOC");
+            const bool disable_probe = env_disable_probe != nullptr && atoi(env_disable_probe) != 0;
+
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            const bool can_probe = reg != nullptr && !disable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
+
+            const size_t alignment = ggml_backend_buft_get_alignment(buft);
+            const uint64_t gib = (uint64_t) 1 << 30;
+            const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
+
+            // sizes > max_probe (or > max_size when probing is disabled) fail without allocating
+            const size_t limit = can_probe ? max_probe : max_size;
+            const size_t min_fail = limit < SIZE_MAX ? limit + 1 : SIZE_MAX;
+            it = states.emplace(buft, probe_state { max_size, min_fail }).first;
         }
 
-        auto probe = [&](size_t size) {
-            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
-            if (buf == nullptr) {
-                return false;
-            }
-            ggml_backend_buffer_free(buf);
+        probe_state & st = it->second;
+        if (size <= st.max_ok) {
             return true;
-        };
+        }
+        if (size >= st.min_fail) {
+            return false;
+        }
 
-        const char * env_disable_probe = getenv("LLAMA_MOE_CACHE_DISABLE_MEMORY_PROBE_ALLOC");
-        const bool disable_probe  = env_disable_probe != nullptr && atoi(env_disable_probe) != 0;
-
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+        const bool ok = buf != nullptr;
+        if (ok) {
+            ggml_backend_buffer_free(buf);
+            st.max_ok = size;
+        } else {
+            st.min_fail = size;
+        }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (reg == nullptr || disable_probe || ggml_backend_reg_name(reg) != std::string("Vulkan")) {
-            alloc_limit[buft] = { max_size, SIZE_MAX };
-            return max_size;
-        }
+        LLAMA_LOG_INFO("%s: %s: probe allocation size %.2f MiB %s\n", __func__,
+            ggml_backend_dev_name(dev), size/1024.0/1024.0, ok ? "ok" : "failed");
+        return ok;
+    }
 
-        const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        const uint64_t gib = (uint64_t) 1 << 30;
-        // the probed sizes never exceed limit_size and the 4 GiB limit, aligned down to the alignment
-        uint64_t limit = std::min<uint64_t>({ (uint64_t) limit_size, 4*gib - alignment, (uint64_t) SIZE_MAX });
-        limit -= limit % alignment;
-
-        probe_result cached = { max_size, max_size };
-        if (it_cached != alloc_limit.end()) {
-            if (it_cached->second.limit >= limit) {
-                return it_cached->second.res;
-            }
-            cached = it_cached->second;
-        }
-
-        // the limit itself and then the sizes just under the GiB boundaries below it are tried until an allocation succeeds
-        // (e.g. with max_size = 1 GiB and limit_size >= 4 GiB: 4, 3 and 2 GiB), the sizes up to the previously probed
-        // limit and up to max_size are known and not tried again
-        const uint64_t known = std::max<uint64_t>(cached.limit, max_size);
-        size_t res = cached.res;
-        std::vector<uint64_t> sizes = { limit };
-        for (uint64_t n_gib = 3; n_gib >= 1; --n_gib) {
-            const uint64_t size = n_gib*gib - alignment;
-            if (size < limit) {
-                sizes.push_back(size);
+    // padded size of the largest bank tensor for a group with n_slots live slots, matching ggml_backend_buft_alloc_buffer_n_plan
+    static size_t group_max_bank(const group & g, int32_t n_slots, size_t alignment, int32_t n_zero) {
+        size_t res = 0;
+        const size_t total_slots = (size_t) n_slots + n_zero + 1;
+        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+            res = std::max(res, GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
+            for (int64_t rows : g.scale_rows[ip]) {
+                if (rows > 0) {
+                    res = std::max(res, GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
+                }
             }
         }
-        for (const uint64_t size : sizes) {
-            if (size <= known) {
-                break;
-            }
-            if (probe((size_t) size)) {
-                res = (size_t) size;
-                break;
-            }
-        }
-        alloc_limit[buft] = { res, (size_t) std::max<uint64_t>(limit, cached.limit) };
-        LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
-            ggml_backend_dev_name(dev), res/1024.0/1024.0);
         return res;
+    }
+
+    static std::vector<int32_t> compute_part_slots(int32_t n_layers, int32_t g_n_slots, int32_t k, int32_t n_expert_used, int32_t n_zero) {
+        auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
+        auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
+        const int32_t n_slots = g_n_slots - (k - 1)*(n_zero + 1);
+        std::vector<int32_t> part_slots(k);
+        for (int32_t i = 0; i < k; ++i) {
+            part_slots[i] = slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i));
+        }
+        // with uneven layer ranges a part can get less slots than the experts of one token and would not be cached:
+        // move the missing slots from the biggest parts, they keep at least n_expert_used since the total is at least k*n_expert_used
+        for (int32_t i = 0; i < k; ++i) {
+            while (part_slots[i] < n_expert_used) {
+                const auto it_max = std::max_element(part_slots.begin(), part_slots.end());
+                GGML_ASSERT(*it_max > n_expert_used);
+                (*it_max)--;
+                part_slots[i]++;
+            }
+        }
+        return part_slots;
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with slots proportional to the layers of each group, each with its own LRU
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
-    // the max allocation of each device is its alloc_limit, set by the constructor
+    // probes the exact padded bank sizes of candidate splits on Vulkan devices
     static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
                 continue;
             }
-            const size_t max_bank_bytes = devices[g.id].alloc_limit;
-            if (max_bank_bytes == SIZE_MAX) {
+            ggml_backend_buffer_type_t buft = devices[g.id].buft;
+            const size_t alignment = ggml_backend_buft_get_alignment(buft);
+            if (probe_fits(buft, group_max_bank(g, g.n_slots, alignment, n_zero))) {
                 continue;
             }
-            const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
-            // slots that fit in one allocation, including the zero and sentinel slots
-            const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
-            int32_t slots_max = g.n_slots;
-            for (const ggml_tensor * t : g.ref) {
-                const size_t ref_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/t->nb[2] : 0;
-                slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
-            }
-            // groups needed so that every bank fits into one allocation, counting the zero and sentinel slots of each group
+            const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
+            const int32_t n_layers = (int32_t) g.layers.size();
             const int64_t reserved = (int64_t) n_zero + 1;
-            const int64_t total    = (int64_t) g.n_slots + reserved;
-            const int64_t cap      = (int64_t) slots_max + reserved;
-            int32_t k = slots_max > 0 ? (int32_t) ((total + cap - 1)/cap) : 1;
-            if (k < 2) {
-                if (slots_max == 0) {
+            const int64_t k_budget_max = ((int64_t) g.n_slots + reserved)/((int64_t) n_expert_used + reserved);
+            if (n_layers < 2) {
+                if (g.n_slots <= 1) {
                     throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
                 }
-                continue;
-            }
-            const int32_t n_layers = (int32_t) g.layers.size();
-            if (k > n_layers) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
-            // the layers are split into k contiguous ranges, the slots proportionally to the layers of each range,
-            // so every group caches the same fraction of its experts
-            // every extra group has its own zero and sentinel slots: take them from the cached slots to stay within the budget
-            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
-            auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
-            auto max_part_slots = [&](int32_t n_slots) {
-                int32_t res = 0;
-                for (int32_t i = 0; i < k; ++i) {
-                    res = std::max(res, slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i)));
-                }
-                return res;
-            };
-            // with uneven layer ranges the biggest range may still not fit: use more groups (with k == n_layers every range is one layer and fits)
-            int32_t n_slots = g.n_slots - (k - 1)*(n_zero + 1);
-            while (k < n_layers && max_part_slots(n_slots) > slots_max) {
-                k++;
-                n_slots = g.n_slots - (k - 1)*(n_zero + 1);
-            }
-            if (n_slots < k*n_expert_used || slots_max < n_expert_used) {
+            if (k_budget_max < 2) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
             }
-            std::vector<int32_t> part_slots(k);
-            for (int32_t i = 0; i < k; ++i) {
-                part_slots[i] = slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i));
-            }
-            // with uneven layer ranges a part can get less slots than the experts of one token and would not be cached:
-            // move the missing slots from the biggest parts, they keep at least n_expert_used since the total is at least k*n_expert_used
-            for (int32_t i = 0; i < k; ++i) {
-                while (part_slots[i] < n_expert_used) {
-                    const auto it_max = std::max_element(part_slots.begin(), part_slots.end());
-                    GGML_ASSERT(*it_max > n_expert_used);
-                    (*it_max)--;
-                    part_slots[i]++;
+
+            const int32_t k_max = (int32_t) std::min<int64_t>(n_layers, k_budget_max);
+            int32_t best_k = -1;
+            size_t max_bank_bytes = 0;
+            std::vector<int32_t> part_slots;
+            for (int32_t k = 2; k <= k_max; ++k) {
+                std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
+                const size_t bank = group_max_bank(g, *std::max_element(cand.begin(), cand.end()), alignment, n_zero);
+                if (probe_fits(buft, bank)) {
+                    best_k = k;
+                    max_bank_bytes = bank;
+                    part_slots = std::move(cand);
+                    break;
                 }
             }
-            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
-                ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
+            if (best_k < 0) {
+                if (k_budget_max < n_layers) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+                }
+                throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
+            }
+            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), g.layers.size(), best_k, max_bank_bytes/1024.0/1024.0);
             GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
+            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/best_k); };
             std::vector<group> parts;
-            for (int32_t i = 0; i < k; ++i) {
+            for (int32_t i = 0; i < best_k; ++i) {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
                 p.host = g.host;
@@ -1401,7 +1387,7 @@ struct llama_moe_cache::impl {
             }
             g = std::move(parts[0]);
             groups.insert(groups.begin() + ig + 1, std::make_move_iterator(parts.begin() + 1), std::make_move_iterator(parts.end()));
-            ig += (size_t) (k - 1);
+            ig += (size_t) (best_k - 1);
         }
     }
 
@@ -1583,18 +1569,6 @@ struct llama_moe_cache::impl {
                 g.n_slots++;
             }
         }
-        for (size_t id = 0; id < devices.size(); ++id) {
-            device & d = devices[id];
-            size_t max_bank = 0;
-            for (const group & g : groups) {
-                if (g.id != (int32_t) id || g.n_slots == 0) continue;
-                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                    max_bank = std::max(max_bank, g.ref[ip]->nb[2]*(size_t)(g.n_slots + n_zero + 1));
-                }
-            }
-            d.alloc_limit = probe_alloc_limit(d.buft, max_bank);
-        }
-
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
         split_groups(groups, devices, n_expert_used, n_zero);
 
