@@ -1149,6 +1149,15 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     @autoreleasepool {
         if (dev->mtl_device == nil) {
             dev->mtl_device = MTLCreateSystemDefaultDevice();
+#if TARGET_OS_OSX
+            if (dev->mtl_device == nil) {
+                NSArray<id<MTLDevice>> * devices = MTLCopyAllDevices();
+                if ([devices count] > 0) {
+                    dev->mtl_device = [devices[0] retain];
+                }
+                [devices release];
+            }
+#endif
 
             if (dev->mtl_device) {
                 dev->mtl_queue = [dev->mtl_device newCommandQueue];
