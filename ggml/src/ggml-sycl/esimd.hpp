@@ -1332,19 +1332,25 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
     const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
     const int    ks      = (bpr + rounds - 1) / rounds;
     stream->submit([&](sycl::handler & cgh) {
-        // TODO: This deprecated form of parallel_for is used due to bug. Review if still needed.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
-                         sycl::ext::oneapi::experimental::properties{
-                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> },
-                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-                             xmx_mul_mat<HW, T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
-                                                                   ldd, glu_op, (int) it.get_group(0),
-                                                                   (int) it.get_local_id(0), ks);
-                         });
+        auto kern_raw = [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+            xmx_mul_mat<HW, T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
+                                              glu_op, (int) it.get_group(0), (int) it.get_local_id(0),
+                                              ks);
+        };
+
+        struct esimd_kern_props {
+            decltype(kern_raw) k;
+            // mark the call operator as ESIMD, JIT builds fail to link the kernel without it
+            [[intel::sycl_explicit_simd]] void operator()(sycl::nd_item<1> it) const { k(it); }
+            auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+                return sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> };
+            }
+        };
+
+        esimd_kern_props kern{kern_raw};
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)), kern);
     });
-#pragma clang diagnostic pop
 }
 
 template <typename HW, typename T, int NC, bool FUSED>
