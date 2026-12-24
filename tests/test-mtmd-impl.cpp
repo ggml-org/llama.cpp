@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1678,6 +1680,22 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
         const std::string name = std::to_string(frames) + " frames";
         t.assert_equal(name, expected, mtmd_graph_qwen3a::qwen3a_tokens_for_frames(frames));
     }
+}
+
+MAKE_TEST(test_mtmd_helper_bitmap_init_from_file_dir) {
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+        ("test-mtmd-helper-dir-" + std::to_string(std::random_device{}()));
+    if (!t.assert_true("create temp dir", std::filesystem::create_directory(dir, ec) && !ec)) {
+        return;
+    }
+
+    const std::string path = dir.string();
+    const auto res = mtmd_helper_bitmap_init_from_file(nullptr, path.c_str(), false, mtmd_helper_init_opt_default());
+    std::filesystem::remove(dir, ec);
+
+    t.assert_true("directory returns null bitmap", res.bitmap == nullptr);
+    t.assert_true("directory returns null video_ctx", res.video_ctx == nullptr);
 }
 
 //

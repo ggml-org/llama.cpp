@@ -5,6 +5,8 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 #include "mtmd.h"
@@ -17,6 +19,7 @@
 #include "hash/hash.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <numeric>
 #include <cinttypes>
@@ -654,6 +657,21 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
         LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
         return {nullptr, nullptr};
     }
+
+#ifndef _WIN32
+    // POSIX allows fopen() on directories; ftell() on Linux can return LONG_MAX.
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) {
+        LOG_ERR("Failed to stat file %s: %s\n", fname, strerror(errno));
+        fclose(f);
+        return {nullptr, nullptr};
+    }
+    if (!S_ISREG(st.st_mode)) {
+        LOG_ERR("Unable to open file %s: %s\n", fname, S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
+        fclose(f);
+        return {nullptr, nullptr};
+    }
+#endif
 
     std::vector<unsigned char> buf;
 
