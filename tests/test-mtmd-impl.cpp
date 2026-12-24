@@ -33,6 +33,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 // this test file contains:
 // 1. test cases for mtmd helpers
 // 2. test cases for internal mtmd components
@@ -1697,6 +1701,25 @@ MAKE_TEST(test_mtmd_helper_bitmap_init_from_file_dir) {
     t.assert_true("directory returns null bitmap", res.bitmap == nullptr);
     t.assert_true("directory returns null video_ctx", res.video_ctx == nullptr);
 }
+
+#ifndef _WIN32
+MAKE_TEST(test_mtmd_helper_bitmap_init_from_file_fifo) {
+    std::error_code ec;
+    const std::filesystem::path fifo = std::filesystem::temp_directory_path() /
+        ("test-mtmd-helper-fifo-" + std::to_string(std::random_device{}()));
+    const std::string path = fifo.string();
+    if (mkfifo(path.c_str(), 0600) != 0) {
+        t.skip("mkfifo not supported");
+        return;
+    }
+
+    const auto res = mtmd_helper_bitmap_init_from_file(nullptr, path.c_str(), false, mtmd_helper_init_opt_default());
+    std::filesystem::remove(fifo, ec);
+
+    t.assert_true("fifo returns null bitmap", res.bitmap == nullptr);
+    t.assert_true("fifo returns null video_ctx", res.video_ctx == nullptr);
+}
+#endif
 
 //
 // main

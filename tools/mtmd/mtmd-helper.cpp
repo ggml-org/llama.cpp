@@ -6,7 +6,9 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "mtmd.h"
@@ -650,25 +652,32 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
         return {nullptr, nullptr};
     }
     FILE * f = _wfopen(wfname.data(), L"rb");
-#else
-    FILE * f = fopen(fname, "rb");
-#endif
     if (!f) {
         LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
         return {nullptr, nullptr};
     }
-
-#ifndef _WIN32
-    // POSIX allows fopen() on directories; ftell() on Linux can return LONG_MAX.
+#else
+    // O_NONBLOCK avoids blocking on FIFOs; reject non-regular files before fseek/ftell (LONG_MAX for dirs on Linux).
+    int fd = open(fname, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
+        return {nullptr, nullptr};
+    }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0) {
+    if (fstat(fd, &st) != 0) {
         LOG_ERR("Failed to stat file %s: %s\n", fname, strerror(errno));
-        fclose(f);
+        close(fd);
         return {nullptr, nullptr};
     }
     if (!S_ISREG(st.st_mode)) {
         LOG_ERR("Unable to open file %s: %s\n", fname, S_ISDIR(st.st_mode) ? strerror(EISDIR) : "not a regular file");
-        fclose(f);
+        close(fd);
+        return {nullptr, nullptr};
+    }
+    FILE * f = fdopen(fd, "rb");
+    if (!f) {
+        LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
+        close(fd);
         return {nullptr, nullptr};
     }
 #endif
