@@ -1081,7 +1081,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
             if (!quantized) {
-                // On B200, switching at 8192 rows helped Llama 3.1 8B (32 heads) but slowed Phi-4 (40 heads).
+                // On SM100, the crossover depends on the number of query heads.
                 const bool prefer_mma = cc == GGML_CUDA_CC_BLACKWELL_SM100 &&
                     gqa_ratio == 4 && Q->ne[0] == 128 && Q->ne[2] == 32 &&
                     K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv >= 8192;
