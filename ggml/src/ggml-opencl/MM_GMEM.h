@@ -64,7 +64,7 @@ public:
     ~MM_GMEM() = default;
 
 private:
-    MM_GMEM(cl_context context, cl_device_id device_id, cl_command_queue queue, ProfilingInfo & profiling_info,
+    MM_GMEM(cl_context context, cl_device_id device_id, ProfilingInfo & profiling_info,
         ggml_type gtA, ggml_type gtB, ggml_prec prec, bool q8_0A_transposed);
     static constexpr size_t sizeof_Tout = 4;
     static constexpr size_t widthOfTileN = 64;
@@ -89,7 +89,6 @@ private:
 
     cl_context        m_Context;
     cl_device_id      m_DeviceID;
-    cl_command_queue  m_CommandQueue;
 #ifdef GGML_OPENCL_PROFILING
     ProfilingInfo&    m_ProfilingInfo;
 #endif // GGML_OPENCL_PROFILING

@@ -414,7 +414,7 @@ MM_GMEM * MM_GMEM::create(cl_context context, cl_device_id device_id, cl_command
         it = kernel_map.emplace(kmk, group).first;
     }
     if (!it->second) { return nullptr; }
-    auto * result = new MM_GMEM(context, device_id, queue, profiling_info, gtA, gtB, prec, q8_0A_transposed);
+    auto * result = new MM_GMEM(context, device_id, profiling_info, gtA, gtB, prec, q8_0A_transposed);
     result->kernels = it->second;
     if (!result->rq.init(context, device_id, queue)) {
         delete result;
@@ -447,7 +447,7 @@ void MM_GMEM::query_gmem_size(cl_device_id device_id) {
             &gmem_size, nullptr));
 
         GGML_ASSERT(gmem_size);
-        GGML_LOG_WARN("Available onchip global memory: %zu\n", gmem_size);
+        GGML_LOG_DEBUG("Available onchip global memory: %zu\n", gmem_size);
     }
 }
 
@@ -461,13 +461,12 @@ void MM_GMEM::query_max_image_elements(cl_device_id device_id) {
     }
 }
 
-MM_GMEM::MM_GMEM(cl_context context, cl_device_id device_id, cl_command_queue queue, ProfilingInfo& profiling_info,
+MM_GMEM::MM_GMEM(cl_context context, cl_device_id device_id, ProfilingInfo& profiling_info,
     ggml_type gtA, ggml_type gtB, ggml_prec prec,
     bool q8_0A_transposed)
     :
     m_Context(context),
     m_DeviceID(device_id),
-    m_CommandQueue(queue),
 #ifdef GGML_OPENCL_PROFILING
     m_ProfilingInfo(profiling_info),
 #endif // GGML_OPENCL_PROFILING
