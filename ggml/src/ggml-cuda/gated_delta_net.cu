@@ -251,7 +251,7 @@ gated_delta_net_cuda(const T *     q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+            float attn_col = warp_reduce_sum<lanes_per_col, warp_reduce_result::FIRST_LANE>(attn_partial);
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;
@@ -285,7 +285,7 @@ gated_delta_net_cuda(const T *     q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+            float attn_col = warp_reduce_sum<lanes_per_col, warp_reduce_result::FIRST_LANE>(attn_partial);
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;

@@ -334,12 +334,19 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
 }
 
+#if defined(GCN) || defined(CDNA)
+#define GGML_HIP_ROW_BCAST_AVAILABLE
+#endif
+
 // DPP control codes.
 #define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
 #define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
 #define GGML_HIP_DPP_QUAD_PERM_ID    0x0e4 // quad_perm:[0,1,2,3]
+#define GGML_HIP_DPP_ROW_SHL_4       0x104 // row_shl:4
 #define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
+#define GGML_HIP_DPP_ROW_ROR_4       0x124 // row_ror:4
 #define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
+#define GGML_HIP_DPP_ROW_XMASK_4     0x164 // row_xmask:4, RDNA only
 #define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
 #define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
 #define GGML_HIP_DPP_ROW_SHR_1       0x111 // row_shr:1
@@ -349,6 +356,7 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
 
 // DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP4       0x101F // XOR4 within each 32-lane group
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
 // Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
@@ -368,5 +376,76 @@ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     union { T t; int i; } value;
     value.t = x;
     value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
+    return value.t;
+}
+
+#if __has_builtin(__builtin_amdgcn_permlanex16)
+#define GGML_HIP_PERMLANEX16_AVAILABLE
+
+enum class ggml_hip_permlane {
+    XOR16,
+    BCAST_15,
+};
+
+template <ggml_hip_permlane mode, typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
+    static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
+    union { T t; unsigned int i; } value;
+    value.t = x;
+    if constexpr (mode == ggml_hip_permlane::XOR16) {
+        value.i = __builtin_amdgcn_permlanex16(value.i, value.i, 0x76543210u, 0xfedcba98u, false, true);
+    } else {
+        value.i = __builtin_amdgcn_permlanex16(0u, value.i, 0xffffffffu, 0xffffffffu, false, false);
+    }
+    return value.t;
+}
+#endif
+
+#if (defined(RDNA3) || defined(RDNA4) || defined(RDNA4_M)) && __has_builtin(__builtin_amdgcn_permlane64)
+#define GGML_HIP_PERMLANE64_AVAILABLE
+
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_permlane64(T x) {
+    static_assert(sizeof(T) == 4, "Permlane requires 32-bit values");
+    union { T t; unsigned int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_permlane64(value.i);
+    return value.t;
+}
+#endif
+
+#if defined(CDNA4) && __has_builtin(__builtin_amdgcn_permlane16_swap) && __has_builtin(__builtin_amdgcn_permlane32_swap)
+#define GGML_HIP_PERMLANE_SWAP_AVAILABLE
+
+template <int offset, typename T>
+static __device__ __forceinline__ T ggml_hip_permlane_swap_sum(T x) {
+    static_assert(sizeof(T) == 4, "Permlane swap requires 32-bit values");
+    static_assert(offset == 16 || offset == 32, "Invalid permlane swap offset");
+    union { T t; unsigned int i; } a, b;
+    a.t = x;
+    const auto values = offset == 16 ? __builtin_amdgcn_permlane16_swap(a.i, a.i, false, true) : __builtin_amdgcn_permlane32_swap(a.i, a.i, false, true);
+    // With equal inputs, one result holds the original lane and the other holds its XOR partner.
+    a.i = values[0];
+    b.i = values[1];
+    return a.t + b.t;
+}
+#endif
+
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_swap_wave_halves(T x) {
+    static_assert(sizeof(T) == 4, "Wave half swap requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    // XOR32 is a rotation by 32 lanes in wave64, allowing an immediate byte offset.
+    value.i = __builtin_amdgcn_ds_bpermute(4*__lane_id() + 128, value.i);
+    return value.t;
+}
+
+template <int lane, typename T>
+static __device__ __forceinline__ T ggml_hip_readlane(T x) {
+    static_assert(sizeof(T) == 4, "Readlane requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_readlane(value.i, lane);
     return value.t;
 }

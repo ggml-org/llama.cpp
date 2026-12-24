@@ -1519,28 +1519,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // Finally, sum up partial KQ rowsums.
     {
 #if defined(TURING_MMA_AVAILABLE)
-        // The partial sums are spread across 8/4 threads.
-        constexpr int offset_first = cols_per_warp == 8 ? 16 : 2;
-        constexpr int offset_last  = cols_per_warp == 8 ?  4 : 1;
+        constexpr int width  = cols_per_warp == 8 ? 8 : 4;
+        constexpr int stride = cols_per_warp == 8 ? 4 : 1;
 #elif defined(AMD_MFMA_AVAILABLE)
-        // The partial sums are spread across 4 threads (wavefront64, 16 cols).
-        constexpr int offset_first = 32;
-        constexpr int offset_last  = 16;
+        constexpr int width  = 4;
+        constexpr int stride = 16;
 #elif defined(AMD_WMMA_AVAILABLE)
-        // The partial sums are spread across 2 threads.
-        constexpr int offset_first = 16;
-        constexpr int offset_last  = 16;
+        constexpr int width  = 2;
+        constexpr int stride = 16;
 #else // Volta
-        // The partial sums are spread across 2 threads.
-        constexpr int offset_first = 2;
-        constexpr int offset_last  = 2;
+        constexpr int width  = 2;
+        constexpr int stride = 2;
 #endif // defined(TURING_MMA_AVAILABLE)
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
-#pragma unroll
-            for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
-                KQ_rowsum[col] += ggml_cuda_shfl_xor(KQ_rowsum[col], offset, warp_size);
-            }
+            KQ_rowsum[col] = warp_reduce_sum<width, warp_reduce_result::ALL_LANE, stride>(KQ_rowsum[col]);
         }
     }
 
@@ -1696,7 +1689,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
-    if (np > 1) {
+    if constexpr (np > 1) {
         constexpr int nmeta = np*cols_per_warp >= warp_size ? np*cols_per_warp/warp_size : 1;
 
         float KQ_cmn;
@@ -1736,12 +1729,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             for (int imeta = 1; imeta < nmeta; ++imeta) {
                 KQ_crs += KQ_cms[imeta]*meta[imeta].y;
             }
-#pragma unroll
-            for (int offset = np*cols_per_warp/2; offset >= cols_per_warp; offset >>= 1) {
-                if (offset < warp_size) {
-                    KQ_crs += ggml_cuda_shfl_xor(KQ_crs, offset, warp_size);
-                }
-            }
+            static_assert(np > 0 && (np & (np - 1)) == 0, "np must be a power of two");
+            static_assert(cols_per_warp > 0 && (cols_per_warp & (cols_per_warp - 1)) == 0 && warp_size % cols_per_warp == 0, "bad cols_per_warp");
+            constexpr int width = np < warp_size/cols_per_warp ? np : warp_size/cols_per_warp;
+            KQ_crs = warp_reduce_sum<width, warp_reduce_result::ALL_LANE, cols_per_warp>(KQ_crs);
         }
 
         __syncthreads();
