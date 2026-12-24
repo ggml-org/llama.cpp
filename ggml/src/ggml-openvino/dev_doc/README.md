@@ -265,6 +265,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings and OpenVINO version. The backend does not read the weight bytes to identify them.
 - Linux uses device and inode; Windows uses volume serial and file index.
 - A weight outside a file mapping (for example with non-mmap loading) has no file identity. A hash of its first and last 4 KiB identifies it.
+- The backend identifies a weight when it is uploaded. When the buffer is marked as weights only after the upload (whisper.cpp), the backend identifies the weight at its first use.
 - In cache-only mode, only small weights (up to 64 MiB) may be outside a file mapping, for example the Bonsai 2 Hadamard matrix that the loader builds in memory. A larger one stops the backend with a hint to use `--load-mode mmap`.
 
 ### Import limits

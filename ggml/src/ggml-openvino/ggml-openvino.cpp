@@ -2150,9 +2150,10 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
         if (it != ctx->weight_fingerprints.end()) {
             return it->second;
         }
-        if (ctx->external_memory) {
+        if (!ctx->is_remote) {
             // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
             // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
+            // whisper.cpp marks the buffer as weights only after the upload, so set_tensor did not identify them either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
             const uint64_t fp = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;
