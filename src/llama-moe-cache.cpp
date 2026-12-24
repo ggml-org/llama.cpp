@@ -1336,50 +1336,43 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_buffer_type_t buft = devices[g.id].buft;
             const size_t alignment = ggml_backend_buft_get_alignment(buft);
-            ggml_backend_buffer_ptr probed;
-            if (probe_fits(buft, group_max_bank(g, g.n_slots, alignment, n_zero), no_alloc, &probed)) {
+            size_t max_bank_bytes = 0;
+            auto fits = [&](int32_t n_slots) {
+                max_bank_bytes = group_max_bank(g, n_slots, alignment, n_zero);
+                ggml_backend_buffer_ptr probed;
+                const bool ok = probe_fits(buft, max_bank_bytes, no_alloc, &probed);
                 if (probed) {
                     probe_bufs[g.id].push_back(std::move(probed));
                 }
+                return ok;
+            };
+            if (fits(g.n_slots)) {
                 continue;
             }
             const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
             const int32_t n_layers = (int32_t) g.layers.size();
             const int64_t reserved = (int64_t) n_zero + 1;
             const int64_t k_budget_max = ((int64_t) g.n_slots + reserved)/((int64_t) n_expert_used + reserved);
-            if (n_layers < 2) {
-                if (g.n_slots <= 1) {
-                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
-                }
-                throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
-            }
-            if (k_budget_max < 2) {
-                throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
-            }
-
             const int32_t k_max = (int32_t) std::min<int64_t>(n_layers, k_budget_max);
-            int32_t best_k = -1;
-            size_t max_bank_bytes = 0;
+
             std::vector<int32_t> part_slots;
             for (int32_t k = 2; k <= k_max; ++k) {
                 std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
-                const size_t bank = group_max_bank(g, *std::max_element(cand.begin(), cand.end()), alignment, n_zero);
-                if (probe_fits(buft, bank, no_alloc, &probed)) {
-                    if (probed) {
-                        probe_bufs[g.id].push_back(std::move(probed));
-                    }
-                    best_k = k;
-                    max_bank_bytes = bank;
+                if (fits(*std::max_element(cand.begin(), cand.end()))) {
                     part_slots = std::move(cand);
                     break;
                 }
             }
-            if (best_k < 0) {
+            if (part_slots.empty()) {
+                if (n_layers < 2 && g.n_slots <= 1) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
+                }
                 if (k_budget_max < n_layers) {
                     throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
                 }
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
+            const int32_t best_k = (int32_t) part_slots.size();
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), best_k, max_bank_bytes/1024.0/1024.0);
             GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
@@ -1440,16 +1433,18 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
-        bool has_unalloc = false;
-        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
-            if (t->data == nullptr && t->view_src == nullptr && !reuse_probe_buf(d, t, alignment, probed)) {
-                has_unalloc = true;
+        bool needs_alloc = probed.empty();
+        if (!probed.empty()) {
+            const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                if (t->data == nullptr && t->view_src == nullptr && !reuse_probe_buf(d, t, alignment, probed)) {
+                    needs_alloc = true;
+                }
             }
+            probed.clear(); // free unused before allocating
         }
-        probed.clear(); // free unused before allocating
 
-        if (has_unalloc) {
+        if (needs_alloc) {
             d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache"));
         } else {
             // alloc_buf normally initializes views
