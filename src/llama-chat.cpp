@@ -6,7 +6,7 @@
 #include <sstream>
 #include <algorithm>
 
-#if __cplusplus >= 202000L
+#if defined(__cpp_char8_t)
     #define LU8(x) (const char*)(u8##x)
 #else
     #define LU8(x) u8##x
