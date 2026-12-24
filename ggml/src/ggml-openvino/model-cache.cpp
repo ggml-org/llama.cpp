@@ -454,7 +454,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
     // Version 32 keeps the token count of the attention scale input dynamic (Ministral 3, Llama 4).
-    h = fnv1a_u64(h, 32);
+    // Version 33 reads and writes the rows of whisper's flat KV buffers, not the whole buffers.
+    h = fnv1a_u64(h, 33);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

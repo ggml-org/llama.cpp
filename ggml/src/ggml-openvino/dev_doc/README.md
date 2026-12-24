@@ -322,6 +322,14 @@ Five variables control how the backend binds the attention KV cache. Their value
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
 
+### Whisper KV cache
+
+- whisper.cpp keeps the K of all layers in one flat 1-D buffer, and the V in another one. A layer writes its new rows with a `CPY` and reads its rows as the K or V of a `FLASH_ATTN_EXT`.
+- On the dynamic stateless path, the backend binds only these rows, not the whole buffer (`GgmlOvDecoder::find_flat_kv_rows()`). A read is a model input bound over the rows of the layer (`kv_rows_n<i>`). A write is a model output that holds the new rows alone, bound over their place in the buffer (`kv_write_n<i>`). The host fills in the row indices. The encoder writes the rows of every layer to the same place, so only its last write is a model output.
+- The decoder graph only reads the cross-attention K and V. The backend keeps a copy of them in attention layout (`kv_heads_n<i>`), and fills it again only after a write into the buffer (`ggml_openvino_kv_heads_tensor()`). The copy needs as much memory as the cross-attention cache.
+- On the GPU, these buffers are in USM host memory, so that the plugin binds the rows without a copy. whisper.cpp does not name them, so `ggml_backend_openvino_buffer_init_tensor()` recognizes them by their shape.
+- Split graphs, the static path (NPU), the stateful path, and graphs that do not match this pattern use the whole buffer.
+
 ## Split graphs (CPU layers)
 
 `-ngl`, `--n-cpu-moe`, `--cpu-moe`, `-ot` and `--fit` can leave weights in a CPU buffer. The scheduler then cuts the model graph into parts for OpenVINO and for the CPU backend. Commands: [Part of a model on the CPU](COOKBOOK.md#part-of-a-model-on-the-cpu).
