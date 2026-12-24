@@ -272,6 +272,10 @@ private:
     std::mutex output_mutex;
     std::atomic<bool> output_reorder_pending{false};
 
+    // queued work has not been synchronized yet, see synchronize()
+    std::mutex        sync_mutex;
+    std::atomic<bool> sync_pending{false};
+
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 

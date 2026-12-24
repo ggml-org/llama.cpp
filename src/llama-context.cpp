@@ -1237,7 +1237,13 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched) {
+    if (!sched || !sync_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(sync_mutex);
+
+    if (!sync_pending.load(std::memory_order_relaxed)) {
         return;
     }
 
@@ -1268,6 +1274,8 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+
+    sync_pending.store(false, std::memory_order_release);
 }
 
 const llama_model & llama_context::get_model() const {
@@ -2160,6 +2168,11 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // Reserving the output buffer can synchronize the previous batch and reset the timer.
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2236,6 +2249,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // Only count completed submissions, since a failed ubatch can be retried.
+    n_queued_tokens += ubatch.n_tokens;
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -2302,13 +2317,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
+    if (n_queued_tokens == 0) {
         t_compute_start_us = ggml_time_us();
     }
 
     sched_reserve();
-
-    n_queued_tokens += n_tokens;
 
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -2634,14 +2647,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
+    if (n_queued_tokens == 0) {
         t_compute_start_us = ggml_time_us();
     }
-    n_queued_tokens += n_tokens_all;
-
-    output_swaps.clear();
-    output_reorder_pending.store(false, std::memory_order_relaxed);
-    embd_batch_idxs.clear();
 
     sched_reserve();
 
@@ -3028,6 +3036,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    // new output buffers invalidate any pending reorder from a previous result
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+    output_reorder_pending.store(false, std::memory_order_relaxed);
+
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -3579,6 +3592,8 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    // even on failure, splits that were already submitted are still in flight
+    sync_pending.store(true, std::memory_order_release);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -4805,8 +4820,6 @@ void llama_context::opt_epoch_iter(
 
         const uint32_t n_tokens_all = balloc->get_n_tokens();
 
-        n_queued_tokens += n_tokens_all;
-
         embd_seq.clear();
 
         uint32_t n_outputs_all = n_tokens_all;
@@ -4871,7 +4884,12 @@ void llama_context::opt_epoch_iter(
                 }
             }
             copy_experts.reset();
+            if (n_queued_tokens == 0) {
+                t_compute_start_us = ggml_time_us();
+            }
             ggml_opt_eval(opt_ctx, result);
+            n_queued_tokens += ubatch.n_tokens;
+            sync_pending.store(true, std::memory_order_release);
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }

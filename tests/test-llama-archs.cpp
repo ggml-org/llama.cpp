@@ -1565,6 +1565,34 @@ struct race_group_result {
     }
 };
 
+// Growing the output buffer synchronizes the previous decode before queuing the next one.
+static void test_output_resize(llama_model * model) {
+    auto params = llama_context_default_params();
+    params.n_ctx   = 128;
+    params.no_perf = false;
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    if (!ctx) {
+        throw std::runtime_error("failed to create context");
+    }
+
+    common_batch batch(ctx.get());
+    for (int i = 0; i < 9; ++i) {
+        batch.add(i + 1, i, 0, true);
+    }
+
+    const int64_t start = llama_time_us();
+    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(0, 1)) != 0 ||
+        llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(1, 8)) != 0) {
+        throw std::runtime_error("failed to decode consecutive batches");
+    }
+    llama_synchronize(ctx.get());
+    const auto perf = llama_perf_context(ctx.get());
+    const double elapsed_ms = 1e-3 * (llama_time_us() - start);
+    if (perf.n_p_eval != 8 || perf.t_p_eval_ms > elapsed_ms) {
+        throw std::runtime_error("incorrect prompt accounting after output buffer growth");
+    }
+}
+
 static int test_logits_ith_race(const size_t seed) {
     ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (dev_cpu == nullptr) {
@@ -1604,7 +1632,7 @@ static int test_logits_ith_race(const size_t seed) {
         llama_memory_clear(llama_get_memory(lctx), true);
         const int32_t rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch);
         llama_batch_ext_free(batch);
-        llama_synchronize(lctx);   // main thread: backend done before any reader
+        // no explicit llama_synchronize: the first getter must synchronize once
         return rc;
     };
 
@@ -1667,8 +1695,9 @@ static int test_logits_ith_race(const size_t seed) {
         return res;
     };
 
-    const race_group_result g_first = run_group("concurrent_first_read",          100, false);
-    const race_group_result g_pre   = run_group("concurrent_after_prereorder",    100, true);
+    const int n_iters = 100;
+    const race_group_result g_first = run_group("concurrent_first_read",       n_iters, false);
+    const race_group_result g_pre   = run_group("concurrent_after_prereorder", n_iters, true);
 
     // ---- API contract: single thread, values AND documented offset relation ----
     int api_value_mis = 0;
@@ -1690,13 +1719,22 @@ static int test_logits_ith_race(const size_t seed) {
     LOG("%s: api_contract value_mismatches=%d ptr_offset_mismatches=%d nulls=%d\n",
         __func__, api_value_mis, api_ptr_mis, api_null);
 
+    // Two groups plus the reference and API checks. Concurrent getters must count each batch once.
+    const int32_t expected_p_eval = (2 * n_iters + 2) * n_out;
+    const int32_t actual_p_eval = llama_perf_context(lctx).n_p_eval;
+    const bool perf_ok = actual_p_eval == expected_p_eval;
+    LOG("%s: perf n_p_eval=%d expected=%d\n", __func__, actual_p_eval, expected_p_eval);
+
+    test_output_resize(model);
+
     const bool pass = g_first.ok() && g_pre.ok() &&
-                      api_value_mis == 0 && api_ptr_mis == 0 && api_null == 0;
-    LOG("%s: RESULT=%s (first: conc=%d post=%d dec=%d | pre: conc=%d post=%d dec=%d | api: val=%d ptr=%d null=%d)\n",
+                      api_value_mis == 0 && api_ptr_mis == 0 && api_null == 0 && perf_ok;
+    LOG("%s: RESULT=%s (first: conc=%d post=%d dec=%d | pre: conc=%d post=%d dec=%d | api: val=%d ptr=%d null=%d | perf=%d/%d)\n",
         __func__, pass ? "PASS" : "FAIL",
         g_first.concurrent_mismatches, g_first.post_join_mismatches, g_first.decode_errors,
         g_pre.concurrent_mismatches,   g_pre.post_join_mismatches,   g_pre.decode_errors,
-        api_value_mis, api_ptr_mis, api_null);
+        api_value_mis, api_ptr_mis, api_null, actual_p_eval, expected_p_eval);
+    common_log_flush(common_log_main());
     return pass ? 0 : 1;
 }
 
@@ -1725,7 +1763,7 @@ static int test_embedding_reorder(const size_t seed) {
     model_params.devices = devs.data();
     model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
 
-    tensor_data_params tensor_params = { seed, 0.1f };
+    tensor_data_params tensor_params = { seed, 0.1f, false };
     llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
     if (!model) { LOG_ERR("%s: FAIL, model\n", __func__); return 2; }
 
@@ -1813,6 +1851,51 @@ static int test_embedding_reorder(const size_t seed) {
         __func__, n_out, n_embd, mismatched_rows, mismatched_elems,
         (mismatched_rows == 0) ? "PASS" : "FAIL");
     return mismatched_rows == 0 ? 0 : 1;
+}
+
+// The interleaved decode leaves rows 1 and 2 to swap. The next encode must discard that swap.
+static int test_encode_after_decode(const size_t seed) {
+    // Use a DFlash draft with one target layer, no MLA and no sliding window.
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_DFLASH, false);
+    kv_writer ms(LLM_ARCH_DFLASH, gguf_ctx.get());
+    ms.add_kv(LLM_KV_TARGET_LAYERS, std::vector<int32_t>{0});
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(0));
+    gguf_remove_key(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_DFLASH, LLM_KV_ATTENTION_KV_LORA_RANK).c_str());
+
+    auto pair = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, 0.1f, {},
+                                  LLAMA_SPLIT_MODE_LAYER, false, nullptr, 0, 0.0f, /*n_seq_max*/ 2);
+    llama_context * ctx = pair.second.get();
+    llama_set_embeddings_nextn(ctx, true, /*masked*/ true);
+
+    const size_t n_embd = llama_model_n_embd(pair.first.get());
+    std::vector<float> features(4 * n_embd);
+    common_batch enc(ctx), dec(ctx);
+    for (llama_pos i = 0; i < 4; ++i) {
+        const llama_pos pos[GGML_MROPE_SECTIONS] = { i + 2, i + 2, i + 2, 0 };
+        features[i * n_embd + i] = 1.0f;
+        enc.add_embd({features.data() + i * n_embd, 1, n_embd}, pos, 0, true);
+        dec.add(i + 1, i / 2, i % 2, true);
+    }
+
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, enc.get()) != 0) {
+        throw std::runtime_error("failed to encode reference batch");
+    }
+    const float * ref = llama_get_embeddings_nextn(ctx);
+    if (!ref || std::equal(ref + n_embd, ref + 2*n_embd, ref + 2*n_embd)) {
+        throw std::runtime_error("expected distinct encoder rows");
+    }
+    const std::vector<float> expected(ref, ref + 4*n_embd);
+
+    // Do not read the decode output. A getter would apply the pending swap.
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, dec.get()) != 0 ||
+        llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, enc.get()) != 0) {
+        throw std::runtime_error("failed to decode and encode");
+    }
+    const float * actual = llama_get_embeddings_nextn(ctx);
+    const bool pass = actual && std::equal(expected.begin(), expected.end(), actual);
+    LOG("%s: RESULT=%s\n", __func__, pass ? "PASS" : "FAIL");
+    common_log_flush(common_log_main());
+    return pass ? 0 : 1;
 }
 
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
@@ -2667,7 +2750,8 @@ int main(int argc, char ** argv) {
 
     try {
         if (embed_test) {
-            return test_embedding_reorder(seed);
+            const int ret = test_embedding_reorder(seed);
+            return ret == 0 ? test_encode_after_decode(seed) : ret;
         }
         if (race_test) {
             return test_logits_ith_race(seed);
