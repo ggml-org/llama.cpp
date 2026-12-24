@@ -766,6 +766,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
+    cl_kernel kernel_pool_2d_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -983,6 +984,7 @@ struct ggml_backend_opencl_context {
                 relu.kernel_leaky_relu,
                 col2im_1d.kernel_f32,
                 col2im_1d.kernel_f16,
+                kernel_pool_2d_f32,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -2598,7 +2600,7 @@ cl_program build_program_from_binary(
         const std::string & compile_opts, size_t bin_size = 0);
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
-std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx);
+std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx, bool fast_math = true);
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);

@@ -885,13 +885,15 @@ bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
 }
 
 
-std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx) {
+std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx, bool fast_math) {
     const auto opencl_c_std =
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." +
         std::to_string(backend_ctx->opencl_c_version.minor);
-    std::string compile_opts = std::string("-cl-std=") + opencl_c_std +
-        " -cl-mad-enable -cl-unsafe-math-optimizations"
-        " -cl-finite-math-only -cl-fast-relaxed-math";
+    std::string compile_opts = std::string("-cl-std=") + opencl_c_std;
+    if (fast_math) {
+        compile_opts += " -cl-mad-enable -cl-unsafe-math-optimizations"
+            " -cl-finite-math-only -cl-fast-relaxed-math";
+    }
     if (backend_ctx->adreno_use_large_buffer) {
         compile_opts += " -qcom-enable-large-buffer ";
     }
@@ -921,6 +923,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_im2col(backend_ctx);
     ggml_cl_load_kernels_im2col_3d(backend_ctx);
     ggml_cl_load_kernels_col2im_1d(backend_ctx);
+    ggml_cl_load_kernels_pool_2d(backend_ctx);
     ggml_cl_load_kernels_mul_mat(backend_ctx);
     ggml_cl_load_kernels_mul(backend_ctx);
     ggml_cl_load_kernels_norm(backend_ctx);
