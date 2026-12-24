@@ -301,6 +301,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t get_sched_cur() const { return sched_cur ? sched_cur : sched.get(); }
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
