@@ -63,6 +63,35 @@ static OutputVector cpy_buffer_outputs(const NodeContext & context, const Output
 
 OutputVector translate_cpy(const NodeContext & context) {
     auto op_case = context.get_op_case();
+
+    if (op_case == 7) {
+        // whisper: new rows for one layer of the flat KV buffer (see GgmlOvDecoder::find_flat_kv_rows). The first output is the rows alone, in the shape of the 1-D view they are written through; the model output is bound over their place in the buffer.
+        auto src = process_view_input_new(context, 0);
+        ov::Output<ov::Node> rows = std::make_shared<ov::op::v1::Reshape>(
+            src, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, 1, -1}), false);
+        if (rows.get_element_type() != context.get_output_type()) {
+            rows = std::make_shared<ov::op::v0::Convert>(rows, context.get_output_type());
+        }
+        OutputVector outputs{rows};
+        const auto & names = context.get_output_names();
+        for (size_t i = 1; i + 1 < names.size(); i += 2) {
+            // An attention of this graph reads these rows among its own, [1, n_kv, n_head, head_size]: put the new rows in, at the row whisper picked (kv_head). It is a runtime input: with beam search it is often a free run inside the cache instead of its end.
+            auto cache = context.get_input(names[i]);
+            const auto cache_shape = cache.get_partial_shape();
+            auto new_rows = std::make_shared<ov::op::v1::Reshape>(
+                rows,
+                ov::op::v0::Constant::create(
+                    ov::element::i64, {4},
+                    std::vector<int64_t>{1, -1, cache_shape[2].get_length(), cache_shape[3].get_length()}),
+                false);
+            auto indices = context.get_input(names[0] + "@" + names[i]);
+            auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(
+                cache, indices, new_rows, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+            outputs.push_back(updated);
+            outputs.push_back(updated);
+        }
+        return outputs;
+    }
     auto input_shape = context.get_input_shape(0);
     auto output_shape = context.get_input_shape(1);
 

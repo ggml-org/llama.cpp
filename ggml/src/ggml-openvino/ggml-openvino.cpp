@@ -361,6 +361,20 @@ struct ggml_backend_openvino_buffer_context {
     void * data;
     size_t size;
     bool is_remote;
+    // The buffer is GPU host memory (USM host): the host reads and writes it as plain memory, and the GPU plugin binds it without a copy.
+    bool usm_host = false;
+
+    // counts the writes into the buffer, by the host and by graphs
+    uint64_t n_writes = 0;
+
+    // The copies that ggml_openvino_kv_heads_tensor() keeps, by the offset of their rows in the buffer, each with the n_writes it was filled at.
+    struct kv_heads_copy {
+        ov::Tensor tensor;
+        void * data = nullptr;
+        uint64_t n_writes = 0;
+    };
+
+    std::map<size_t, kv_heads_copy> kv_heads;
 
     // OS mapping backing the buffer: anonymous memory, or the file-backed spill.
     void * spill_mapping = nullptr;
@@ -422,6 +436,17 @@ struct ggml_backend_openvino_buffer_context {
             data = nullptr;
             return false;
         }
+        return true;
+    }
+
+    bool allocate_usm_host_buffer(const std::string & device_name) {
+        GGML_ASSERT(ggml_openvino_is_gpu());
+        auto gpu_context = ggml_openvino_get_remote_context(device_name)->as<ov::intel_gpu::ocl::ClContext>();
+        ov::intel_gpu::ocl::USMTensor usm_tensor = gpu_context.create_usm_host_tensor(ov::element::u8, ov::Shape{size});
+        data = usm_tensor.get();
+        ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        // as a fresh anonymous mapping would be
+        memset(data, 0, size);
         return true;
     }
 
@@ -544,20 +569,26 @@ struct ggml_backend_openvino_buffer_context {
         ov_buffer = std::make_shared<ov::Tensor>(ov::element::u8, ov::Shape{size}, data);
     }
 
-    ggml_backend_openvino_buffer_context(int device, size_t size, bool is_remote = false, bool lazy = false) :
+    ggml_backend_openvino_buffer_context(int device,
+                                         size_t size,
+                                         bool is_remote = false,
+                                         bool lazy = false,
+                                         bool usm_host = false) :
         device(device),
         name(std::string(GGML_OPENVINO_NAME) + std::to_string(device)),
         id(next_buffer_id()),
         data(nullptr),
         size(size),
-        is_remote(is_remote) {
+        is_remote(is_remote),
+        usm_host(usm_host) {
         if (size == 0) {
             return;
         }
 
         const auto & device_name = ggml_openvino_get_available_devices()[device];
-        const bool allocated =
-            is_remote ? allocate_remote_usm_buffer(device_name) : allocate_host_buffer(device_name, lazy);
+        const bool allocated = is_remote ? allocate_remote_usm_buffer(device_name) :
+                               usm_host  ? allocate_usm_host_buffer(device_name) :
+                                           allocate_host_buffer(device_name, lazy);
         if (!allocated) {
             return;
         }
@@ -1305,12 +1336,13 @@ static bool ggml_openvino_swap_buffer_context(ggml_backend_buffer_t buffer,
                                               ggml_backend_openvino_buffer_context *& ctx,
                                               ggml_tensor * tensor,
                                               bool is_remote,
-                                              bool lazy) {
+                                              bool lazy,
+                                              bool usm_host = false) {
     const int device = ctx->device;
     const size_t size = ctx->size;
     const size_t offset = (char *) tensor->data - (char *) ctx->data;
     delete ctx;
-    ctx = new ggml_backend_openvino_buffer_context(device, size, is_remote, lazy);
+    ctx = new ggml_backend_openvino_buffer_context(device, size, is_remote, lazy, usm_host);
     buffer->context = ctx;
     if (ctx->data == nullptr) {
         return false;
@@ -1356,6 +1388,18 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         }
     }
 
+    // whisper.cpp keeps the K and the V of all layers in two unnamed 1-D tensors that share one buffer (whisper_kv_cache_init), and its graphs read and write their rows on every call (see GgmlOvDecoder::find_flat_kv_rows). Put such a buffer in GPU host memory, so that the plugin binds the rows without a copy. The host still reads it as plain memory, so a buffer that only looks like one loses nothing.
+    if (!ctx->is_remote && !ctx->usm_host && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
+        tensor->data == ctx->data && ctx->tensor_extras.empty() && tensor->name[0] == '\0' &&
+        tensor->view_src == nullptr && ggml_n_dims(tensor) == 1 &&
+        (tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_F32) &&
+        ctx->size == 2 * GGML_PAD(ggml_backend_buft_get_alloc_size(buffer->buft, tensor),
+                                  ggml_backend_buft_get_alignment(buffer->buft))) {
+        if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, false, false, true)) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+
     // On-demand NPU KV: swap the eagerly committed buffer for demand-zero memory at its first KV tensor
     // and register every KV tensor; the NPU binds grown L0 storage instead.
     const bool is_kv_tensor = strncmp(tensor->name, "cache_k_l", 9) == 0 || strncmp(tensor->name, "cache_v_l", 9) == 0;
@@ -1395,9 +1439,8 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
             // Skip empty views: they have no data, and on GPU one can sit at the end of the USM buffer.
             if (!ggml_are_same_shape(tensor, tensor->view_src) && ggml_is_contiguous(tensor) &&
                 !ggml_is_quantized(tensor->type) && tensor->data != nullptr && ggml_nbytes(tensor) > 0) {
-                if (ggml_openvino_tensor_extra * extra =
-                        ggml_openvino_create_tensor_extra(tensor, ctx->is_remote,
-                                                          ggml_openvino_get_available_devices()[ctx->device])) {
+                if (ggml_openvino_tensor_extra * extra = ggml_openvino_create_tensor_extra(
+                        tensor, ctx->is_remote || ctx->usm_host, ggml_openvino_get_available_devices()[ctx->device])) {
                     ggml_openvino_set_extra(ctx, tensor, extra);
                     return GGML_STATUS_SUCCESS;
                 }
@@ -1411,7 +1454,7 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
 
     if (tensor->data != nullptr && !ggml_is_quantized(tensor->type) && ggml_nbytes(tensor) > 0) {
         ggml_openvino_tensor_extra * extra = ggml_openvino_create_tensor_extra(
-            tensor, ctx->is_remote, ggml_openvino_get_available_devices()[ctx->device]);
+            tensor, ctx->is_remote || ctx->usm_host, ggml_openvino_get_available_devices()[ctx->device]);
         if (extra != nullptr) {
             ggml_openvino_set_extra(ctx, tensor, extra);
         }
@@ -1427,6 +1470,7 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
                                                        size_t size) {
     GGML_ASSERT(tensor != nullptr && tensor->data != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->n_writes++;
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, tensor, offset, nullptr, size, false);
     }
@@ -1576,6 +1620,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                     size_t size) {
     GGML_ASSERT(tensor != nullptr && tensor->data != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->n_writes++;
 
     // Check if this is a weight buffer (usage is set BEFORE set_tensor is called, except in test-backend-ops)
     bool is_weight_buffer = (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1684,7 +1729,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             return;
         }
         ggml_openvino_tensor_extra * extra = ggml_openvino_create_tensor_extra(
-            tensor, ctx->is_remote, ggml_openvino_get_available_devices()[ctx->device]);
+            tensor, ctx->is_remote || ctx->usm_host, ggml_openvino_get_available_devices()[ctx->device]);
         if (extra == nullptr) {
             // GGML_LOG_ERROR("%s: failed to create tensor extra for %s\n", __func__, tensor->name);
             return;
@@ -1785,6 +1830,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
                                                     ggml_tensor * dst) {
     GGML_ASSERT(src != nullptr && dst != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->n_writes++;
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, dst, 0, nullptr, ggml_nbytes(dst), false);
     }
@@ -1820,6 +1866,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
 
 static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->n_writes++;
     GGML_ASSERT(ctx->data != nullptr);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, nullptr, 0, nullptr, ctx->size, false);
@@ -2009,6 +2056,58 @@ size_t ggml_backend_openvino_buffer_get_ctx_id(ggml_backend_buffer_t buffer) {
     }
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     return ctx->id;
+}
+
+bool ggml_openvino_buffer_is_usm_host(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_openvino(tensor->buffer)) {
+        return false;
+    }
+    return static_cast<ggml_backend_openvino_buffer_context *>(tensor->buffer->context)->usm_host;
+}
+
+void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor) {
+    if (tensor != nullptr && tensor->buffer != nullptr && ggml_backend_buffer_is_openvino(tensor->buffer)) {
+        static_cast<ggml_backend_openvino_buffer_context *>(tensor->buffer->context)->n_writes++;
+    }
+}
+
+ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::element::Type & type) {
+    const ggml_tensor * buf = view->view_src;
+    GGML_ASSERT(buf != nullptr && buf->buffer != nullptr && ggml_backend_buffer_is_openvino(buf->buffer));
+    auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(buf->buffer->context);
+    GGML_ASSERT(!ctx->is_remote);
+    const size_t head_size = view->ne[0];
+    const size_t rows = view->ne[1];
+    const size_t n_head = view->ne[2];
+    const ov::Shape shape{1, n_head, rows, head_size};
+
+    auto & copy = ctx->kv_heads[(const char *) view->data - (const char *) ctx->data];
+    const bool is_new = !copy.tensor || copy.tensor.get_element_type() != type || copy.tensor.get_shape() != shape;
+    if (is_new) {
+        if (ggml_openvino_is_gpu()) {
+            // GPU host memory, which the plugin binds without a copy
+            const auto & device = ggml_openvino_get_available_devices()[ctx->device];
+            auto gpu_context = ggml_openvino_get_remote_context(device)->as<ov::intel_gpu::ocl::ClContext>();
+            auto usm = gpu_context.create_usm_host_tensor(type, shape);
+            copy.data = usm.get();
+            copy.tensor = usm;
+        } else {
+            copy.tensor = ov::Tensor(type, shape);
+            copy.data = copy.tensor.data();
+        }
+    }
+    if (is_new || copy.n_writes != ctx->n_writes) {
+        const size_t head_bytes = head_size * ggml_type_size(view->type);
+        const char * src = (const char *) view->data;
+        char * dst = (char *) copy.data;
+        for (size_t h = 0; h < n_head; h++) {
+            for (size_t r = 0; r < rows; r++) {
+                memcpy(dst + (h * rows + r) * head_bytes, src + (r * n_head + h) * head_bytes, head_bytes);
+            }
+        }
+        copy.n_writes = ctx->n_writes;
+    }
+    return copy.tensor;
 }
 
 bool ggml_openvino_buffer_is_remote(const ggml_tensor * tensor) {

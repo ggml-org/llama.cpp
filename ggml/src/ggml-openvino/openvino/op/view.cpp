@@ -17,6 +17,19 @@ namespace op {
 OutputVector translate_view(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
 
+    if (context.get_op_case() == 7) {
+        // whisper: the rows of one layer of the flat KV buffer, a model input (see GgmlOvDecoder::find_flat_kv_rows). A CPY that writes new rows in this graph has put them in already.
+        return {context.get_input("kv_rows_n" + std::to_string(context.get_node_idx()))};
+    }
+    if (context.get_op_case() == 9) {
+        // whisper: the same rows in attention layout, a model input that no CPY of this graph writes
+        return {context.get_input("kv_heads_n" + std::to_string(context.get_node_idx()))};
+    }
+    if (context.get_op_case() == 8) {
+        // the place such a CPY writes to: the model output is bound over it, nothing reads it here
+        return {ov::Output<ov::Node>()};
+    }
+
     if (context.get_op_case() == 5) {
         const auto shape = context.get_output_shape();
         // Keep the output gate grouped like GDN: [active sequences, tokens per sequence, heads, width].

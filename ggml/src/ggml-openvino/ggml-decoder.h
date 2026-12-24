@@ -441,6 +441,15 @@ public:
     // True if the KV cache is an input of this graph in the 4-D layout (see is_kvcache_4d)
     bool is_kvcache_4d_input(const ggml_tensor * cache) const { return m_kvcache_4d.count(cache) != 0; }
 
+    // True if the view is the K or the V of an attention that reads the rows of one layer straight from whisper's flat KV buffer (see find_flat_kv_rows). The view is then a model input of shape [1, rows, n_head, head_size], bound over the rows of the buffer.
+    bool is_flat_kv_read(const ggml_tensor * view) const { return m_flat_kv_reads.count(view) != 0; }
+
+    // True if such a view is read in attention layout instead, [1, n_head, rows, head_size]: the graph does not write its buffer, so the model input is the copy that the backend keeps in that layout (ggml_openvino_kv_heads_tensor).
+    bool is_flat_kv_heads_read(const ggml_tensor * view) const { return m_flat_kv_heads.count(view) != 0; }
+
+    // True if the node is a CPY that writes new rows into whisper's flat KV buffer (see find_flat_kv_rows). The model output is then these rows alone, bound over the rows of the buffer.
+    bool is_flat_kv_write(const ggml_tensor * node) const { return m_flat_kv_writes.count(node) != 0; }
+
     // True if each row of the KV cache holds one token. With `-fa off`, llama.cpp keeps the V cache transposed
     // and writes it one element per row, so its first rows do not hold the first tokens.
     bool is_kvcache_token_rows(const ggml_tensor * cache) const;
@@ -872,6 +881,7 @@ public:
 
 private:
     void set_input_output();
+    void find_flat_kv_rows();
     int compute_op_case(const ggml_tensor * node) const;
     bool is_gdn_out_prescaled(const ggml_tensor * gdn) const;
     bool node_is_used_as_src(const int node_idx);
@@ -908,6 +918,14 @@ private:
     std::vector<NodeInfo> m_node_info_list;
     std::map<ggml_tensor *, int> m_node_dynamic_dims;
     std::set<const ggml_tensor *> m_kvcache_4d;
+    // whisper's flat KV buffers that this graph reads and writes by rows, see find_flat_kv_rows()
+    std::set<const ggml_tensor *> m_flat_kv_bufs;
+    // the K and V views of the attentions that read them
+    std::set<const ggml_tensor *> m_flat_kv_reads;
+    // those of them that are read in attention layout
+    std::set<const ggml_tensor *> m_flat_kv_heads;
+    // the CPYs that write them, each with the read views that get its rows (none if no attention of the graph reads them)
+    std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> m_flat_kv_writes;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.

@@ -556,6 +556,171 @@ void GgmlOvDecoder::set_input_output() {
 
         m_node_info_list.push_back(current_node_info);
     }
+    find_flat_kv_rows();
+}
+
+// whisper.cpp keeps the K (and the V) of all layers in one flat 1-D buffer. A layer writes its new rows with a CPY into a 1-D view of the buffer, and reads all its rows as the K or V of a FLASH_ATTN_EXT through a 3-D view. Translated on the whole buffer, every write is a ScatterUpdate over the rows of all layers and every read a Slice of the result, and the buffer goes into and out of the model on each call. So a buffer that the graph touches in no other way is read and written by rows: each read view is a model input bound over its rows, and each write outputs its new rows alone, bound over their place in the buffer. The rows are named by node index (kv_rows_n<view>, kv_write_n<cpy>): the tensor names of the first graph after the buffer is allocated differ from the later ones. The static and stateful paths and the op tests keep the whole-buffer translation.
+void GgmlOvDecoder::find_flat_kv_rows() {
+    m_flat_kv_bufs.clear();
+    m_flat_kv_reads.clear();
+    m_flat_kv_heads.clear();
+    m_flat_kv_writes.clear();
+    if (m_naive || m_is_static || m_is_stateful || m_model_is_splitted) {
+        return;
+    }
+    auto flat_buf = [](const ggml_tensor * view) -> const ggml_tensor * {
+        if (view == nullptr || view->op != GGML_OP_VIEW || view->view_src == nullptr) {
+            return nullptr;
+        }
+        const ggml_tensor * buf = view->view_src;
+        return buf->op == GGML_OP_NONE && buf->ne[1] == 1 && buf->ne[2] == 1 && buf->ne[3] == 1 ? buf : nullptr;
+    };
+    // [head_size, rows, n_head] over memory laid out as [rows][n_head][head_size]
+    auto is_rows_view = [&](const ggml_tensor * view) {
+        return flat_buf(view) != nullptr && view->ne[3] == 1 && view->nb[2] == view->ne[0] * view->nb[0] &&
+               view->nb[1] == view->ne[2] * view->nb[2];
+    };
+
+    // The sets are empty here, so compute_op_case() answers with the whole-buffer cases.
+    std::map<const ggml_tensor *, int> reads;   // K or V view -> index of its attention
+    std::map<const ggml_tensor *, int> writes;  // CPY -> its index
+    std::set<const ggml_tensor *> write_views;
+    std::set<const ggml_tensor *> bufs;
+    for (int i = 0; i < m_cgraph->n_nodes; i++) {
+        const ggml_tensor * node = m_cgraph->nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            const int op_case = compute_op_case(node);
+            if ((op_case == 1 || op_case == 2) && is_rows_view(node->src[1]) && is_rows_view(node->src[2]) &&
+                node->src[1] != node->src[2] && reads.count(node->src[1]) == 0 && reads.count(node->src[2]) == 0) {
+                reads[node->src[1]] = i;
+                reads[node->src[2]] = i;
+            }
+        } else if (node->op == GGML_OP_CPY) {
+            const int op_case = compute_op_case(node);
+            if ((op_case == 5 || op_case == 6) && flat_buf(node->src[1]) != nullptr &&
+                ggml_is_contiguous(node->src[1])) {
+                writes[node] = i;
+                write_views.insert(node->src[1]);
+                bufs.insert(node->src[1]->view_src);
+            }
+        }
+    }
+    for (const auto & read : reads) {
+        bufs.insert(read.first->view_src);
+    }
+    if (bufs.empty()) {
+        return;
+    }
+
+    // The read views that get the rows of a write: those it lands in before their attention, unless a later write before that attention covers the same rows (whisper's encoder keeps one layer of rows, which every layer writes again and then reads). Not ok if a view would still stand for rows that an output of the model changes: the write lands in it only partly, or after its attention with no earlier write over the same rows.
+    auto read_views_of = [&](const ggml_tensor * cpy, bool & ok) {
+        std::vector<const ggml_tensor *> views;
+        const ggml_tensor * dst = cpy->src[1];
+        const size_t begin = dst->view_offs;
+        const size_t end = begin + ggml_nbytes(dst);
+        const int idx = writes.at(cpy);
+        for (const auto & [view, attn_idx] : reads) {
+            const size_t row = view->nb[1];
+            const size_t view_begin = view->view_offs;
+            const size_t view_end = view_begin + view->ne[1] * row;
+            if (view->view_src != dst->view_src || end <= view_begin || begin >= view_end) {
+                continue;
+            }
+            // another write over the same rows, between this one and the attention (or anywhere before the attention, for a write after it)
+            bool covered = false;
+            for (const auto & [other, other_idx] : writes) {
+                const ggml_tensor * other_dst = other->src[1];
+                covered = covered || (other != cpy && other_idx < attn_idx && (idx > attn_idx || other_idx > idx) &&
+                                      other_dst->view_src == dst->view_src && other_dst->view_offs <= begin &&
+                                      other_dst->view_offs + ggml_nbytes(other_dst) >= end);
+            }
+            if (begin < view_begin || end > view_end || (begin - view_begin) % row != 0 || (end - begin) % row != 0 ||
+                (idx > attn_idx && !covered)) {
+                ok = false;
+            } else if (!covered) {
+                views.push_back(view);
+            }
+        }
+        return views;
+    };
+
+    // Drop the buffers that the graph also touches in another way, until nothing changes: an attention needs both its K and its V buffer.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        auto drop = [&](const ggml_tensor * buf) {
+            if (buf != nullptr && bufs.erase(buf) != 0) {
+                changed = true;
+            }
+        };
+        for (int i = 0; i < m_cgraph->n_nodes; i++) {
+            const ggml_tensor * node = m_cgraph->nodes[i];
+            const bool is_read = reads.count(node) != 0;
+            const bool is_write_view = write_views.count(node) != 0;
+            if (node->view_src != nullptr && bufs.count(node->view_src) != 0 && !is_read && !is_write_view &&
+                writes.count(node) == 0) {
+                drop(node->view_src);
+            }
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const ggml_tensor * src = node->src[j];
+                if (src == nullptr) {
+                    continue;
+                }
+                if (bufs.count(src) != 0 && !(j == 0 && (is_read || is_write_view))) {
+                    drop(src);
+                }
+                // a read view feeds its attention only, a write view its CPY only
+                if (reads.count(src) != 0 && !(reads.at(src) == i && (j == 1 || j == 2))) {
+                    drop(src->view_src);
+                }
+                if (write_views.count(src) != 0 && !(writes.count(node) != 0 && j == 1)) {
+                    drop(src->view_src);
+                }
+            }
+            if (node->op == GGML_OP_FLASH_ATTN_EXT && reads.count(node->src[1]) != 0 && reads.at(node->src[1]) == i &&
+                bufs.count(node->src[1]->view_src) != bufs.count(node->src[2]->view_src)) {
+                drop(node->src[1]->view_src);
+                drop(node->src[2]->view_src);
+            }
+            if (writes.count(node) != 0 && bufs.count(node->src[1]->view_src) != 0) {
+                bool ok = true;
+                read_views_of(node, ok);
+                if (!ok) {
+                    drop(node->src[1]->view_src);
+                }
+            }
+        }
+    }
+
+    m_flat_kv_bufs = bufs;
+    for (const auto & read : reads) {
+        if (bufs.count(read.first->view_src) != 0) {
+            m_flat_kv_reads.insert(read.first);
+        }
+    }
+    for (const auto & write : writes) {
+        if (bufs.count(write.first->src[1]->view_src) != 0) {
+            bool ok = true;
+            m_flat_kv_writes[write.first] = read_views_of(write.first, ok);
+        }
+    }
+
+    // An attention whose K and V the graph does not write (whisper's cross attention in the decoder) reads them in attention layout. The rows are the same for every token of an audio window, so the backend transposes them once into a copy, not in every call.
+    std::set<ggml_backend_buffer_t> written;
+    for (const auto & write : m_flat_kv_writes) {
+        written.insert(write.first->src[1]->view_src->buffer);
+    }
+    auto read_only = [&](const ggml_tensor * view) {
+        const ggml_tensor * buf = view->view_src;
+        return m_flat_kv_reads.count(view) != 0 && buf->buffer != nullptr && written.count(buf->buffer) == 0 &&
+               !ggml_openvino_buffer_is_remote(buf);
+    };
+    for (const auto & read : reads) {
+        const ggml_tensor * attn = m_cgraph->nodes[read.second];
+        if (read_only(attn->src[1]) && read_only(attn->src[2])) {
+            m_flat_kv_heads.insert(read.first);
+        }
+    }
 }
 
 // True if the GDN attention output is only read by rms_norm (gated norm, e.g. qwen3.5) and the state by
@@ -887,6 +1052,15 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_VIEW: {
+        if (is_flat_kv_heads_read(node)) {
+            return 9;  // the same rows in attention layout, a model input
+        }
+        if (is_flat_kv_read(node)) {
+            return 7;  // the rows of one layer of whisper's flat KV buffer, a model input (see find_flat_kv_rows)
+        }
+        if (m_flat_kv_bufs.count(node->view_src) != 0) {
+            return 8;  // the place a CPY writes such rows to: nothing to translate
+        }
         if (!m_naive && !m_is_static && is_gdn_output_gate_view(node, m_cgraph)) {
             return 5;
         }
@@ -1000,6 +1174,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_CPY: {
+        if (is_flat_kv_write(node)) {
+            return 7;  // new rows for whisper's flat KV buffer (see find_flat_kv_rows)
+        }
         const auto * dst = node->src[1];
         const auto * base = node->view_src;
         const bool dst_view = dst && dst->op == GGML_OP_VIEW && base && dst->view_src == base;
@@ -1124,7 +1301,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
     case GGML_OP_FLASH_ATTN_EXT: {
         if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW && node->src[1]->view_src != nullptr) {
             const ggml_tensor * kv_buf = node->src[1]->view_src;
-            if (kv_buf->ne[1] == 1 && kv_buf->ne[2] == 1 && kv_buf->ne[3] == 1) {
+            if (is_flat_kv_heads_read(node->src[1])) {
+                op_case = 4;  // K and V are the rows of one layer, already in attention layout
+            } else if (is_flat_kv_read(node->src[1])) {
+                op_case = 3;  // K and V are the rows of one layer (see find_flat_kv_rows)
+            } else if (kv_buf->ne[1] == 1 && kv_buf->ne[2] == 1 && kv_buf->ne[3] == 1) {
                 op_case = (node->src[3] != nullptr) ? 1 : 2;
             }
         }
@@ -2154,6 +2335,26 @@ void GgmlOvDecoder::add_extra_inputs() {
                             /*force_parameter=*/true);
         }
     }
+    // The same position for a write by rows (see find_flat_kv_rows): the indices of its rows, counted inside the rows that an attention reads. Named <write>@<rows>. The host fills them in from the first index, so that the model computes no index on the device.
+    for (size_t i = 0; i < m_node_info_list.size(); i++) {
+        const auto write = m_flat_kv_writes.find(m_node_info_list[i].node);
+        if (write == m_flat_kv_writes.end()) {
+            continue;
+        }
+        const ggml_tensor * dst = write->first->src[1];
+        const auto names = get_output_names(i);
+        for (size_t v = 0; v < write->second.size(); v++) {
+            const ggml_tensor * rows = write->second[v];
+            m_model_extra_inputs[names[0] + "@" + names[1 + 2 * v]] = {
+                ov::element::i32,
+                ov::Shape{ggml_nbytes(dst) / rows->nb[1]},
+                static_cast<int64_t>((dst->view_offs - rows->view_offs) / rows->nb[1]),
+                true,
+                {},
+                -1,
+                ov::PartialShape{-1}};
+        }
+    }
     if (m_is_static && m_is_prefill && !m_model_params.is_cacheless_attn && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
@@ -2361,6 +2562,22 @@ void GgmlOvDecoder::compute_model_inputs() {
     };
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         ggml_tensor * node = m_cgraph->nodes[i];
+        if (is_flat_kv_heads_read(node)) {
+            // the rows of one layer of whisper's flat KV buffer in attention layout, [1, n_head, rows, head_size]
+            const std::string name = "kv_heads_n" + std::to_string(i);
+            m_inputs[name] = node;
+            const ov::PartialShape heads_shape{1, node->ne[2], -1, node->ne[0]};
+            m_model_inputs[name] = {get_ov_type(node), heads_shape};
+            continue;
+        }
+        if (is_flat_kv_read(node)) {
+            // The rows of one layer of whisper's flat KV buffer, [1, rows, n_head, head_size]. The row count grows with the tokens in the cache.
+            const std::string name = "kv_rows_n" + std::to_string(i);
+            m_inputs[name] = node;
+            const ov::PartialShape rows_shape{1, -1, node->ne[2], node->ne[0]};
+            m_model_inputs[name] = {get_ov_type(node), rows_shape};
+            continue;
+        }
         // the node op is NONE means this node maybe as input of later nodes, we should add it to model inputs for this node.
         if (node->op == GGML_OP_NONE && node_is_used_as_src(i)) {
             std::string node_name = get_tensor_ov_name(m_cgraph, node);
@@ -2411,6 +2628,10 @@ void GgmlOvDecoder::compute_model_inputs() {
                 continue;
             }
             if (is_pruned_mask(src)) {
+                continue;
+            }
+            // read and written by rows: the read views are the model inputs
+            if (m_flat_kv_bufs.count(src) != 0) {
                 continue;
             }
 
@@ -2521,6 +2742,13 @@ void GgmlOvDecoder::compute_model_outputs() {
             const auto name = get_tensor_ov_name(m_cgraph, cache);
             m_model_outputs[name] = cache;
             m_model_output_names.insert(name);
+        }
+        if (is_flat_kv_write(cur_node)) {
+            // the new rows alone, written over their place in the buffer
+            const std::string name = "kv_write_n" + std::to_string(node_n);
+            m_model_outputs[name] = cur_node;
+            m_model_output_names.insert(name);
+            continue;
         }
         // Op tests on the naive path can inspect any computed intermediate.
         if (!terminal && !external_read && !m_naive) {
@@ -3300,6 +3528,16 @@ std::vector<std::string> GgmlOvDecoder::get_output_names(int node_idx) const {
         }
         return {info.node_name, base_name};
     }
+    if (const auto write = m_flat_kv_writes.find(node); write != m_flat_kv_writes.end()) {
+        // The new rows, then for each attention that reads them its rows with the new ones put in, twice: as the model input they update, and under the name of the view (see translate_cpy op_case 7).
+        std::vector<std::string> names{"kv_write_n" + std::to_string(node_idx)};
+        for (const ggml_tensor * rows : write->second) {
+            const auto * view = std::find(m_cgraph->nodes, m_cgraph->nodes + m_cgraph->n_nodes, rows);
+            names.push_back("kv_rows_n" + std::to_string(view - m_cgraph->nodes));
+            names.push_back(get_tensor_ov_name(m_cgraph, rows));
+        }
+        return names;
+    }
     if (is_ssm_state_writeback(node)) {
         // the written state block plus the full updated cache (see translate_cpy op_case 13)
         return {info.node_name, get_tensor_ov_name(m_cgraph, node->view_src)};
@@ -3343,8 +3581,8 @@ std::string GgmlOvDecoder::get_inplace_op_src(int node_idx) const {
     // after compilation. Keep their alias updates in the translated cache chain.
     const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(node->view_src) &&
                                           (is_recurrent_cache_reset(node) || !m_is_static);
-    if (!::is_inplace_op(node) || node->view_src == nullptr ||
-        (ggml_nbytes(node) == 0 && !runtime_recurrent_write)) {
+    if (!::is_inplace_op(node) || node->view_src == nullptr || (ggml_nbytes(node) == 0 && !runtime_recurrent_write) ||
+        is_flat_kv_write(node)) {
         return "";
     }
     const int op_case = m_node_info_list[node_idx].node_op_case;
