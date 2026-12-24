@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
 
@@ -224,6 +225,257 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 }
 
 // ---------------------------------------------------------------------------------------------
+
+// Pipelined MoE kernel for sm_12x: one block per SM, cp.async loads overlap the MMAs. Bitwise equal to mul_mat_q.
+#if defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
+#define GGML_CUDA_MMQ_KQ_PIPE_AVAILABLE
+#endif // defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_BLACKWELL && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
+
+// Copies one stage: I weight rows and 2 x J q8_1 blocks.
+template <ggml_type type, int J>
+static __device__ __forceinline__ void ggml_cuda_mmq_kq_pipe_load(
+        const unsigned int dst_stage, const char * const * x_src, const int * x_dst, const int x_off,
+        const char * __restrict__ y_src, const int64_t y_stride_half) {
+    constexpr int ROW_B    = ggml_cuda_mmq_kq_pipe_row_nbytes(type);
+    constexpr int CP_B     = ggml_cuda_mmq_kq_pipe_copy_nbytes(type);
+    constexpr int X_CHUNKS = GGML_CUDA_MMQ_KQ_PIPE_I*(ROW_B/CP_B);
+    constexpr int X_ITERS  = (X_CHUNKS + 255)/256;
+    constexpr int Y_HALF   = J*(int) sizeof(block_q8_1_mmq)/16; // 16 B chunks per half
+    constexpr int Y_ITERS  = (2*Y_HALF + 255)/256;
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+#pragma unroll
+    for (int it = 0; it < X_ITERS; ++it) {
+        if (X_CHUNKS % 256 == 0 || tid + it*256 < X_CHUNKS) {
+            if constexpr (CP_B == 16) {
+                cp_async_cg_16<0>(dst_stage + x_dst[it], x_src[it] + x_off);
+            } else {
+                cp_async_ca_8(dst_stage + x_dst[it], x_src[it] + x_off);
+            }
+        }
+    }
+    const unsigned int dst_y = dst_stage + GGML_CUDA_MMQ_KQ_PIPE_I*ROW_B;
+#pragma unroll
+    for (int it = 0; it < Y_ITERS; ++it) {
+        const int c = tid + it*256;
+        if ((2*Y_HALF) % 256 == 0 || c < 2*Y_HALF) {
+            const int h = c >= Y_HALF;
+            cp_async_cg_16<0>(dst_y + 16*c, y_src + h*y_stride_half + 16*(c - h*Y_HALF));
+        }
+    }
+}
+
+// Block b runs tiles b, b + gridDim.x, ... so neighbouring blocks share expert weights in L2.
+template <ggml_type type, int J, int nstages, bool has_fusion>
+__launch_bounds__(256, 1)
+static __global__ void mul_mat_q_kq_pipe_moe(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y,
+        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        void * __restrict__ dst, const ggml_type type_dst, const ggml_glu_op glu_op, const float glu_limit,
+        const int nst_tile, const int stride_row_x, const int stride_expert_x, const int ncols_y, const int stride_col_dst,
+        const uint3 nti, const int ntj) {
+#ifdef GGML_CUDA_MMQ_KQ_PIPE_AVAILABLE
+    constexpr ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config_blackwell_nstages(type, J, false, nstages);
+    constexpr int I        = config.I;
+    constexpr int I_dst    = has_fusion ? I/2 : I;
+    constexpr int NST      = config.nstages;
+    constexpr int ROW_B    = ggml_cuda_mmq_kq_pipe_row_nbytes(type);
+    constexpr int CP_B     = ggml_cuda_mmq_kq_pipe_copy_nbytes(type);
+    constexpr int CPR      = ROW_B/CP_B;
+    constexpr int X_CHUNKS = I*CPR;
+    constexpr int X_ITERS  = (X_CHUNKS + 255)/256;
+    constexpr int STAGE_W  = ggml_cuda_mmq_kq_pipe_stage_nbytes(type, J)/4;
+    constexpr int TILE_X_W = ggml_cuda_mmq_kq_pipe_tile_x_nbytes(config)/4;
+    static_assert(config.type == type && I == GGML_CUDA_MMQ_KQ_PIPE_I && NST >= 2, "bad pipelined config");
+    static_assert(ggml_cuda_mmq_get_nthreads(type, J, false, GGML_PREC_Q8) == config.nthreads && config.nthreads == 256 &&
+        ggml_cuda_mmq_get_I(type, J, false, GGML_PREC_Q8) == I &&
+        ggml_cuda_mmq_get_sram_layout(type, J, false, GGML_PREC_Q8) == config.sram_layout,
+        "the pipe uses load_tiles and vec_dot of the regular config");
+    static_assert(ROW_B % CP_B == 0 && (I*ROW_B) % 16 == 0, "bad stage layout");
+
+    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, false, GGML_PREC_Q8, false>();
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, false, GGML_PREC_Q8>();
+
+    extern __shared__ int data_mul_mat_q[];
+    int4 * tinfo  = (int4 *) data_mul_mat_q;   // NST x {it, expert, col_low, col_high}, it < 0: no more tiles
+    int  * ids_sh = data_mul_mat_q + 4*NST;     // NST x J ids_dst
+    int  * tile_x = ids_sh + NST*J;
+    int  * stages = tile_x + TILE_X_W;
+
+    const int tid  = threadIdx.y*WARP_SIZE + threadIdx.x;
+    const int lane = threadIdx.x;
+    const unsigned int smem_stages = ggml_cuda_cvta_generic_to_shared(stages);
+    const unsigned int smem_ids    = ggml_cuda_cvta_generic_to_shared(ids_sh);
+    const int64_t y_stride_half = (int64_t) ncols_y*sizeof(block_q8_1_mmq);
+
+    // Producer state: tile p_u, K step p_k, ring slot p_s, tile slot p_q. Every warp runs it.
+    int  p_u    = blockIdx.x;
+    int  p_m    = -1;
+    int  p_jt   = -1;
+    bool p_done = false;
+    int4 p_spec = make_int4(0, 0, 0, 0);
+    int4 la_spec;
+    auto window = [&]() {
+        const int jt = p_jt + 1 + lane;
+        la_spec = jt < ntj ? *((const int4 *) tile_spec + jt) : make_int4(0, 0, 0, 0);
+    };
+    // Find the tile_spec entry of tile p_u.
+    auto next_tile = [&]() {
+        const uint2 dm = fast_div_modulo(p_u, nti);
+        int delta = dm.x - p_m; // >= 0 non-empty entries to skip
+        if (delta > 0) {
+            while (true) {
+                const bool         nonempty = la_spec.y < la_spec.z;
+                const unsigned int mask     = __ballot_sync(0xFFFFFFFF, nonempty);
+                const int          n        = __popc(mask);
+                if (n >= delta) {
+                    const unsigned int hit = __ballot_sync(0xFFFFFFFF, nonempty && __popc(mask & ((1u << lane) - 1)) == delta - 1);
+                    const int k = __ffs(hit) - 1;
+                    p_spec.x = __shfl_sync(0xFFFFFFFF, la_spec.x, k);
+                    p_spec.y = __shfl_sync(0xFFFFFFFF, la_spec.y, k);
+                    p_spec.z = __shfl_sync(0xFFFFFFFF, la_spec.z, k);
+                    p_jt += k + 1;
+                    break;
+                }
+                if (p_jt + WARP_SIZE >= ntj - 1) {
+                    p_done = true; // the window reached the end of tile_spec
+                    return;
+                }
+                delta -= n;
+                p_jt  += WARP_SIZE;
+                window();
+            }
+            p_m = dm.x;
+            window();
+        }
+        p_spec.w = dm.y;
+    };
+    window();
+    next_tile();
+    int p_k = 0, p_s = 0, p_q = 0;
+
+    // Per thread copies of the x part of a stage.
+    const char * x_src[X_ITERS];
+    int          x_dst[X_ITERS];
+#pragma unroll
+    for (int it = 0; it < X_ITERS; ++it) {
+        const int c = min(tid + it*256, X_CHUNKS - 1);
+        x_dst[it] = (c / CPR)*ROW_B + (c % CPR)*CP_B;
+    }
+    const char * y_src = nullptr;
+
+    // Start loading tile p_u.
+    auto begin_tile = [&]() {
+        if (!p_done) {
+            const int it = p_spec.w, expert = p_spec.x, col_low = p_spec.y, col_high = p_spec.z;
+            const int offset_x = expert*stride_expert_x + it*I_dst*stride_row_x; // in blocks
+#pragma unroll
+            for (int k = 0; k < X_ITERS; ++k) {
+                const int c = min(tid + k*256, X_CHUNKS - 1);
+                const int i = c / CPR;
+                const char * xs = x;
+                int          r  = i;
+                if constexpr (has_fusion) {
+                    constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+                    xs = (i / R) % 2 == 0 ? x : x_gate;
+                    r  = (i / (2*R))*R + i % R;
+                }
+                x_src[k] = xs + ((int64_t) offset_x + (int64_t) r*stride_row_x)*ROW_B + (c % CPR)*CP_B;
+            }
+            y_src = (const char *) (y + col_low*(int) (sizeof(block_q8_1_mmq)/sizeof(int)));
+            if (tid == 0) {
+                tinfo[p_q] = make_int4(it, expert, col_low, col_high);
+            }
+            if (tid < J && col_low + tid < col_high) {
+                cp_async_ca_4(smem_ids + 4*(p_q*J + tid), ids_dst + col_low + tid);
+            }
+            // Prefetch the contiguous weight rows into L2.
+            if (tid == 0 || (has_fusion && tid == WARP_SIZE)) {
+                const char * xp = has_fusion && tid == WARP_SIZE ? x_gate : x;
+                cp_async_bulk_prefetch_l2(xp + (int64_t) offset_x*ROW_B, I_dst*stride_row_x*(uint32_t) ROW_B);
+            }
+        } else if (tid == 0) {
+            tinfo[p_q] = make_int4(-1, 0, 0, 0);
+        }
+    };
+    // Load K step p_k of tile p_u, then advance.
+    auto load_next = [&]() {
+        ggml_cuda_mmq_kq_pipe_load<type, J>(smem_stages + p_s*(STAGE_W*4), x_src, x_dst, p_k*ROW_B,
+            y_src + 2*p_k*y_stride_half, y_stride_half);
+        p_s = p_s == NST - 1 ? 0 : p_s + 1;
+        if (++p_k < nst_tile) {
+            return;
+        }
+        p_k = 0;
+        p_q = p_q == NST - 1 ? 0 : p_q + 1;
+        p_u += gridDim.x;
+        next_tile();
+        begin_tile();
+    };
+
+    begin_tile();
+#pragma unroll 1
+    for (int s = 0; s < NST - 1; ++s) {
+        if (!p_done) {
+            load_next();
+        }
+        cp_async_commit_group();
+    }
+
+    // Consumer: K step c_k, tile slot c_q, ring slot c_s.
+    int  c_k = 0, c_s = 0, c_q = 0;
+    int4 c_info = make_int4(0, 0, 0, 0);
+    float sum[J*I/256] = {0.0f};
+
+    while (true) {
+        cp_async_wait_group<NST - 2>();
+        __syncthreads(); // stage c_s is visible, all warps are done with tile_x and the previous stage and write-back
+
+        if (c_k == 0) {
+            // Written by the producer at least one __syncthreads ago.
+            c_info = tinfo[c_q];
+            if (c_info.x < 0) {
+                break;
+            }
+        }
+
+        if (!p_done) {
+            load_next();
+        }
+        cp_async_commit_group();
+
+        const int * stage = stages + c_s*STAGE_W;
+        load_tiles((const char *) stage, nullptr, tile_x, 0, I - 1, 1);
+        c_s = c_s == NST - 1 ? 0 : c_s + 1;
+
+        __syncthreads(); // tile_x is complete
+
+        const int * ys = stage + I*ROW_B/4;
+        vec_dot(tile_x, ys,                   sum, 0);
+        vec_dot(tile_x, ys + J*MMQ_TILE_Y_K,  sum, MMQ_TILE_NE_K);
+
+        if (++c_k == nst_tile) {
+            const int it = c_info.x, col_low = c_info.z, col_high = c_info.w;
+            if (type_dst == GGML_TYPE_BF16) {
+                ggml_cuda_mmq_write_back<type, J, false, GGML_PREC_Q8, has_fusion, GGML_TYPE_BF16>(sum, ids_sh + c_q*J,
+                    (nv_bfloat16 *) dst + it*I_dst, nullptr, stride_col_dst, I - 1, col_high - col_low, glu_op, glu_limit, nullptr, nullptr);
+            } else {
+                ggml_cuda_mmq_write_back<type, J, false, GGML_PREC_Q8, has_fusion, GGML_TYPE_F32>(sum, ids_sh + c_q*J,
+                    (float *) dst + it*I_dst, nullptr, stride_col_dst, I - 1, col_high - col_low, glu_op, glu_limit, nullptr, nullptr);
+            }
+#pragma unroll
+            for (int l = 0; l < J*I/256; ++l) {
+                sum[l] = 0.0f;
+            }
+            c_k = 0;
+            c_q = c_q == NST - 1 ? 0 : c_q + 1;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, x_gate, y, ids_dst, tile_spec, dst, type_dst, glu_op, glu_limit,
+        nst_tile, stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nti, ntj);
+    NO_DEVICE_CODE;
+#endif // GGML_CUDA_MMQ_KQ_PIPE_AVAILABLE
+}
 
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
@@ -792,6 +1044,23 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// Launch of the pipelined MoE kernel, the host checked it with ggml_cuda_mmq_moe_pipe_ok.
+template <ggml_type type, int J, int nstages, bool has_fusion>
+static void ggml_cuda_mmq_moe_pipe_launch(const mmq_args & args, const int nsm, cudaStream_t stream) {
+    constexpr ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config_blackwell_nstages(type, J, false, nstages);
+    constexpr int I_dst  = has_fusion ? config.I/2 : config.I;
+    constexpr int nbytes = ggml_cuda_mmq_kq_pipe_nbytes_shared(config);
+    GGML_ASSERT(args.ids_dst && args.nchannels_y*args.nsamples_y == 1 && (uintptr_t) args.y % 16 == 0);
+    const int64_t nti    = args.nrows_x / I_dst;
+    const int64_t ntiles = args.ntj*nti;
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_kq_pipe_moe<type, J, nstages, has_fusion>), nbytes);
+    const int nblocks = std::min<int64_t>(ntiles, nsm);
+    mul_mat_q_kq_pipe_moe<type, J, nstages, has_fusion><<<nblocks, dim3(WARP_SIZE, 8, 1), nbytes, stream>>>
+        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, args.type_dst,
+         args.fusion.glu_op, args.fusion.glu_limit, (int) (args.ncols_x/256), (int) args.stride_row_x,
+         (int) args.stride_channel_x, (int) args.ncols_y, (int) args.nrows_dst, init_fastdiv_values(nti), (int) args.ntj);
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -832,6 +1101,16 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const uint3 nsamples_y_fd      = init_fastdiv_values(args.nsamples_y);
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
+
+#ifndef GGML_USE_HIP
+    if constexpr (!fallback && prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_get_config_blackwell_nstages(type, J, false, 2).type == type) {
+        if (args.nstages == 2) {
+            ggml_cuda_mmq_moe_pipe_launch<type, J, 2, has_fusion>(args, nsm, stream);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
+    GGML_ASSERT(args.nstages == 0);
 
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit

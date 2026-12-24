@@ -6,6 +6,8 @@
 #include "mmid.cuh"
 #include "quantize-types.cuh"
 
+#include <climits>
+
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
 #define MMQ_ITER_K_FP4         512
@@ -91,10 +93,13 @@ struct ggml_cuda_mmq_config {
     int                       K_vram;      // VRAM tile length in src0->ne[0]/src1->ne[0] direction (logical elements).
     bool                      stream_k;    // Whether or not to use stream-k decomposition.
     bool                      fallback;    // Whether a fallback for out-of-bounds check in src0->ne[1] direction is needed.
+    int                       nstages;     // Number of cp.async pipeline stages, 0 for the regular kernel.
 
     constexpr __host__ __device__ ggml_cuda_mmq_config(
-            ggml_type type, int nthreads, int occupancy, int I, int J, ggml_cuda_mmq_sram_layout sram_layout, int K_vram, bool stream_k, bool fallback) :
-        type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback) {}
+            ggml_type type, int nthreads, int occupancy, int I, int J, ggml_cuda_mmq_sram_layout sram_layout, int K_vram, bool stream_k, bool fallback,
+            int nstages = 0) :
+        type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback),
+        nstages(nstages) {}
 
     constexpr __device__ int rows_per_warp() const {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -127,6 +132,16 @@ struct ggml_cuda_mmq_config {
         return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
     }                                                                                                                                     \
 
+// Pipelined configs: no stream-k, no fallback.
+#define CASE_NSTAGES(type_, nthreads_, occupancy_, I_, J_, sram_layout_, K_vram_, nstages_)                                       \
+    if (type == (type_) && J == (J_) && !fallback && nstages == (nstages_)) {                                                    \
+        static_assert((nthreads_) %  32 == 0 && (nthreads_)       <= 512, "bad nthreads");                                       \
+        static_assert((J_)        %   8 == 0 && (J_)              <= 128, "bad J");                                              \
+        static_assert((K_vram_)   % 256 == 0,                             "bad K_vram");                                         \
+        static_assert((nstages_)  >=  2,                                  "bad nstages");                                        \
+        return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), false, false, (nstages_)); \
+    }                                                                                                                            \
+
 #include "mmq-config-pascal-older.cuh"
 #include "mmq-config-pascal-dp4a.cuh"
 #include "mmq-config-volta.cuh"
@@ -143,8 +158,16 @@ struct ggml_cuda_mmq_config {
 #endif // GGML_USE_HIP
 
 #undef CASE
+#undef CASE_NSTAGES
 
-static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1) {
+static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(
+        const ggml_type type, const int J, const bool fallback, const int cc, const ggml_prec prec_src1, const int nstages = 0) {
+    if (nstages != 0) {
+        if (blackwell_mma_available(cc) && prec_src1 == GGML_PREC_Q8) {
+            return ggml_cuda_mmq_get_config_blackwell_nstages(type, J, fallback, nstages);
+        }
+        return ggml_cuda_mmq_config(GGML_TYPE_COUNT, 256, 1, 128, 64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, 256, false, true);
+    }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_GCN(cc)) {
@@ -322,6 +345,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    int nstages = 0; // Number of pipeline stages of the selected config.
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -329,6 +353,55 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+}
+
+// Pipelined MoE kernel, see mul_mat_q_kq_pipe_moe.
+static constexpr int GGML_CUDA_MMQ_KQ_PIPE_I = 128;
+// Smallest mean number of tokens per expert for the pipelined MoE kernel.
+static constexpr int GGML_CUDA_MMQ_KQ_PIPE_J_MIN = 8;
+
+// Bytes of one weight row per K step of 256 values, and the copy width.
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_row_nbytes(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K   ? (int) sizeof(block_q4_K)   :
+           type == GGML_TYPE_Q5_K   ? (int) sizeof(block_q5_K)   :
+           type == GGML_TYPE_IQ4_XS ? (int) sizeof(block_iq4_xs) : 0;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_copy_nbytes(const ggml_type type) {
+    return ggml_cuda_mmq_kq_pipe_row_nbytes(type) % 16 == 0 ? 16 : 8;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_stage_nbytes(const ggml_type type, const int J) {
+    return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_kq_pipe_row_nbytes(type) + 2*J*(int) sizeof(block_q8_1_mmq);
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_tile_x_nbytes(const ggml_cuda_mmq_config & config) {
+    return config.I*ggml_cuda_mmq_get_sram_stride(config.sram_layout)*4;
+}
+
+// Tile slots, ids_dst, the weight tile and the stages.
+static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_nbytes_shared(const ggml_cuda_mmq_config & config) {
+    return config.nstages*(16 + 4*config.J) + ggml_cuda_mmq_kq_pipe_tile_x_nbytes(config) +
+        config.nstages*ggml_cuda_mmq_kq_pipe_stage_nbytes(config.type, config.J);
+}
+
+// Whether a MoE matmul can use the pipelined config.
+static __host__ bool ggml_cuda_mmq_moe_pipe_ok(
+        const ggml_cuda_mmq_config & config, const bool has_fusion, const void * x, const void * gate,
+        const int64_t nrows_x, const int64_t ncols_x, const int64_t ncols_dst, const int64_t nchannels_x, const int nsm) {
+    const int J = config.J;
+    if (nrows_x % config.I != 0 || ncols_x % 256 != 0 || ncols_x/256 < 2 ||
+            ncols_dst < (int64_t) GGML_CUDA_MMQ_KQ_PIPE_J_MIN*nchannels_x) {
+        return false;
+    }
+    if (((uintptr_t) x | (uintptr_t) gate) % ggml_cuda_mmq_kq_pipe_copy_nbytes(config.type) != 0) {
+        return false;
+    }
+    const int64_t ntj    = (ncols_dst + J - 1)/J + nchannels_x;
+    const int64_t nti    = nrows_x / (has_fusion ? config.I/2 : config.I);
+    const int64_t ntiles = ntj*nti;
+    const int64_t nwaves = (ntiles + nsm - 1)/nsm;
+    return (has_fusion || 100*ntiles >= 90*nsm*nwaves) && ntiles < INT_MAX/2;
 }
 
 template <ggml_type type, ggml_prec prec_src1>
