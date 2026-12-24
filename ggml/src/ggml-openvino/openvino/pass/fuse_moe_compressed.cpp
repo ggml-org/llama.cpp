@@ -1,13 +1,20 @@
 #include "fuse_moe_compressed.h"
 
+#include "../aligned_buffer.hpp"
+#include "../op/gather_matmul.hpp"
+#include "../op/moe_compressed.hpp"
+
+#include <cmath>
 #include <cstring>
 #include <limits>
-#include <set>
 #include <memory>
 #include <openvino/core/graph_util.hpp>
 #include <openvino/core/rt_info.hpp>
+#include <openvino/op/add.hpp>
+#include <openvino/op/clamp.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/gather.hpp>
 #include <openvino/op/gelu.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/reduce_sum.hpp>
@@ -21,9 +28,7 @@
 #include <openvino/pass/constant_folding.hpp>
 #include <openvino/pass/pattern/op/optional.hpp>
 #include <openvino/pass/pattern/op/wrap_type.hpp>
-
-#include "../op/gather_matmul.hpp"
-#include "../op/moe_compressed.hpp"
+#include <set>
 
 namespace ov {
 namespace frontend {
@@ -40,7 +45,7 @@ struct dequant_inputs {
     bool ok = false;
 };
 
-// Peel the chain built by make_int4_weights/make_int8_weights back to its Constant inputs.
+// Peel the chain built by make_int_weights back to its Constant inputs.
 // Grouped weights keep the pre-Reshape rank-4 form [n_expert, n, k/group, group] with scale
 // and zp at [n_expert, n, k/group, 1], which is the layout MOECompressed expects. Channel-wise
 // weights stay rank-3 with a rank-3 scale and carry no zp.
@@ -125,6 +130,57 @@ ov::Output<ov::Node> slice_experts_dim1(const ov::Output<ov::Node> & tensor, int
     return std::make_shared<ov::op::v0::Constant>(type, out_shape, out_data.data());
 }
 
+// Interleave the axis-1 rows of two [n_expert, m, ...] Constants of the same shape and type into a
+// [n_expert, 2m, ...] Constant (a0, b0, a1, b1, ...) of out_shape, copying raw bytes as slice_experts_dim1.
+std::shared_ptr<ov::op::v0::Constant> interleave_experts_dim1(const std::shared_ptr<ov::op::v0::Constant> & a,
+                                                              const std::shared_ptr<ov::op::v0::Constant> & b,
+                                                              const ov::Shape & out_shape) {
+    const auto & shape = a->get_shape();
+    const auto & type = a->get_element_type();
+    OPENVINO_ASSERT(shape.size() >= 2 && shape == b->get_shape() && type == b->get_element_type(),
+                    "interleave_experts_dim1 expects two Constants of the same shape and type");
+
+    size_t row_elems = 1;
+    for (size_t i = 2; i < shape.size(); ++i) {
+        row_elems *= shape[i];
+    }
+    const size_t row_bits = row_elems * type.bitwidth();
+    OPENVINO_ASSERT(row_bits % 8 == 0, "interleave_experts_dim1: row is not byte-aligned");
+    const size_t row_bytes = row_bits / 8;
+
+    // The Constant shares the tensor: the pointer constructor would copy the whole buffer again
+    ov::Tensor out(type, out_shape);
+    OPENVINO_ASSERT(out.get_byte_size() == 2 * shape[0] * shape[1] * row_bytes,
+                    "interleave_experts_dim1: out_shape does not match");
+    auto * dst = static_cast<uint8_t *>(out.data());
+    const auto * src_a = static_cast<const uint8_t *>(a->get_data_ptr());
+    const auto * src_b = static_cast<const uint8_t *>(b->get_data_ptr());
+    for (size_t r = 0; r < shape[0] * shape[1]; ++r) {
+        std::memcpy(dst + 2 * r * row_bytes, src_a + r * row_bytes, row_bytes);
+        std::memcpy(dst + (2 * r + 1) * row_bytes, src_b + r * row_bytes, row_bytes);
+    }
+    return std::make_shared<ov::op::v0::Constant>(out);
+}
+
+// The [n_expert, n] bias Constant of an ADD_ID (translate_add_id): Reshape(Multiply(Gather(bias, ids), mask))
+std::shared_ptr<ov::op::v0::Constant> add_id_bias(const ov::Output<ov::Node> & selected) {
+    auto node = selected.get_node_shared_ptr();
+    if (ov::is_type<ov::op::v1::Reshape>(node)) {
+        node = node->get_input_node_shared_ptr(0);
+    }
+    auto mul = ov::as_type_ptr<ov::op::v1::Multiply>(node);
+    auto gather = mul ? ov::as_type_ptr<ov::op::v8::Gather>(mul->get_input_node_shared_ptr(0)) : nullptr;
+    if (!gather) {
+        return nullptr;
+    }
+    auto bias = gather->get_input_node_shared_ptr(0);
+    while (ov::is_type<ov::op::v0::Convert>(bias) || ov::is_type<ov::op::v1::Reshape>(bias)) {
+        bias = bias->get_input_node_shared_ptr(0);
+    }
+    auto constant = ov::as_type_ptr<ov::op::v0::Constant>(bias);
+    return constant && constant->get_shape().size() == 2 ? constant : nullptr;
+}
+
 }  // namespace
 
 FuseMoeCompressed::FuseMoeCompressed() {
@@ -189,21 +245,23 @@ FuseMoeCompressed::FuseMoeCompressed() {
             return false;
         }
 
-        // MOECompressed carries one group_size and one has_zp for all three projections, so a
-        // model whose down-proj is quantized differently from gate/up cannot be described. This
-        // happens when ggml requantizes Q5_K/Q6_K experts to channel-wise int8.
-        if (gate.has_zp != down.has_zp || gate_shape.size() != down_shape.size()) {
+        // The GPU plugin crashes in this op on symmetric weights (no zero point), for example Q5_0 or Q3_K experts.
+        if (!gate.has_zp || !up.has_zp || !down.has_zp) {
+            return false;
+        }
+
+        // MOECompressed carries one group_size for all three projections, so a model whose down-proj is
+        // quantized differently from gate/up cannot be described.
+        if (gate_shape.size() != down_shape.size()) {
             return false;
         }
 
         // The kernel only takes an integer zero point (moe_3gemm_swiglu_opt validate_impl).
-        if (gate.has_zp) {
-            static const std::set<ov::element::Type> int_zp_types = { ov::element::u4, ov::element::i4,
-                                                                     ov::element::u8, ov::element::i8 };
-            if (int_zp_types.count(gate.zp.get_element_type()) == 0 ||
-                int_zp_types.count(down.zp.get_element_type()) == 0) {
-                return false;
-            }
+        static const std::set<ov::element::Type> int_zp_types = { ov::element::u4, ov::element::i4,
+                                                                 ov::element::u8, ov::element::i8 };
+        if (int_zp_types.count(gate.zp.get_element_type()) == 0 ||
+            int_zp_types.count(down.zp.get_element_type()) == 0) {
+            return false;
         }
 
         // Config holds a single group_size for all three projections.
@@ -263,16 +321,10 @@ FuseMoeCompressed::FuseMoeCompressed() {
         config.top_k = top_k;
         config.group_size = down_groups <= 1 ? std::numeric_limits<size_t>::max() : down_k / down_groups;
         config.has_batch_dim = true;
-        config.has_zp = gate.has_zp;
+        config.has_zp = true;
         // dynamic makes the output follow the hidden state, so the plugin can lower this region
         // to f16 together with the rest of the graph
         config.out_type = ov::element::dynamic;
-
-        auto absent_zp = [] {
-            auto zp = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{ 0 });
-            ov::pass::disable_constant_folding(zp);
-            return zp->output(0);
-        };
 
         // MOE takes its output type from the hidden state. Transpose the activations before the
         // f16 Convert that mul_mat_id adds on GPU, so the op stays f32 like the block it replaces
@@ -283,9 +335,9 @@ FuseMoeCompressed::FuseMoeCompressed() {
 
         const ov::OutputVector args = {
             hidden, routing, ids,
-            gate.weight,  gate.scale,   gate.has_zp ? gate.zp : absent_zp(),
-            up.weight,    up.scale,     up.has_zp ? up.zp : absent_zp(),
-            down.weight,  down.scale,   down.has_zp ? down.zp : absent_zp(),
+            gate.weight,  gate.scale,   gate.zp,
+            up.weight,    up.scale,     up.zp,
+            down.weight,  down.scale,   down.zp,
         };
 
         auto moe = std::make_shared<ov::op::internal::MOECompressed>(args, config);
@@ -410,9 +462,10 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
         }
 
         auto gelu_node = ov::as_type_ptr<ov::op::v7::Gelu>(pm.at(gelu_m).get_node_shared_ptr());
-        if (!gelu_node || gelu_node->get_approximation_mode() != ov::op::GeluApproximationMode::ERF) {
+        if (!gelu_node) {
             return false;
         }
+        const bool gelu_tanh = gelu_node->get_approximation_mode() == ov::op::GeluApproximationMode::TANH;
 
         // Read the actual gate/up split point from the matched Slice nodes instead of assuming
         // inter_size/2, so this stays correct if the model's ffn_dim convention ever changes.
@@ -490,7 +543,8 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
 
         ov::op::internal::MOECompressed::Config config;
         config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
-        config.activation_type = ov::op::internal::MOE::Activation_type::GEGLU_ERF;
+        config.activation_type = gelu_tanh ? ov::op::internal::MOE::Activation_type::GEGLU_TANH :
+                                             ov::op::internal::MOE::Activation_type::GEGLU_ERF;
         config.expert_alpha = 0.0f;
         config.expert_beta = 1.0f;
         config.gate_idx = 0;
@@ -545,6 +599,193 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
 
     register_matcher(
         std::make_shared<Matcher>(root_m, "ov::frontend::ggml::pass::FuseMoeCompressedFusedGateUp"), callback);
+}
+
+FuseMoeCompressedGptOss::FuseMoeCompressedGptOss() {
+    using namespace ov::pass::pattern;
+
+    // The branches of FuseMoeCompressed, each GatherMatmul followed by its ADD_ID bias:
+    //   gate = Clamp(gate + bias, max = limit), up = Clamp(up + bias, -limit, limit) + 1 (translate_glu_swiglu_oai)
+    //   out = ReduceSum((down(Swish(gate, alpha) * up) + bias) * routing)
+    auto hidden_gate_m = any_input();
+    auto a_gate_reshape_m = wrap_type<ov::op::v1::Reshape>({hidden_gate_m, any_input()});
+    auto a_gate_m = wrap_type<ov::op::v1::Transpose>({optional<ov::op::v0::Convert>({a_gate_reshape_m}), any_input()});
+    auto hidden_up_m = any_input();
+    auto a_up_m = wrap_type<ov::op::v1::Transpose>(
+        {optional<ov::op::v0::Convert>({wrap_type<ov::op::v1::Reshape>({hidden_up_m, any_input()})}), any_input()});
+
+    auto gate_w_m = any_input();
+    auto up_w_m = any_input();
+    auto down_w_m = any_input();
+    auto ids_down_m = any_input();
+    auto expert_out = [](const std::shared_ptr<ov::Node> & bgm) {
+        return optional<ov::op::v0::Convert>(
+            {wrap_type<ov::op::v0::Unsqueeze>({wrap_type<ov::op::v1::Transpose>({bgm, any_input()}), any_input()})});
+    };
+
+    auto bgm_gate_m = wrap_type<ov::op::internal::GatherMatmul>({a_gate_m, gate_w_m, any_input(), any_input()});
+    auto gate_bias_m = any_input();
+    auto gate_clamp_m = wrap_type<ov::op::v0::Clamp>(
+        {optional<ov::op::v0::Convert>({wrap_type<ov::op::v1::Add>({expert_out(bgm_gate_m), gate_bias_m})})});
+    auto swish_beta_m = wrap_type<ov::op::v0::Constant>();
+    auto swish_m = wrap_type<ov::op::v4::Swish>({gate_clamp_m, swish_beta_m});
+
+    auto bgm_up_m = wrap_type<ov::op::internal::GatherMatmul>({a_up_m, up_w_m, any_input(), any_input()});
+    auto up_bias_m = any_input();
+    auto up_clamp_m = wrap_type<ov::op::v0::Clamp>(
+        {optional<ov::op::v0::Convert>({wrap_type<ov::op::v1::Add>({expert_out(bgm_up_m), up_bias_m})})});
+    auto up_one_m = wrap_type<ov::op::v0::Constant>();
+    auto glu_m = wrap_type<ov::op::v1::Multiply>({swish_m, wrap_type<ov::op::v1::Add>({up_clamp_m, up_one_m})});
+
+    auto d_t_m = wrap_type<ov::op::v1::Transpose>({optional<ov::op::v0::Convert>({wrap_type<ov::op::v1::Reshape>(
+                                                       {optional<ov::op::v0::Convert>({glu_m}), any_input()})}),
+                                                   any_input()});
+    auto bgm_down_m = wrap_type<ov::op::internal::GatherMatmul>({d_t_m, down_w_m, ids_down_m, any_input()});
+    auto down_bias_m = any_input();
+    auto down_biased_m = wrap_type<ov::op::v1::Add>({expert_out(bgm_down_m), down_bias_m});
+
+    auto routing_m = any_input();
+    auto weighted_m = wrap_type<ov::op::v1::Multiply>({down_biased_m, routing_m});
+    auto root_m = wrap_type<ov::op::v1::ReduceSum>({weighted_m, any_input()});
+
+    const auto callback = [=](Matcher & m) {
+        auto & pm = m.get_pattern_value_map();
+
+        // Only the expert sum of translate_add: [1, n_tokens, top_k, hidden] reduced over top_k, as MOECompressed
+        // returns [1, n_tokens, hidden]
+        auto reduce = ov::as_type_ptr<ov::op::v1::ReduceSum>(m.get_match_root());
+        auto axes = ov::as_type_ptr<ov::op::v0::Constant>(reduce->get_input_node_shared_ptr(1));
+        const auto in_rank = reduce->get_input_partial_shape(0).rank();
+        if (reduce->get_keep_dims() || !axes || ov::shape_size(axes->get_shape()) != 1 || in_rank.is_dynamic() ||
+            in_rank.get_length() != 4) {
+            return false;
+        }
+        const int64_t axis = axes->cast_vector<int64_t>()[0];
+        if (axis != 2 && axis != -2) {
+            return false;
+        }
+
+        const auto gate = unwrap_dequant(pm.at(gate_w_m));
+        const auto up = unwrap_dequant(pm.at(up_w_m));
+        const auto down = unwrap_dequant(pm.at(down_w_m));
+        if (!gate.ok || !up.ok || !down.ok || pm.at(hidden_gate_m) != pm.at(hidden_up_m)) {
+            return false;
+        }
+        const auto gate_shape = gate.weight.get_shape();
+        const auto down_shape = down.weight.get_shape();
+        if (gate_shape != up.weight.get_shape() || gate.weight.get_element_type() != up.weight.get_element_type() ||
+            gate.scale.get_shape() != up.scale.get_shape() || gate_shape.size() != 4 || down_shape.size() != 4 ||
+            gate_shape[3] != down_shape[3]) {
+            return false;
+        }
+        // GEMM2 takes no zero point here: the symmetric MXFP4 experts (see ggml_openvino_mxfp4_experts_as_i4)
+        if (gate.has_zp || up.has_zp || down.has_zp) {
+            return false;
+        }
+        auto gate_scale = ov::as_type_ptr<ov::op::v0::Constant>(gate.scale.get_node_shared_ptr());
+        auto up_scale = ov::as_type_ptr<ov::op::v0::Constant>(up.scale.get_node_shared_ptr());
+        auto gate_w = ov::as_type_ptr<ov::op::v0::Constant>(gate.weight.get_node_shared_ptr());
+        auto up_w = ov::as_type_ptr<ov::op::v0::Constant>(up.weight.get_node_shared_ptr());
+        auto gate_bias = add_id_bias(pm.at(gate_bias_m));
+        auto up_bias = add_id_bias(pm.at(up_bias_m));
+        auto down_bias = add_id_bias(pm.at(down_bias_m));
+        if (!gate_scale || !up_scale || !gate_w || !up_w || !gate_bias || !up_bias || !down_bias ||
+            gate_bias->get_shape() != up_bias->get_shape()) {
+            return false;
+        }
+
+        // The clamps and the +1 of translate_glu_swiglu_oai: the gate has no lower bound, the up is in [-limit, limit]
+        auto gate_clamp = ov::as_type_ptr<ov::op::v0::Clamp>(pm.at(gate_clamp_m).get_node_shared_ptr());
+        auto up_clamp = ov::as_type_ptr<ov::op::v0::Clamp>(pm.at(up_clamp_m).get_node_shared_ptr());
+        auto swish_beta = ov::as_type_ptr<ov::op::v0::Constant>(pm.at(swish_beta_m).get_node_shared_ptr());
+        auto up_one = ov::as_type_ptr<ov::op::v0::Constant>(pm.at(up_one_m).get_node_shared_ptr());
+        const double limit = up_clamp->get_max();
+        if (!std::isinf(gate_clamp->get_min()) || gate_clamp->get_max() != limit || up_clamp->get_min() != -limit ||
+            ov::shape_size(swish_beta->get_shape()) != 1 || ov::shape_size(up_one->get_shape()) != 1 ||
+            up_one->cast_vector<float>()[0] != 1.0f) {
+            return false;
+        }
+
+        auto ids = pm.at(ids_down_m);
+        const auto ids_pshape = ids.get_partial_shape();
+        if (ids_pshape.rank().is_dynamic() || ids_pshape[ids_pshape.rank().get_length() - 1].is_dynamic()) {
+            return false;
+        }
+        const size_t top_k = ids_pshape[ids_pshape.rank().get_length() - 1].get_length();
+        // moe_mask_gen takes the number of tokens from dim 0 of the ids, so routing and ids are [n_tokens, top_k]
+        const auto rows = [top_k](const ov::Output<ov::Node> & x) {
+            return std::make_shared<ov::op::v1::Reshape>(
+                x,
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2},
+                                             {int64_t{-1}, static_cast<int64_t>(top_k)}),
+                false);
+        };
+        auto routing = rows(pm.at(routing_m));
+        ids = rows(ids);
+
+        // One gate_up weight [n_expert, 2n, k/group, group] with the gate rows at the even positions (gate_idx 0)
+        const size_t n_expert = gate_shape[0];
+        const size_t n_ff = gate_shape[1];
+        ov::Shape gate_up_shape = gate_shape;
+        gate_up_shape[1] = 2 * n_ff;
+        ov::Shape gate_up_scale_shape = gate_scale->get_shape();
+        gate_up_scale_shape[1] = 2 * n_ff;
+        auto gate_up_w = interleave_experts_dim1(gate_w, up_w, gate_up_shape);
+        auto gate_up_scale = interleave_experts_dim1(gate_scale, up_scale, gate_up_scale_shape);
+        auto gate_up_bias = interleave_experts_dim1(gate_bias, up_bias, ov::Shape{n_expert, 1, 2 * n_ff});
+        auto down_bias_3d = std::make_shared<ov::op::v0::Constant>(
+            *down_bias, ov::Shape{down_bias->get_shape()[0], 1, down_bias->get_shape()[1]});
+        for (const auto & c : {gate_up_w, gate_up_scale}) {
+            ov::pass::disable_constant_folding(c);
+        }
+#ifdef GGML_OPENVINO_HAS_EVICT_HINT
+        // The copies replace the gate and up Constants: drop their host pages now, as the GPU plugin does after an
+        // upload (GGML_OPENVINO_RELEASE_WEIGHTS), so that both are not in host memory until the end of the compile
+        for (const auto & c : {gate_w, up_w, gate_scale, up_scale}) {
+            ov::weight_sharing::Extension::hint_evict(*c);
+        }
+#endif
+
+        const size_t down_groups = down.scale.get_shape()[2];
+        ov::op::internal::MOECompressed::Config config;
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP;
+        config.expert_alpha = static_cast<float>(limit);
+        config.expert_beta = swish_beta->cast_vector<float>()[0];
+        config.gate_idx = 0;
+        config.hidden_size = logical_k(gate_shape);
+        config.inter_size = 2 * n_ff;
+        config.num_expert = n_expert;
+        config.num_shared_expert = 0;
+        config.top_k = top_k;
+        config.group_size = logical_k(down_shape) / down_groups;
+        config.has_batch_dim = true;
+        config.has_zp = false;
+        config.out_type = ov::element::dynamic;
+
+        // as FuseMoeCompressed: the hidden state [1, n_tokens, k] before the f16 Convert of mul_mat_id (moe_gather
+        // takes a rank-3 input)
+        const auto a_transpose = pm.at(a_gate_m).get_node_shared_ptr();
+        ov::Output<ov::Node> hidden =
+            std::make_shared<ov::op::v1::Transpose>(pm.at(a_gate_reshape_m), a_transpose->input_value(1));
+
+        const ov::OutputVector args = {
+            hidden, routing, ids, gate_up_w, gate_up_scale, gate_up_bias, down.weight, down.scale, down_bias_3d,
+        };
+        auto moe = std::make_shared<ov::op::internal::MOECompressed>(args, config);
+
+        ov::Output<ov::Node> result = moe->output(0);
+        const auto root_type = m.get_match_root()->get_output_element_type(0);
+        if (result.get_element_type() != root_type) {
+            result = std::make_shared<ov::op::v0::Convert>(result, root_type);
+        }
+        result.get_node_shared_ptr()->set_friendly_name(m.get_match_root()->get_friendly_name());
+        ov::copy_runtime_info(m.get_matched_nodes(), result.get_node_shared_ptr());
+        ov::replace_node(m.get_match_root(), result.get_node_shared_ptr());
+        register_new_node(moe);
+        return true;
+    };
+
+    register_matcher(std::make_shared<Matcher>(root_m, "ov::frontend::ggml::pass::FuseMoeCompressedGptOss"), callback);
 }
 
 }  // namespace pass

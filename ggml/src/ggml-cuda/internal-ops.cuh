@@ -48,3 +48,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// reorder independent compute subgraphs (e.g. MoE shared experts) into open async windows so they overlap side-stream work
+void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph);

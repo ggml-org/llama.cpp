@@ -168,7 +168,7 @@ std::string llama_rope_section_order_name(llama_rope_section_order rope_section_
 
 // Map a GGUF activation-name string to llm_ffn_op_type. Returns `fallback` if
 // the string is empty or not recognized.
-llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback);
+llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback, bool force_gated = true);
 
 struct llama_layer_posnet {
     // resnet
@@ -528,6 +528,11 @@ struct llama_layer {
 
     // openai-moe
     struct ggml_tensor * attn_sinks = nullptr;
+
+    // quark
+    struct ggml_tensor * attn_value_res_z      = nullptr;
+    struct ggml_tensor * attn_value_res_lambda = nullptr;
+    struct ggml_tensor * local_mix             = nullptr;
 
     // DeepSeek-V4
     struct ggml_tensor * attn_kv_norm = nullptr;
@@ -986,6 +991,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1080,7 +1088,22 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
-    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+    // the memory of a context, nullptr when the model keeps nothing between batches
+    // the default is a recurrent, hybrid or attention memory, with the layers from get_memory_layers()
+    virtual llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+
+    // the layers kept by each part of the default memory
+    struct memory_layers {
+        llama_memory_i::layer_filter_cb attn;  // attention KV cache
+        llama_memory_i::layer_filter_cb recr;  // recurrent state of hybrid models
+        llama_memory_i::layer_filter_cb idx;   // indexer key cache of hybrid models, with use_idx
+        llama_memory_i::layer_reuse_cb  reuse; // layers that read the KV cache of another layer
+        llama_memory_i::layer_share_cb  share; // layers that read the KV cache of cparams.ctx_other
+
+        bool use_idx = false; // hybrid models: llama_memory_hybrid_idx, also when idx is null
+    };
+
+    virtual memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const;
 
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
@@ -1104,6 +1127,12 @@ struct llama_model {
     virtual void post_arch_tensors(llama_model_loader &) {}
 
 protected:
+    // attention KV cache of the default memory, with SWA when the model uses it
+    llama_memory_i * create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const;
+
+    // attention and recurrent layers of the trunk of a hybrid model, without the NextN block
+    memory_layers get_memory_layers_trunk() const;
+
     llama_model_params params;
 
     struct impl;

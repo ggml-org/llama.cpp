@@ -314,7 +314,7 @@ static bool same_path(const common_params & a, const common_params & b) {
         return true;
     }
     std::error_code ec;
-    return std::filesystem::equivalent(std::filesystem::u8path(a.*field), std::filesystem::u8path(b.*field), ec);
+    return std::filesystem::equivalent(a.*field, b.*field, ec);
 }
 
 struct router_option {
@@ -387,7 +387,7 @@ static void check_router_options(const common_preset & preset, const common_para
         for (auto * source : { &auth, &router }) {
             for (auto & [opt, value] : source->options) {
                 if (!opts.cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
-                    value = (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(value)).string();
+                    value = (std::filesystem::path(opts.cwd) / value).string();
                 }
             }
             source->apply_to_params(wanted);
@@ -563,7 +563,9 @@ server_models::server_models(
 server_models::~server_models() = default;
 
 void server_models::instance_t::request_exit() const {
-    request_child_exit(*subproc);
+    if (subproc) {
+        request_child_exit(*subproc);
+    }
 }
 
 // aliases and tags from the --alias and --tags options of the preset (comma-separated)
@@ -621,7 +623,7 @@ void server_models::add_model(server_model_meta && meta) {
     meta.update_caps(base_params);
     std::string name = meta.name;
     mapping[name] = instance_t{
-        /* subproc */ std::make_shared<server_subproc>(),
+        /* subproc */ nullptr,
         /* meta    */ std::move(meta)
     };
 }
@@ -1475,38 +1477,34 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         sched->on_measure_exit(name, proc, exit_code);
         return;
     }
-    {
-        std::lock_guard<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it == mapping.end() || it->second.subproc != proc) {
-            stopping_models.erase(name);
-            return; // entry erased, or a newer instance took the name
-        }
-        auto & inst = it->second;
-        if (inst.log) {
-            inst.log->close();
-        }
-        if (inst.meta.evicted) {
-            SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
-        } else if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
-            // the name goes back to the entry the spawned model shadowed, before the status is broadcast
-            SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
-                name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
-            inst.meta = std::move(*inst.shadow);
-            inst.shadow.reset();
-        }
+    std::unique_lock<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end() || it->second.subproc != proc) {
+        return; // entry erased, or a newer instance took the name
+    }
+    auto & inst = it->second;
+    inst.subproc.reset();
+    inst.req_count = 0;
+    stopping_models.erase(name);
+    if (inst.log) {
+        inst.log->close();
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
         // instance will be cleaned up on next load_models() call
-        std::lock_guard<std::mutex> lk(mutex);
-        stopping_models.erase(name);
         cv.notify_all();
-    } else {
-        update_status(name, {
-            SERVER_MODEL_STATUS_UNLOADED,
-            exit_code
-        });
+        return;
     }
+
+    if (inst.meta.evicted) {
+        SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
+    } else if (inst.shadow.has_value()) {
+        // the name goes back to the entry the spawned model shadowed, before the status is broadcast
+        SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
+            name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
+        inst.meta = std::move(*inst.shadow);
+        inst.shadow.reset();
+    }
+    update_status(lk, name, { SERVER_MODEL_STATUS_UNLOADED, exit_code });
 }
 
 //
@@ -1588,8 +1586,8 @@ std::string server_models::spawn(const spawn_options & opts) {
     if (!opts.cwd.empty()) {
         for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MMPROJ", "LLAMA_ARG_SPEC_DRAFT_MODEL" }) {
             std::string val;
-            if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
-                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
+            if (preset.get_option(key, val) && !val.empty() && std::filesystem::path(val).is_relative()) {
+                preset.set_option(ctx_preset, key, (std::filesystem::path(opts.cwd) / val).string());
             }
         }
     }
@@ -1618,7 +1616,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         }
         name = p.model.get_name();
         if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
-            name = std::filesystem::u8path(p.model.path).stem().string();
+            name = std::filesystem::path(p.model.path).stem().string();
         }
         if (name.empty()) {
             throw std::invalid_argument("no model specified, use -m or -hf");
@@ -1687,7 +1685,6 @@ std::string server_models::spawn(const spawn_options & opts) {
     meta.update_caps(base_params);
 
     instance_t inst;
-    inst.subproc = std::make_shared<server_subproc>();
     inst.meta    = std::move(meta);
     inst.shadow  = std::move(shadow);
     mapping[name] = std::move(inst);
@@ -1786,13 +1783,16 @@ void server_models::unload_all() {
 
 void server_models::update_status(const std::string & name, const update_status_args & args) {
     std::unique_lock<std::mutex> lk(mutex);
+    update_status(lk, name, args);
+}
+
+void server_models::update_status(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args) {
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         auto & meta = it->second.meta;
         meta.status      = args.status;
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
-            stopping_models.erase(name);
             // the instance may exit in the middle of a download, drop its stale progress
             if (meta.loaded_info.is_object()) {
                 meta.loaded_info.erase("progress");
@@ -1988,29 +1988,18 @@ void server_models::wait(std::unique_lock<std::mutex> & lk, const std::string & 
     });
 }
 
-bool server_models::ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
-        throw std::runtime_error("model name=" + name + " is not found");
-    }
-    bool stopping;
-    {
-        std::lock_guard<std::mutex> lk(mutex);
-        stopping = stopping_models.count(name) > 0;
-    }
-    if (!stopping && meta->is_ready()) {
-        return false; // ready for taking requests
-    }
-    if (!stopping && meta->status == SERVER_MODEL_STATUS_SLEEPING) {
-        return false; // child is sleeping but still running; new request will wake it up
-    }
-
+bool server_models::ensure_model_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::function<bool()> & should_stop) {
     bool queued   = false;
     bool did_load = false;
     {
-        std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED) {
+        if (it == mapping.end()) {
+            throw std::runtime_error("model name=" + name + " is not found");
+        }
+        if (!stopping_models.count(name) && it->second.meta.is_ready_or_sleep()) {
+            return false;
+        }
+        if (it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED) {
             // the queue entry protects the model from eviction until its waiters leave
             sched->join(lk, name);
             sched->tick(lk);
@@ -2020,7 +2009,6 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
 
     // while queued, this is also where the load happens: the head of the queue does it
     SRV_INF("waiting until model name=%s is fully loaded...\n", name.c_str());
-    std::unique_lock<std::mutex> lk(mutex);
     auto leave_queue = [this, &queued, &lk, &name]() {
         if (queued) {
             sched->leave(lk, name);
@@ -2107,26 +2095,41 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
-    auto meta = get_meta(name);
-    if (!meta.has_value()) {
-        throw std::runtime_error("model name=" + name + " is not found");
+server_models::request_guard::request_guard(server_models & models, const std::string & name, instance_t & inst, bool waited)
+    : models(models), name(name), proc(inst.subproc), port(inst.meta.port), waited(waited) {
+    inst.req_count++;
+}
+
+server_models::request_guard::~request_guard() {
+    std::unique_lock<std::mutex> lk(models.mutex);
+    auto it = models.mapping.find(name);
+    if (it == models.mapping.end() || it->second.subproc != proc) {
+        return;
     }
-    if (!meta->is_running()) {
+    if (--it->second.req_count == 0) {
+        models.sched->tick(lk);
+    }
+}
+
+std::unique_ptr<server_models::request_guard> server_models::acquire_request(const std::string & name, bool autoload, bool update_last_used, const std::function<bool()> & should_stop) {
+    std::unique_lock<std::mutex> lk(mutex);
+    bool waited = autoload && ensure_model_ready(lk, name, should_stop);
+    auto it = mapping.find(name);
+    if (it == mapping.end() || !it->second.can_proxy() || stopping_models.count(name)) {
         throw std::invalid_argument("model name=" + name + " is not running");
     }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        if (update_last_used) {
-            mapping[name].meta.last_used = ggml_time_ms();
-        }
-        mapping[name].req_count++;
+    if (update_last_used) {
+        it->second.meta.last_used = ggml_time_ms();
     }
+    return std::make_unique<request_guard>(*this, name, it->second, waited);
+}
+
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, std::unique_ptr<request_guard> guard, bool detached) {
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
-    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying request to model %s on port %d\n", guard->name.c_str(), guard->port);
     std::string proxy_path = req.path;
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
@@ -2135,7 +2138,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             method,
             "http",
             CHILD_ADDR,
-            meta->port,
+            guard->port,
             proxy_path,
             child_request_headers(req.headers),
             req.body,
@@ -2148,21 +2151,12 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             base_params.timeout_write
             );
 
-    proxy->cleanup = [this, name]() {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
-                sched->tick(lk);
-            }
-        }
-    };
+    proxy->guard = std::move(guard);
 
     return proxy;
 }
 
-void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name) {
+void server_models::proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload) {
     auto send_error = [&conn](const std::string & message) {
         conn.send(safe_json_to_str(json {
             {"type", "error"},
@@ -2171,19 +2165,16 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
         conn.close();
     };
 
-    auto meta = get_meta(name);
-    if (!meta.has_value() || !meta->is_running()) {
-        send_error("model name=" + name + " is not running");
+    std::unique_ptr<request_guard> guard;
+    try {
+        guard = acquire_request(name, autoload, true, req.should_stop);
+    } catch (const std::exception & e) {
+        send_error(e.what());
         return;
     }
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        mapping[name].meta.last_used = ggml_time_ms();
-        mapping[name].req_count++;
-    }
-    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), meta->port);
+    SRV_TRC("proxying websocket to model %s on port %d\n", name.c_str(), guard->port);
 
-    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(meta->port) + req.path;
+    std::string url = std::string("ws://") + CHILD_ADDR + ":" + std::to_string(guard->port) + req.path;
     if (!req.query_string.empty()) {
         url += '?' + req.query_string;
     }
@@ -2225,15 +2216,6 @@ void server_models::proxy_ws(const server_http_req & req, server_http_context::w
             }
             conn.close();
             pump.join();
-        }
-    }
-
-    std::unique_lock<std::mutex> lk(mutex);
-    auto it = mapping.find(name);
-    if (it != mapping.end() && it->second.req_count > 0) {
-        it->second.req_count--;
-        if (it->second.req_count == 0) {
-            sched->tick(lk);
         }
     }
 }
@@ -2496,6 +2478,84 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
+
+// parse an integer preset option, rejecting negative or out-of-range values and trailing characters that std::stoi would silently accept
+static bool parse_preset_int(const std::string & str, int64_t min_value, int64_t max_value, int64_t & value) {
+    try {
+        size_t pos = 0;
+        const int64_t parsed = std::stoll(str, &pos);
+        if (pos != str.size() || parsed < min_value || parsed > max_value) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// read an integer option from the model preset (the per-model values with the router's explicit CLI args applied on top); returns false when the option is set but invalid, and leaves value untouched when it is not set
+static bool read_preset_int(const common_preset & preset, const char * key, int64_t min_value, int64_t max_value, int64_t & value) {
+    std::string str;
+    if (!preset.get_option(key, str)) {
+        return true;
+    }
+    return parse_preset_int(str, min_value, max_value, value);
+}
+
+// the slot context a model will report once loaded, computed from its resolved configuration with the same steps the child applies when it starts (see server_context::n_ctx_slot): an auto --parallel becomes 4 slots over a unified KV cache, --kv-unified-per-slot sizes the KV pool when no ctx size is pinned, a ctx size of 0 allocates the trained maximum, the total is padded to a multiple of 256 and split by --parallel, and the result is capped by --kv-unified-per-slot and by the trained maximum
+static uint32_t resolve_slot_context_length(const server_model_meta & meta, const common_params & params) {
+    if (meta.n_ctx_train == 0) {
+        return 0;
+    }
+
+    int64_t n_ctx = params.n_ctx;
+    int64_t n_parallel = params.n_parallel;
+    int64_t kv_unified_per_slot = params.kv_unified_per_slot;
+    // the child parses these with std::stoi, so an invalid preset value makes it load with a different size or fail: report nothing rather than guess
+    if (!read_preset_int(meta.preset, "LLAMA_ARG_CTX_SIZE", 0, INT32_MAX, n_ctx) ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_N_PARALLEL", -1, INT32_MAX, n_parallel) || n_parallel == 0 ||
+        !read_preset_int(meta.preset, "LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, INT32_MAX, kv_unified_per_slot)) {
+        return 0;
+    }
+    // a ctx size set in the merged preset (per-model, or the router's CLI value applied on top) wins over the router params, including 0 (the trained maximum)
+    std::string ctx_size;
+    const bool ctx_size_resolved = meta.preset.get_option("LLAMA_ARG_CTX_SIZE", ctx_size);
+    if (n_ctx < 0) {
+        n_ctx = 0;
+    }
+
+    std::string kv_unified_str;
+    bool kv_unified = meta.preset.get_option("LLAMA_ARG_KV_UNIFIED", kv_unified_str)
+        ? common_arg_utils::is_truthy(kv_unified_str)
+        : params.kv_unified;
+
+    if (n_parallel < 0) {
+        // --parallel auto: the child starts 4 slots over a unified KV cache
+        n_parallel = 4;
+        kv_unified = true;
+    }
+    if (kv_unified_per_slot > 0 && n_ctx == 0 && !ctx_size_resolved) {
+        // no ctx size pinned: the child sizes the KV pool from the per-slot limit
+        n_ctx = n_parallel * kv_unified_per_slot;
+    }
+    if (n_ctx > INT32_MAX) {
+        return 0;
+    }
+
+    uint32_t total = n_ctx == 0 ? meta.n_ctx_train : uint32_t(n_ctx);
+    total = GGML_PAD(total, 256);
+
+    uint32_t slot = kv_unified
+        ? total
+        : GGML_PAD(total / uint32_t(std::max<int64_t>(1, n_parallel)), 256);
+
+    if (kv_unified_per_slot > 0) {
+        slot = std::min(slot, uint32_t(kv_unified_per_slot));
+    }
+    return std::min(slot, meta.n_ctx_train);
+}
+
 void server_models_routes::init_routes() {
     if (!common_subproc::is_supported()) {
         throw std::runtime_error("subprocess is not enabled on this build");
@@ -2540,10 +2600,7 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
-        }
-        return models.proxy_request(req, method, name, false);
+        return models.proxy_request(req, method, models.acquire_request(name, autoload, false, req.should_stop));
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
@@ -2558,10 +2615,7 @@ void server_models_routes::init_routes() {
             conn.close();
             return;
         }
-        if (autoload) {
-            models.ensure_model_ready(name, req.should_stop);
-        }
-        models.proxy_ws(req, conn, name);
+        models.proxy_ws(req, conn, name, autoload);
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -2581,7 +2635,7 @@ void server_models_routes::init_routes() {
         uint64_t ticket = models.conv_models.remember(conv_id, name);
         // a dead socket must not cancel a session request, only a stop does (checked right below)
         auto should_stop = ticket == 0 ? req.should_stop : nullptr;
-        bool waited = autoload && models.ensure_model_ready(name, should_stop);
+        auto guard = models.acquire_request(name, autoload, true, should_stop);
         if (ticket != 0 && !models.conv_models.alive(conv_id, ticket)) {
             SRV_INF("request for conv_id=%s cancelled while model name=%s was loading\n",
                     conv_id.c_str(), name.c_str());
@@ -2592,7 +2646,8 @@ void server_models_routes::init_routes() {
         // a session request that waited for a load detaches from the client socket: the
         // client may have dropped during the wait (page reload) and the session buffer must
         // still receive the generation for a later resume
-        return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+        bool detached = guard->waited && ticket != 0;
+        return models.proxy_request(req, method, std::move(guard), detached);
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {
@@ -2665,8 +2720,19 @@ void server_models_routes::init_routes() {
                 // TODO: add other fields from the GGUF metadata
             };
 
-            if (meta.n_ctx_train > 0) {
-                model_info["context_length"] = meta.n_ctx_train;
+            // context_length is the per-request usable context window, i.e. the value clients size their requests with
+            uint32_t context_length = 0;
+            if (meta.is_running() && meta.loaded_info.is_object()) {
+                // a running instance reports its slot context: the allocated ctx size split by --parallel
+                const json child_meta = json_value(meta.loaded_info, "meta", json::object());
+                context_length = json_value(child_meta, "n_ctx", uint32_t(0));
+            }
+            if (context_length == 0) {
+                // not loaded (or the child has not reported yet): compute the slot context the model will run with from its resolved configuration, so the value is the same in every load state
+                context_length = resolve_slot_context_length(meta, params);
+            }
+            if (context_length > 0) {
+                model_info["context_length"] = context_length;
             }
 
             if (models.sched->memory_enabled()) {

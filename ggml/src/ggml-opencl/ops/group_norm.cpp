@@ -13,12 +13,13 @@ void ggml_cl_load_kernels_group_norm(ggml_backend_opencl_context * backend_ctx) 
 #else
         const std::string kernel_src = read_file("group_norm.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->group_norm.kernel_group_norm         = clCreateKernel(prog, "kernel_group_norm", &err), err));
-        CL_CHECK((backend_ctx->group_norm.kernel_group_norm_mul_add = clCreateKernel(prog, "kernel_group_norm_mul_add", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
+        CL_CHECK((backend_ctx->group_norm.kernel_group_norm         = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_group_norm", &err), err));
+        CL_CHECK((backend_ctx->group_norm.kernel_group_norm_mul_add = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_group_norm_mul_add", &err), err));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 }
@@ -73,8 +74,9 @@ void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_te
     CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int), &group_size));
     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(float), &eps));
 
+    // Rounding up the channels per group can leave empty groups.
     size_t lws[] = { sgs, 1, 1 };
-    size_t gws[] = { (size_t)groups * sgs, (size_t)src0->ne[3], 1 };
+    size_t gws[] = { CEIL_DIV((size_t) ne, group_size) * sgs, (size_t)src0->ne[3], 1 };
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
 }
@@ -123,7 +125,7 @@ void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const 
     CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &group_size));
     CL_CHECK(clSetKernelArg(kernel, 6, sizeof(float),    &eps));
 
-    size_t global_work_size[] = {(size_t)n_groups*sgs, (size_t)src0->ne[3], 1};
+    size_t global_work_size[] = {CEIL_DIV((size_t) ne, group_size) * sgs, (size_t)src0->ne[3], 1};
     size_t local_work_size[] = {(size_t)sgs, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
