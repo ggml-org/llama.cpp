@@ -7,16 +7,17 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <regex>
 
 #if !defined(_WIN32)
-#include <fcntl.h>
 #include <unistd.h>
-#include <cerrno>
 #endif
 
 //
@@ -81,7 +82,7 @@ static const char * FILE_EXT_TMP = ".tmp";
 
 // of any compat id, other files in the directory are left alone
 static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
-static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
+static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp(\\.[0-9A-Za-z]{6})?");
 
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
@@ -139,8 +140,31 @@ static void consume_bytes(uint64_t & remaining, uint64_t size) {
     remaining -= size;
 }
 
-static void write_bytes(std::ofstream & out, const void * data, size_t size) {
-    out.write((const char *) data, size);
+// the errors are checked with ferror() at the end
+static void write_bytes(FILE * out, const void * data, size_t size) {
+    if (size > 0) {
+        fwrite(data, 1, size, out);
+    }
+}
+
+// a new file that only its owner can access, path gets a unique suffix
+static FILE * open_tmp(fs::path & path) {
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), L"wb");
+#else
+    std::string name = path.string() + ".XXXXXX";
+    const int fd = mkstemp(name.data());
+    if (fd < 0) {
+        return nullptr;
+    }
+    path = name;
+    FILE * res = fdopen(fd, "wb");
+    if (!res) {
+        close(fd);
+        unlink(name.c_str());
+    }
+    return res;
+#endif
 }
 
 // reads the header and the tokens, the stream is left at the start of the state
@@ -385,21 +409,16 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
-    const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
-
-#if !defined(_WIN32)
-    // owner-only before any data is written, the stream and the rename keep the mode
-    const int fd = open(path_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        SRV_ERR("failed to create '%s': %s\n", path_tmp.string().c_str(), strerror(errno));
-        return false;
-    }
-    close(fd);
-#endif
+    fs::path       path_tmp = dir / (name + FILE_EXT_TMP);
 
     std::error_code ec;
     {
-        std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+        // write only through this handle, another user can replace the file at path_tmp
+        FILE * out = open_tmp(path_tmp);
+        if (!out) {
+            SRV_ERR("failed to create '%s': %s\n", path_tmp.string().c_str(), strerror(errno));
+            return false;
+        }
 
         write_bytes(out, &header, sizeof(header));
         write_bytes(out, tokens_data.data(), tokens_data.size());
@@ -421,8 +440,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
-        out.close();
-        if (!out.good()) {
+        const bool ok = ferror(out) == 0;
+        if (fclose(out) != 0 || !ok) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
             fs::remove(path_tmp, ec);
             return false;
