@@ -7975,6 +7975,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // A commentary message is user facing content, not reasoning
         tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
                  "<|start|>assistant to=user<|message|>Done!")
+            .tools({ special_function_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_content("Hello, world!\nWhat's up?Done!")
             .run();
@@ -7993,6 +7994,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test(" to=self<|message|>Thinking.<|eom|>"
                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
                  "<|start|>assistant to=user<|message|>Hello!")
+            .tools({ special_function_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("Thinking.")
             .expect_content("Working on it.Hello!")
@@ -8078,6 +8080,24 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool, special_function_tool_with_optional_param })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
+            .run();
+
+        // No tools: the grammar keeps the model from addressing one
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .expect_grammar()
+            .run();
+
+        // The same with tools listed and tool_choice none
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .expect_grammar()
             .run();
 
         // Structured output after a reasoning message
