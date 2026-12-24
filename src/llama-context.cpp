@@ -1976,9 +1976,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
-    // full ubatches use the main scheduler, the others the scheduler of their arena, which shares the compute buffers
-    // of the main one
-    bool on_main = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch;
+    // full ubatches use the main scheduler. Backend samplers also stay on it so that only the last graph can
+    // be reused: build_sampling() replaces the sampler input tensors each time it builds a graph.
+    const bool on_main = !gf_res_scheds || !sampling.samplers.empty() || ubatch.n_tokens >= cparams.n_ubatch;
 
     if (!on_main && !arena.sched) {
         // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
@@ -3159,8 +3159,13 @@ void llama_context::gf_res_invalidate() {
 }
 
 llama_context::gf_res_arena & llama_context::get_gf_res_prev(const llm_graph_params & params) {
-    gf_res_arena * lru = nullptr;
+    gf_res_arena * unused = nullptr;
+    gf_res_arena * lru    = nullptr;
     for (auto & arena : gf_res_prev) {
+        if (!arena.allocated) {
+            unused = &arena;
+            continue;
+        }
         if (arena.res->allow_reuse(params)) {
             arena.last_used = ++gf_res_tick;
             return arena;
@@ -3170,7 +3175,10 @@ llama_context::gf_res_arena & llama_context::get_gf_res_prev(const llm_graph_par
         }
     }
 
-    if (gf_res_prev.size() < gf_res_max) {
+    // a memory update resets all graphs, but their arenas and schedulers are still available
+    if (unused != nullptr) {
+        lru = unused;
+    } else if (gf_res_prev.size() < gf_res_max) {
         gf_res_prev.push_back({});
         lru = &gf_res_prev.back();
         lru->res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
