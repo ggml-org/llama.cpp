@@ -42,6 +42,8 @@ The split between library and app is not finished. Llama Chat takes its tokens, 
 from `lib/ui`, but still has its own versions of what the library holds above those (ActionIcon, SearchInput, Logo,
 SyntaxHighlightedCode and the Model UI), and `DESIGN.md`, `BRAND.md` and the full Storybook still sit beside the app.
 
+When adding a new folder, set `min-release-age=7` in its `.npmrc` for [security reasons](https://github.com/ggml-org/llama.cpp/pull/26711).
+
 ## Releases
 
 The npm packages are versioned by hand, with semver, and published by CI:
