@@ -1016,16 +1016,10 @@ void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
-        if (root->sched_no_out) {
-            ggml_backend_sched_synchronize(root->sched_no_out.get());
-        }
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
             ggml_backend_sched_synchronize(child->sched.get());
-            if (child->sched_no_out) {
-                ggml_backend_sched_synchronize(child->sched_no_out.get());
-            }
         }
     }
 }
@@ -1250,9 +1244,6 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
-    if (sched_no_out) {
-        ggml_backend_sched_synchronize(sched_no_out.get());
-    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1356,6 +1347,9 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_valid = { false, false };
+        if (sched_no_out && sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
         sched_cur = sched.get();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
@@ -1764,6 +1758,15 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
+
+    if (sched_no_out && (!value || masked)) {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        sched_no_out.reset();
+        sched_cur = sched.get();
+        gf_res_prev_valid = { false, false };
+    }
 
     // the device rows are batch rows of the unmasked extraction
     if (cparams.embeddings_nextn_dev && (!value || masked)) {
@@ -2178,19 +2181,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    const bool is_embd_input = ubatch.has_embd() || ubatch.embd_row != nullptr;
-    const int res_idx = (n_outputs > 0 || (cparams.embeddings_nextn && !is_embd_input)) ? 1 : 0;
+    const bool is_embd_input      = ubatch.has_embd() || ubatch.embd_row != nullptr;
+    const bool has_unmasked_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+    const int  res_idx            = (n_outputs > 0 || (has_unmasked_nextn && !is_embd_input)) ? 1 : 0;
     auto * res = gf_res_prev[res_idx].get();
     auto * gf  = res->get_gf();
     ggml_backend_sched_t prev_sched = sched_cur;
-    if (res_idx == 0 && !sched_no_out && sched && cparams.embeddings_nextn && sched_shareable()) {
+    bool sched_no_out_new = false;
+    if (res_idx == 0 && !sched_no_out && has_unmasked_nextn && sched_shareable() &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        if (sched_child || !ctx_children.empty()) {
+            sched_sync_family();
+        }
         sched_no_out.reset(ggml_backend_sched_new_child(sched.get(),
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                 sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
         ggml_backend_sched_set_copy_callback(sched_no_out.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(sched_no_out.get(), sched_graph_realloc, this);
+        sched_no_out_new = true;
     }
     sched_cur = (res_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+
+    // wait for the previous scheduler before reusing, resetting, or writing inputs into the shared compute buffers
+    if (prev_sched && prev_sched != sched_cur) {
+        ggml_backend_sched_synchronize(prev_sched);
+    }
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2239,6 +2254,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (sched_no_out_new && backend_buf_exp_size.size() == backend_ptrs.size()) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i],
+                        ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]));
+            }
+        }
+
         gf_res_prev_valid[res_idx] = true;
     }
 
@@ -2248,12 +2270,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         // the previous graph may still read the device input
-        if (ubatch.has_embd() && cparams.embeddings_input_dev) {
+        if (ubatch.has_embd() && cparams.embeddings_input_dev && prev_sched == sched_cur) {
             ggml_backend_sched_synchronize(sched_cur);
-        } else if (prev_sched && prev_sched != sched_cur &&
-                (ggml_backend_sched_get_n_splits(prev_sched) > 1 || ggml_backend_sched_get_n_splits(sched_cur) > 1)) {
-            // a previous multi-split graph may still have cross-backend transfers in flight on shared compute buffers
-            ggml_backend_sched_synchronize(prev_sched);
         }
         res->set_inputs(&ubatch);
 
