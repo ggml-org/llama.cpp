@@ -172,6 +172,7 @@ struct ggml_opencl_get_rows_kernels {
     cl_kernel kernel_get_rows_i32;
     cl_kernel kernel_get_rows_f16;
     cl_kernel kernel_get_rows_q4_0;
+    cl_kernel kernel_get_rows_q8_0, kernel_get_rows_q8_0_soa, kernel_get_rows_q8_0_soa_trans;
 };
 
 struct ggml_opencl_set_rows_kernels {
