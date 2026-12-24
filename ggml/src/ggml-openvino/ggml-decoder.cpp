@@ -559,12 +559,14 @@ void GgmlOvDecoder::set_input_output() {
     find_flat_kv_rows();
 }
 
-// whisper.cpp keeps the K (and the V) of all layers in one flat 1-D buffer. A layer writes its new rows with a CPY into a 1-D view of the buffer, and reads all its rows as the K or V of a FLASH_ATTN_EXT through a 3-D view. Translated on the whole buffer, every write is a ScatterUpdate over the rows of all layers and every read a Slice of the result, and the buffer goes into and out of the model on each call. So a buffer that the graph touches in no other way is read and written by rows: each read view is a model input bound over its rows, and each write outputs its new rows alone, bound over their place in the buffer. The rows are named by node index (kv_rows_n<view>, kv_write_n<cpy>): the tensor names of the first graph after the buffer is allocated differ from the later ones. The static and stateful paths and the op tests keep the whole-buffer translation.
+// Finds the flat KV buffers of whisper.cpp that this graph can read and write by rows, instead of passing the whole buffer into and out of the model on each call (see "Whisper KV cache" in dev_doc/README.md). A buffer that the graph touches in any other way keeps the whole-buffer translation.
+// The rows are named by node index, because the tensor names of the first graph after the buffer is allocated differ from the later ones.
 void GgmlOvDecoder::find_flat_kv_rows() {
     m_flat_kv_bufs.clear();
     m_flat_kv_reads.clear();
     m_flat_kv_heads.clear();
     m_flat_kv_writes.clear();
+    m_flat_kv_overwritten.clear();
     if (m_naive || m_is_static || m_is_stateful || m_model_is_splitted) {
         return;
     }
@@ -597,8 +599,10 @@ void GgmlOvDecoder::find_flat_kv_rows() {
             }
         } else if (node->op == GGML_OP_CPY) {
             const int op_case = compute_op_case(node);
-            if ((op_case == 5 || op_case == 6) && flat_buf(node->src[1]) != nullptr &&
-                ggml_is_contiguous(node->src[1])) {
+            // The model output is the rows in 1-D, and only the buffer gets them: nothing may read the CPY itself.
+            const bool is_read = (node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(m_cgraph, i) != 0;
+            if ((op_case == 5 || op_case == 6) && !is_read && flat_buf(node->src[1]) != nullptr &&
+                ggml_n_dims(node->src[1]) == 1 && ggml_is_contiguous(node->src[1])) {
                 writes[node] = i;
                 write_views.insert(node->src[1]);
                 bufs.insert(node->src[1]->view_src);
@@ -644,6 +648,29 @@ void GgmlOvDecoder::find_flat_kv_rows() {
         return views;
     };
 
+    // True if a later write covers all the rows of this one (whisper's encoder writes the rows of every layer to the same place). Not ok if it covers only some of them: the model does not write its outputs in a defined order.
+    auto is_overwritten = [&](const ggml_tensor * cpy, bool & ok) {
+        const ggml_tensor * dst = cpy->src[1];
+        const size_t begin = dst->view_offs;
+        const size_t end = begin + ggml_nbytes(dst);
+        bool overwritten = false;
+        for (const auto & [other, other_idx] : writes) {
+            const ggml_tensor * other_dst = other->src[1];
+            const size_t other_begin = other_dst->view_offs;
+            const size_t other_end = other_begin + ggml_nbytes(other_dst);
+            if (other_idx <= writes.at(cpy) || other_dst->view_src != dst->view_src || other_end <= begin ||
+                other_begin >= end) {
+                continue;
+            }
+            if (other_begin <= begin && other_end >= end) {
+                overwritten = true;
+            } else {
+                ok = false;
+            }
+        }
+        return overwritten;
+    };
+
     // Drop the buffers that the graph also touches in another way, until nothing changes: an attention needs both its K and its V buffer.
     bool changed = true;
     while (changed) {
@@ -685,6 +712,7 @@ void GgmlOvDecoder::find_flat_kv_rows() {
             if (writes.count(node) != 0 && bufs.count(node->src[1]->view_src) != 0) {
                 bool ok = true;
                 read_views_of(node, ok);
+                is_overwritten(node, ok);
                 if (!ok) {
                     drop(node->src[1]->view_src);
                 }
@@ -702,10 +730,14 @@ void GgmlOvDecoder::find_flat_kv_rows() {
         if (bufs.count(write.first->src[1]->view_src) != 0) {
             bool ok = true;
             m_flat_kv_writes[write.first] = read_views_of(write.first, ok);
+            if (is_overwritten(write.first, ok)) {
+                m_flat_kv_overwritten.insert(write.first);
+            }
         }
     }
 
     // An attention whose K and V the graph does not write (whisper's cross attention in the decoder) reads them in attention layout. The rows are the same for every token of an audio window, so the backend transposes them once into a copy, not in every call.
+    // Only for host-readable buffers of the OpenVINO buffer type: the backend counts every write into them, but host code can write into a host buffer directly.
     std::set<ggml_backend_buffer_t> written;
     for (const auto & write : m_flat_kv_writes) {
         written.insert(write.first->src[1]->view_src->buffer);
@@ -713,7 +745,7 @@ void GgmlOvDecoder::find_flat_kv_rows() {
     auto read_only = [&](const ggml_tensor * view) {
         const ggml_tensor * buf = view->view_src;
         return m_flat_kv_reads.count(view) != 0 && buf->buffer != nullptr && written.count(buf->buffer) == 0 &&
-               !ggml_openvino_buffer_is_remote(buf);
+               ggml_backend_buft_is_openvino(buf->buffer->buft) && !ggml_openvino_buffer_is_remote(buf);
     };
     for (const auto & read : reads) {
         const ggml_tensor * attn = m_cgraph->nodes[read.second];
@@ -2744,10 +2776,12 @@ void GgmlOvDecoder::compute_model_outputs() {
             m_model_output_names.insert(name);
         }
         if (is_flat_kv_write(cur_node)) {
-            // the new rows alone, written over their place in the buffer
-            const std::string name = "kv_write_n" + std::to_string(node_n);
-            m_model_outputs[name] = cur_node;
-            m_model_output_names.insert(name);
+            // the new rows alone, written over their place in the buffer, unless a later write replaces them
+            if (m_flat_kv_overwritten.count(cur_node) == 0) {
+                const std::string name = "kv_write_n" + std::to_string(node_n);
+                m_model_outputs[name] = cur_node;
+                m_model_output_names.insert(name);
+            }
             continue;
         }
         // Op tests on the naive path can inspect any computed intermediate.

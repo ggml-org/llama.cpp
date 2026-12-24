@@ -872,8 +872,8 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         const auto rows_type = GgmlOvDecoder::get_ov_type(ggml_tensor);
         const ov::Shape rows_shape{1, (size_t) ggml_tensor->ne[1], (size_t) ggml_tensor->ne[2],
                                    (size_t) ggml_tensor->ne[0]};
-        if (ggml_openvino_buffer_is_usm_host(ggml_tensor)) {
-            // GPU host memory: a remote tensor, which the plugin binds without a copy
+        if (ggml_openvino_buffer_is_usm_host(ggml_tensor) || ggml_openvino_buffer_is_remote(ggml_tensor)) {
+            // GPU host or device memory: a remote tensor, which the plugin binds without a copy
             auto context = ggml_openvino_get_remote_context(ggml_decoder->device)->as<ov::intel_gpu::ocl::ClContext>();
             return context.create_tensor(rows_type, rows_shape, ggml_tensor->data);
         }

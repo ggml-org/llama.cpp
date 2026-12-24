@@ -441,10 +441,18 @@ struct ggml_backend_openvino_buffer_context {
 
     bool allocate_usm_host_buffer(const std::string & device_name) {
         GGML_ASSERT(ggml_openvino_is_gpu());
-        auto gpu_context = ggml_openvino_get_remote_context(device_name)->as<ov::intel_gpu::ocl::ClContext>();
-        ov::intel_gpu::ocl::USMTensor usm_tensor = gpu_context.create_usm_host_tensor(ov::element::u8, ov::Shape{size});
-        data = usm_tensor.get();
-        ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        try {
+            auto gpu_context = ggml_openvino_get_remote_context(device_name)->as<ov::intel_gpu::ocl::ClContext>();
+            ov::intel_gpu::ocl::USMTensor usm_tensor =
+                gpu_context.create_usm_host_tensor(ov::element::u8, ov::Shape{size});
+            data = usm_tensor.get();
+            ov_buffer = std::make_shared<ov::intel_gpu::ocl::USMTensor>(std::move(usm_tensor));
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("%s: failed to allocate %zu bytes of GPU host memory (%s); using ordinary memory\n", __func__,
+                          size, e.what());
+            usm_host = false;
+            return allocate_host_buffer(device_name, false);
+        }
         // as a fresh anonymous mapping would be
         memset(data, 0, size);
         return true;
@@ -1622,7 +1630,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
 
-    // Check if this is a weight buffer (usage is set BEFORE set_tensor is called, except in test-backend-ops)
+    // Check if this is a weight buffer (usage is set BEFORE set_tensor is called, except in test-backend-ops and whisper.cpp)
     bool is_weight_buffer = (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     // Full tensor set: offset=0, full size, not a view
     bool is_full_tensor_set = (offset == 0 && size == ggml_nbytes(tensor) && tensor->view_src == nullptr);
@@ -1635,6 +1643,13 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
                 GGML_ABORT("ggml-openvino: cache-only mode requires whole mmap weight uploads");
             }
             return;
+        }
+    } else if (is_full_tensor_set && buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR")) {
+        // The buffer can be marked as weights after the upload, and only the upload knows the file that the data comes from.
+        ctx->weight_fingerprints.erase(tensor->data);
+        if (ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr) {
+            ctx->weight_fingerprints[tensor->data] = ggml_openvino_source_fingerprint(data, size, ctx->source_mappings);
         }
     }
     // 2D tensor (typical weight shape), or a 3D quantized MoE expert weight (MUL_MAT_ID). Dense 3D
@@ -2153,7 +2168,7 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
         if (!ctx->is_remote) {
             // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
             // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
-            // whisper.cpp marks the buffer as weights only after the upload, so set_tensor did not identify them either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
+            // whisper.cpp marks the buffer as weights only after the upload, and does not map the file, so set_tensor did not identify them either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
             const uint64_t fp = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;

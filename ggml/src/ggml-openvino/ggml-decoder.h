@@ -926,6 +926,8 @@ private:
     std::set<const ggml_tensor *> m_flat_kv_heads;
     // the CPYs that write them, each with the read views that get its rows (none if no attention of the graph reads them)
     std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> m_flat_kv_writes;
+    // those of them whose rows a later CPY of the graph replaces, which are no model outputs
+    std::set<const ggml_tensor *> m_flat_kv_overwritten;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.
