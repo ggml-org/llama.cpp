@@ -251,7 +251,7 @@ ggml_tensor * mtmd_graph_pockettts_seanet::transformer(ggml_tensor * cur, const 
 
         inp = cur;
         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
-        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, FFN_GELU, il);
+        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, hparams.ffn_op, il);
         cur = ggml_mul(ctx0, cur, layer.ls_2_w);
         cur = ggml_add(ctx0, cur, inp);
     }

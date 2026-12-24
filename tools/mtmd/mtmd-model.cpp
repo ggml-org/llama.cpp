@@ -1232,6 +1232,10 @@ struct mtmd_model_loader {
                         // derived models (phonon) set these
                         get_f32(KEY_GEN_AUDIO_EOS_THRESHOLD,       hparams.gen_eos_threshold,  false);
                         get_bool(KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM, hparams.flow_time_rms_norm, false);
+                        // the mimi transformer uses the tanh GELU, unless the model sets the exact one
+                        bool gelu_erf = false;
+                        get_bool(KEY_GEN_AUDIO_GELU_ERF, gelu_erf, false);
+                        hparams.ffn_op = gelu_erf ? FFN_GELU_ERF : FFN_GELU;
                     } break;
                 case PROJECTOR_TYPE_MOSHI:
                 case PROJECTOR_TYPE_MOSHI_GEN:
