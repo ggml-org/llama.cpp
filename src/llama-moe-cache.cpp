@@ -1240,12 +1240,13 @@ struct llama_moe_cache::impl {
 
         auto it = states.find(buft);
         if (it == states.end()) {
-            const char * env_disable_probe = getenv("LLAMA_MOE_CACHE_DISABLE_MEMORY_PROBE_ALLOC");
-            const bool disable_probe = env_disable_probe != nullptr && atoi(env_disable_probe) != 0;
+            // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
+            const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
+            const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
 
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
             ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            const bool can_probe = reg != nullptr && !disable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
+            const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
 
             const size_t alignment = ggml_backend_buft_get_alignment(buft);
             const uint64_t gib = (uint64_t) 1 << 30;
