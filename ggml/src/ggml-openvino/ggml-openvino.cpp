@@ -1290,8 +1290,9 @@ static bool ggml_openvino_swap_buffer_context(ggml_backend_buffer_t buffer,
     return true;
 }
 
-// Set once a KV cache is allocated in an OpenVINO buffer, see uses_host_persistent_data().
+// Set once a KV cache or a weight is allocated in an OpenVINO device buffer, see uses_host_persistent_data().
 static std::atomic<bool> g_kv_cache_in_ov_buffer{false};
+static std::atomic<bool> g_weights_in_ov_buffer{false};
 
 static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
@@ -1319,6 +1320,9 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     const size_t name_len = strlen(tensor->name);
     const bool is_weight_name = (name_len > 7 && strcmp(tensor->name + name_len - 7, ".weight") == 0) ||
                                 (name_len > 5 && strcmp(tensor->name + name_len - 5, ".bias") == 0);
+    if (is_weight_name && tensor->view_src == nullptr && ggml_backend_buft_is_openvino(buffer->buft)) {
+        g_weights_in_ov_buffer = true;
+    }
     if (is_weight_name && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
         ((ctx->l0_host && ggml_openvino_npu_release_weights_enabled()) || ctx->spill_if_weights) &&
         tensor->data == ctx->data && ctx->tensor_extras.empty()) {
@@ -3622,16 +3626,19 @@ struct supports_op_tally {
 
 // Weights and KV caches outside OpenVINO buffers (the CPU layers of a partial offload) are left to the CPU backend:
 // running their ops here splits each layer into small graphs that are compiled again on every call. A host KV cache
-// is only left when other layers keep theirs here, so that with --no-kv-offload attention still runs here.
+// is only left when other layers keep theirs here or no layer is here (-ngl 0), so that with --no-kv-offload attention
+// still runs here.
 static bool uses_host_persistent_data(const ggml_tensor * op) {
     for (int i = -1; i < GGML_MAX_SRC; i++) {
         const ggml_tensor * t = i < 0 ? op : op->src[i];
         if (t == nullptr) {
             continue;
         }
-        // the token embedding table stays here, as in a full offload; rope_freqs is shared by all layers
-        const bool shared_weight = (op->op == GGML_OP_GET_ROWS && i == 0) || (op->op == GGML_OP_ROPE && i == 2);
         const ggml_tensor * root = t->view_src ? t->view_src : t;
+        // the input embedding tables stay here, as in a full offload (BERT adds a view of token_types); rope_freqs is
+        // shared by all layers
+        const bool shared_weight = (op->op == GGML_OP_GET_ROWS && i == 0) || (op->op == GGML_OP_ROPE && i == 2) ||
+                                   strcmp(root->name, "token_types.weight") == 0;
         const ggml_backend_buffer_t buf = root->buffer;
         if (buf == nullptr || buf->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
             ggml_backend_buft_is_openvino(buf->buft)) {
@@ -3640,7 +3647,9 @@ static bool uses_host_persistent_data(const ggml_tensor * op) {
         // rejecting the host buffer of this backend (llama probes it first) puts the CPU layer weights in a CPU buffer
         const bool weight =
             ggml_backend_buft_is_openvino_host(buf->buft) || buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-        if ((weight && !shared_weight) || (g_kv_cache_in_ov_buffer && strncmp(root->name, "cache_", 6) == 0)) {
+        const bool cpu_kv_cache =
+            (g_kv_cache_in_ov_buffer || !g_weights_in_ov_buffer) && strncmp(root->name, "cache_", 6) == 0;
+        if ((weight && !shared_weight) || cpu_kv_cache) {
             return true;
         }
     }
