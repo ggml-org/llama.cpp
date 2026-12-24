@@ -1081,21 +1081,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
             if (!quantized) {
-                if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+                // On B200, switching at 8192 rows helped Llama 3.1 8B (32 heads) but slowed Phi-4 (40 heads).
+                const bool prefer_mma = cc == GGML_CUDA_CC_BLACKWELL_SM100 &&
+                    gqa_ratio == 4 && Q->ne[0] == 128 && Q->ne[2] == 32 &&
+                    K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && n_kv >= 8192;
+                if (!prefer_mma && !sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE &&
+                        Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
-                    // On B200, MMA is faster for 32 query heads with GQA 4 at long contexts.
-                    const ggml_tensor * sinks = dst->src[4];
-                    const float logit_softcap = ggml_get_op_params_f32(dst, 2);
-                    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
-
-                    const bool mma_sm100 = cc == GGML_CUDA_CC_BLACKWELL_SM100 && gqa_opt_applies &&
-                        Q->ne[0] == 128 && V->ne[0] == 128 && Q->ne[2] == 32 && gqa_ratio == 4 &&
-                        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
-                        !sinks && logit_softcap == 0.0f && n_kv_max == 0 &&
-                        n_kv >= 8192 && n_kv <= 131072;
-                    if (mma_sm100) {
-                        return BEST_FATTN_KERNEL_MMA_F16;
-                    }
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else if (!sparse_decode) {
