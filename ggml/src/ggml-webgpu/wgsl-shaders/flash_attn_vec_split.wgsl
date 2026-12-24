@@ -62,6 +62,7 @@ fn calc_softmax_term(kv_idx: u32, slope: f32, has_bias: bool, apply_mask: bool) 
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
     @builtin(subgroup_id) subgroup_id: u32,
     @builtin(subgroup_size) subgroup_size: u32,
@@ -83,12 +84,15 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let dst2_stride = HEAD_DIM_V * params.n_heads;
     let dst3_stride = dst2_stride * params.seq_len_q;
 
-    let wg_idx = wg_id.y * wg_per_head * params.nwg + wg_id.x;
+    let wg_idx = wg_id.y * num_wg.x + wg_id.x;
     let iwg = wg_idx % params.nwg;
     let base_wg_id = wg_idx / params.nwg;
 
     // batch index
     let batch_idx = base_wg_id / wg_per_batch;
+    if (batch_idx >= params.n_batches) {
+        return;
+    }
     let q_batch_offset = params.offset_q + batch_idx * params.stride_q3;
     let k_batch_offset = params.offset_k + batch_idx * params.stride_k3;
     let v_batch_offset = params.offset_v + batch_idx * params.stride_v3;

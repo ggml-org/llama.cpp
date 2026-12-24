@@ -30,11 +30,12 @@ const FLOAT_MIN: f32 = -1.0e9;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>,
         @builtin(subgroup_id) subgroup_id: u32,
         @builtin(num_subgroups) num_subgroups: u32,
         @builtin(subgroup_size) subgroup_size: u32,
         @builtin(subgroup_invocation_id) sg_inv_id: u32) {
-    let rid = wg_id.y * params.seq_len_q + wg_id.x;
+    let rid = wg_id.y * num_wg.x + wg_id.x;
     if (rid >= params.nrows) {
         return;
     }

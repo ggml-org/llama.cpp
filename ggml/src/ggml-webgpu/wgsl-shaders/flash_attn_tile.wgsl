@@ -39,6 +39,7 @@ var<workgroup> p_shmem: array<f16, Q_TILE * KV_TILE>;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>,
         @builtin(local_invocation_id) local_id: vec3<u32>,
         @builtin(subgroup_id) subgroup_id: u32,
         @builtin(subgroup_size) subgroup_size: u32,
@@ -50,12 +51,15 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
     let wg_per_head = (params.seq_len_q + Q_TILE - 1u) / Q_TILE;
     let wg_per_batch = wg_per_head * params.n_heads;
-    let wg_idx = wg_id.y * wg_per_head + wg_id.x;
+    let wg_idx = wg_id.y * num_wg.x + wg_id.x;
 
     let dst2_stride = HEAD_DIM_V * params.n_heads;
     let dst3_stride = dst2_stride * params.seq_len_q;
 
     let batch_idx = wg_idx / wg_per_batch;
+    if (batch_idx >= params.n_batches) {
+        return;
+    }
     let q_batch_offset = params.offset_q + batch_idx * params.stride_q3;
     let k_batch_offset = params.offset_k + batch_idx * params.stride_k3;
     let v_batch_offset = params.offset_v + batch_idx * params.stride_v3;

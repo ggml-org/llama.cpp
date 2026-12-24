@@ -2439,6 +2439,7 @@ static ggml_webgpu_flash_attn_op ggml_webgpu_flash_attn_prepare(webgpu_context &
         op.has_sinks ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, sinks) / ggml_type_size(sinks->type)) : 0,
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
         (uint32_t) Q->ne[2],                              // number of heads
+        (uint32_t) Q->ne[3],                              // number of batches
         (uint32_t) Q->ne[1],                              // sequence length (Q)
         (uint32_t) K->ne[1],                              // sequence length (K/V)
         (uint32_t) (Q->nb[1] / ggml_type_size(Q->type)),  // stride (elements/blocks) of Q in dimension 1
@@ -2494,11 +2495,17 @@ static uint32_t ggml_webgpu_flash_attn_vec_nwg(uint32_t vec_nwg_cap, uint32_t kv
 }
 
 static webgpu_encoded_op ggml_webgpu_flash_attn_direct(webgpu_context & ctx, const ggml_webgpu_flash_attn_op & op) {
-    webgpu_pipeline pipeline    = ctx->shader_lib->get_flash_attn_pipeline(op.shader_lib_ctx, op.kv_overlap);
-    auto *          decisions   = static_cast<ggml_webgpu_flash_attn_decisions *>(pipeline.context.get());
-    uint32_t        wg_per_head = CEIL_DIV(op.shader_lib_ctx.src0->ne[1], decisions->q_tile);
-    uint32_t        wg_y        = op.shader_lib_ctx.src0->ne[2] * op.shader_lib_ctx.src0->ne[3];
-    return ggml_backend_webgpu_build(ctx, pipeline, op.params, op.entries, wg_per_head, wg_y);
+    webgpu_pipeline     pipeline    = ctx->shader_lib->get_flash_attn_pipeline(op.shader_lib_ctx, op.kv_overlap);
+    auto *              decisions   = static_cast<ggml_webgpu_flash_attn_decisions *>(pipeline.context.get());
+    const ggml_tensor * Q           = op.shader_lib_ctx.src0;
+    const uint64_t      wg_per_head = CEIL_DIV(Q->ne[1], decisions->q_tile);
+    const uint64_t      total_wg    = wg_per_head * Q->ne[2] * Q->ne[3];
+    GGML_ASSERT(total_wg <= UINT32_MAX);
+    uint32_t wg_x;
+    uint32_t wg_y;
+    compute_2d_workgroups((uint32_t) total_wg, ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension,
+                          wg_x, wg_y);
+    return ggml_backend_webgpu_build(ctx, pipeline, op.params, op.entries, wg_x, wg_y);
 }
 
 static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ctx,
@@ -2667,8 +2674,6 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
         };
     }
 
-    const uint32_t wg_y = Q->ne[2] * Q->ne[3];
-
     std::vector<webgpu_dispatch_desc> dispatches;
 
     if (op.has_mask) {
@@ -2676,12 +2681,18 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
             blk_pipeline, std::move(blk_params), std::move(blk_entries), { blk_nblk0, blk_nblk1 * blk_batch_count }
         });
     }
+    const uint32_t max_wg_per_dim = ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension;
+    const uint64_t split_wg_total = nrows * nwg;
+    GGML_ASSERT(split_wg_total <= UINT32_MAX);
+    uint32_t wg_x, wg_y;
+    compute_2d_workgroups((uint32_t) split_wg_total, max_wg_per_dim, wg_x, wg_y);
     dispatches.push_back({
-        pipeline, std::move(split_params), std::move(split_entries), { (uint32_t) Q->ne[1] * nwg, wg_y }
+        pipeline, std::move(split_params), std::move(split_entries), { wg_x, wg_y }
     });
     if (use_vec_reduce) {
+        compute_2d_workgroups((uint32_t) nrows, max_wg_per_dim, wg_x, wg_y);
         dispatches.push_back({
-            reduce_pipeline, std::move(reduce_params), std::move(reduce_entries), { (uint32_t) Q->ne[1], wg_y }
+            reduce_pipeline, std::move(reduce_params), std::move(reduce_entries), { wg_x, wg_y }
         });
     }
 
