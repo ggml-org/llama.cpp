@@ -768,6 +768,12 @@ public:
                (strncmp(base->name, "cache_k_l", 9) == 0 || strncmp(base->name, "cache_v_l", 9) == 0);
     }
 
+    // A view of an attention KV cache (cache_k_l<N>, cache_v_l<N>, also with an SWA tag), not of a recurrent state.
+    static bool is_attn_kvcache_view(const ggml_tensor * tensor) {
+        const ggml_tensor * root = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        return strncmp(root->name, "cache_", 6) == 0 && is_kvcache(root, nullptr);
+    }
+
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
         if (tensor == nullptr || is_recurrent_cache(tensor)) {
             return false;

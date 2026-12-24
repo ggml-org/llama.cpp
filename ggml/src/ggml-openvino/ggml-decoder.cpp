@@ -2898,6 +2898,11 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
     if (n_heads_kv <= 0 || cache->ne[0] % n_heads_kv != 0) {
         return false;
     }
+    // The plugin fuses the in-place write only for f16 and byte caches. An f32 / bf16 cache would be converted to f16
+    // and copied whole at every step, so it takes the sliced layout, which converts only the attended rows.
+    if (cache->type == GGML_TYPE_F32 || cache->type == GGML_TYPE_BF16) {
+        return false;
+    }
     // a quantized cache needs whole blocks per head
     if (ggml_is_quantized(cache->type) && (cache->ne[0] / n_heads_kv) % ggml_blck_size(cache->type) != 0) {
         return false;

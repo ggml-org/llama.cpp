@@ -3201,7 +3201,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_PERMUTE: {
-        if (op->type == GGML_TYPE_BF16 && ggml_openvino_is_gpu()) {
+        // a permuted BF16 KV cache feeds FLASH_ATTN_EXT or, with -fa off, MUL_MAT; both convert it
+        if (op->type == GGML_TYPE_BF16 && ggml_openvino_is_gpu() && !GgmlOvDecoder::is_attn_kvcache_view(op->src[0])) {
             return {false, "PERMUTE with BF16 type is not supported on GPU"};
         }
         break;
@@ -3339,7 +3340,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->view_src != nullptr && !ggml_is_contiguous(op->src[0])) {
             return {false, "ROPE on VIEW / non-contiguous input is not supported"};
         }
-        if (op->type == GGML_TYPE_BF16) {
+        // the K-shift of a BF16 KV cache runs here, as the cache is in device memory; the translation computes in f32
+        if (op->type == GGML_TYPE_BF16 && !GgmlOvDecoder::is_attn_kvcache_view(op->src[0])) {
             return {false, "ROPE with BF16 type is not supported"};
         }
         if ((op->op_params[2] & GGML_ROPE_TYPE_MROPE) && is_offset_view_of_plain_leaf(op->src[1])) {

@@ -455,7 +455,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
     // Version 32 keeps the token count of the attention scale input dynamic (Ministral 3, Llama 4).
     // Version 33 reads and writes the rows of whisper's flat KV buffers, not the whole buffers.
-    h = fnv1a_u64(h, 33);
+    // Version 34 keeps an f32 / bf16 KV cache out of the 4-D layout.
+    h = fnv1a_u64(h, 34);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
