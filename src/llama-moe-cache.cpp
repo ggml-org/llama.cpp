@@ -1329,8 +1329,11 @@ struct llama_moe_cache::impl {
                 const size_t ref_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/t->nb[2] : 0;
                 slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
             }
-            // groups needed so that every bank fits into one allocation
-            int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
+            // groups needed so that every bank fits into one allocation, counting the zero and sentinel slots of each group
+            const int64_t reserved = (int64_t) n_zero + 1;
+            const int64_t total    = (int64_t) g.n_slots + reserved;
+            const int64_t cap      = (int64_t) slots_max + reserved;
+            int32_t k = slots_max > 0 ? (int32_t) ((total + cap - 1)/cap) : 1;
             if (k < 2) {
                 if (slots_max == 0) {
                     throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
