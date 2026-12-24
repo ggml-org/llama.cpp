@@ -2860,6 +2860,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         return 0;
     }
     output.release_buffer();
+    output.named.clear();
     out_embd.clear();
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
         if (!ctx->ctx_v) {
@@ -4925,6 +4926,7 @@ void mtmd_batch_free(mtmd_batch * batch) {
 void mtmd_batch_clear(mtmd_batch * batch) {
     batch->entries.clear();
     batch->output.release_buffer();
+    batch->output.named.clear();
     batch->encoded = false;
 }
 
@@ -4977,6 +4979,11 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
             LOG_ERR("%s: chunk is placeholder\n", __func__);
             return 1;
         }
+    }
+
+    if (batch->ctx->proj_type_a() == PROJECTOR_TYPE_COHERE_ASR_V2 && std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr && batch->entries.size() != 1) {
+        LOG_ERR("%s: CTC word timestamps require exactly one audio chunk per batch, got %zu\n", __func__, batch->entries.size());
+        return 1;
     }
 
     if (batch->entries.size() == 1) {
@@ -5046,6 +5053,21 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
 }
 
+mtmd_named_output mtmd_batch_get_output_named(const mtmd_batch * batch, const mtmd_input_chunk * chunk, const char * name) {
+    mtmd_named_output result{};
+    if (name == nullptr || batch->entries.size() != 1 || batch->entries.front() != chunk || batch->output_offset(chunk) < 0) {
+        return result;
+    }
+    const auto found = batch->output.named.find(name);
+    if (found != batch->output.named.end()) {
+        result.data           = found->second.data.data();
+        result.n_rows         = found->second.n_rows;
+        result.n_cols         = found->second.n_cols;
+        result.n_frames_input = found->second.n_frames_input;
+    }
+    return result;
+}
+
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     auto proj_type = ctx->proj_type_v();
     if (chunk && chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
@@ -5086,6 +5108,13 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
         return -1;
     }
     return ctx->ctx_a->model.hparams.audio_sample_rate;
+}
+
+const char * mtmd_get_alignment_tokenizer_json(const mtmd_context * ctx) {
+    if (!ctx->ctx_a || ctx->ctx_a->model.hparams.alignment_tokenizer_json.empty()) {
+        return nullptr;
+    }
+    return ctx->ctx_a->model.hparams.alignment_tokenizer_json.c_str();
 }
 
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,

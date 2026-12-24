@@ -4461,6 +4461,7 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_COHERE_ASR_V2:
                 {
+                    get_string(KEY_A_TOKENIZER, hparams.alignment_tokenizer_json, false);
                     hparams.mel_filters = get_vector(TN_MEL_FILTERS);
                     hparams.window      = get_vector(TN_WINDOW);
 
@@ -4495,7 +4496,12 @@ struct mtmd_model_loader {
                         layer.ff_down_1_b = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "bias"));
                     }
 
-                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
+                    model.mm_fc_w   = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
+                    model.ctc_out_w = get_tensor(mtmd_format(TN_CTC_OUT, "weight"), false);
+                    model.ctc_out_b = get_tensor(mtmd_format(TN_CTC_OUT, "bias"), false);
+                    if ((model.ctc_out_w == nullptr) != (model.ctc_out_b == nullptr)) {
+                        throw std::runtime_error("Cohere ASR requires both CTC weight and bias");
+                    }
                 } break;
             case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                 {

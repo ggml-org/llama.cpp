@@ -154,8 +154,16 @@ struct mtmd_subctx_kokoro_io {
     std::vector<float> * out1 = nullptr; // STAGE_F0N: energy
 };
 
+struct mtmd_output_named {
+    std::vector<float> data;
+    int32_t n_rows = 0;
+    int32_t n_cols = 0;
+    int32_t n_frames_input = 0;
+};
+
 struct mtmd_output {
     std::vector<float> host;
+    std::map<std::string, mtmd_output_named> named;
     size_t n_elements = 0;
     ggml_context_ptr ctx;
     std::shared_ptr<ggml_backend_buffer> buf;

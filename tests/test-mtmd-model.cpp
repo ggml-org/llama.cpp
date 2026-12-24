@@ -238,6 +238,8 @@ static void add_gen_audio_kv(mmproj_writer & w, projector_type proj, const enc_h
 // projector tables
 //
 
+static bool test_cohere_ctc_output(mtmd_context * ctx, std::vector<float> & out);
+
 struct test_model {
     uint32_t n_embd_out = 0;     // n_embd of the text model
     bool     vision     = false; // encode images
@@ -1935,6 +1937,51 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 6, "bias"),   {hp.n_proj});
                 }
                 tm.audio = true;
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                const uint32_t n_mel = 128;
+                const uint32_t k_dw  = 9;
+                const int64_t  n_ctc = 32;
+                hp.n_layer = 9;
+                add_audio_kv(w, proj, hp, n_mel);
+                w.kv(KEY_AUDIO_SUBSMPL_FACTOR, uint32_t(8));
+                w.kv(KEY_A_CONV_KERNEL_SIZE, k_dw);
+                w.kv(KEY_A_TOKENIZER, "{}");
+                g4_add_mel_frontend(w, n_mel, 512, 400);
+                g4_add_pre_encode(w, hp, n_mel, 8);
+                vit_opts o;
+                o.qkv_bias  = false;
+                o.ffn_gate  = true;
+                o.ln_bias   = false;
+                add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, o);
+                const int64_t d_head = hp.n_embd / hp.n_head;
+                for (int il = 0; il < (int) hp.n_layer; il++) {
+                    for (const char * tn : {TN_ATTN_Q_NORM, TN_ATTN_K_NORM}) {
+                        w.norm(fmt(tn, "a", il, "weight"), d_head);
+                    }
+                    for (const char * tn : {TN_FFN_NORM, TN_FFN_NORM_1, TN_NORM_CONV}) {
+                        w.norm(fmt(tn, "a", il, "weight"), hp.n_embd);
+                    }
+                    w.tensor(fmt(TN_FFN_UP_1,   "a", il, "weight"), {hp.n_embd, hp.n_ff});
+                    w.tensor(fmt(TN_FFN_UP_1,   "a", il, "bias"),   {hp.n_ff});
+                    w.tensor(fmt(TN_FFN_GATE_1, "a", il, "weight"), {hp.n_embd, hp.n_ff});
+                    w.tensor(fmt(TN_FFN_GATE_1, "a", il, "bias"),   {hp.n_ff});
+                    w.tensor(fmt(TN_FFN_DOWN_1, "a", il, "weight"), {hp.n_ff, hp.n_embd});
+                    w.tensor(fmt(TN_FFN_DOWN_1, "a", il, "bias"),   {hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW1,   "a", il, "weight"), {hp.n_embd, 2 * hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW1,   "a", il, "bias"),   {2 * hp.n_embd});
+                    w.tensor(fmt(TN_CONV_DW,    "a", il, "weight"), {k_dw, hp.n_embd});
+                    w.tensor(fmt(TN_CONV_DW,    "a", il, "bias"),   {hp.n_embd});
+                    w.norm(fmt(TN_CONV_NORM,    "a", il, "weight"), hp.n_embd);
+                    w.tensor(fmt(TN_CONV_NORM,  "a", il, "bias"),   {hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW2,   "a", il, "weight"), {hp.n_embd, hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW2,   "a", il, "bias"),   {hp.n_embd});
+                }
+                w.tensor(fmt(TN_MM_AUDIO_FC, "weight"), {hp.n_embd, hp.n_proj});
+                w.tensor(fmt(TN_CTC_OUT,     "weight"), {hp.n_embd, n_ctc});
+                w.tensor(fmt(TN_CTC_OUT,     "bias"),   {n_ctc});
+                tm.gen = test_cohere_ctc_output;
             } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
@@ -4738,6 +4785,96 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
         }
     }
     return res;
+}
+
+struct word_timestamp_env {
+    std::string previous;
+    bool had_previous = false;
+
+    word_timestamp_env() {
+        const char * value = std::getenv("MTMD_WORD_TIMESTAMPS");
+        had_previous = value != nullptr;
+        if (value != nullptr) {
+            previous = value;
+        }
+#ifdef _WIN32
+        _putenv_s("MTMD_WORD_TIMESTAMPS", "1");
+#else
+        setenv("MTMD_WORD_TIMESTAMPS", "1", 1);
+#endif
+    }
+
+    ~word_timestamp_env() {
+#ifdef _WIN32
+        _putenv_s("MTMD_WORD_TIMESTAMPS", had_previous ? previous.c_str() : "");
+#else
+        if (had_previous) {
+            setenv("MTMD_WORD_TIMESTAMPS", previous.c_str(), 1);
+        } else {
+            unsetenv("MTMD_WORD_TIMESTAMPS");
+        }
+#endif
+    }
+};
+
+static bool test_cohere_ctc_output(mtmd_context * ctx, std::vector<float> & out) {
+    const int32_t n_classes = 32;
+    const char * tokenizer = mtmd_get_alignment_tokenizer_json(ctx);
+    if (tokenizer == nullptr || strcmp(tokenizer, "{}") != 0) {
+        return false;
+    }
+
+    std::vector<float> pcm(1600);
+    for (size_t i = 0; i < pcm.size(); i++) {
+        pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 440.0f * i / 16000.0f);
+    }
+    mtmd::bitmap bmp(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()));
+    const std::string text = mtmd_default_marker();
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize(ctx, chunks.ptr.get(), &txt, &bmp_ptr, 1) != 0) {
+        return false;
+    }
+    const mtmd_input_chunk * chunk = nullptr;
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+            chunk = chunks[i];
+            break;
+        }
+    }
+    if (chunk == nullptr) {
+        return false;
+    }
+
+    word_timestamp_env enable;
+    mtmd::batch_ptr batch(mtmd_batch_init(ctx));
+    if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+        return false;
+    }
+    const mtmd_named_output named = mtmd_batch_get_output_named(batch.get(), chunk, "ctc_logits");
+    if (named.data == nullptr || named.n_cols != n_classes || named.n_frames_input <= 0 ||
+            named.n_rows != (named.n_frames_input + 7) / 8) {
+        return false;
+    }
+    for (int32_t i = 0; i < named.n_rows * named.n_cols; i++) {
+        if (!std::isfinite(named.data[i])) {
+            return false;
+        }
+    }
+    const float * embd = mtmd_batch_get_output_embd(batch.get(), chunk);
+    if (embd == nullptr) {
+        return false;
+    }
+    mtmd::input_chunk_ptr other(mtmd_input_chunk_copy(chunk));
+    const mtmd_named_output wrong_chunk = mtmd_batch_get_output_named(batch.get(), other.get(), "ctc_logits");
+    const mtmd_named_output missing = mtmd_batch_get_output_named(batch.get(), chunk, "not_a_tensor");
+    if (wrong_chunk.data != nullptr || missing.data != nullptr || mtmd_batch_add_chunk(batch.get(), other.get()) == 0) {
+        return false;
+    }
+    out.assign(named.data, named.data + named.n_rows * named.n_cols);
+    mtmd_batch_clear(batch.get());
+    return mtmd_batch_get_output_named(batch.get(), chunk, "ctc_logits").data == nullptr;
 }
 
 //

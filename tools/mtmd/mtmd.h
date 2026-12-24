@@ -165,6 +165,10 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
 
+// return alignment tokenizer JSON embedded in the mmproj, or NULL when unavailable
+// the pointer is owned by the context and stays valid while it is alive
+MTMD_API const char * mtmd_get_alignment_tokenizer_json(const mtmd_context * ctx);
+
 // recommended video input for the current model, given the source video
 // fields set to 0 mean "no preference, use the caller's default"
 struct mtmd_video_config {
@@ -389,6 +393,20 @@ MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 
 // get the output on the host, valid until the batch is modified or freed
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+
+struct mtmd_named_output {
+    const float * data;
+    int32_t n_rows;
+    int32_t n_cols;
+    int32_t n_frames_input;
+};
+
+// get a named auxiliary tensor from a single-chunk batch, data is null if it was not produced
+// returns an empty result for multi-chunk batches or a chunk other than the sole entry
+// n_frames_input is the audio spectrogram frame count when the model provides it
+MTMD_API struct mtmd_named_output mtmd_batch_get_output_named(const mtmd_batch * batch,
+        const mtmd_input_chunk * chunk,
+        const char * name);
 
 // append n_tokens encoded rows starting at offset in chunk, including their positions
 // pos is the start of the whole chunk, even when offset > 0

@@ -3279,6 +3279,28 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return false;
     }
 
+    if (model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2 && std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
+        if (params->output == nullptr) {
+            LOG_ERR("%s: no output object for CTC logits\n", __func__);
+            return false;
+        }
+        if (imgs.entries.size() != 1) {
+            LOG_ERR("%s: CTC word timestamps require exactly one audio chunk, got %zu\n", __func__, imgs.entries.size());
+            return false;
+        }
+        ggml_tensor * ctc_logits = ggml_graph_get_tensor(gf, "ctc_logits");
+        if (ctc_logits == nullptr || ctc_logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(ctc_logits)) {
+            LOG_ERR("%s: CTC logits are unavailable or not contiguous F32\n", __func__);
+            return false;
+        }
+        auto & out = params->output->named["ctc_logits"];
+        out.n_rows         = (int32_t)ctc_logits->ne[1];
+        out.n_cols         = (int32_t)ctc_logits->ne[0];
+        out.n_frames_input = (int32_t)imgs.entries[0].nx();
+        out.data.resize(ggml_nelements(ctc_logits));
+        ggml_backend_tensor_get(ctc_logits, out.data.data(), 0, ggml_nbytes(ctc_logits));
+    }
+
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
         const auto * io = params->kokoro;
         auto read = [&](const char * name, std::vector<float> * out) {
