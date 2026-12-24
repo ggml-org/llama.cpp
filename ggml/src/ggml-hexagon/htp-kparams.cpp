@@ -5738,6 +5738,10 @@ static bool htp_kparams_solve_conv2d_dw(
         return false;
     }
 
+    if (cwhn && src0->ne[3] > 1 && src0->nb[3] != ggml_type_size(src0->type)) {
+        return false;
+    }
+
     if (!cwhn && (d0 != 1 || (s0 != 1 && s0 != 2))) {
         return false;
     }
