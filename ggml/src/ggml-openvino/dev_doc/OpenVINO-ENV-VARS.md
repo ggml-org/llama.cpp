@@ -264,7 +264,7 @@ The backend sets the properties below for the NPU. `GGML_OPENVINO_NPU_CONFIG` ca
 | `NPUW_DEVICES` | String | `NPU` | `NPU,CPU` | Devices that NPUW tries for each part, in order. With `NPU` only, no part runs on the CPU. |
 | `NPUW_FOLD` | Boolean | `YES` | `NO` | Compile the repeating blocks of the model once and reuse them. |
 | `NPUW_FUNCALL_FOR_ALL` | Boolean | `YES` | `NO` | Make every part of the model a function, not only the repeating blocks. |
-| `NPUW_FUNCALL_ASYNC` | Boolean | `YES` | `NO` | Run a function and the preparation of the next one as a pipeline. |
+| `NPUW_FUNCALL_ASYNC` | Boolean | `YES`, `NO` for the prefill graph of a MoE model | `NO` | Run a function and the preparation of the next one as a pipeline. See the notes. |
 | `NPUW_WEIGHTS_BANK` | String | `shared` | empty | Name of the weights bank. Graphs with the same name share one copy of the weights. |
 | `NPUW_DQ` | Boolean | `YES` | `NO` | Apply the dynamic quantization transformations in the plugin. |
 | `NPUW_DQ_FULL` | Boolean | `NO` | `YES` | Apply the full dynamic quantization pipeline in the plugin. |
@@ -309,6 +309,7 @@ Notes:
 
 - `NPUW_LLM_GENERATE_HINT`: the backend removes it from the properties and sets the decode graph properties that it selects. The prefill graph does not change. A property that `GGML_OPENVINO_NPU_CONFIG` sets wins. The decode graph of a MoE model keeps its properties (`NPUW_ONLINE_PIPELINE=REP`). The backend takes `BEST_PERF` only and ignores other values with a warning. Without the hint, the decode graph keeps the backend properties. With `BEST_PERF`, the compilation of the decode graphs takes longer, more with a larger context.
 - `NPUW_UNFOLD_IREQS`: the backend sets it in these cases. `NO` on graphs with a MoE block. `YES` on the decode graph with `GGML_OPENVINO_NPU_DECODE_UNFOLD=1`, and on the decode graph of a MoE model with `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1`. A value from `GGML_OPENVINO_NPU_CONFIG` or `GGML_OPENVINO_NPUW_UNFOLD_IREQS` wins.
+- `NPUW_FUNCALL_ASYNC`: on Qwen3.6-35B-A3B the pipeline makes the decode about 4% faster (1024 and 8192 tokens) and the prefill about 10% slower, so the prefill graph of a MoE model compiles with `NO` and the decode graph keeps `YES`. `NPUW_FUNCALL_ASYNC` in `GGML_OPENVINO_NPU_CONFIG` sets both graphs. The setting is part of the model cache key.
 - All NPU properties: [OpenVINO NPU device](https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html).
 - `NPUW_*` options, with type and default: `src/plugins/intel_npu/src/al/include/intel_npu/config/npuw_option_defs.inc` in the OpenVINO source.
 - To list the properties of the installed plugin, use the OpenVINO `hello_query_device` sample: see [Profiling and debug dumps](COOKBOOK.md#profiling-and-debug-dumps).

@@ -499,6 +499,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a_u64(h, ggml_openvino_npu_gdn_uses_plugin_compiler() ? 1u : 0u);
     }
     if (has_moe && ggml_openvino_is_npu()) {
+        // The prefill graph compiles with NPUW_FUNCALL_ASYNC=NO or with the default.
+        h = fnv1a_u64(h, ggml_openvino_npu_moe_prefill_async_off() ? 1u : 0u);
         // NPUW compiles the routed experts for this many prefill tokens per call.
         h = fnv1a_u64(h, static_cast<uint64_t>(ggml_openvino_npu_moe_token_chunk()));
     }

@@ -15,6 +15,9 @@ static bool npu_compiler_type_is_default = false;
 // NPUW_LLM_GENERATE_HINT=BEST_PERF in GGML_OPENVINO_NPU_CONFIG. Set by ggml_openvino_npu_build_compile_config().
 static bool npu_decode_best_perf = false;
 
+// GGML_OPENVINO_NPU_CONFIG sets NPUW_FUNCALL_ASYNC. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_funcall_async_set = false;
+
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     ov::AnyMap compile_config = {
         {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"   },
@@ -61,6 +64,8 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
     ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
+    const char * npu_spec = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG");
+    npu_funcall_async_set = npu_spec != nullptr && strstr(npu_spec, "NPUW_FUNCALL_ASYNC") != nullptr;
     // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
     // the decode graph properties that it selects there.
     const auto hint = compile_config.find("NPUW_LLM_GENERATE_HINT");
@@ -139,6 +144,10 @@ ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
     return out;
 }
 
+bool ggml_openvino_npu_moe_prefill_async_off() {
+    return ggml_openvino_is_npu() && !npu_funcall_async_set;
+}
+
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder) {
     ov::AnyMap prefill_config = base;
     // Encoders run once as a prefill. Their base has no NPUW keys and they have no attention history.
@@ -146,6 +155,15 @@ ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlO
         ggml_openvino_apply_config_overrides(prefill_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"),
                                              "NPU_ENCODER");
         return prefill_config;
+    }
+    // The function call pipeline speeds the decode up (about 4% on Qwen3.6-35B-A3B) and slows the MoE prefill down
+    // (about 10%): the prefill graph of a MoE model runs without it, unless GGML_OPENVINO_NPU_CONFIG sets it.
+    if (decoder.has_moe_block() && ggml_openvino_npu_moe_prefill_async_off()) {
+        prefill_config["NPUW_FUNCALL_ASYNC"] = "NO";
+        static std::once_flag async_logged;
+        std::call_once(async_logged, [] {
+            GGML_LOG_INFO("ggml-openvino: NPU MoE prefill graph: NPUW_FUNCALL_ASYNC=NO (the decode graph keeps YES)\n");
+        });
     }
     if (ggml_openvino_npu_hfa_prefill_enabled()) {
         prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = decoder.get_hfa_history_input_name();

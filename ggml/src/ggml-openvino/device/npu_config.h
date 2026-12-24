@@ -32,6 +32,10 @@ bool ggml_openvino_npu_gdn_uses_plugin_compiler();
 // pool. Keys the environment already sets (GGML_OPENVINO_NPU_CONFIG) are kept.
 ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base);
 
+// The prefill graph of a MoE model compiles with NPUW_FUNCALL_ASYNC=NO (the decode graph keeps the default YES), unless
+// GGML_OPENVINO_NPU_CONFIG sets NPUW_FUNCALL_ASYNC. Part of the model cache key.
+bool ggml_openvino_npu_moe_prefill_async_off();
+
 // Static prefill graph. Apply GGML_OPENVINO_NPU_ENCODER_CONFIG to cacheless graphs, or the HFA pipeline to LLMs that opt in.
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder);
 
