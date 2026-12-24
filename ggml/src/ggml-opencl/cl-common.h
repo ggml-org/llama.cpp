@@ -534,7 +534,6 @@ struct ggml_backend_opencl_context {
     bool kernels_loaded_argmax = false;
     bool kernels_loaded_argsort = false;
     bool kernels_loaded_pad = false;
-    std::once_flag pool_2d_load_once;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
