@@ -137,6 +137,9 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// Number of weight layers for device placement, including NextN and excluding extra KV slots.
+LLAMA_API uint32_t llama_model_n_layer_offload(const struct llama_model * model);
+
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
 LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
