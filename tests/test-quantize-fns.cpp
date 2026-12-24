@@ -157,6 +157,26 @@ static int test_vec_dot_f32(bool verbose) {
     return num_failed;
 }
 
+static int test_vec_dot_bf16(bool verbose) {
+    const auto * bf16 = ggml_get_type_traits_cpu(GGML_TYPE_BF16);
+    int num_failed = 0;
+    // Exact products make a dropped partial sum visible regardless of reduction order.
+    for (int n : {1, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257}) {
+        const std::vector<ggml_bf16_t> a(n, ggml_fp32_to_bf16(0.5f));
+        const std::vector<ggml_bf16_t> b(n, ggml_fp32_to_bf16(0.25f));
+
+        float result = 0.0f;
+        bf16->vec_dot(n, &result, 0, a.data(), 0, b.data(), 0, 1);
+        const float ref = n * 0.125f;
+        const bool failed = result != ref;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("bf16 vec_dot n=%4d:                 %s (ref=%f got=%f)\n", n, RESULT_STR[failed], ref, result);
+        }
+    }
+    return num_failed;
+}
+
 // Positive finite E4M3 values in encoding order, from OCP FP8 rev. 1.1, section 5.1.
 static const float F8_E4M3_VALUES[] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
@@ -580,6 +600,7 @@ int main(int argc, char * argv[]) {
     int num_failed = 0;
 
     num_failed += test_vec_dot_f32(verbose);
+    num_failed += test_vec_dot_bf16(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
