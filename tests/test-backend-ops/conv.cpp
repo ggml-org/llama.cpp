@@ -966,6 +966,7 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F32, 5, 3, 17, 2, 1, true));
+    test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F16, 5, 3, 17, 2, 1, true));
     for (int64_t n : {255, 256, 257, 16777217}) {
         test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F32, 1, 1, n, 1, 0));
     }

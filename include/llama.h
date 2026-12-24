@@ -410,6 +410,10 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

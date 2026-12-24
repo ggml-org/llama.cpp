@@ -1740,7 +1740,7 @@ struct csv_printer : public printer {
 
 static std::string escape_json(const std::string & value) {
     std::string escaped;
-    for (auto c : value) {
+    for (unsigned char c : value) {
         if (c == '"') {
             escaped += "\\\"";
         } else if (c == '\\') {

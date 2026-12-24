@@ -64,6 +64,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/solve_tri.cpp
                          ops/im2col.cpp
                          ops/im2col_3d.cpp
+                         ops/col2im_1d.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
@@ -79,6 +80,14 @@ ggml_add_backend_library(${TARGET_NAME}
                          ../../include/ggml-opencl.h)
 target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
 target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
+
+if (NOT WIN32 AND OpenCL_LIBRARY MATCHES "\\.a$")
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_STATIC)
+endif()
+
+if (GGML_OPENCL_TARGET_VERSION GREATER_EQUAL 210 OR GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
+    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
+endif ()
 
 if (GGML_OPENCL_PROFILING)
     message(STATUS "OpenCL profiling enabled (increases CPU overhead)")
@@ -105,7 +114,6 @@ endif ()
 if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
     message(STATUS "OpenCL will use precompiled binary kernels for Adreno (improved performance on some platforms)")
     add_compile_definitions(GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
-    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif ()
 
 # The library is only published for Windows on ARM64 and Android on ARM64. A
@@ -268,6 +276,7 @@ set(GGML_OPENCL_KERNELS
     im2col_f16
     im2col_3d_f32
     im2col_3d_f16
+    col2im_1d
     mean
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
@@ -378,6 +387,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_id_f32_f32
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
+    mul_mv_id_iq4_xs_f32
     mul_mv_id_f16_f32
     mul_mv_id_q8_0_f32_flat
     mul_mv_id_mxfp4_f32
@@ -385,6 +395,7 @@ set(GGML_OPENCL_KERNELS
     mul_mat_id_utils
     gemm_moe_q4_0_f32_ns
     gemm_moe_q4_0_q8_1_dp4a
+    gemm_moe_iq4_xs_q8_1_dp4a
     gemv_moe_q4_0_f32_ns
     gemm_moe_q8_0_f32_ns
     gemm_moe_f16_f32_ns
@@ -501,6 +512,7 @@ set(GGML_OPENCL_KERNELS
     ssm_conv
     ssm_scan
     gated_delta_net
+    gated_delta_net_chunk
     sub
     sum_rows
     cumsum
@@ -532,6 +544,7 @@ set(GGML_OPENCL_KERNELS
     flash_attn_repack
     flash_attn_pre_f16
     flash_attn_pv_direct
+    flash_attn_sparse
     flash_attn_f32_f16
     flash_attn_f32_q8_0
     flash_attn_f32_q4_0
