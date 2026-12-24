@@ -1784,6 +1784,54 @@ void prepare_recurrent_bank_rows(const std::vector<const ggml_tensor *> & banks,
 
 static bool reads_openvino_weights(const ggml_cgraph * cgraph);
 
+// A graph of only GET_ROWS from weight tables in host memory: the token embedding when the first layers run on the CPU.
+// The naive path would convert and compile the whole table again on every call, so the rows are looked up here.
+static bool is_host_get_rows_graph(const ggml_cgraph * cgraph) {
+    int n_get_rows = 0;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_NONE) {
+            continue;
+        }
+        const ggml_tensor * table = node->src[0];
+        const ggml_tensor * ids = node->op == GGML_OP_GET_ROWS ? node->src[1] : nullptr;
+        if (ids == nullptr || table->view_src != nullptr || table->buffer == nullptr ||
+            table->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_backend_buffer_is_host(table->buffer) ||
+            ggml_backend_buffer_is_openvino(table->buffer) ||
+            (table->type != GGML_TYPE_F32 && ggml_get_type_traits(table->type)->to_float == nullptr) ||
+            table->ne[2] != 1 || table->ne[3] != 1 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) ||
+            ggml_nelements(ids) != ids->ne[0] || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) {
+            return false;
+        }
+        n_get_rows++;
+    }
+    return n_get_rows > 0;
+}
+
+static void host_get_rows_compute(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_NONE) {
+            continue;
+        }
+        const ggml_tensor * table = node->src[0];
+        const int64_t row = table->ne[0];
+        std::vector<int32_t> ids(node->src[1]->ne[0]);
+        ggml_backend_tensor_get(node->src[1], ids.data(), 0, ids.size() * sizeof(int32_t));
+        std::vector<float> rows(ids.size() * row);
+        const auto to_float = ggml_get_type_traits(table->type)->to_float;
+        for (size_t r = 0; r < ids.size(); r++) {
+            const char * src = static_cast<const char *>(table->data) + ids[r] * table->nb[1];
+            if (table->type == GGML_TYPE_F32) {
+                std::memcpy(rows.data() + r * row, src, row * sizeof(float));
+            } else {
+                to_float(src, rows.data() + r * row, row);
+            }
+        }
+        ggml_backend_tensor_set(node, rows.data(), 0, rows.size() * sizeof(float));
+    }
+}
+
 enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
     const auto & config = ggml_openvino_get_compile_config();
@@ -1793,6 +1841,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     static const bool cache_disabled = ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");
 
     auto start_time = ggml_time_us();
+
+    if (is_host_get_rows_graph(cgraph)) {
+        host_get_rows_compute(cgraph);
+        return GGML_STATUS_SUCCESS;
+    }
 
     // is_model_splitted is O(n_nodes^2) plus a create_weight_nodes scan and takes ~20 ms
     // on a Llama-1B decode graph. It is called once per graph_compute invocation but the
