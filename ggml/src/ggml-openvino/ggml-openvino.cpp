@@ -44,6 +44,7 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1117,9 +1118,28 @@ void ggml_openvino_keep_weight_buffers() {
     GGML_LOG_INFO("%s: host weights are read at run time, so they stay in host memory\n", __func__);
 }
 
+// The layers that have a weight in each live OpenVINO buffer, for the ops of a layer that have no weight among their
+// inputs (the state of a recurrent layer), see uses_host_persistent_data(). Shared by all loaded models.
+static std::mutex g_layers_mutex;
+static std::unordered_map<ggml_backend_buffer_t, std::set<int>> g_layers_of_buffer;
+
+static bool layer_has_weight_here(int il) {
+    std::lock_guard<std::mutex> lock(g_layers_mutex);
+    for (const auto & it : g_layers_of_buffer) {
+        if (it.second.count(il) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Buffer interface functions
 static void ggml_backend_openvino_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    {
+        std::lock_guard<std::mutex> lock(g_layers_mutex);
+        g_layers_of_buffer.erase(buffer);
+    }
     delete ctx;
 }
 
@@ -1306,6 +1326,12 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, true, false)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+    }
+
+    if (tensor->view_src == nullptr && strncmp(tensor->name, "blk.", 4) == 0 &&
+        ggml_backend_buft_is_openvino(buffer->buft)) {
+        std::lock_guard<std::mutex> lock(g_layers_mutex);
+        g_layers_of_buffer[buffer].insert(atoi(tensor->name + 4));
     }
 
     // NPU weights: the compiled models hold their own copy, so the host copy needs no Level Zero memory. Plain memory
@@ -3621,20 +3647,18 @@ static int kv_cache_layer(const char * name) {
     return p != nullptr && p[1] == 'l' && p[2] >= '0' && p[2] <= '9' ? atoi(p + 2) : -1;
 }
 
-// Whether the layer il of op runs here: the first weight of the layer found among the inputs of op decides. The weights
-// of a --fit run have a dummy buffer of the same type. Only the weights of this layer count: the residual stream links
-// it to the layers before it. A layer with no weight in the first QKV_WALK_MAX nodes counts as not running here.
-static bool layer_weight_in_openvino(const ggml_tensor * op, int il) {
+// Whether the layer of op runs here: 1 or 0 by the first layer weight found among the inputs of op (the nearest one is
+// the weight of the layer of op, whatever the layer number in the name of its cache, as with a shared KV cache), -1 when
+// there is none in the first QKV_WALK_MAX nodes. The weights of a --fit run have a dummy buffer of the same type.
+static int layer_runs_here(const ggml_tensor * op) {
     constexpr size_t QKV_WALK_MAX = 256;
-    char prefix[24];
-    const size_t n = (size_t) snprintf(prefix, sizeof(prefix), "blk.%d.", il);
     std::vector<const ggml_tensor *> todo = { op };
     std::unordered_set<const ggml_tensor *> seen = { op };
     for (size_t k = 0; k < todo.size() && k < QKV_WALK_MAX; k++) {
         const ggml_tensor * t = todo[k];
         const ggml_tensor * root = t->view_src ? t->view_src : t;
-        if (root->buffer != nullptr && strncmp(root->name, prefix, n) == 0) {
-            return ggml_backend_buft_is_openvino(root->buffer->buft);
+        if (root->buffer != nullptr && strncmp(root->name, "blk.", 4) == 0) {
+            return ggml_backend_buft_is_openvino(root->buffer->buft) ? 1 : 0;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             if (t->src[i] != nullptr && seen.insert(t->src[i]).second) {
@@ -3642,13 +3666,13 @@ static bool layer_weight_in_openvino(const ggml_tensor * op, int il) {
             }
         }
     }
-    return false;
+    return -1;
 }
 
 // Weights and KV caches outside OpenVINO buffers (the CPU layers of a partial offload) are left to the CPU backend:
 // running their ops here splits each layer into small graphs that are compiled again on every call. A KV cache
-// (and the rotation matrices next to it) in host memory is only left when no weight of its layer is here, so that with
-// --no-kv-offload attention still runs here.
+// (and the rotation matrices next to it) in host memory is only left when the layer of the op has no weight here, so
+// that with --no-kv-offload attention still runs here.
 static bool uses_host_persistent_data(const ggml_tensor * op) {
     for (int i = -1; i < GGML_MAX_SRC; i++) {
         const ggml_tensor * t = i < 0 ? op : op->src[i];
@@ -3669,8 +3693,13 @@ static bool uses_host_persistent_data(const ggml_tensor * op) {
             // views of the cache compute nothing and have no weight to look at: the ops that use them decide
             const bool is_view = op->op == GGML_OP_NONE || op->op == GGML_OP_VIEW || op->op == GGML_OP_RESHAPE ||
                                  op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
-            const int il = kv_cache_layer(root->name);
-            if (!is_view && (il < 0 || !layer_weight_in_openvino(op, il))) {
+            // an op with no weight among its inputs (a recurrent state read) follows the layer of the cache
+            int here = is_view ? 1 : layer_runs_here(op);
+            if (here < 0) {
+                const int il = kv_cache_layer(root->name);
+                here = il >= 0 && layer_has_weight_here(il);
+            }
+            if (!here) {
                 return true;
             }
             continue;
