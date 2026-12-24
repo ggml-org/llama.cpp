@@ -1221,9 +1221,10 @@ struct llama_moe_cache::impl {
     // returns true if one allocation of size bytes fits
     // sizes <= max_size are packed into shared buffers by ggml_backend_buft_alloc_buffer_n_default and never probed
     // only Vulkan devices are probed; probed results are cached per buffer type as [max_ok, min_fail)
+    // when no_alloc is true, sizes below min_fail are assumed to fit without allocating
     // TODO: replace probe_fits with ggml_backend_buft_get_max_alloc_size needs ggml interface change
     //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
-    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size) {
+    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size, bool no_alloc) {
         const size_t max_size = ggml_backend_buft_get_max_size(buft);
         if (size <= max_size) {
             return true;
@@ -1264,6 +1265,9 @@ struct llama_moe_cache::impl {
         }
         if (size >= st.min_fail) {
             return false;
+        }
+        if (no_alloc) {
+            return true;
         }
 
         ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
@@ -1320,7 +1324,7 @@ struct llama_moe_cache::impl {
     // contiguous layers with slots proportional to the layers of each group, each with its own LRU
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // probes the exact padded bank sizes of candidate splits on Vulkan devices
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero) {
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc) {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots < n_expert_used) {
@@ -1328,7 +1332,7 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_buffer_type_t buft = devices[g.id].buft;
             const size_t alignment = ggml_backend_buft_get_alignment(buft);
-            if (probe_fits(buft, group_max_bank(g, g.n_slots, alignment, n_zero))) {
+            if (probe_fits(buft, group_max_bank(g, g.n_slots, alignment, n_zero), no_alloc)) {
                 continue;
             }
             const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
@@ -1352,7 +1356,7 @@ struct llama_moe_cache::impl {
             for (int32_t k = 2; k <= k_max; ++k) {
                 std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
                 const size_t bank = group_max_bank(g, *std::max_element(cand.begin(), cand.end()), alignment, n_zero);
-                if (probe_fits(buft, bank)) {
+                if (probe_fits(buft, bank, no_alloc)) {
                     best_k = k;
                     max_bank_bytes = bank;
                     part_slots = std::move(cand);
@@ -1581,7 +1585,7 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used, n_zero);
+        split_groups(groups, devices, n_expert_used, n_zero, no_alloc);
 
         // the trace records the groups after the split
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
