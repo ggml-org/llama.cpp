@@ -1407,6 +1407,66 @@ struct llama_moe_cache::impl {
         }
     }
 
+    static bool reuse_probe_buf(device & d, ggml_tensor * t, size_t alignment, std::vector<ggml_backend_buffer_ptr> & probed) {
+        if (probed.empty()) {
+            return false;
+        }
+        const size_t padded = GGML_PAD(ggml_backend_buft_get_alloc_size(d.buft, t), alignment);
+        const auto it = std::find_if(probed.begin(), probed.end(), [padded](const ggml_backend_buffer_ptr & b) {
+            return ggml_backend_buffer_get_size(b.get()) == padded;
+        });
+        if (it == probed.end()) {
+            return false;
+        }
+        ggml_tallocr talloc = ggml_tallocr_new(it->get());
+        if (talloc.offset != 0) { // unaligned base cannot fit exact size
+            return false;
+        }
+        if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to initialize buffer for MoE cache");
+        }
+        d.bufs.push_back(std::move(*it));
+        probed.erase(it);
+        return true;
+    }
+
+    static void alloc_device_bufs(device & d, std::vector<ggml_backend_buffer_ptr> & probed, bool no_alloc) {
+        if (!d.ctx) {
+            probed.clear();
+            return;
+        }
+        if (no_alloc) {
+            d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, true, "MoE cache"));
+            return;
+        }
+
+        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
+        bool has_unalloc = false;
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (t->data == nullptr && t->view_src == nullptr && !reuse_probe_buf(d, t, alignment, probed)) {
+                has_unalloc = true;
+            }
+        }
+        probed.clear(); // free unused before allocating
+
+        if (has_unalloc) {
+            d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache"));
+        } else {
+            // alloc_buf normally initializes views
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to initialize view for MoE cache");
+                }
+            }
+        }
+
+        d.buf_size = 0;
+        for (const auto & buf : d.bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+            d.buf_size += ggml_backend_buffer_get_size(buf.get());
+        }
+    }
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
@@ -1716,62 +1776,7 @@ struct llama_moe_cache::impl {
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
         for (size_t id = 0; id < devices.size(); ++id) {
-            device & d = devices[id];
-            if (!d.ctx) {
-                probe_bufs[id].clear();
-                continue;
-            }
-            if (!no_alloc && !probe_bufs[id].empty()) {
-                const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
-                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr && !probe_bufs[id].empty(); t = ggml_get_next_tensor(d.ctx.get(), t)) {
-                    if (t->data != nullptr || t->view_src != nullptr) {
-                        continue;
-                    }
-                    const size_t padded = GGML_PAD(ggml_backend_buft_get_alloc_size(d.buft, t), alignment);
-                    const auto it = std::find_if(probe_bufs[id].begin(), probe_bufs[id].end(), [&](const ggml_backend_buffer_ptr & b) {
-                        return ggml_backend_buffer_get_size(b.get()) == padded;
-                    });
-                    if (it == probe_bufs[id].end()) {
-                        continue;
-                    }
-                    ggml_tallocr talloc = ggml_tallocr_new(it->get());
-                    if (talloc.offset + padded > ggml_backend_buffer_get_size(it->get())) {
-                        continue;
-                    }
-                    if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
-                        throw std::runtime_error("failed to initialize buffer for MoE cache");
-                    }
-                    d.bufs.push_back(std::move(*it));
-                    probe_bufs[id].erase(it);
-                }
-                probe_bufs[id].clear();
-            }
-            bool has_unalloc = no_alloc;
-            if (!has_unalloc) {
-                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
-                    if (t->data == nullptr && t->view_src == nullptr) {
-                        has_unalloc = true;
-                        break;
-                    }
-                }
-            }
-            if (has_unalloc) {
-                d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache"));
-            }
-            if (!no_alloc) {
-                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
-                    if (t->view_src != nullptr && t->buffer == nullptr) {
-                        if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
-                            throw std::runtime_error("failed to initialize view for MoE cache");
-                        }
-                    }
-                }
-                d.buf_size = 0;
-                for (const auto & buf : d.bufs) {
-                    ggml_backend_buffer_clear(buf.get(), 0);
-                    d.buf_size += ggml_backend_buffer_get_size(buf.get());
-                }
-            }
+            alloc_device_bufs(devices[id], probe_bufs[id], no_alloc);
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
         if (!no_alloc) {
