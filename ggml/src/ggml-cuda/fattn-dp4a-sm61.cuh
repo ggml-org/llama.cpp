@@ -1,7 +1,12 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 
 template <ggml_type type>
 static constexpr __device__ int ggml_cuda_fattn_dp4a_row_bytes(const int D) {
