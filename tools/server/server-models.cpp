@@ -876,7 +876,12 @@ void server_models::load_models() {
     common_preset global = {};
     common_presets custom_presets = {};
     if (!base_params.models_preset.empty()) {
-        custom_presets = ctx_preset.load_from_ini(base_params.models_preset, global);
+        std::error_code ec;
+        if (std::filesystem::is_directory(base_params.models_preset, ec)) {
+            custom_presets = ctx_preset.load_from_ini_dir(base_params.models_preset, global);
+        } else {
+            custom_presets = ctx_preset.load_from_ini(base_params.models_preset, global);
+        }
         SRV_TRC("Loaded %zu custom model presets from %s\n", custom_presets.size(), base_params.models_preset.c_str());
     }
 

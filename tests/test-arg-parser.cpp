@@ -2,6 +2,7 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
@@ -13,6 +14,10 @@
 #include <vector>
 #include <sstream>
 #include <unordered_set>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #undef NDEBUG
 #include <cassert>
@@ -109,8 +114,213 @@ static void test_config_and_data_dirs() {
 #endif
 }
 
+static void test_preset_ini_dir() {
+    namespace fs = std::filesystem;
+
+    std::random_device rd;
+    const fs::path root = fs::temp_directory_path() / ("llama-test-preset-dir-" + std::to_string(rd()));
+    fs::create_directories(root);
+    struct dir_guard {
+        fs::path path;
+        ~dir_guard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+
+    // empty directory returns no presets and leaves global untouched
+    const fs::path empty_dir = root / "empty";
+    fs::create_directories(empty_dir);
+    {
+        common_preset global;
+        common_presets presets = ctx.load_from_ini_dir(empty_dir, global);
+        assert(presets.empty());
+        assert(global.name.empty());
+        assert(global.options.empty());
+    }
+
+    // non-existent path and regular file path both throw
+    {
+        bool threw = false;
+        try {
+            common_preset global;
+            ctx.load_from_ini_dir(root / "does-not-exist", global);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw);
+    }
+    const fs::path single_file = root / "single.ini";
+    {
+        std::ofstream f(single_file);
+        f << "[model-x]\nmodel = /tmp/x.gguf\n";
+    }
+    {
+        bool threw = false;
+        try {
+            common_preset global;
+            ctx.load_from_ini_dir(single_file, global);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    // sorted filename order, [*] global merge, later-file section replacement, skip non-.ini and subdirs
+    const fs::path conf_dir = root / "conf.d";
+    fs::create_directories(conf_dir);
+    {
+        std::ofstream f(conf_dir / "00-global.ini");
+        f << "version = 1\n"
+          << "[*]\n"
+          << "ctx-size = 4096\n"
+          << "n-gpu-layers = 8\n";
+    }
+    {
+        std::ofstream f(conf_dir / "10-models.ini");
+        f << "[model-a]\n"
+          << "model = /models/a.gguf\n"
+          << "ctx-size = 2048\n"
+          << "\n"
+          << "[model-b]\n"
+          << "model = /models/b.gguf\n";
+    }
+    {
+        std::ofstream f(conf_dir / "20-override.ini");
+        f << "[*]\n"
+          << "ctx-size = 8192\n"
+          << "batch-size = 512\n"
+          << "\n"
+          << "[model-a]\n"
+          << "model = /models/a-v2.gguf\n";
+    }
+    // non-.ini files, hidden dotfiles, AppleDouble sidecars, and subdirectories must be ignored
+    {
+        std::ofstream f(conf_dir / "README.md");
+        f << "not an ini file [[[";
+    }
+    {
+        std::ofstream f(conf_dir / "99-backup.ini.bak");
+        f << "[model-bak]\nmodel = /models/bak.gguf\n";
+    }
+    {
+        std::ofstream f(conf_dir / ".ini");
+        f << "[model-dot]\nmodel = /models/dot.gguf\n";
+    }
+    {
+        std::ofstream f(conf_dir / ".hidden.ini");
+        f << "[model-hidden]\nmodel = /models/hidden.gguf\n";
+    }
+    {
+        std::ofstream f(conf_dir / "._00-appledouble.ini", std::ios::binary);
+        const char appledouble[] = "\x00\x05\x16\x07not valid ini [[[";
+        f.write(appledouble, sizeof(appledouble) - 1);
+    }
+    const fs::path sub_dir = conf_dir / "subdir.ini";
+    fs::create_directories(sub_dir);
+    {
+        std::ofstream f(sub_dir / "nested.ini");
+        f << "[model-nested]\nmodel = /models/nested.gguf\n";
+    }
+
+#if !defined(_WIN32)
+    // symlinked .ini (Kubernetes ConfigMap ..data layout), symlink to dir, and dangling symlink
+    const fs::path cm_ver = conf_dir / "..2026_12_24";
+    fs::create_directories(cm_ver);
+    {
+        std::ofstream f(cm_ver / "30-k8s.ini");
+        f << "[model-k8s]\nmodel = /models/k8s.gguf\n";
+    }
+    fs::create_directory_symlink("..2026_12_24", conf_dir / "..data");
+    fs::create_symlink(fs::path("..data") / "30-k8s.ini", conf_dir / "30-k8s.ini");
+    fs::create_directory_symlink(sub_dir, conf_dir / "40-dir-link.ini");
+    fs::create_symlink(conf_dir / "missing-target.ini", conf_dir / "50-dangling.ini");
+#endif
+
+    {
+        common_preset global;
+        global.name = "*";
+        global.set_option(ctx, "LLAMA_ARG_THREADS", "99");
+        common_presets presets = ctx.load_from_ini_dir(conf_dir, global);
+
+        // pre-existing global options are replaced (matching load_from_ini parity)
+        assert(global.name == "*");
+        std::string val;
+        assert(!global.get_option("LLAMA_ARG_THREADS", val));
+        assert(global.get_option("LLAMA_ARG_CTX_SIZE", val) && val == "8192");
+        assert(global.get_option("LLAMA_ARG_N_GPU_LAYERS", val) && val == "8");
+        assert(global.get_option("LLAMA_ARG_BATCH", val) && val == "512");
+
+#if !defined(_WIN32)
+        assert(presets.size() == 3);
+        assert(presets.count("model-k8s") == 1);
+        assert(presets.at("model-k8s").get_option("LLAMA_ARG_MODEL", val) && val == "/models/k8s.gguf");
+#else
+        assert(presets.size() == 2);
+#endif
+        assert(presets.count("model-a") == 1);
+        assert(presets.count("model-b") == 1);
+        assert(presets.count("model-bak") == 0);
+        assert(presets.count("model-dot") == 0);
+        assert(presets.count("model-hidden") == 0);
+        assert(presets.count("model-nested") == 0);
+
+        // 20-override.ini replaced [model-a] completely (its earlier ctx-size = 2048 is gone)
+        assert(presets.at("model-a").get_option("LLAMA_ARG_MODEL", val) && val == "/models/a-v2.gguf");
+        assert(!presets.at("model-a").get_option("LLAMA_ARG_CTX_SIZE", val));
+        assert(presets.at("model-b").get_option("LLAMA_ARG_MODEL", val) && val == "/models/b.gguf");
+
+        // cascading global onto merged presets applies merged [*] keys
+        common_presets cascaded = ctx.cascade(global, presets);
+        assert(cascaded.at("model-a").get_option("LLAMA_ARG_CTX_SIZE", val) && val == "8192");
+        assert(cascaded.at("model-b").get_option("LLAMA_ARG_N_GPU_LAYERS", val) && val == "8");
+        assert(cascaded.at("model-b").get_option("LLAMA_ARG_BATCH", val) && val == "512");
+    }
+
+    // invalid .ini throws and leaves caller's global unmodified
+    {
+        const fs::path bad_file = conf_dir / "99-bad.ini";
+        {
+            std::ofstream f(bad_file);
+            f << "[broken\nnot_a_kv_line\n";
+        }
+        common_preset global;
+        bool threw = false;
+        try {
+            ctx.load_from_ini_dir(conf_dir, global);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw);
+        assert(global.name.empty());
+        assert(global.options.empty());
+        fs::remove(bad_file);
+    }
+
+#if !defined(_WIN32)
+    // unreadable directory throws
+    if (geteuid() != 0) {
+        const fs::path unreadable_dir = root / "unreadable";
+        fs::create_directories(unreadable_dir);
+        fs::permissions(unreadable_dir, fs::perms::none, fs::perm_options::replace);
+        bool threw = false;
+        try {
+            common_preset global;
+            ctx.load_from_ini_dir(unreadable_dir, global);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        fs::permissions(unreadable_dir, fs::perms::owner_all, fs::perm_options::replace);
+        assert(threw);
+    }
+#endif
+}
+
 static void test(void) {
     test_config_and_data_dirs();
+    test_preset_ini_dir();
 
     common_params params;
 
