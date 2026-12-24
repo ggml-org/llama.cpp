@@ -2276,8 +2276,17 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 const ov::AnyMap & compile_config = model_cache_dir.empty() ? config : mc_config;
                 ov::CompiledModel compiled_model;
                 auto remote_context = ggml_openvino_get_remote_context(device);
+                bool other_graphs;
+                {
+                    std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
+                    other_graphs = r_ctx->decoder_cache.size() > 1;
+                }
                 {
                     ggml_openvino_spill_trim_scope trim_scope;
+                    // A model split into several graphs compiles them one after the other: if each compile dropped the
+                    // weights it uploads, the next one would write all of them again from the model file. Only the
+                    // first graph drops them; the others are released after a pass over all graphs (see below).
+                    ggml_openvino_evict_defer_scope defer_scope(other_graphs);
                     if (remote_context.has_value()) {
                         compiled_model = core.compile_model(model, remote_context.value(), compile_config);
                     } else {
@@ -2661,8 +2670,15 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     // every weight after compile, so the host weight buffers can be dropped to reclaim
     // RSS. Release only while holding the compilation mutex so another context cannot
     // be reading host weights during conversion/compilation. A new, uncached graph
-    // writes them again from the model file first (see above).
-    if (cache_hit && ggml_openvino_release_weights_enabled()) {
+    // writes them again from the model file first (see above). A model split into several graphs (CPU layers,
+    // -sm tensor) compiles them one after the other between hits, so release only after a pass over all of them.
+    bool all_graphs_hit;
+    {
+        std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
+        r_ctx->hits_since_compile = cache_hit ? r_ctx->hits_since_compile + 1 : 0;
+        all_graphs_hit = r_ctx->hits_since_compile >= r_ctx->decoder_cache.size();
+    }
+    if (cache_hit && all_graphs_hit && ggml_openvino_release_weights_enabled()) {
         std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
         ggml_openvino_release_weight_buffers();
     }

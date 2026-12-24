@@ -680,6 +680,8 @@ struct ov_weight_buffer_registry {
     bool keep = false;
     // advanced each time released buffers are written again, see ggml_openvino_weight_view
     std::atomic<uint64_t> generation{1};
+    // evict hints are ignored while this is set, see ggml_openvino_evict_defer_scope
+    std::atomic<bool> defer_evict{false};
 };
 
 ov_weight_buffer_registry & ov_weight_registry() {
@@ -911,6 +913,14 @@ ggml_openvino_spill_trim_scope::~ggml_openvino_spill_trim_scope() {
     spill_scopes--;
 }
 
+ggml_openvino_evict_defer_scope::ggml_openvino_evict_defer_scope(bool defer) {
+    ov_weight_registry().defer_evict = defer;
+}
+
+ggml_openvino_evict_defer_scope::~ggml_openvino_evict_defer_scope() {
+    ov_weight_registry().defer_evict = false;
+}
+
 void ggml_openvino_release_weight_buffers() {
     auto & reg = ov_weight_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
@@ -969,7 +979,7 @@ static void ggml_openvino_evict_weight_range(void * base,
     auto & reg = ov_weight_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     const uint64_t gen = reg.generation.load();
-    if (reg.keep || evicted_gen.load() == gen) {
+    if (reg.keep || reg.defer_evict || evicted_gen.load() == gen) {
         return;
     }
     auto it = std::find_if(reg.buffers.begin(), reg.buffers.end(),

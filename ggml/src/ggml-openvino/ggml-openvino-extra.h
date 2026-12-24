@@ -312,6 +312,14 @@ struct ggml_openvino_spill_trim_scope {
     ggml_openvino_spill_trim_scope & operator=(const ggml_openvino_spill_trim_scope &) = delete;
 };
 
+// While a scope with |defer| is alive, the GPU plugin's evict hints do not drop the weights it uploads (see ggml_openvino_weight_view).
+struct ggml_openvino_evict_defer_scope {
+    explicit ggml_openvino_evict_defer_scope(bool defer);
+    ~ggml_openvino_evict_defer_scope();
+    ggml_openvino_evict_defer_scope(const ggml_openvino_evict_defer_scope &) = delete;
+    ggml_openvino_evict_defer_scope & operator=(const ggml_openvino_evict_defer_scope &) = delete;
+};
+
 // Group size of a 2-bit type that is loaded as u2 weights, 0 for other types
 size_t ggml_openvino_u2_group_size(ggml_type type);
 
