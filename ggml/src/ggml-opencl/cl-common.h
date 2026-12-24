@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -620,10 +621,6 @@ struct ggml_backend_opencl_context {
     cl_context context;
     cl_command_queue queue;
 
-    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialized = false;
-
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
     // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
@@ -1078,6 +1075,18 @@ struct ggml_backend_opencl_context {
 #endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
