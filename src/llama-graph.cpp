@@ -1928,11 +1928,15 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 // on CUDA, MMVF writes BF16 only for BF16 and FP8 weights, and MMF reads only F32 (float experts would take the slow sorted path)
 // weights in host memory can be in a CPU extra buffer (repack, AMX, KleidiAI), which supports only an F32 result
 static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
+    if (w == nullptr) {
+        return false;
+    }
     const ggml_tensor * w_data = w->view_src ? w->view_src : w;
     return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || (experts && w->type == GGML_TYPE_BF16) ||
            (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
 }
 
+// for the matmuls that read F32 activations, if the op before them cannot write F32 (a norm writes the type of its input)
 ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
     if (cur->type != GGML_TYPE_BF16) {
         return cur;
@@ -2295,6 +2299,12 @@ ggml_tensor * llm_graph_context::build_ffn(
                  int   il) const {
     const llm_arch arch = model.arch;
 
+    // the GLU ops need one type for gate and up, and down reads their result: write F32 if one of the three needs F32 activations
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    if (llm_graph_f32_act(gate, false) || llm_graph_f32_act(up, false) || llm_graph_f32_act(down, false)) {
+        ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+    }
+
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
 
@@ -2321,15 +2331,11 @@ ggml_tensor * llm_graph_context::build_ffn(
             cur = ggml_add(ctx0, cur, gate_b);
             cb(cur, "ffn_gate_b", il);
         }
-
-        // the GLU ops need one type for gate and up, F32 if one of the two matmuls keeps F32 activations
-        if (type_gate == LLM_FFN_PAR && cur->type != tmp->type) {
-            cur = build_f32_input(cur);
-            tmp = build_f32_input(tmp);
-        }
     } else {
         cur = tmp;
     }
+
+    ggml_set_compute_type(ctx0, act_type);
 
     switch (type_op) {
         case LLM_FFN_SILU:
@@ -2714,6 +2720,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
+        // as in build_ffn: gate and up write F32 if gate, up or down needs F32 activations
+        const ggml_type act_type = ggml_get_compute_type(ctx0);
+        if (llm_graph_f32_act(gate_up_exps, true) || llm_graph_f32_act(gate_exps, true) || llm_graph_f32_act(up_exps, true) || llm_graph_f32_act(down_exps, true)) {
+            ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+        }
+
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
             ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, il); // [n_ff*2, n_expert_used, n_tokens]
@@ -2750,13 +2762,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
                 cb(cur, "ffn_moe_gate_biased", il);
             }
-
-            // the GLU ops need one type for gate and up, F32 if one of the two matmuls keeps F32 activations
-            if (cur->type != up->type) {
-                cur = build_f32_input(cur);
-                up  = build_f32_input(up);
-            }
         }
+
+        ggml_set_compute_type(ctx0, act_type);
 
         const bool has_gate = gate_exps || gate_up_exps;
 
