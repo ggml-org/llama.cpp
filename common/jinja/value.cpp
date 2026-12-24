@@ -937,24 +937,33 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string old_str = args.get_pos(1)->as_string().str();
             std::string new_str = args.get_pos(2)->as_string().str();
             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
-            if (count > 0) {
-                throw not_implemented_exception("String replace with count argument not implemented");
-            }
+            // a negative count replaces all
             if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
-                    new_res.reserve(str.length() + new_str.length() * (str.length() + 1));
-                    new_res += new_str;
-                    for (const char c : str) {
-                        new_res.push_back(c);
+                    size_t n_insert = str.length() + 1; // before each char and at the end
+                    if (count > 0) {
+                        n_insert = (size_t) std::min<uint64_t>(n_insert, count);
+                    }
+                    new_res.reserve(str.length() + new_str.length() * n_insert);
+                    for (size_t i = 0; i < str.length(); ++i) {
+                        if (i < n_insert) {
+                            new_res += new_str;
+                        }
+                        new_res.push_back(str[i]);
+                    }
+                    if (n_insert > str.length()) {
                         new_res += new_str;
                     }
                     str = new_res;
                 } else {
-                    while ((pos = str.find(old_str, pos)) != std::string::npos) {
+                    while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
                         str.replace(pos, old_str.length(), new_str);
                         pos += new_str.length();
+                        if (count > 0) {
+                            --count;
+                        }
                     }
                 }
             }

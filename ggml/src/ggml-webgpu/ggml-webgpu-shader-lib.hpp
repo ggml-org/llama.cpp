@@ -125,6 +125,8 @@ struct ggml_webgpu_binary_shader_decisions {
 struct ggml_webgpu_glu_shader_decisions {
     uint32_t wg_size     = 0;
     bool     src_overlap = false;
+    bool     inplace     = false;
+    bool     overlap     = false;
 };
 
 struct ggml_webgpu_processed_shader {
@@ -1092,10 +1094,12 @@ struct ggml_webgpu_mul_mat_pipeline_key {
     int       vectorized;
     int       use_subgroup_matrix;
     bool      src_overlap;
+    bool      shmem_f32;
 
     bool operator==(const ggml_webgpu_mul_mat_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && vectorized == other.vectorized &&
-               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap;
+               use_subgroup_matrix == other.use_subgroup_matrix && src_overlap == other.src_overlap &&
+               shmem_f32 == other.shmem_f32;
     }
 };
 
@@ -1107,6 +1111,7 @@ struct ggml_webgpu_mul_mat_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.vectorized);
         ggml_webgpu_hash_combine(seed, key.use_subgroup_matrix);
         ggml_webgpu_hash_combine(seed, key.src_overlap);
+        ggml_webgpu_hash_combine(seed, key.shmem_f32);
         return seed;
     }
 };
@@ -1202,9 +1207,12 @@ struct ggml_webgpu_glu_pipeline_key {
     ggml_type   type;
     bool        split;
     bool        src_overlap;
+    bool        inplace;
+    bool        overlap;
 
     bool operator==(const ggml_webgpu_glu_pipeline_key & other) const {
-        return glu_op == other.glu_op && type == other.type && split == other.split && src_overlap == other.src_overlap;
+        return glu_op == other.glu_op && type == other.type && split == other.split &&
+               src_overlap == other.src_overlap && inplace == other.inplace && overlap == other.overlap;
     }
 };
 
@@ -1215,6 +1223,8 @@ struct ggml_webgpu_glu_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.type);
         ggml_webgpu_hash_combine(seed, key.split);
         ggml_webgpu_hash_combine(seed, key.src_overlap);
+        ggml_webgpu_hash_combine(seed, key.inplace);
+        ggml_webgpu_hash_combine(seed, key.overlap);
         return seed;
     }
 };
@@ -2577,7 +2587,10 @@ class ggml_webgpu_shader_lib {
              ggml_webgpu_check_vec4_aligned(context.src0) && ggml_webgpu_check_vec4_aligned(context.src1)) ?
                 1 :
                 0;
-        key.use_subgroup_matrix = context.supports_subgroup_matrix;
+        // rounding a small K to f16 loses too much when its few products cancel out, and it is too small for the subgroup matrices
+        key.shmem_f32           = context.src0->type == GGML_TYPE_F32 && context.src1->type == GGML_TYPE_F32 &&
+                                  context.src0->ne[0] <= WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
+        key.use_subgroup_matrix = context.supports_subgroup_matrix && !key.shmem_f32;
         key.src_overlap         = src_overlap;
 
         auto it = mul_mat_fast_pipelines.find(key);
@@ -2705,6 +2718,11 @@ class ggml_webgpu_shader_lib {
             variant += "_vectorized";
         }
 
+        if (key.shmem_f32) {
+            defines.push_back("SHMEM_F32");
+            variant += "_shmem_f32";
+        }
+
         if (key.src_overlap) {
             defines.push_back("SRC_OVERLAP");
             variant += "_src_overlap";
@@ -2806,6 +2824,7 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("SRC0_INNER_TYPE=f32");
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                defines.push_back("SHMEM_F32");  // small activations underflow in f16
                 defines.push_back("TYPE_F32");
                 variant += "_f32";
                 break;
@@ -3605,6 +3624,10 @@ class ggml_webgpu_shader_lib {
         key.type                         = context.dst->type;
         key.split                        = (context.src1 != nullptr);
         key.src_overlap                  = src_overlap;
+        // The graph allocator may reuse a split GLU input buffer for dst (ggml_op_can_inplace).
+        key.inplace = key.split && !key.src_overlap && ggml_webgpu_tensor_equal(context.src0, context.dst);
+        key.overlap =
+            key.split && !key.src_overlap && !key.inplace && ggml_webgpu_tensor_equal(context.src1, context.dst);
 
         auto it = glu_pipelines.find(key);
         if (it != glu_pipelines.end()) {
@@ -3664,6 +3687,13 @@ class ggml_webgpu_shader_lib {
             variant += "_src_overlap";
         } else if (key.split) {
             variant += "_split";
+            if (key.inplace) {
+                defines.push_back("INPLACE");
+                variant += "_inplace";
+            } else if (key.overlap) {
+                defines.push_back("OVERLAP");
+                variant += "_overlap";
+            }
         } else {
             defines.push_back("NO_SPLIT");
         }
@@ -3674,6 +3704,8 @@ class ggml_webgpu_shader_lib {
         auto decisions           = std::make_shared<ggml_webgpu_glu_shader_decisions>();
         decisions->wg_size       = context.max_wg_size;
         decisions->src_overlap   = key.src_overlap;
+        decisions->inplace       = key.inplace;
+        decisions->overlap       = key.overlap;
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = decisions;
         glu_pipelines[key]       = pipeline;

@@ -4,7 +4,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/services/database.service.ts', () => ({
-	DatabaseService: { createMessageBranch: vi.fn(), updateCurrentNode: vi.fn() }
+	DatabaseService: {
+		createMessageBranch: vi.fn(),
+		updateCurrentNode: vi.fn(),
+		updateMessage: vi.fn()
+	}
 }));
 
 // the cap draws on a canvas, which the unit tests do not have
@@ -208,6 +212,35 @@ describe('agentic flow', () => {
 			id: 'assistant'
 		} as DatabaseMessage);
 		expect(createBranch.mock.calls.map(([, parent]) => parent)).toEqual(['assistant', 'a', 'b']);
+	});
+
+	it('records the completion id of every turn on the message of that turn', async () => {
+		vi.spyOn(agentMode, 'enabled', 'get').mockReturnValue(true);
+		vi.mocked(DatabaseService.createMessageBranch).mockImplementation(async (msg, parent) => ({
+			...msg,
+			id: msg.toolCallId ?? 'next',
+			parent
+		}));
+		const updateMessage = vi.mocked(DatabaseService.updateMessage).mockResolvedValue();
+
+		vi.spyOn(agenticStore, 'runAgenticFlow').mockImplementation(async ({ callbacks }) => {
+			callbacks.onCompletionId?.('chatcmpl-1');
+			await callbacks.createToolResultMessage!('a', 'result');
+			await callbacks.createAssistantMessage!();
+			callbacks.onCompletionId?.('chatcmpl-2');
+			callbacks.onFlowComplete?.();
+
+			return { handled: true };
+		});
+
+		await chatStore.streamChatCompletion([], {
+			convId: CONV_ID,
+			id: 'assistant'
+		} as DatabaseMessage);
+		expect(updateMessage.mock.calls).toEqual([
+			['assistant', { completionId: 'chatcmpl-1' }],
+			['next', { completionId: 'chatcmpl-2' }]
+		]);
 	});
 
 	it('is not handled when no tool is enabled', async () => {

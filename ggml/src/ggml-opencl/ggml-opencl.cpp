@@ -6,6 +6,10 @@
 #include <fstream>
 #include <mutex>
 
+#if GGML_OPENCL_TARGET_VERSION >= 210 && !defined(_WIN32) && !defined(GGML_OPENCL_STATIC)
+#include "libdl.h"
+#endif
+
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 #ifdef _WIN32
 #define KERNEL_LIB_NAME "adreno-opencl-kernels.dll"
@@ -934,6 +938,22 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // determine whether to use large buffer for Adreno
     backend_ctx->adreno_use_large_buffer = getenv("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER") != nullptr &&
                                            backend_ctx->gpu_family == GPU_FAMILY::ADRENO;
+
+#if GGML_OPENCL_TARGET_VERSION >= 210
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->get_kernel_sub_group_info = clGetKernelSubGroupInfo;
+#else
+    backend_ctx->get_kernel_sub_group_info = reinterpret_cast<decltype(&clGetKernelSubGroupInfo)>(dl_get_sym(RTLD_DEFAULT, "clGetKernelSubGroupInfo"));
+#endif
+#endif
+
+#if GGML_OPENCL_TARGET_VERSION >= 300
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->create_buffer_with_properties = clCreateBufferWithProperties;
+#else
+    backend_ctx->create_buffer_with_properties = reinterpret_cast<decltype(&clCreateBufferWithProperties)>(dl_get_sym(RTLD_DEFAULT, "clCreateBufferWithProperties"));
+#endif
+#endif
 
     backend_ctx->kernel_compile_opts = ggml_opencl_make_compile_opts(backend_ctx.get());
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS,
@@ -1954,6 +1974,20 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 default:
                     return false;
             }
+        case GGML_OP_PAD_REFLECT_1D: {
+            const ggml_tensor * src0 = op->src[0];
+            const int32_t left = ggml_get_op_params_i32(op, 0);
+            const int32_t right = ggml_get_op_params_i32(op, 1);
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
+                left < 0 || right < 0 || left >= src0->ne[0] || right >= src0->ne[0] ||
+                op->ne[0] < src0->ne[0] || op->ne[0] - src0->ne[0] != (int64_t) left + right ||
+                op->ne[1] != src0->ne[1] || op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) {
+                return false;
+            }
+            ggml_cl_load_kernels_pad(backend_ctx);
+            return backend_ctx->pad.kernel_pad_reflect_1d != nullptr;
+        }
         case GGML_OP_PAD:
             // TODO: add circular padding support for opencl, see https://github.com/ggml-org/llama.cpp/pull/16985
             if (ggml_get_op_params_i32(op, 8) != 0) {
@@ -2557,11 +2591,6 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
-
-    if (!backend_ctx->program_cache_initialized) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialized = true;
-    }
     load_cl_kernels(backend_ctx);
 
     // clCreateBuffer returns -61 for size 0
@@ -2585,13 +2614,9 @@ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_b
         mem = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size, NULL, &err);
     }
 #if GGML_OPENCL_TARGET_VERSION >= 300
-    // clCreateBufferWithProperties and cl_mem_properties are OpenCL 3.0. Drivers older than
-    // that do not export the symbol, so a build targeting them fails to link. The large
-    // buffer extension is only ever enabled on drivers that are well past 3.0, so this path
-    // is dead there anyway.
-    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer) {
+    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer && backend_ctx->create_buffer_with_properties) {
         cl_mem_properties props[] = { 0x41A6 /* CL_LARGE_BUFFER_QCOM */, 1, 0 };
-        mem = clCreateBufferWithProperties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
+        mem = backend_ctx->create_buffer_with_properties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
     }
 #endif
     if (err != CL_SUCCESS) {
@@ -3298,6 +3323,14 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
             }
             func = ggml_cl_repeat;
             break;
+        case GGML_OP_PAD_REFLECT_1D: {
+            const auto * ctx = static_cast<const ggml_backend_opencl_context *>(backend->context);
+            if (!any_on_device || !ctx->pad.kernel_pad_reflect_1d) {
+                return false;
+            }
+            ggml_cl_pad_reflect_1d(backend, tensor->src[0], tensor);
+            return true;
+        }
         case GGML_OP_PAD:
             if (!any_on_device) {
                 return false;

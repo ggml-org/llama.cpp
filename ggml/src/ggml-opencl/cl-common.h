@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -532,6 +533,7 @@ struct ggml_backend_opencl_context {
     // argmax and argsort are loaded in supports_op; argsort availability depends on the compiled kernel's workgroup limit.
     bool kernels_loaded_argmax = false;
     bool kernels_loaded_argsort = false;
+    bool kernels_loaded_pad = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
@@ -590,6 +592,12 @@ struct ggml_backend_opencl_context {
     bool adreno_has_large_buffer;
     bool fa_coopmat_possible = false;
     bool adreno_use_large_buffer;
+#if GGML_OPENCL_TARGET_VERSION >= 210
+    decltype(&clGetKernelSubGroupInfo) get_kernel_sub_group_info = nullptr;
+#endif
+#if GGML_OPENCL_TARGET_VERSION >= 300
+    decltype(&clCreateBufferWithProperties) create_buffer_with_properties = nullptr;
+#endif
     bool adreno_use_bin_kernels;
     get_adreno_bin_kernel_func_t get_adreno_bin_kernel_func = nullptr;
     ggml_cl_compiler_version adreno_cl_compiler_version;
@@ -612,10 +620,6 @@ struct ggml_backend_opencl_context {
 
     cl_context context;
     cl_command_queue queue;
-
-    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialized = false;
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
@@ -1071,6 +1075,18 @@ struct ggml_backend_opencl_context {
 #endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
