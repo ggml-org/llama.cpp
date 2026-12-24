@@ -1433,18 +1433,16 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        bool needs_alloc = probed.empty();
-        if (!probed.empty()) {
-            const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
-            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
-                if (t->data == nullptr && t->view_src == nullptr && !reuse_probe_buf(d, t, alignment, probed)) {
-                    needs_alloc = true;
-                }
+        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
+        bool has_unalloc = false;
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (t->data == nullptr && t->view_src == nullptr && !reuse_probe_buf(d, t, alignment, probed)) {
+                has_unalloc = true;
             }
-            probed.clear(); // free unused before allocating
         }
+        probed.clear(); // free unused before allocating
 
-        if (needs_alloc) {
+        if (has_unalloc) {
             d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache"));
         } else {
             // alloc_buf normally initializes views
