@@ -210,6 +210,22 @@ struct test_glu : public test_case {
     }
 };
 
+// Large inputs hide the difference between QuickGELU and GELU in the normalized error.
+template <typename T>
+struct test_quick_gelu_range : public T {
+    using T::T;
+
+    std::string vars() override {
+        return T::vars() + ",range=[-4,4]";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -4.f, 4.f);
+        }
+    }
+};
+
 struct test_glu_split : public test_case {
     const ggml_glu_op op;
     const ggml_type type;
@@ -3979,6 +3995,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    test_cases.emplace_back(new test_quick_gelu_range<test_unary>(GGML_UNARY_OP_GELU_QUICK));
+    test_cases.emplace_back(new test_quick_gelu_range<test_glu>(GGML_GLU_OP_GEGLU_QUICK));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
 
