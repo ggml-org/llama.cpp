@@ -46,6 +46,13 @@ class LlamaModel(TextModel):
             hparams = ModelBase.load_hparams(self.dir_model, is_mistral_format=False)
             self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
+        if self.hf_arch == "LlamaModel" and self.hparams.get("is_causal") is False:
+            self.model_arch = gguf.MODEL_ARCH.LLAMA_EMBED
+            logger.info("Detected bidirectional LlamaModel, switching to LLAMA_EMBED architecture")
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+            self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
+            self.gguf_writer.add_architecture()
+
         # Detect eagle3 draft checkpoint by hparams (some models don't use a distinct HF arch name)
         if "draft_vocab_size" in self.hparams and self.hparams["num_hidden_layers"] == 1:
             self.is_eagle3 = True
@@ -172,6 +179,8 @@ class LlamaModel(TextModel):
         if (rope_dim := hparams.get("head_dim")) is None:
             rope_dim = hparams["hidden_size"] // hparams["num_attention_heads"]
         self.gguf_writer.add_rope_dimension_count(rope_dim)
+        if self.model_arch == gguf.MODEL_ARCH.LLAMA_EMBED:
+            self._try_set_pooling_type()
 
     @staticmethod
     def permute(weights: Tensor, n_head: int, n_head_kv: int | None):
@@ -267,7 +276,7 @@ class LlamaModel(TextModel):
         n_head = self.find_hparam(["n_heads", "num_attention_heads"])
         n_kv_head = self.find_hparam(["n_kv_heads", "num_key_value_heads"])
 
-        if self.hf_arch == "LlamaModel":
+        if self.hf_arch == "LlamaModel" and name != self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS):
             name = "model." + name
 
         if self.undo_permute:
