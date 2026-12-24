@@ -44,6 +44,7 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -3620,21 +3621,23 @@ static int kv_cache_layer(const char * name) {
     return p != nullptr && p[1] == 'l' && p[2] >= '0' && p[2] <= '9' ? atoi(p + 2) : -1;
 }
 
-// Whether a weight of layer il in an OpenVINO buffer feeds op, which means the layer runs here. This also holds for the
-// dummy buffers of --fit. Only the weights of the layer count: the residual stream links it to the layers before it.
+// Whether the layer il of op runs here: the first weight of the layer found among the inputs of op decides. The weights
+// of a --fit run have a dummy buffer of the same type. Only the weights of this layer count: the residual stream links
+// it to the layers before it. A layer with no weight in the first QKV_WALK_MAX nodes counts as not running here.
 static bool layer_weight_in_openvino(const ggml_tensor * op, int il) {
+    constexpr size_t QKV_WALK_MAX = 256;
     char prefix[24];
     const size_t n = (size_t) snprintf(prefix, sizeof(prefix), "blk.%d.", il);
     std::vector<const ggml_tensor *> todo = { op };
-    for (size_t k = 0; k < todo.size() && k < 256; k++) {
+    std::unordered_set<const ggml_tensor *> seen = { op };
+    for (size_t k = 0; k < todo.size() && k < QKV_WALK_MAX; k++) {
         const ggml_tensor * t = todo[k];
         const ggml_tensor * root = t->view_src ? t->view_src : t;
-        if (root->buffer != nullptr && ggml_backend_buft_is_openvino(root->buffer->buft) &&
-            strncmp(root->name, prefix, n) == 0) {
-            return true;
+        if (root->buffer != nullptr && strncmp(root->name, prefix, n) == 0) {
+            return ggml_backend_buft_is_openvino(root->buffer->buft);
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
-            if (t->src[i] != nullptr && std::find(todo.begin(), todo.end(), t->src[i]) == todo.end()) {
+            if (t->src[i] != nullptr && seen.insert(t->src[i]).second) {
                 todo.push_back(t->src[i]);
             }
         }
@@ -3699,7 +3702,7 @@ static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, con
 
     auto res = ggml_backend_openvino_device_supports_op_impl(dev, op);
     if (res.is_supported && uses_host_persistent_data(op)) {
-        res = {false, "weights or KV cache of a CPU layer"};
+        res = {false, "host weights or KV cache"};
     }
     const bool supported = res.is_supported;
     if (!supported) {
