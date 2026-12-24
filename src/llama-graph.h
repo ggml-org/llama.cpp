@@ -601,6 +601,10 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
+    // SWA mask over the cells of the base cache, for layers that attend with the sliding window
+    // to KV that lives in the base cache (shared KV from a non-SWA layer)
+    llm_attn_mask self_attn_mask_base_swa;
+
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 

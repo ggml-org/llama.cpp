@@ -711,7 +711,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
                 }
 
                 // apply SWA if any
-                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                if (llama_hparams::is_masked_swa(n_swa, hparams.n_swa_sink, swa_type, p0, p1)) {
                     continue;
                 }
 
@@ -896,6 +896,11 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 
+    if (self_attn_mask_base_swa.raw && self_attn_mask_base_swa.raw->buffer) {
+        const llama_swa_mask_params swa = { hparams.n_swa, hparams.n_swa_sink, hparams.swa_type };
+        mctx->get_base()->set_input_attn_mask(self_attn_mask_base_swa, ubatch, cparams.causal_attn, &swa);
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
@@ -932,6 +937,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    if (self_attn_mask_base_swa.raw && self_attn_mask_base_swa.raw->buffer) {
+        res &= can_reuse_attn_mask(self_attn_mask_base_swa, mctx->get_base(), params.ubatch, params.cparams);
     }
 
     return res;
@@ -4012,10 +4021,11 @@ static ggml_tensor * build_attn_iswa_impl(
     const auto & hparams = gctx.hparams;
     const auto & cparams = gctx.cparams;
 
-    const bool is_swa = hparams.is_swa(il);
+    // the cache type follows the KV source layer, the mask type follows the layer itself
+    const bool is_swa_kv = hparams.is_swa_kv(il);
 
-    auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
-    auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+    auto * k_rot = is_swa_kv ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
+    auto * v_rot = is_swa_kv ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
     if (k_rot) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
@@ -4030,7 +4040,7 @@ static ggml_tensor * build_attn_iswa_impl(
     }
 
     const auto * mctx_iswa = inp->mctx;
-    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    const auto * mctx_cur = is_swa_kv ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
@@ -4056,13 +4066,13 @@ static ggml_tensor * build_attn_iswa_impl(
 
     // optionally store to KV cache
     if (store_kv && k_cur) {
-        const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+        const auto & k_idxs = is_swa_kv ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
     if (store_kv && v_cur) {
-        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+        const auto & v_idxs = is_swa_kv ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
@@ -4106,12 +4116,11 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla,
             float     kq_scale,
             int       il) const {
-    const bool is_swa = hparams.is_swa(il);
+    const llm_attn_mask & mask =
+        !hparams.is_swa(il) ? inp->self_attn_mask :
+        (hparams.is_swa_kv(il) ? inp->self_attn_mask_swa : inp->self_attn_mask_base_swa);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
-    const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
-
-    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
+    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, mask.raw, mask.rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
 ggml_tensor * llm_graph_context::build_attn(
@@ -4338,6 +4347,21 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+    }
+
+    // some layers apply the SWA mask to KV stored in the base cache (shared KV from a non-SWA layer)
+    {
+        bool needs_base_swa = false;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.is_swa(il) && !hparams.is_swa_kv(il)) {
+                needs_base_swa = true;
+                break;
+            }
+        }
+
+        if (needs_base_swa) {
+            inp->self_attn_mask_base_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
