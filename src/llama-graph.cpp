@@ -2331,6 +2331,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             cur = ggml_add(ctx0, cur, gate_b);
             cb(cur, "ffn_gate_b", il);
         }
+
     } else {
         cur = tmp;
     }
@@ -3158,11 +3159,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             cur = ggml_cont(ctx0, cur);
         }
         cur = ggml_mul(ctx0, cur, inp->scale_rows);
-    }
-
-    // the residual stream has the activation type
-    if (cparams.act_type != GGML_TYPE_F32) {
-        cur = ggml_cast(ctx0, cur, cparams.act_type);
     }
 
     cb(cur, "embd", -1);
