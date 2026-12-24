@@ -48,6 +48,7 @@ static void test_tts_norm_patterns(testing & t);
 static void test_tts_dict(testing & t);
 static void test_tts_template_zonos3(testing & t);
 static void test_tts_template_music3(testing & t);
+static void test_systemone_granite_switch(testing & t);
 
 static void test_shared_render(testing & t);
 
@@ -106,6 +107,7 @@ int main(int argc, char *argv[]) {
     t.test("tts dict", test_tts_dict);
     t.test("tts template zonos3", test_tts_template_zonos3);
     t.test("tts template music3", test_tts_template_music3);
+    t.test("systemone granite switch", test_systemone_granite_switch);
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
@@ -116,6 +118,20 @@ int main(int argc, char *argv[]) {
     }
 
     return t.summary();
+}
+
+// the systemone template of the converter, rendered with the variables of llama-server, see tests/test_granite_switch_systemone.py
+static void test_systemone_granite_switch(testing & t) {
+    std::string path = __FILE__;
+    path = path.substr(0, path.find_last_of("/\\")) + "/granite-switch-systemone.json";
+    std::ifstream file(path);
+    if (!t.assert_true("fixture is readable", file.good())) {
+        return;
+    }
+    const json fixture = json::parse(std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()));
+    for (const auto & item : fixture.at("cases")) {
+        test_template(t, item.at("name").get<std::string>(), fixture.at("template").get<std::string>(), item.at("vars"), item.at("expect").get<std::string>());
+    }
 }
 
 static void test_shared_render(testing & t) {
