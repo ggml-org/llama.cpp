@@ -691,6 +691,45 @@ MAKE_TEST(test_video_sequence_qwen3vl) {
     }
 }
 
+// vllm-d3: at most 32 frames, each at most 196 tokens (200704 pixels)
+MAKE_TEST(test_video_sequence_vllm_d3) {
+    mtmd_hparams hparams;
+    hparams.patch_size = 16;
+    hparams.n_merge = 2;
+    hparams.video_max_frames       = 32;
+    hparams.video_max_frame_tokens = 196;
+    const mtmd_image_preprocessor_qwen3vl preproc(hparams);
+
+    // { source video, expected frame size and sequence from d3_runtime.py (Qwen3VLProcessor, transformers 5.17.0) }
+    const std::vector<std::tuple<mtmd_helper_video_stream_info, mtmd_image_size, std::string>> cases = {
+        { {  640,  360,  8.0f,  32, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.2 seconds>[0][4]<1.4 seconds>[9][13]<2.5 seconds>[18][22]<3.6 seconds>[27][31]" },
+        { {  640,  360, 30.0f, 300, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][16]<1.3 seconds>[31][47]<2.4 seconds>[63][79]<3.4 seconds>[94][110]<4.5 seconds>[126][142]"
+            "<5.5 seconds>[157][173]<6.6 seconds>[189][205]<7.6 seconds>[220][236]<8.7 seconds>[252][268]<9.7 seconds>[283][299]" },
+        // 40 frames at 2 fps, capped to 32
+        { {  640,  360, 30.0f, 600, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][19]<1.6 seconds>[39][58]<2.9 seconds>[77][97]<4.2 seconds>[116][135]<5.5 seconds>[155][174]"
+            "<6.8 seconds>[193][213]<8.1 seconds>[232][251]<9.3 seconds>[271][290]<10.6 seconds>[309][328]<11.9 seconds>[348][367]"
+            "<13.2 seconds>[386][406]<14.5 seconds>[425][444]<15.8 seconds>[464][483]<17.1 seconds>[502][522]<18.4 seconds>[541][560]"
+            "<19.6 seconds>[580][599]" },
+        // odd frame count: the last group repeats its last frame
+        { { 1920, 1080, 30.0f, 225, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][16]<1.3 seconds>[32][48]<2.4 seconds>[64][80]<3.5 seconds>[96][112]<4.5 seconds>[128][144]"
+            "<5.6 seconds>[160][176]<6.7 seconds>[192][208]<7.5 seconds>[224]" },
+    };
+
+    for (const auto & [src, expected_size, expected] : cases) {
+        const std::string name = std::to_string(src.n_frames) + " frames of " + std::to_string(src.width) + "x" + std::to_string(src.height);
+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_QWEN3VL, &preproc, src.width, src.height, src.n_frames, src.fps);
+        test_video_source video(src.n_frames);
+        video.configure(cfg, src, 0.0f);
+        video.src_alive = true;
+        t.assert_equal(name + " frame size", image_size_to_str(expected_size), image_size_to_str({ (int) video.info.width, (int) video.info.height }));
+        t.assert_equal(name + " sequence", expected, video_sequence_to_str(t, video));
+    }
+}
+
 // the soundtrack of each group comes after its frames
 MAKE_TEST(test_video_sequence_lfm3_omni) {
     mtmd_hparams hparams;
