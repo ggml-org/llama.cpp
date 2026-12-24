@@ -361,7 +361,6 @@ class MiniCPMO5_5TextModel(Qwen3_5TextModel):
         # tokenizer_config.json names a remote-code MiniCPMOTokenizerFast class that only wraps
         # Qwen2TokenizerFast; the bundled tokenizer.json carries the full vocab, so load it directly
         tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / "tokenizer.json"))
-        assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
 
@@ -384,7 +383,7 @@ class MiniCPMO5_5TextModel(Qwen3_5TextModel):
                         previous_token = token
                         token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False))  # ty: ignore[invalid-assignment]
                         if previous_token != token:
-                            logger.info(f"{repr(previous_token)} is encoded and decoded back to {repr(token)} using AutoTokenizer")
+                            logger.info(f"{repr(previous_token)} is encoded and decoded back to {repr(token)} using PreTrainedTokenizerFast")
 
                     if added_tokens_decoder[i].special or self.does_token_look_special(token):
                         toktypes.append(gguf.TokenType.CONTROL)
