@@ -1832,3 +1832,187 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
 }
+
+static __device__ __forceinline__ uint32_t ggml_cuda_pack_i8x4(const int a, const int b, const int c, const int d) {
+    const uint32_t lo = __byte_perm((uint32_t) a, (uint32_t) b, 0x0040u);
+    const uint32_t hi = __byte_perm((uint32_t) c, (uint32_t) d, 0x0040u);
+    return __byte_perm(lo, hi, 0x5410u);
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q3_8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    // 1 thread owns one 32-element Q8_0 group (4 micro-blocks x 8 weights); 8 threads/row -> 4 rows/warp!
+    constexpr int threads_per_row = 8;
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2 * MMQ_TILE_NE_K);
+
+    const int g   = threadIdx.x % threads_per_row; // 0..7 (32-weight group)
+    const int kbx = g >> 2;                        // 0 or 1 (2 blocks of 128 weights = 256)
+    const int gb  = g & 3;                         // 0..3 within block_q3_8
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q3_8 * bxi = (const block_q3_8 *) x + kbx0 + i * stride + kbx;
+
+        // Load 2 scale bytes covering all 4 micro-blocks in this 32-weight group
+        const uint32_t sc16 = (uint32_t) bxi->scales[gb * 2 + 0] | ((uint32_t) bxi->scales[gb * 2 + 1] << 8);
+        const int k0 = (int) ((sc16 >>  0) & 7u);
+        const int k1 = (int) ((sc16 >>  4) & 7u);
+        const int k2 = (int) ((sc16 >>  8) & 7u);
+        const int k3 = (int) ((sc16 >> 12) & 7u);
+        const int k_max = max(max(k0, k1), max(k2, k3));
+
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i * sram_stride + g + (staggered ? (i / 8) % 4 : 0)] =
+            ggml_cuda_ue4m4_to_fp32(bxi->ue4m4) * (float) k_max * (1.0f / 127.0f);
+
+        const float inv_k_max = k_max ? __frcp_rn((float) k_max) : 0.0f;
+        const uint8_t * qp_base = bxi->qs + gb * 12;
+
+        // Read all 12 bytes of qs for this 32-weight group via 3 integer loads
+        const uint32_t w0 = (uint32_t) get_int_b1(qp_base, 0);
+        const uint32_t w1 = (uint32_t) get_int_b1(qp_base, 1);
+        const uint32_t w2 = (uint32_t) get_int_b1(qp_base, 2);
+        const uint32_t u_arr[4] = {
+            w0,
+            (w0 >> 24) | (w1 << 8),
+            (w1 >> 16) | (w2 << 16),
+            w2 >> 8
+        };
+
+        int * dst_qs = x_qs + i * sram_stride + g * 8;
+
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t sc   = (sc16 >> (4 * sub)) & 0x0Fu;
+            const int      kv   = (int) (sc & 7u);
+            const uint32_t flip = sc >> 3;
+
+            // Mirror symmetry: cb1[c] == -cb0[7 - c] == -cb0[(~c) & 7]
+            const uint32_t u24 = flip ? ~u_arr[sub] : u_arr[sub];
+            const uint32_t u12 = u24 >> 12;
+            const uint32_t sel0 = (u24 & 7u) | ((u24 & 0x38u) << 1) | ((u24 & 0x1C0u) << 2) | ((u24 & 0xE00u) << 3);
+            const uint32_t sel1 = (u12 & 7u) | ((u12 & 0x38u) << 1) | ((u12 & 0x1C0u) << 2) | ((u12 & 0xE00u) << 3);
+
+            uint32_t lo, hi;
+            if (kv == k_max) {
+                if (k_max == 0) {
+                    lo = 0u; hi = 0u;
+                } else {
+                    // cb0 = {-86, -53, -24, 0, 23, 48, 81, 127}; if flip, negate cb0 (since u24 is already inverted!)
+                    lo = flip ? 0x00183556u : 0x00E8CBAAu;
+                    hi = flip ? 0x81AFD0E9u : 0x7F513017u;
+                }
+            } else {
+                const float r = flip ? (-(float) kv * inv_k_max) : ((float) kv * inv_k_max);
+                lo = ggml_cuda_pack_i8x4(
+                    __float2int_rn(-86.0f * r),
+                    __float2int_rn(-53.0f * r),
+                    __float2int_rn(-24.0f * r),
+                    0);
+                hi = ggml_cuda_pack_i8x4(
+                    __float2int_rn( 23.0f * r),
+                    __float2int_rn( 48.0f * r),
+                    __float2int_rn( 81.0f * r),
+                    __float2int_rn(127.0f * r));
+            }
+            dst_qs[sub * 2 + 0] = (int) __byte_perm(lo, hi, sel0);
+            dst_qs[sub * 2 + 1] = (int) __byte_perm(lo, hi, sel1);
+        }
+    }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    // 1 thread owns one 32-element Q8_0 group (4 micro-blocks x 8 weights); 8 threads/row -> 4 rows/warp!
+    constexpr int threads_per_row = 8;
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2 * MMQ_TILE_NE_K);
+
+    const int g   = threadIdx.x % threads_per_row;
+    const int kbx = g >> 2;
+    const int gb  = g & 3;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q2_8 * bxi = (const block_q2_8 *) x + kbx0 + i * stride + kbx;
+
+        const uint32_t sc16 = (uint32_t) bxi->scales[gb * 2 + 0] | ((uint32_t) bxi->scales[gb * 2 + 1] << 8);
+        const int s0 = (int) ((sc16 >>  0) & 7u);
+        const int s1 = (int) ((sc16 >>  4) & 7u);
+        const int s2 = (int) ((sc16 >>  8) & 7u);
+        const int s3 = (int) ((sc16 >> 12) & 7u);
+        const int sc_max = max(max(s0, s1), max(s2, s3));
+        const int k2_max = (int) (__byte_perm(0x03020100u, 0x0C080604u, (uint32_t) sc_max) & 0xFFu);
+
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i * sram_stride + g + (staggered ? (i / 8) % 4 : 0)] =
+            ggml_cuda_ue4m4_to_fp32(bxi->ue4m4) * (float) k2_max * (1.0f / 254.0f);
+
+        const float inv_k2_max = k2_max ? __frcp_rn((float) k2_max) : 0.0f;
+
+        // Load all 8 bytes of qs for this 32-weight group via 2 integer loads
+        const uint8_t * qp_base = bxi->qs + gb * 8;
+        const uint32_t q_lo = (uint32_t) get_int_b1(qp_base, 0);
+        const uint32_t q_hi = (uint32_t) get_int_b1(qp_base, 1);
+        const uint32_t q16[4] = { q_lo & 0xFFFFu, q_lo >> 16, q_hi & 0xFFFFu, q_hi >> 16 };
+
+        int * dst_qs = x_qs + i * sram_stride + g * 8;
+
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t sc     = (sc16 >> (4 * sub)) & 0x0Fu;
+            const int      sc_idx = (int) (sc & 7u);
+            const uint32_t flip   = sc >> 3;
+
+            // Mirror symmetry: cb1[c] == -cb0[3 - c] == -cb0[(~c) & 3]
+            const uint32_t qw   = flip ? ~q16[sub] : q16[sub];
+            const uint32_t q_b0 = qw & 0xFFu;
+            const uint32_t q_b1 = (qw >> 8) & 0xFFu;
+            const uint32_t sel0 = (q_b0 & 0x03u) | ((q_b0 & 0x0Cu) << 2) | ((q_b0 & 0x30u) << 4) | ((q_b0 & 0xC0u) << 6);
+            const uint32_t sel1 = (q_b1 & 0x03u) | ((q_b1 & 0x0Cu) << 2) | ((q_b1 & 0x30u) << 4) | ((q_b1 & 0xC0u) << 6);
+
+            uint32_t lut;
+            if (sc_idx == sc_max) {
+                // cb0 = {-64, 0, 44, 127}; if flip, negate cb0 -> {+64, 0, -44, -127}
+                lut = sc_max ? (flip ? 0x81D40040u : 0x7F2C00C0u) : 0u;
+            } else {
+                const int k2 = (int) (__byte_perm(0x03020100u, 0x0C080604u, (uint32_t) sc_idx) & 0xFFu);
+                const float r = flip ? (-(float) k2 * inv_k2_max) : ((float) k2 * inv_k2_max);
+                lut = ggml_cuda_pack_i8x4(
+                    __float2int_rn(-64.0f * r),
+                    0,
+                    __float2int_rn( 44.0f * r),
+                    __float2int_rn(127.0f * r));
+            }
+            dst_qs[sub * 2 + 0] = (int) __byte_perm(lut, lut, sel0);
+            dst_qs[sub * 2 + 1] = (int) __byte_perm(lut, lut, sel1);
+        }
+    }
+}

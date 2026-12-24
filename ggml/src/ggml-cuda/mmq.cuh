@@ -169,6 +169,8 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_IQ3_S:   return ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>;
         case GGML_TYPE_IQ4_XS:  return ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback, has_fusion>;
         case GGML_TYPE_IQ4_NL:  return ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>;
+        case GGML_TYPE_Q3_8:    return ggml_cuda_mmq_load_tiles_q3_8<type, J, fallback>;
+        case GGML_TYPE_Q2_8:    return ggml_cuda_mmq_load_tiles_q2_8<type, J, fallback>;
         case GGML_TYPE_MXFP4:
             if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_FP4) {
                 return ggml_cuda_mmq_load_tiles_mxfp4_fp4<type, J, fallback>;
