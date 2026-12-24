@@ -34,7 +34,18 @@ common_chat_params muse_dialect::init(
         const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    // Muse Glimmer 1.5 states the schema in the system message
+    std::optional<json> additional_context;
+    if (inputs.json_schema.is_object()) {
+        additional_context = json{
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", { { "schema", inputs.json_schema } } },
+            } },
+        };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;

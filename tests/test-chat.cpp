@@ -9326,6 +9326,20 @@ static void test_template_generation_prompt() {
     }
 
     {
+        auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { system_msg, message_user };
+        inputs.tools    = { get_time_tool };
+        const std::string schema_intro = "the output must adhere to the following json schema: ";
+        assert_not_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(), schema_intro);
+
+        inputs.json_schema = R"({"type":"object","properties":{"answer":{"type":"string","description":"in French"}}})";
+        assert_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(),
+                        schema_intro + R"({"type": "object", "properties": {"answer": {"type": "string", "description": "in French"}}})");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/openbmb-MiniCPM5-1B.jinja");
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
         check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
