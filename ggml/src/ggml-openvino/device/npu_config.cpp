@@ -156,8 +156,8 @@ ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlO
                                              "NPU_ENCODER");
         return prefill_config;
     }
-    // The function call pipeline speeds the decode up (about 4% on Qwen3.6-35B-A3B) and slows the MoE prefill down
-    // (about 10%): the prefill graph of a MoE model runs without it, unless GGML_OPENVINO_NPU_CONFIG sets it.
+    // The function call pipeline can speed up the decode and slow down the prefill of a long prompt (Qwen3.6-35B-A3B):
+    // the prefill graph of a MoE model runs without it, unless GGML_OPENVINO_NPU_CONFIG sets it.
     if (decoder.has_moe_block() && ggml_openvino_npu_moe_prefill_async_off()) {
         prefill_config["NPUW_FUNCALL_ASYNC"] = "NO";
         static std::once_flag async_logged;

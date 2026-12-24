@@ -1038,7 +1038,7 @@ Notes:
 
 - What each variable does: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning), [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization), [NPU decode hint](#npu-decode-hint), [Lower memory use](#lower-memory-use).
 - The first run that writes the cache needs more RAM than a run without the cache.
-- `NPUW_FUNCALL_ASYNC=NO,COMPILATION_NUM_THREADS=1` in `GGML_OPENVINO_NPU_CONFIG`: on the tested dense models, the RAM peak stays the same and decode is slower. On Qwen3.6-35B-A3B, `NPUW_FUNCALL_ASYNC=NO` makes the decode about 4% slower and lowers the peak of the adapter memory by only 0.04 GB. These properties are for large MoE models: [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu).
+- `NPUW_FUNCALL_ASYNC=NO,COMPILATION_NUM_THREADS=1` in `GGML_OPENVINO_NPU_CONFIG`: on the tested dense models, the RAM peak stays the same and decode is slower. These properties are for large MoE models: [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu).
 - `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the gain grows with the context, because the KV cache is no longer copied as a whole window on every token. It helped the Qwen3.5 models from 0.8B to 9B and Qwen3.6-35B-A3B at a context of 8192 tokens, and not at 1024. `llama-perplexity` fails with it. See [KV windows on the NPU](README.md#kv-windows-on-the-npu).
 - Check the accuracy of a setting with the [perplexity](#perplexity) against the ggml CPU backend.
 
