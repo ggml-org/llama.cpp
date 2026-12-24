@@ -74,6 +74,12 @@ int main(int argc, char ** argv) {
         LOG_ERR("%s: unable to load model\n", __func__);
         return 1;
     }
+
+    if (lctx == nullptr) {
+        LOG_ERR("%s: failed to create context\n", __func__);
+        return 1;
+    }
+
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
     const std::vector<llama_token> tokens_calc = common_tokenize(lctx, params.prompt, true);
