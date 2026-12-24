@@ -536,6 +536,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // widths without a CUDA kernel: supports_op has to decline them instead of aborting in the op
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * 10, 1024, 1, 1}, {10, 1024, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * 16, 1024, 1, 1}, {16, 1024, 1, 1}));
+
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
