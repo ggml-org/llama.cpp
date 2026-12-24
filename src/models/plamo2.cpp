@@ -412,7 +412,8 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
 
         // y can be far above the range of a half float, which the matmul uses for F16 and quantized weights
         // out_proj is linear: divide each token by its mean magnitude and multiply the result back
-        ggml_tensor * y_scale = ggml_mean(ctx0, ggml_abs(ctx0, y));
+        // the scale is at least 1, so that a token of zeros is not divided by zero
+        ggml_tensor * y_scale = ggml_clamp(ctx0, ggml_mean(ctx0, ggml_abs(ctx0, y)), 1.0f, INFINITY);
         cur = build_lora_mm(model.layers[il].ssm_out, ggml_div(ctx0, y, y_scale));
         cur = ggml_mul(ctx0, cur, y_scale);
         cb(cur, "mamba_out_proj", il);
