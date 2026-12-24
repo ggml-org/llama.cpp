@@ -4447,7 +4447,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
 
 #if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
 static bool use_adreno_fa_gmem(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
-    static const bool disabled = getenv("GGML_OPENCL_DISABLE_FA_GMEM") != nullptr;
+    static const bool disabled = getenv("GGML_OPENCL_DISABLE_FA_GMEM_BIN") != nullptr;
     if (disabled || !backend_ctx || !backend_ctx->adreno_use_bin_kernels || backend_ctx->adreno_gen != ADRENO_GPU_GEN::X2E) {
         return false;
     }
