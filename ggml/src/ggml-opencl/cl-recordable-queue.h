@@ -3,7 +3,48 @@
 #include "opencl_profiling_info.h"
 
 #include <CL/cl.h>
-#include <CL/cl_ext_qcom.h>
+
+// cl_qcom_recordable_queues and cl_qcom_onchip_global_memory, declared here so the build does not
+// depend on the vendor header (CL/cl_ext_qcom.h is not in the Khronos headers).
+#ifndef CL_QUEUE_RECORDABLE_QCOM
+#define CL_QUEUE_RECORDABLE_QCOM (1u << 30u)
+
+typedef struct _cl_recording_qcom * cl_recording_qcom;
+
+typedef struct _cl_array_arg_qcom {
+    cl_uint      dispatch_index;
+    cl_uint      arg_index;
+    size_t       arg_size;
+    const void * arg_value;
+} cl_array_arg_qcom;
+
+typedef struct _cl_workgroup_qcom {
+    cl_uint        dispatch_index;
+    const size_t * workgroup_size;
+} cl_workgroup_qcom;
+
+typedef struct _cl_offset_qcom {
+    cl_uint dispatch_index;
+    size_t  offsets[3];
+} cl_offset_qcom;
+
+typedef cl_recording_qcom (CL_API_CALL * clNewRecordingQCOM_fn)(cl_command_queue, cl_int *);
+typedef cl_int (CL_API_CALL * clEndRecordingQCOM_fn)(cl_recording_qcom);
+typedef cl_int (CL_API_CALL * clReleaseRecordingQCOM_fn)(cl_recording_qcom);
+typedef cl_int (CL_API_CALL * clEnqueueRecordingQCOM_fn)(
+    cl_command_queue, cl_recording_qcom,
+    size_t, const cl_array_arg_qcom *,
+    size_t, const cl_offset_qcom *,
+    size_t, const cl_workgroup_qcom *,
+    size_t, const cl_workgroup_qcom *,
+    cl_uint, const cl_event *, cl_event *);
+#endif // CL_QUEUE_RECORDABLE_QCOM
+
+#ifndef CL_MEM_ONCHIP_GLOBAL_QCOM
+#define CL_MEM_ONCHIP_GLOBAL_QCOM             0x41A2
+#define CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM      0x41A3
+#define CL_DEVICE_ONCHIP_GLOBAL_MEM_SIZE_QCOM 0x41A4
+#endif // CL_MEM_ONCHIP_GLOBAL_QCOM
 
 #include <string>
 #include <vector>

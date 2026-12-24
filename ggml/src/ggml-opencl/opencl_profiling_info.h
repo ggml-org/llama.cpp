@@ -2,6 +2,9 @@
 
 #include "ggml-impl.h"
 
+#ifndef CL_TARGET_OPENCL_VERSION
+#define CL_TARGET_OPENCL_VERSION GGML_OPENCL_TARGET_VERSION
+#endif
 #include <CL/cl.h>
 
 #include <cinttypes>
