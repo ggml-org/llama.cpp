@@ -1,6 +1,9 @@
 #include "cl-common.h"
 #include "ops.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 
 std::string read_file(const std::string &path) {
@@ -21,7 +24,8 @@ std::string read_file(const std::string &path) {
 // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
 // for FA programs, do clFinish the queue to free up resources, then rebuild (up to 3x)
 // if retry_queue is provided
-cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue, cl_int *build_err = nullptr) {
+    if (build_err) { *build_err = CL_SUCCESS; }
     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
     cl_program p;
     char *program_log;
@@ -35,6 +39,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         p = clCreateProgramWithSource(ctx, 1, (const char**)&program_buffer, &program_size, &err);
         if(err < 0) {
+            if (build_err) { *build_err = err; }
             GGML_LOG_ERROR("OpenCL error creating program");
             if (fatal) exit(1);
             return NULL;
@@ -54,6 +59,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
             continue;
         }
 
+        if (build_err) { *build_err = err; }
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
         program_log = (char*) malloc(log_size + 1);
         program_log[log_size] = '\0';
@@ -69,23 +75,84 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
     return NULL;
 }
 
-cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal) {
+static cl_program build_program_from_source_cached(ggml_backend_opencl_context * backend_ctx, const char * program_buffer, const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue, bool * cache_hit, bool * cache_reject = nullptr) {
+    if (cache_reject) { *cache_reject = false; }
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
+    const cl_program_cache_state & cache = backend_ctx->get_program_cache();
+
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
-    cl_program p_cached = cl_program_cache_try_load(
-        backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
-    if (p_cached != nullptr) {
-        return p_cached;
+    cl_program p = cl_program_cache_try_load(
+        cache, ctx, dev, program_buffer, compile_opts);
+    const bool hit = p != nullptr;
+    if (!hit) {
+        // non-identifier sentinel avoids colliding with kernel names or "" (wg-reject)
+        static constexpr const char * k_build_fail = "!build_fail";
+        if (!fatal && cl_program_cache_wg_reject_load(cache, program_buffer, compile_opts, k_build_fail, 0)) {
+            GGML_LOG_WARN("ggml_opencl: skipping %s due to cached build failure (delete the cache at '%s' to retry)\n",
+                (tag && tag[0]) ? tag : "program", cache.dir.c_str());
+            if (cache_reject) { *cache_reject = true; }
+            if (cache_hit) { *cache_hit = false; }
+            return nullptr;
+        }
+        cl_int build_err = CL_SUCCESS;
+        p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal, tag, retry_queue, &build_err);
+
+        // Best-effort save of the freshly-built binary (no-op if cache disabled).
+        if (p != nullptr) {
+            cl_program_cache_try_save(cache, p, dev, program_buffer, compile_opts);
+        } else if (!fatal && (build_err == CL_BUILD_PROGRAM_FAILURE ||
+                              build_err == CL_INVALID_BUILD_OPTIONS ||
+                              build_err == CL_COMPILER_NOT_AVAILABLE)) {
+            cl_program_cache_wg_reject_save(cache, program_buffer, compile_opts, k_build_fail, 0);
+        }
     }
+    if (cache_hit != nullptr) {
+        *cache_hit = hit;
+    }
+    return p;
+}
 
-    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal);
+cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+    return build_program_from_source_cached(backend_ctx, program_buffer, compile_opts, fatal, tag, retry_queue, nullptr);
+}
 
-    // Best-effort save of the freshly-built binary (no-op if cache disabled).
-    if (p != nullptr) {
-        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+cl_kernel cl_create_kernel_for(ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+                               const std::string & compile_opts, cl_program & shared, int idx,
+                               const char * name, cl_int * err) {
+    if (!backend_ctx->split_kernel_programs) {
+        if (!shared) {
+            shared = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        }
+        return clCreateKernel(shared, name, err);
+    }
+    cl_program p = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                             compile_opts + " -DGGML_CL_ONLY=" + std::to_string(idx));
+    cl_kernel k = clCreateKernel(p, name, err);
+    CL_CHECK(clReleaseProgram(p));
+    return k;
+}
+
+// Flash-attention programs are compiled lazily (first graph that needs a given DK/DV/variant), after
+// model load, so they used to bypass the on-disk program cache and recompile in every process.
+// Same cache path and clFinish+retry semantics as build_program_from_source(), with optional
+// "fa_cache HIT/MISS ms=.. tag=.." stderr logging when GGML_OPENCL_KERNEL_CACHE_DEBUG is set.
+cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool hit = false;
+    bool rejected = false;
+    cl_program p = build_program_from_source_cached(backend_ctx, program_buffer, compile_opts, fatal, tag, retry_queue, &hit, &rejected);
+    static const bool debug = [] { const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG"); return e && *e; }();
+    if (debug) {
+        if (rejected) {
+            fprintf(stderr, "ggml_opencl: fa_cache REJECT tag=%s\n", tag ? tag : "?");
+        } else {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            fprintf(stderr, "ggml_opencl: fa_cache %s ms=%.0f ok=%d tag=%s\n", hit ? "HIT" : "MISS", ms, p != nullptr ? 1 : 0, tag ? tag : "?");
+        }
+        fflush(stderr);
     }
     return p;
 }
@@ -417,6 +484,27 @@ bool ggml_cl_iq3_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 #endif
 }
 
+// MoE expert stacks (3-D / 4-D) of the IQ types MUL_MAT_ID serves stay AoS blocks: the expert
+// GEMV and GEMM read ggml's block layout. 2-D weights keep the flat layout. A view resolves to
+// the tensor it views, so a slice of an expert stack is AoS too.
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor) {
+    if (tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    switch (tensor->type) {
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return tensor->ne[2] > 1 || tensor->ne[3] > 1;
+        default:
+            return false;
+    }
+}
+
 bool ggml_cl_iq4_xs_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor) {
 #if defined(GGML_OPENCL_SOA_Q) && defined(GGML_OPENCL_USE_ADRENO_KERNELS)
     if (const char * env = getenv("GGML_OPENCL_IQ4_XS_NOSHUFFLE")) {
@@ -555,10 +643,8 @@ bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, cons
         return false;
     }
 
-    if (adreno_e17_compiler_quirks(backend_ctx)) {
-        return false;
-    }
-
+    // The E17 compiler (Adreno 850) builds these repack kernels correctly (every type round-trips
+    // set_tensor/get_tensor byte for byte); its MoE GEMM defect is handled by MOE_LM_PAD.
     int ne01 = tensor->ne[1];
     return (((strstr(tensor->name, "ffn") != NULL) && (strstr(tensor->name, "exps") != NULL)) || (strstr(tensor->name, "as") != NULL)) && (ne01 % 32 == 0);
 }
@@ -723,7 +809,7 @@ bool use_q4_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx, const 
     if (!backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans ||
         !(backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_32b_trans_ila_a8_bin ||
           backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_32b_trans_ila_a7_bin ||
-          backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat)) {
+          (backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat && !backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16))) {
         return false;
     }
     // bin kernels require ne2 == 1 and ne3 == 1 for weights
@@ -834,6 +920,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_solve_tri(backend_ctx);
     ggml_cl_load_kernels_im2col(backend_ctx);
     ggml_cl_load_kernels_im2col_3d(backend_ctx);
+    ggml_cl_load_kernels_col2im_1d(backend_ctx);
     ggml_cl_load_kernels_mul_mat(backend_ctx);
     ggml_cl_load_kernels_mul(backend_ctx);
     ggml_cl_load_kernels_norm(backend_ctx);

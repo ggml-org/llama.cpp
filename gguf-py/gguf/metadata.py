@@ -117,6 +117,7 @@ class Metadata:
         metadata.quantized_by    = metadata_override.get(Keys.General.QUANTIZED_BY,    metadata.quantized_by)
 
         metadata.size_label      = metadata_override.get(Keys.General.SIZE_LABEL,      metadata.size_label)
+        metadata.license         = metadata_override.get(Keys.General.LICENSE,         metadata.license)
         metadata.license_name    = metadata_override.get(Keys.General.LICENSE_NAME,    metadata.license_name)
         metadata.license_link    = metadata_override.get(Keys.General.LICENSE_LINK,    metadata.license_link)
 
@@ -456,7 +457,7 @@ class Metadata:
 
                             # Check if Hugging Face ID is present in URL
                             if "huggingface.co" in model_id:
-                                match = re.match(r"https?://huggingface.co/([^/]+/[^/]+)$", model_id)
+                                match = re.match(r"https?://huggingface\.co/([^/]+/[^/]+)/?$", model_id)
                                 if match:
                                     model_id_component = match.group(1)
                                     model_full_name_component, org_component, basename, finetune, version, size_label = Metadata.get_model_id_components(model_id_component, total_params)
@@ -514,7 +515,7 @@ class Metadata:
 
                             # Check if Hugging Face ID is present in URL
                             if "huggingface.co" in dataset_id:
-                                match = re.match(r"https?://huggingface.co/([^/]+/[^/]+)$", dataset_id)
+                                match = re.match(r"https?://huggingface\.co/(?:datasets/)?([^/]+/[^/]+)/?$", dataset_id)
                                 if match:
                                     dataset_id_component = match.group(1)
                                     dataset_name_component, org_component, basename, finetune, version, size_label = Metadata.get_model_id_components(dataset_id_component, total_params)
@@ -539,7 +540,7 @@ class Metadata:
                             if version is not None:
                                 dataset["version"] = version
                             if org_component is not None and dataset_name_component is not None:
-                                dataset["repo_url"] = f"https://huggingface.co/{org_component}/{dataset_name_component}"
+                                dataset["repo_url"] = f"https://huggingface.co/datasets/{org_component}/{dataset_name_component}"
 
                     elif isinstance(dataset_id, dict):
                         dataset = dataset_id

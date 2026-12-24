@@ -146,9 +146,47 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
 struct server_slot; // forward declaration
+
+struct server_mbatch {
+    std::shared_ptr<mtmd_batch> batch;
+    size_t first = 0;
+    size_t last = 0;
+
+    bool contains(size_t idx) const {
+        return batch && first <= idx && idx <= last;
+    }
+};
+
+struct server_media : common_batch::embd_source {
+    std::shared_ptr<mtmd_batch> batch;
+    const mtmd_input_chunk * chunk;
+    llama_pos pos;
+    const mtmd_image_tokens * image;
+
+    server_media(const server_mbatch & src, const mtmd_input_chunk * chunk, llama_pos pos, bool mrope) :
+        batch(src.batch), chunk(chunk), pos(pos), image(mrope ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr) {}
+
+    int32_t transfer(llama_batch_ext * dst, llama_seq_id seq_id, int32_t offset, int32_t n) const override {
+        return mtmd_batch_transfer_output(batch.get(), chunk, dst, seq_id, pos, offset, n);
+    }
+
+    void add(common_batch & dst, int32_t row, size_t width, llama_seq_id seq_id, bool output) const {
+        const llama_pos p = pos + row;
+        llama_pos positions[GGML_MROPE_SECTIONS] = { p, p, p, p };
+        if (image) {
+            const auto v = mtmd_image_tokens_get_decoder_pos(image, pos, row);
+            positions[0] = v.t;
+            positions[1] = v.y;
+            positions[2] = v.x;
+            positions[3] = v.z;
+        }
+        dst.add_embd(*this, row, width, positions, seq_id, output);
+    }
+};
 
 struct server_batch {
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
@@ -162,7 +200,8 @@ struct server_batch {
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
-        int32_t i_embd = -1; // row in embd, -1 if this is a token
+        int32_t i_embd = -1;
+        const server_media * media = nullptr;
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -173,6 +212,7 @@ struct server_batch {
 
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
+    std::deque<server_media> media;
 
     float  alora_scale       = -1.0f;
     size_t alora_disabled_id = 0;
@@ -203,14 +243,29 @@ struct server_batch {
         return true;
     }
 
+    bool add_media(int32_t id_slot, const server_media & src, bool output) {
+        const size_t n = mtmd_input_chunk_get_n_tokens(src.chunk);
+        if (n > (size_t) (n_tokens_alloc - size())) {
+            return false;
+        }
+        media.push_back(src);
+        for (size_t i = 0; i < n; ++i) {
+            tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, {}, output, true });
+            tokens.back().i_embd = i;
+            tokens.back().media = &media.back();
+        }
+        return true;
+    }
+
     bool has_embd() const {
-        return !embd.empty();
+        return !embd.empty() || !media.empty();
     }
 
     void clear() {
         tokens.clear();
         embd.clear();
         view.clear();
+        media.clear();
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
@@ -223,13 +278,22 @@ struct server_batch {
     // remove the entries after the first n
     void truncate(int32_t n) {
         GGML_ASSERT(n >= 0 && n <= size());
-        for (int32_t i = n; i < size(); i++) {
-            if (tokens[i].i_embd >= 0) {
+        for (int32_t i = size() - 1; i >= n; --i) {
+            if (tokens[i].media && tokens[i].i_embd == 0) {
+                media.pop_back();
+            } else if (!tokens[i].media && tokens[i].i_embd >= 0) {
                 embd.resize((size_t) tokens[i].i_embd * n_embd);
-                break;
             }
         }
         tokens.resize(n);
+    }
+
+    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+    void remove_slot(int32_t id_slot, int32_t from) {
+        tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
+            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
+            return t.id_slot == id_slot;
+        }), tokens.end());
     }
 
     void set_output(int32_t idx, bool output) {
@@ -256,7 +320,9 @@ struct server_batch {
         view.clear();
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
-            if (t.i_embd >= 0) {
+            if (t.media) {
+                t.media->add(view, t.i_embd, n_embd, t.id_slot, t.output);
+            } else if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
@@ -278,7 +344,7 @@ struct server_slot {
 
     // multimodal
     mtmd_context * mctx = nullptr;
-    mtmd::batch_ptr mbatch = nullptr;
+    server_mbatch mbatch;
 
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
@@ -363,6 +429,12 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
+    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    // the checkpoints stay valid, the recompute makes the same tokens
+    llama_tokens preempt_tokens;
+    decltype(server_prompt::checkpoints) preempt_checkpoints;
+    slot_state   preempt_state = SLOT_STATE_IDLE;
+    uint64_t     preempt_epoch = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -479,6 +551,9 @@ struct server_slot {
         generated_token_probs.clear();
         json_schema = json();
 
+        preempt_tokens.clear();
+        preempt_checkpoints.clear();
+
         task_prev = std::move(task);
         task.reset();
 
@@ -494,7 +569,7 @@ struct server_slot {
         alora_invocation_start = -1;
 
         // clear multimodal state
-        mbatch.reset();
+        mbatch = {};
 
         tts.reset();
 
@@ -939,12 +1014,15 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx) {
+    if (cache.contains(idx)) {
+        return 0;
+    }
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    mbatch.reset(mtmd_batch_init(mctx));
+    mtmd::batch_ptr mbatch(mtmd_batch_init(mctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
@@ -957,8 +1035,10 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
             break;
         }
         res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
-        n_added += (res == 0 ? 1 : 0);
-        idx_cur = next_idx;
+        if (res == 0) {
+            n_added++;
+            idx_cur = next_idx;
+        }
         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
         // if res != 0, batch is full or chunk is not compatible -> this loop breaks
     }
@@ -966,12 +1046,14 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    cache = {};
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
     }
 
+    cache = { std::move(mbatch), idx, idx_cur };
     return 0;
 }
 
@@ -980,106 +1062,40 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
-    int32_t res = 0;
-
-    auto try_decode = [&]() -> int32_t {
-        if (mbatch) {
-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
-            if (embd) {
-                struct cb_data_t {
-                    common_speculative * spec;
-                    llama_context * ctx;
-                } cb_data = { slot.spec, slot.ctx_tgt };
-
-                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
-                    const auto * data = static_cast<cb_data_t *>(user_data);
-
-                    common_batch batch(data->ctx);
-                    for (int32_t i = 0; i < b->n_tokens; ++i) {
-                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
-                        for (int32_t j = 0; j < b->n_pos; ++j) {
-                            pos[j] = b->pos[j * b->n_tokens + i];
-                        }
-                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
-                    }
-
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
-                };
-
-                llama_pos new_n_past; // unused for now
-                res = mtmd_helper_decode_image_chunk(
-                    mctx,
-                    slot.ctx_tgt,
-                    chunk.get(),
-                    embd,
-                    slot.prompt.tokens.pos_next(),
-                    slot.id,
-                    llama_n_batch(slot.ctx_tgt),
-                    &new_n_past,
-                    cb,
-                    &cb_data
-                );
-                if (res != 0) {
-                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                    return -1;
-                }
-                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-                return 0; // success
-            }
-        }
-        return 1; // (non-error) need to create & encode batch
-    };
-
-    // if the batch is already exist, try searching & encode
-    res = try_decode();
-    if (res == 0) {
-        return 0;
-    }
-    if (res < 0) {
-        // fatal error
-        return res;
-    }
-
-    // otherwise, the batch is either uninitialized or is used up
-    // we need to create & encode a new batch
     if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
         return -1;
     }
 
-    return try_decode();
-}
+    const llama_pos pos = slot.prompt.tokens.pos_next();
+    struct cb_data_t {
+        const server_slot & slot;
+        server_media media;
+    } data = { slot, { mbatch, chunk.get(), pos, mtmd_decode_use_mrope(mctx) } };
 
-// add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
-// embd is the output of the encoder for this chunk
-// returns false if the batch is full
-static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
-    // positions are the ones of mtmd_helper_decode_image_chunk()
-    const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
-    const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
-    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
-    const size_t n_embd   = batch.n_embd;
-    const llama_pos pos_0 = slot.prompt.tokens.pos_next();
+    static mtmd_helper_post_decode_range_callback cb = [](int32_t offset, int32_t n, void * user_data) {
+        const auto & data = *static_cast<cb_data_t *>(user_data);
+        common_batch batch(data.slot.ctx_tgt);
+        const size_t width = llama_model_n_embd_inp(llama_get_model(data.slot.ctx_tgt));
+        for (int32_t i = 0; i < n; ++i) {
+            data.media.add(batch, offset + i, width, data.slot.id, false);
+        }
+        try {
+            return common_speculative_process(data.slot.spec, batch) ? 0 : 1;
+        } catch (const std::exception & e) {
+            SLT_ERR(data.slot, "failed to process speculative batch: %s\n", e.what());
+            return -1;
+        }
+    };
 
-    for (size_t i = 0; i < n_tokens; i++) {
-        const llama_pos p = pos_0 + (llama_pos) i;
-        llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
-        if (is_mrope && image) {
-            const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
-            pos[0] = rel.t;
-            pos[1] = rel.y;
-            pos[2] = rel.x;
-            pos[3] = rel.z;
-        }
-        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
-            return false;
-        }
-    }
-    return true;
+    llama_pos new_n_past;
+    n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+    return mtmd_helper_decode_batch_chunk(mctx, slot.ctx_tgt, chunk.get(), mbatch.batch.get(), pos, slot.id,
+            llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? cb : nullptr, &data);
 }
 
 //
@@ -1194,6 +1210,9 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // KV preemption: number of released slots, a paused request retries only after this changes
+    uint64_t n_slot_release = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1369,9 +1388,9 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1698,7 +1717,8 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+                n_slot_release++;
+                queue_tasks.pop_deferred_tasks(id_slot);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -1908,7 +1928,8 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* prompt_hints          */ params_base.prompt_hints,
             };
 
             {
@@ -1940,9 +1961,6 @@ private:
     }
 
     server_slot * get_slot_by_id(int id_slot) {
-        // note: allow id_slot to be out of bounds (wrap around)
-        id_slot = id_slot % slots.size();
-
         for (server_slot & slot : slots) {
             if (slot.id == id_slot) {
                 return &slot;
@@ -1969,7 +1987,17 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx });
+            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
+
+            info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
+            info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
+            info.is_alora = lora_all_alora(slot.lora);
+            info.is_text_only = slot.prompt.tokens.n_media() == 0;
+            info.audio_wait = slot.audio_wait;
+            info.preempt_epoch = slot.preempt_epoch;
+            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+
+            res.push_back(info);
         }
         return res;
     }
@@ -4026,6 +4054,22 @@ private:
 
     void pre_decode() {
         start_waiting_slots();
+        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                slot.state = slot.preempt_state;
+                slot.preempt_tokens.clear();
+                slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+
+                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+
+                // to prevent starvation, requests that waited while a request was paused can start again
+                queue_tasks.pop_deferred_tasks(slot.id);
+            }
+        });
 
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -4272,6 +4316,25 @@ private:
 
                 // no prompt, the rows come from the audio stream
                 if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    return;
+                }
+
+                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
+                if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                        return;
+                    }
+
+                    // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
+                        slot.prompt.tokens.push_back(cur_tok);
+                    }
+
+                    if (!slot_batched) {
+                        slot_batched = &slot;
+                    }
                     return;
                 }
 
@@ -4891,18 +4954,16 @@ private:
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
-            if (!embd) {
+            int32_t res = 0;
+            if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
-                int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
 
             const int32_t n_batch_before = batch.size();
-            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+            if (res != 0 || !batch.add_media(slot.id, { slot.mbatch, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, slot.need_embd())) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);
@@ -4919,6 +4980,75 @@ private:
 
             slot.prompt.tokens.push_back_placeholder(chunk.get());
         }
+
+        return true;
+    }
+
+    // the KV cache is full: pause the request that the scheduler picks so that the others can go on
+    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+    // returns false when no request can be paused to make room
+    bool preempt_slot(int32_t off) {
+        GGML_ASSERT(off >= 0 && off < batch.size());
+
+        // tokens of each slot in the batch that are not decoded yet
+        std::vector<int32_t> n_undecoded;
+        for (const auto & slot : slots) {
+            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
+        }
+
+        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
+        if (id_victim < 0) {
+            return false;
+        }
+
+        server_slot * victim = get_slot_by_id(id_victim);
+
+        // the entries of the victim that are not decoded yet and sit before batch index i
+        const auto n_removed_before = [&](int32_t i) {
+            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
+                    [&](const auto & t) { return t.id_slot == victim->id; });
+        };
+
+        // fix the batch index of the other slots, then drop the entries of the victim
+        victim->i_batch = -1;
+
+        for (auto & slot : slots) {
+            if (slot.i_batch >= 0) {
+                slot.i_batch -= n_removed_before(slot.i_batch);
+            }
+            for (auto & i : slot.spec_i_batch) {
+                i -= n_removed_before(i);
+            }
+        }
+
+        const int32_t n_removed = n_removed_before(batch.size());
+        batch.remove_slot(victim->id, off);
+
+        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+
+        // the drafts were in the entries removed above, they are made again after resuming
+        if (victim->can_speculate()) {
+            victim->spec_draft.clear();
+            victim->spec_draft_q.clear();
+            victim->spec_i_batch.clear();
+            victim->spec_ckpt.clear();
+            victim->spec_is_replay = false;
+        }
+
+        if (victim->state != SLOT_STATE_PREEMPTED) {
+            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
+            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+        }
+
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
+        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
+        // prompt_clear() ends the sharing, the recompute fills cells of its own
+        victim->prompt_clear();
+        victim->state         = SLOT_STATE_PREEMPTED;
+        victim->preempt_epoch = n_slot_release;
 
         return true;
     }
@@ -4967,6 +5097,18 @@ private:
         });
 
         if (ret != 0) {
+            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+            // get a cell and no smaller batch can fit: make room by pausing a request.
+            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // a request is paused at the first failure
+            // TODO: should a request be paused before n_batch is halved down to 1?
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+                // idle slots keep their cells until the next task, free them before pausing a running request
+                if (try_clear_idle_slots() || preempt_slot(off)) {
+                    return false; // retry, cells were freed
+                }
+            }
+
             {
                 std::string err;
 
@@ -6412,7 +6554,8 @@ void server_routes::init_routes() {
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            meta->chat_params.force_pure_content);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

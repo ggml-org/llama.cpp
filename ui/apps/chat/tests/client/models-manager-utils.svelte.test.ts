@@ -5,6 +5,7 @@
 import {
 	downloadGroups,
 	groupModelQuants,
+	isContextUpperBound,
 	modelContextLength,
 	splitHiddenQuants
 } from '#lib/components/app/models/ModelsManager/utils.ts';
@@ -12,7 +13,7 @@ import { LOCAL_BACKEND_ID } from '#lib/constants/index.ts';
 import { ModelDraftSidecar, ModelGroupKind, ServerModelStatus } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import type { ApiModelDataEntry, ModelOption } from '#lib/types/index.ts';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 function option(model: string, id = model): ModelOption {
 	return { capabilities: [], id, model, name: model };
@@ -32,6 +33,10 @@ function routerEntry(id: string, status: ServerModelStatus): ApiModelDataEntry {
 
 beforeEach(() => {
 	modelsStore.routerModels = [];
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
 });
 
 describe('groupModelQuants', () => {
@@ -74,8 +79,47 @@ describe('modelContextLength', () => {
 		);
 	});
 
+	it('reports the context a loaded model runs with', () => {
+		const model = 'org/Qwen3-8B:Q4_K_M';
+
+		modelsStore.routerModels = [routerEntry(model, ServerModelStatus.LOADED)];
+		vi.spyOn(modelsStore.props, 'getModelContextSize').mockReturnValue(4096);
+
+		expect(modelContextLength({ ...option(model), contextLength: 262144 })).toBe(4096);
+	});
+
 	it('reports nothing while no source knows the context', () => {
 		expect(modelContextLength(option('org/Qwen3-8B:Q4_K_M'))).toBeNull();
+	});
+});
+
+describe('isContextUpperBound', () => {
+	const model = 'org/Qwen3-8B:Q4_K_M';
+
+	it('holds for an unloaded model without a configured context', () => {
+		modelsStore.routerModels = [routerEntry(model, ServerModelStatus.UNLOADED)];
+
+		expect(isContextUpperBound(option(model))).toBe(true);
+	});
+
+	it('does not hold once the context is configured', () => {
+		const entry = routerEntry(model, ServerModelStatus.UNLOADED);
+
+		modelsStore.routerModels = [
+			{ ...entry, status: { ...entry.status, preset: '[model]\nctx-size = 8192\n' } }
+		];
+
+		expect(isContextUpperBound(option(model))).toBe(false);
+	});
+
+	it('does not hold for a loaded model', () => {
+		modelsStore.routerModels = [routerEntry(model, ServerModelStatus.LOADED)];
+
+		expect(isContextUpperBound(option(model))).toBe(false);
+	});
+
+	it('does not hold for a model the router does not list', () => {
+		expect(isContextUpperBound(option(model))).toBe(false);
 	});
 });
 
