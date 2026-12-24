@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1430,6 +1432,108 @@ MAKE_TEST(test_helper_resampler) {
     }
 
     t.assert_true("invalid rate", mtmd_helper_resampler_init(0, rate_out) == nullptr);
+}
+
+//
+// pocket-tts / phonon
+//
+
+// a vocab-only GGUF with a phonon-like (t5 / unigram) tokenizer: words "a" and "b" and the punctuation it splits on
+// "..." is one piece, as in the phonon vocab, and scores above three "."
+static std::string pockettts_vocab_gguf() {
+    const std::vector<std::tuple<const char *, float, int32_t>> pieces = {
+        { "<pad>", 0.0f, LLAMA_TOKEN_TYPE_CONTROL }, { "</s>", 0.0f, LLAMA_TOKEN_TYPE_CONTROL },
+        { "<unk>", 0.0f, LLAMA_TOKEN_TYPE_UNKNOWN },
+        { "\xe2\x96\x81", -2.0f, LLAMA_TOKEN_TYPE_NORMAL }, { "\xe2\x96\x81" "a", -1.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "\xe2\x96\x81" "b", -1.0f, LLAMA_TOKEN_TYPE_NORMAL }, { "a", -3.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "b", -3.0f, LLAMA_TOKEN_TYPE_NORMAL }, { ".", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "...", -2.5f, LLAMA_TOKEN_TYPE_NORMAL }, { "?", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { ",", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+    };
+    std::vector<const char *> tokens;
+    std::vector<float> scores;
+    std::vector<int32_t> types;
+    for (const auto & [piece, score, type] : pieces) {
+        tokens.push_back(piece);
+        scores.push_back(score);
+        types.push_back(type);
+    }
+
+    gguf_context_ptr ctx(gguf_init_empty());
+    gguf_set_val_str(ctx.get(), "general.architecture", "pockettts");
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "t5");
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_space_prefix", true);
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_bos_token", false);
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_eos_token", false);
+
+    static const unsigned int proc_id = std::random_device{}();
+    const std::string fname = (std::filesystem::temp_directory_path() /
+                               ("test-mtmd-impl-pockettts-vocab-" + std::to_string(proc_id) + ".gguf")).string();
+    gguf_write_to_file(ctx.get(), fname.c_str(), false);
+    return fname;
+}
+
+MAKE_TEST(test_pockettts_split_chunks) {
+    const std::string fname = pockettts_vocab_gguf();
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(fname.c_str(), mparams);
+    std::filesystem::remove(fname);
+    if (!t.assert_true("vocab loads", model != nullptr)) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    auto tokenize = [&](const std::string & text) {
+        std::vector<llama_token> ids(text.size() + 8);
+        const int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+        ids.resize(std::max(n, 0));
+        return ids;
+    };
+    auto words = [](const char * w, int n) {
+        std::string s;
+        for (int i = 0; i < n; i++) {
+            s += (i ? " " : "") + std::string(w);
+        }
+        return s;
+    };
+    // each chunk as its token count, and the piece it ends on
+    auto describe = [&](const std::vector<std::vector<llama_token>> & chunks) {
+        std::string out;
+        for (const auto & c : chunks) {
+            std::string piece(16, '\0');
+            const int len = c.empty() ? 0 : llama_token_to_piece(vocab, c.back(), piece.data(), (int32_t) piece.size(), 0, false);
+            piece.resize(std::max(len, 0));
+            piece.erase(0, piece.find_first_not_of(' '));
+            out += (out.empty() ? "" : " | ") + std::to_string(c.size()) + " " + piece;
+        }
+        return out;
+    };
+
+    const int max_tokens = 50;
+    // the sentence end each case's text uses, with the chunks expected
+    const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+        // 30 words and the mark are 31 tokens: two such sentences do not fit in one chunk
+        { "full stop",       words("a", 30) + ". " + words("b", 30) + ".",     "31 . | 31 ." },
+        { "ellipsis",        words("a", 30) + "... " + words("b", 30) + "...", "31 ... | 31 ..." },
+        { "question mark",   words("a", 30) + "? " + words("b", 30) + "?",     "31 ? | 31 ?" },
+        // a sentence too long for one chunk is cut again at a comma
+        { "comma",           words("a", 40) + ", " + words("b", 30) + ".",     "41 , | 31 ." },
+        // short sentences are packed together up to the limit
+        { "packed",          words("a", 10) + ". " + words("b", 10) + ". " + words("a", 40) + ".", "22 . | 41 ." },
+        // nothing to cut at: one oversized chunk, which warns
+        { "no punctuation",  words("a", 60),                                   "60 a" },
+        { "short",           words("a", 10) + "...",                           "11 ..." },
+    };
+    for (const auto & [name, text, expected] : cases) {
+        const auto ids = tokenize(text);
+        t.assert_equal(name, expected, describe(mtmd_helper_pockettts_split_chunks(vocab, ids, max_tokens)));
+    }
+
+    llama_model_free(model);
 }
 
 //

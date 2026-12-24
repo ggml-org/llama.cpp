@@ -132,6 +132,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Glm4vMoeForConditionalGeneration": "glm",
     "Glm5NextForConditionalGeneration": "glm",
     "GlmForCausalLM": "chatglm",
+    "GlmLoopForConditionalGeneration": "glm",
     "GlmMoeDsaForCausalLM": "glm",
     "GlmOcrForConditionalGeneration": "glm",
     "GptOssForCausalLM": "gpt_oss",

@@ -6,12 +6,37 @@
 #include <fstream>
 #include <mutex>
 
+#if GGML_OPENCL_TARGET_VERSION >= 210 && !defined(_WIN32) && !defined(GGML_OPENCL_STATIC)
+#include "libdl.h"
+#endif
+
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 #ifdef _WIN32
 #define KERNEL_LIB_NAME "adreno-opencl-kernels.dll"
 #else
 #define KERNEL_LIB_NAME "libadreno-opencl-kernels.so"
 #endif // _WIN32
+
+// directory of the module this code is in: the ggml-opencl library, or the executable in a static build
+static fs::path ggml_opencl_module_dir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR) &ggml_opencl_module_dir, &module)) {
+        wchar_t path[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return fs::path(path).parent_path();
+        }
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *) &ggml_opencl_module_dir, &info) && info.dli_fname && strchr(info.dli_fname, '/')) {
+        return fs::path(info.dli_fname).parent_path();
+    }
+#endif // _WIN32
+    return {};
+}
 #endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 
 #ifdef __linux__
@@ -794,6 +819,26 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
         strstr(backend_ctx->device_name.c_str(), "850")) {
         backend_ctx->adreno_cl_compiler_version = { ADRENO_CL_COMPILER_TYPE::E17, -1, -1, -1 };
     }
+
+    // The Adreno 642L compiler (E031.38.01) fails (CL_OUT_OF_HOST_MEMORY or a segfault) on a program
+    // where any kernel follows one that calls a subgroup builtin, so build one program per kernel.
+    // Same version boundary as the mul_mv_q4_0_f32_1d_8x_flat skip in ops/mul_mat.cpp.
+    backend_ctx->split_kernel_programs =
+        backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_cl_compiler_version.type == E031 &&
+        !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0);
+
+    // Forces the per-kernel program split on any device, so a wrong GGML_CL_ONLY index (which
+    // surfaces as -46 at clCreateKernel) can be caught without the hardware that needs the split.
+    // No effect on a normal run.
+    if (const char * e = getenv("GGML_OPENCL_SPLIT_PROGRAMS")) {
+        if (e[0] != '\0') {
+            backend_ctx->split_kernel_programs = (atoi(e) != 0);
+            GGML_LOG_INFO("ggml_opencl: split_kernel_programs forced %s by "
+                          "GGML_OPENCL_SPLIT_PROGRAMS\n",
+                          backend_ctx->split_kernel_programs ? "on" : "off");
+        }
+    }
     backend_ctx->has_vector_subgroup_broadcast =
         (backend_ctx->adreno_cl_compiler_version.type == E031 && backend_ctx->adreno_cl_compiler_version.major >= 47) ||
         (backend_ctx->adreno_cl_compiler_version.type == DX   && backend_ctx->adreno_cl_compiler_version.major >= 17) ||
@@ -894,6 +939,22 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->adreno_use_large_buffer = getenv("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER") != nullptr &&
                                            backend_ctx->gpu_family == GPU_FAMILY::ADRENO;
 
+#if GGML_OPENCL_TARGET_VERSION >= 210
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->get_kernel_sub_group_info = clGetKernelSubGroupInfo;
+#else
+    backend_ctx->get_kernel_sub_group_info = reinterpret_cast<decltype(&clGetKernelSubGroupInfo)>(dl_get_sym(RTLD_DEFAULT, "clGetKernelSubGroupInfo"));
+#endif
+#endif
+
+#if GGML_OPENCL_TARGET_VERSION >= 300
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->create_buffer_with_properties = clCreateBufferWithProperties;
+#else
+    backend_ctx->create_buffer_with_properties = reinterpret_cast<decltype(&clCreateBufferWithProperties)>(dl_get_sym(RTLD_DEFAULT, "clCreateBufferWithProperties"));
+#endif
+#endif
+
     backend_ctx->kernel_compile_opts = ggml_opencl_make_compile_opts(backend_ctx.get());
     CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS,
                             sizeof(backend_ctx->fa.compute_units), &backend_ctx->fa.compute_units, NULL));
@@ -925,7 +986,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // try loading adreno binary kernels if enabled
     // if fails to load, builtin kernels will be used
     {
-        dl_handle * kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        dl_handle * kernel_lib_handle = nullptr;
+        // a bare name is not searched for next to the backend (dlopen: not at all; LoadLibrary: only
+        // next to the executable), so try that directory first
+        const fs::path module_dir = ggml_opencl_module_dir();
+        if (!module_dir.empty()) {
+            kernel_lib_handle = dl_load_library(module_dir / KERNEL_LIB_NAME);
+        }
+        if (!kernel_lib_handle) {
+            kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        }
         backend_ctx->adreno_use_bin_kernels = false;
 
         if (kernel_lib_handle) {
@@ -1751,6 +1821,21 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         case GGML_TYPE_F16:
                         case GGML_TYPE_F32:
                             return true;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0: {
+                            // whole blocks from contiguous source rows into a contiguous destination
+                            const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                            // a whole q4_0 tensor uploaded with set_tensor has the Adreno weight layout, which ggml_cl_cpy cannot write
+                            if (op->type == GGML_TYPE_Q4_0 && ggml_cl_is_q4_0_soa(dst)) {
+                                const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+                                if (use_adreno_kernels(backend_ctx, base) || use_adreno_moe_kernels(backend_ctx, base)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            return op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous(dst);
+                        }
                         default:
                             return false;
                     }
@@ -1889,6 +1974,20 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 default:
                     return false;
             }
+        case GGML_OP_PAD_REFLECT_1D: {
+            const ggml_tensor * src0 = op->src[0];
+            const int32_t left = ggml_get_op_params_i32(op, 0);
+            const int32_t right = ggml_get_op_params_i32(op, 1);
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
+                left < 0 || right < 0 || left >= src0->ne[0] || right >= src0->ne[0] ||
+                op->ne[0] < src0->ne[0] || op->ne[0] - src0->ne[0] != (int64_t) left + right ||
+                op->ne[1] != src0->ne[1] || op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) {
+                return false;
+            }
+            ggml_cl_load_kernels_pad(backend_ctx);
+            return backend_ctx->pad.kernel_pad_reflect_1d != nullptr;
+        }
         case GGML_OP_PAD:
             // TODO: add circular padding support for opencl, see https://github.com/ggml-org/llama.cpp/pull/16985
             if (ggml_get_op_params_i32(op, 8) != 0) {
@@ -2169,6 +2268,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_IM2COL:
         case GGML_OP_IM2COL_3D:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_COL2IM_1D:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   op->src[0]->type == op->type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_ARGMAX:
             ggml_cl_load_kernels_argmax(backend_ctx);
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
@@ -2204,8 +2306,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_CUMSUM: {
+            if (op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
+                return false;
+            }
+            // the two-pass scan covers at most nth*nth elements per row, nth being the largest
+            // power of two within the kernel's work-group limit (512 on the Adreno 642L); before
+            // the kernels are built, fall back to the device limit
+            const int max_wg = backend_ctx->cumsum.kernel_cumsum_blk != nullptr
+                ? (int) backend_ctx->get_kernel_workgroup_size(backend_ctx->cumsum.kernel_cumsum_blk)
+                : (int) backend_ctx->max_workgroup_size;
+            int nth = 1;
+            while (2*nth <= max_wg) {
+                nth *= 2;
+            }
+            return op->src[0]->ne[0] <= (int64_t) nth*nth;
+        }
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             for (int i = 0; i < (op->op == GGML_OP_DSV4_HC_PRE ? 2 : 4); ++i) {
@@ -2232,6 +2349,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             // Some E17 compilers crash while building FA kernels.
             if (adreno_e17_compiler_quirks(backend_ctx)) {
+                return false;
+            }
+
+            // The flash_attn programs hold many kernels each and are not split the way the
+            // single-purpose programs are. Decline the op where a program may hold only one
+            // kernel; attention falls back to the unfused path, which is correct.
+            if (backend_ctx->split_kernel_programs) {
                 return false;
             }
             const ggml_tensor * q = op->src[0];
@@ -2467,11 +2591,6 @@ static const char * ggml_backend_opencl_buffer_type_get_name(ggml_backend_buffer
 
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
-
-    if (!backend_ctx->program_cache_initialized) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialized = true;
-    }
     load_cl_kernels(backend_ctx);
 
     // clCreateBuffer returns -61 for size 0
@@ -2495,13 +2614,9 @@ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_b
         mem = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size, NULL, &err);
     }
 #if GGML_OPENCL_TARGET_VERSION >= 300
-    // clCreateBufferWithProperties and cl_mem_properties are OpenCL 3.0. Drivers older than
-    // that do not export the symbol, so a build targeting them fails to link. The large
-    // buffer extension is only ever enabled on drivers that are well past 3.0, so this path
-    // is dead there anyway.
-    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer) {
+    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer && backend_ctx->create_buffer_with_properties) {
         cl_mem_properties props[] = { 0x41A6 /* CL_LARGE_BUFFER_QCOM */, 1, 0 };
-        mem = clCreateBufferWithProperties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
+        mem = backend_ctx->create_buffer_with_properties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
     }
 #endif
     if (err != CL_SUCCESS) {
@@ -3208,6 +3323,14 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
             }
             func = ggml_cl_repeat;
             break;
+        case GGML_OP_PAD_REFLECT_1D: {
+            const auto * ctx = static_cast<const ggml_backend_opencl_context *>(backend->context);
+            if (!any_on_device || !ctx->pad.kernel_pad_reflect_1d) {
+                return false;
+            }
+            ggml_cl_pad_reflect_1d(backend, tensor->src[0], tensor);
+            return true;
+        }
         case GGML_OP_PAD:
             if (!any_on_device) {
                 return false;
@@ -3334,6 +3457,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_im2col_3d;
+            break;
+        case GGML_OP_COL2IM_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_col2im_1d;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {

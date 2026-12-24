@@ -1263,12 +1263,21 @@ std::vector<size_t> unicode_split_youtu(const std::vector<uint32_t> & cpts, cons
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
 
-    const auto class_of = [] (uint32_t cpt) -> int {
-        // the fallback remaps non-ASCII whitespace before matching, so it never hits these classes
-        if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
+    const auto class_of = [] (uint32_t cpt, int prev) -> int {
+        if (cpt < 0x1100) {
             return 0;
         }
-        if ((cpt >= 0xAC00 && cpt <= 0xD7A3) || (cpt >= 0x3131 && cpt <= 0x318E)) {
+        // Hangul tone marks also match punctuation. Keep them in a punctuation run that already started.
+        if (cpt == 0x302E || cpt == 0x302F) {
+            return prev == 2 ? 2 : 1;
+        }
+        if ((cpt >= 0xAC00 && cpt <= 0xD7A3) || (cpt >= 0x1100 && cpt <= 0x11FF) ||
+            (cpt >= 0x3131 && cpt <= 0x318E) || (cpt >= 0x3200 && cpt <= 0x321E) ||
+            (cpt >= 0x3260 && cpt <= 0x327E) || (cpt >= 0xA960 && cpt <= 0xA97C) ||
+            (cpt >= 0xD7B0 && cpt <= 0xD7C6) || (cpt >= 0xD7CB && cpt <= 0xD7FB) ||
+            (cpt >= 0xFFA0 && cpt <= 0xFFBE) || (cpt >= 0xFFC2 && cpt <= 0xFFC7) ||
+            (cpt >= 0xFFCA && cpt <= 0xFFCF) || (cpt >= 0xFFD2 && cpt <= 0xFFD7) ||
+            (cpt >= 0xFFDA && cpt <= 0xFFDC)) {
             return 1;
         }
         if (cpt == 0xFF01 || cpt == 0x2026 || cpt == 0x201C || cpt == 0x201D ||
@@ -1305,13 +1314,13 @@ std::vector<size_t> unicode_split_youtu(const std::vector<uint32_t> & cpts, cons
 
         size_t pos = offset_ini;
         while (pos < offset_end) {
-            const int cls = class_of(cpts[pos]);
+            const int cls = class_of(cpts[pos], 0);
             if (cls == 0) {
                 pos++;
                 continue;
             }
             _add_token(pos);
-            while (pos < offset_end && class_of(cpts[pos]) == cls) {
+            while (pos < offset_end && class_of(cpts[pos], cls) == cls) {
                 pos++;
             }
             _add_token(pos);
