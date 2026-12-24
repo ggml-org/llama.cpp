@@ -2183,7 +2183,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = gf_res_prev[res_idx].get();
     auto * gf  = res->get_gf();
     ggml_backend_sched_t prev_sched = sched_cur;
-    if (res_idx == 0 && !sched_no_out && sched && sched_shareable()) {
+    if (res_idx == 0 && !sched_no_out && sched && cparams.embeddings_nextn && sched_shareable()) {
         sched_no_out.reset(ggml_backend_sched_new_child(sched.get(),
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                 sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
@@ -2252,7 +2252,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched_cur);
         } else if (prev_sched && prev_sched != sched_cur &&
                 (ggml_backend_sched_get_n_splits(prev_sched) > 1 || ggml_backend_sched_get_n_splits(sched_cur) > 1)) {
-            // multi-split schedulers do not share cross-backend events, so wait before reusing shared compute buffers
+            // a previous multi-split graph may still have cross-backend transfers in flight on shared compute buffers
             ggml_backend_sched_synchronize(prev_sched);
         }
         res->set_inputs(&ubatch);
