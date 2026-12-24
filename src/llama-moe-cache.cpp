@@ -1571,18 +1571,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
-                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            write_trace_header(split_sum);
-        }
-        // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
-        // and the trace needs the selected experts on the host
-        // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
-        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1618,6 +1606,11 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
+        // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
+        // and the trace needs the selected experts on the host
+        // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
+        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
             if (g.n_slots < n_expert_used) {
