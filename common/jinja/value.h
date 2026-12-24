@@ -215,6 +215,24 @@ struct value_hasher {
     }
 };
 
+// counts nested container comparisons so cyclic lists or dicts throw instead of overflowing the stack
+struct value_compare_depth {
+    static constexpr int limit = 500;
+    static int & current() {
+        static thread_local int depth = 0;
+        return depth;
+    }
+    value_compare_depth() {
+        if (++current() > limit) {
+            --current();
+            throw std::runtime_error("Maximum recursion depth exceeded in comparison");
+        }
+    }
+    ~value_compare_depth() {
+        --current();
+    }
+};
+
 struct value_equivalence {
     bool operator()(const value & lhs, const value & rhs) const {
         return *lhs == *rhs;
@@ -504,7 +522,13 @@ protected:
     explicit value_array_t(value_kind kind) : value_t(kind) {}
 
     virtual bool equivalent(const value_t & other) const override {
-        return kind == other.kind && is_hashable() && other.is_hashable() && std::equal(val_arr.begin(), val_arr.end(), other.as_array().begin(), other.as_array().end(), value_equivalence());
+        // equality does not depend on hashability, and a container is always equal to itself
+        if (this == &other) {
+            return true;
+        }
+        const value_compare_depth depth_guard;
+        return kind == other.kind && std::equal(val_arr.begin(), val_arr.end(), other.as_array().begin(),
+                                                other.as_array().end(), value_equivalence());
     }
 };
 using value_array = std::shared_ptr<value_array_t>;
@@ -638,7 +662,26 @@ struct value_object_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
-        return kind == other.kind && is_hashable() && other.is_hashable() && std::equal(val_obj.begin(), val_obj.end(), other.as_ordered_object().begin(), other.as_ordered_object().end(), value_equivalence());
+        // dict equality ignores insertion order and does not depend on hashability
+        if (this == &other) {
+            return true;
+        }
+        if (kind != other.kind) {
+            return false;
+        }
+        const value_compare_depth depth_guard;
+        const auto & other_obj = static_cast<const value_object_t &>(other);
+        if (val_obj.size() != other_obj.val_obj.size()) {
+            return false;
+        }
+        for (const auto & kv : val_obj) {
+            const auto found = other_obj.key_index.find(kv.first);
+            if (found == other_obj.key_index.end() ||
+                !(*kv.second == *other_obj.val_obj[found->second].second)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 using value_object = std::shared_ptr<value_object_t>;
