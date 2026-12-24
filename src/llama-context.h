@@ -171,6 +171,13 @@ struct llama_context {
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
 
+    int32_t tidar_draft(
+                  int32_t   n_seq,
+                  int32_t   n_steps,
+            const int32_t * h_row_idxs,
+      const llama_token   * prev_tokens,
+            llama_token   * draft_out);
+
     //
     // state save/load
     //
@@ -291,7 +298,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t s = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -522,6 +529,22 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // lazily initialized cached graph for TiDAR single-forward draft head
+    struct tidar_draft_state {
+        ggml_context_ptr       ctx_gf;
+        ggml_backend_sched_ptr sched;
+        int32_t                sched_n_steps = 0;
+        ggml_tensor *          sched_h_dev   = nullptr;
+        ggml_cgraph *          gf            = nullptr;
+        ggml_tensor *          inp_h         = nullptr;
+        ggml_tensor *          inp_prev      = nullptr;
+        ggml_tensor *          out_ids       = nullptr;
+        int32_t                n_seq         = 0;
+        int32_t                n_steps       = 0;
+        std::vector<float>     h_sel;
+    };
+    std::unique_ptr<tidar_draft_state> tidar_draft_st;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

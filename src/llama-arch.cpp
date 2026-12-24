@@ -984,6 +984,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ROUTER_FC1,                             "blk.%d.ffn_router_fc1" },
     { LLM_TENSOR_ROUTER_FC2,                             "blk.%d.ffn_router_fc2" },
     { LLM_TENSOR_ROUTER_OUT,                             "blk.%d.ffn_router_out" },
+    { LLM_TENSOR_TIDAR_OUTPUT,                           "tidar_output" },
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
@@ -1435,6 +1436,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ROUTER_FC1,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ROUTER_FC2,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ROUTER_OUT,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_TIDAR_OUTPUT,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 
     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
@@ -1584,6 +1586,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
+        case LLM_ARCH_ZAYA1:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:

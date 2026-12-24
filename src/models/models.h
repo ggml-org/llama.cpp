@@ -2899,9 +2899,12 @@ struct llama_model_zaya1 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     struct graph : public llm_graph_context {
         graph(const llama_model & model, const llm_graph_params & params);
+
+        int64_t n_canvas = 0;
 
         ggml_tensor * build_cca_block(const llama_model & model, ggml_tensor * cur, ggml_tensor * inp_pos,
                 llm_graph_input_mem_hybrid * inp, int il);

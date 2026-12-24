@@ -826,7 +826,8 @@ static void test_spans(testing & t) {
         t.assert_true(!bb.b.set_span(idx, -1));
         t.assert_true(!bb.b.set_span_type(0, 0));
         t.assert_true(!bb.b.set_span_type(1, 5));
-        t.assert_true(!bb.b.set_attn_scope(idx, -1));
+        t.assert_true( bb.b.set_attn_scope(idx, LLAMA_ATTN_SCOPE_SPEC_BIDIR));
+        t.assert_true(!bb.b.set_attn_scope(idx, LLAMA_ATTN_SCOPE_SPEC_BIDIR - 1));
     });
 }
 

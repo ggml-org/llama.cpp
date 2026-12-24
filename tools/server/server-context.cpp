@@ -374,6 +374,7 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    int32_t spec_tail_i_batch = -1;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -547,6 +548,7 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        spec_tail_i_batch = -1;
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -710,7 +712,9 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        const auto ext      = common_speculative_get_verify_ext(spec);
+        const int kv_margin = ext.n_tail + 2;
+        int n_draft_max = n_ctx - prompt.n_tokens() - kv_margin;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -721,13 +725,38 @@ struct server_slot {
         return n_draft_max;
     }
 
+    bool wants_spec_tail() const {
+        const auto ext = common_speculative_get_verify_ext(spec);
+        if (ext.n_tail <= 0 || !ctx_tgt || spec_is_replay || !inp_embd.empty() || get_n_draft_max() <= 0) {
+            return false;
+        }
+        const int32_t n_slot_tok = 1 + (int32_t) spec_draft.size() + ext.n_tail;
+        return n_slot_tok <= (int32_t) llama_n_ubatch(ctx_tgt);
+    }
+
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
-    void handle_last_sampled_token(server_batch & batch) {
+    void handle_last_sampled_token(server_batch & batch, int32_t & spec_tail_budget) {
         bool add_ok = true;
+        spec_tail_i_batch = -1;
+        const auto ext = common_speculative_get_verify_ext(spec);
+        const bool add_tail = wants_spec_tail() && ext.n_tail <= spec_tail_budget;
+        if (add_tail) {
+            spec_tail_budget -= ext.n_tail;
+        }
+        auto append_spec_tail = [&](llama_pos pos_anchor) {
+            if (!add_tail) {
+                return;
+            }
+            spec_tail_i_batch = batch.size();
+            for (int32_t c = 0; c < ext.n_tail; ++c) {
+                add_ok &= batch.add(this->id, ext.tail_token, pos_anchor + 1 + c, false, false);
+                batch.set_attn_scope(batch.size() - 1, ext.tail_scope);
+            }
+        };
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
         if (spec_draft.empty()) {
-            // no speculative decoding
+            // no speculative decoding (or post-verify step 0 bootstrap)
             i_batch = batch.size();
 
             if (!inp_embd.empty()) {
@@ -747,7 +776,9 @@ struct server_slot {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
                 }
             } else {
-                add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
+                const llama_pos pos_anchor = prompt.tokens.pos_next();
+                add_ok &= batch.add(id, sampled, pos_anchor, true, false);
+                append_spec_tail(pos_anchor);
             }
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
@@ -763,12 +794,14 @@ struct server_slot {
                 spec_i_batch.push_back(batch.size() + i + 1);
             }
 
-            auto pos0 = prompt.tokens.pos_next();
+            const llama_pos pos_anchor = prompt.tokens.pos_next();
+            auto pos0 = pos_anchor;
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
             }
+            append_spec_tail(pos_anchor);
         }
 
         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
@@ -1622,6 +1655,8 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                // self-speculative types draft with the target context
+                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
@@ -4148,6 +4183,9 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        const auto spec_verify_ext = common_speculative_get_verify_ext(spec.get());
+        const bool spec_post_verify = spec_verify_ext.n_tail > 0;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4182,11 +4220,23 @@ private:
                     slot.spec_draft_q.clear();
 
                     if (!slot.spec_draft.empty()) {
-                        // we have a previous (partial) draft to reuse
-                        if (use_ckpt_tgt) {
+                        if (spec_post_verify && !slot.spec_is_replay) {
+                            // post-verify drafts were produced at the end of the previous decode
+                            const bool need_ckpt_tgt =
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                               (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && slot.spec_draft.size() > llama_n_rs_seq(ctx_tgt));
+                            if (need_ckpt_tgt) {
+                                slot.spec_ckpt.update_pos(
+                                        slot.prompt.n_tokens(),
+                                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                                slot.spec_ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            }
+                        } else if (use_ckpt_tgt) {
+                            // we have a previous (partial) draft to reuse
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
-                    } else {
+                    } else if (!spec_post_verify) {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
                         slot.spec_ckpt.update_pos(
@@ -4275,9 +4325,25 @@ private:
             }
         });
 
+        // reserve batch rows for all generating slots before handing out speculative verify tails
+        int32_t spec_tail_budget = 0;
+        if (spec_verify_ext.n_tail > 0) {
+            int32_t n_base_rows = 0;
+            iterate(generating, [&](server_slot & slot) {
+                if (!slot.spec_draft.empty()) {
+                    n_base_rows += 1 + (int32_t) slot.spec_draft.size();
+                } else if (!slot.inp_embd.empty()) {
+                    n_base_rows += (int32_t) slot.inp_embd.size() / batch.n_embd;
+                } else {
+                    n_base_rows += 1;
+                }
+            });
+            spec_tail_budget = std::max<int32_t>(0, batch.n_tokens_alloc - n_base_rows);
+        }
+
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
-            slot.handle_last_sampled_token(batch);
+            slot.handle_last_sampled_token(batch, spec_tail_budget);
         });
 
         // process in chunks of params.n_batch
@@ -5112,7 +5178,14 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                const bool has_spec_tail = std::any_of(slots.begin(), slots.end(),
+                        [](const server_slot & s) { return s.spec_tail_i_batch >= 0; });
+                if (ret == 1 && has_spec_tail && try_clear_idle_slots()) {
+                    SRV_WRN("failed to find free space in the KV cache, retrying after clearing idle slots, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+                    return false;
+                }
+
+                if ((n_batch == 1 || has_spec_tail) && ret == 1) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5227,6 +5300,26 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
+        std::vector<common_speculative_post_verify_req> post_verify_reqs;
+        const auto spec_verify_ext = common_speculative_get_verify_ext(spec.get());
+        auto push_post_verify_req = [&](server_slot & slot, int32_t tail_row, int32_t n_accepted) {
+            if (spec_verify_ext.n_tail <= 0 || tail_row < 0 || tail_row + spec_verify_ext.n_tail > n_batch_tokens) {
+                return;
+            }
+            const int32_t n_draft_max = slot.get_n_draft_max();
+            if (n_draft_max <= 0) {
+                return;
+            }
+            post_verify_reqs.push_back({
+                /* .seq_id      = */ slot.id,
+                /* .tail_row    = */ tail_row,
+                /* .n_accepted  = */ n_accepted,
+                /* .n_draft_max = */ n_draft_max,
+                /* .prev_token  = */ slot.sampled,
+                /* .result      = */ &slot.spec_draft,
+            });
+        };
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -5290,6 +5383,14 @@ private:
 
             slot.i_batch = -1;
 
+            // evict ephemeral verify-tail cells before potential slot release
+            int32_t step0_tail_row = -1;
+            if (spec_verify_ext.n_tail > 0 && slot.spec_tail_i_batch >= 0) {
+                step0_tail_row = slot.spec_tail_i_batch - off;
+                slot.spec_tail_i_batch = -1;
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
+
             common_sampler_accept(slot.smpl.get(), id, true);
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
@@ -5324,6 +5425,8 @@ private:
             }
 
             slot.print_timings_tg();
+
+            push_post_verify_req(slot, step0_tail_row, 0);
         });
 
         // speculative decoding - main model sample and accept
@@ -5397,6 +5500,7 @@ private:
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        slot.spec_tail_i_batch = -1;
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
@@ -5471,7 +5575,25 @@ private:
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+
+            if (spec_verify_ext.n_tail > 0 && slot.spec_tail_i_batch >= 0) {
+                const int32_t tail_row = slot.spec_tail_i_batch - off;
+                slot.spec_tail_i_batch = -1;
+                push_post_verify_req(slot, tail_row, (int32_t) n_accepted);
+            }
         });
+
+        if (!post_verify_reqs.empty()) {
+            bool ok = false;
+            queue_tasks.yield_to_queue([&]() {
+                ok = common_speculative_post_verify(spec.get(), post_verify_reqs);
+            });
+            if (ok) {
+                for (const auto & req : post_verify_reqs) {
+                    slots[req.seq_id].stats.n_draft_tokens += req.result->size();
+                }
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

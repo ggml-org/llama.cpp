@@ -88,6 +88,7 @@ public:
         has_shift = false;
 
         used.clear();
+        bidir.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -181,6 +182,9 @@ public:
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
+            if (bidir.count(idx)) {
+                res.bidir.insert(j);
+            }
 
             assert(shift[idx] == 0);
         }
@@ -200,6 +204,9 @@ public:
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
+            if (bidir.count(idx)) {
+                res.bidir.insert(j);
+            }
 
             assert(shift[idx] == 0);
         }
@@ -233,6 +240,11 @@ public:
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
             }
+            if (other.bidir.count(j)) {
+                bidir.insert(idx);
+            } else {
+                bidir.erase(idx);
+            }
 
             assert(shift[idx] == 0);
         }
@@ -264,6 +276,11 @@ public:
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
             }
+            if (other.bidir.count(j)) {
+                bidir.insert(idx);
+            } else {
+                bidir.erase(idx);
+            }
 
             assert(shift[idx] == 0);
         }
@@ -282,6 +299,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        bidir.erase(i);
     }
 
     // note: call only if the cell has seq_id
@@ -301,6 +319,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            bidir.erase(i);
 
             return true;
         }
@@ -323,6 +342,16 @@ public:
 
             if (seq_rm(i, seq_id)) {
                 res = std::min(res, i);
+            }
+        }
+
+        // on tail commit/rollback (p1 == max), evict ephemeral bidirectional draft canvas cells
+        if (!bidir.empty() && p1 == std::numeric_limits<llama_pos>::max()) {
+            for (auto it = bidir.begin(); it != bidir.end(); ) {
+                const uint32_t i = *it++;
+                if (pos[i] != -1 && seq[i].test(seq_id) && seq_rm(i, seq_id)) {
+                    res = std::min(res, i);
+                }
             }
         }
 
@@ -352,6 +381,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            bidir.erase(i);
 
             return true;
         }
@@ -600,6 +630,19 @@ public:
         ext[i] = p;
     }
 
+    void bidir_set(uint32_t i) {
+        assert(i < pos.size());
+        bidir.insert(i);
+    }
+
+    bool is_bidir(uint32_t i) const {
+        return !bidir.empty() && bidir.count(i) != 0;
+    }
+
+    bool has_bidir() const {
+        return !bidir.empty();
+    }
+
     // pos[i] = pos[i] + d
     // sets "has_shift" to true
     // note: call only if the cell is not empty
@@ -617,9 +660,11 @@ public:
         if (pos[i] < 0) {
             seq[i].reset();
             pos[i] = -1;
+            ext[i].reset();
             shift[i] = 0;
 
             used.erase(i);
+            bidir.erase(i);
 
             return true;
         }
@@ -653,6 +698,9 @@ private:
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;
+
+    // set of cell indices belonging to an ephemeral bidirectional draft canvas
+    std::set<uint32_t> bidir;
 
     std::vector<llama_pos> pos;
 

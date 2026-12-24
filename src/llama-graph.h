@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <memory>
 #include <set>
@@ -952,7 +953,18 @@ struct llm_graph_params {
                 (ubatch.token && other.ubatch.token && ubatch.has_embd() && other.ubatch.has_embd())
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
+            (!ubatch.embd_row   == !other.ubatch.embd_row) &&
+            (!ubatch.attn_scope == !other.ubatch.attn_scope);
+
+        if (can_reuse_ubatch && ubatch.attn_scope) {
+            if (!ubatch.data || !other.ubatch.data) {
+                can_reuse_ubatch = false;
+            } else {
+                can_reuse_ubatch = std::memcmp(
+                        ubatch.attn_scope, other.ubatch.attn_scope,
+                        (size_t) ubatch.n_tokens * sizeof(int32_t)) == 0;
+            }
+        }
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -1644,6 +1656,18 @@ struct llm_graph_context {
             ggml_tensor * dense_2_b,
             ggml_tensor * dense_3) const;
 };
+
+// build TiDAR greedy Markov chain over step-major base logits {n_vocab, n_seq * n_steps}
+// inp_prev: {n_seq} I32 conditioning token for step 0
+// returns {n_seq, n_steps} I32 drafted token IDs (step-major)
+ggml_tensor * llm_build_tidar_markov_chain(
+        ggml_context * ctx0,
+        ggml_tensor  * base,
+        ggml_tensor  * w_m1,
+        ggml_tensor  * w_m2,
+        ggml_tensor  * inp_prev,
+            int32_t    n_seq,
+            int32_t    n_steps);
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);

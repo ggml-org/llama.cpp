@@ -1613,6 +1613,7 @@ class MODEL_TENSOR(IntEnum):
     ROUTER_FC1             = auto()
     ROUTER_FC2             = auto()
     ROUTER_OUT             = auto()
+    TIDAR_OUTPUT           = auto()
     # lfm2 audio
     A_ENC_NORM_CONV        = auto()
     A_ENC_LINEAR_POS       = auto()
@@ -2698,6 +2699,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ROUTER_FC1:                "blk.{bid}.ffn_router_fc1",
     MODEL_TENSOR.ROUTER_FC2:                "blk.{bid}.ffn_router_fc2",
     MODEL_TENSOR.ROUTER_OUT:                "blk.{bid}.ffn_router_out",
+    MODEL_TENSOR.TIDAR_OUTPUT:              "tidar_output",
     MODEL_TENSOR.D2T:                       "d2t",
     MODEL_TENSOR.ATTN_V_GATE:               "blk.{bid}.attn_v_gate",
     MODEL_TENSOR.ATTN_V_EXP:                "blk.{bid}.attn_v_exps",
@@ -6615,6 +6617,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_RES_SCALE_HS,
         MODEL_TENSOR.FFN_RESID_SCALE,
+        MODEL_TENSOR.TIDAR_OUTPUT,
+        MODEL_TENSOR.DSPARK_MARKOV_W1,
+        MODEL_TENSOR.DSPARK_MARKOV_W2,
     ],
     MODEL_ARCH.SMALLTHINKER: [
         MODEL_TENSOR.TOKEN_EMBD,

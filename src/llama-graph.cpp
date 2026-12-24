@@ -4577,9 +4577,9 @@ void llm_graph_context::build_conv_state_store(
     // [TAG_RECURRENT_ROLLBACK_SPLITS]
     // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
     //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
-    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
+    // a rollback of k tokens reads slot k (n == 0 writes the existing state back to slot 0)
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
-    const int64_t Kw = std::min(n, K);
+    const int64_t Kw = std::max<int64_t>(1, std::min(n, K));
 
     // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
     // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
@@ -5117,4 +5117,56 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
 
     return relative_bucket;
+}
+
+ggml_tensor * llm_build_tidar_markov_chain(
+        ggml_context * ctx0,
+        ggml_tensor  * base,
+        ggml_tensor  * w_m1,
+        ggml_tensor  * w_m2,
+        ggml_tensor  * inp_prev,
+            int32_t    n_seq,
+            int32_t    n_steps) {
+    const int64_t n_vocab = base->ne[0];
+    const int64_t n_rows  = (int64_t) n_seq * n_steps;
+    GGML_ASSERT(base->ne[1] == n_rows);
+    GGML_ASSERT(w_m1 != nullptr && w_m2 != nullptr && inp_prev != nullptr);
+
+    // shortlist top-k candidates from base logits so the Markov chain runs on k rows instead of n_vocab
+    const int64_t top_k = std::min<int64_t>(256, n_vocab);
+    const int64_t rank  = w_m2->ne[0];
+
+    ggml_tensor * topk_ids   = ggml_top_k(ctx0, base, top_k); // {top_k, n_rows}
+    ggml_tensor * topk_ids_f = ggml_cast(ctx0, topk_ids, GGML_TYPE_F32);
+    ggml_tensor * base_k     = ggml_reshape_2d(ctx0,
+            ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, base, 1, n_vocab, n_rows), topk_ids),
+            top_k, n_rows);
+    ggml_tensor * w2_k       = ggml_reshape_3d(ctx0,
+            ggml_get_rows(ctx0, w_m2, ggml_reshape_1d(ctx0, topk_ids, top_k * n_rows)),
+            rank, top_k, n_rows);
+
+    ggml_tensor * prev    = inp_prev;
+    ggml_tensor * out_ids = nullptr;
+    for (int32_t step = 0; step < n_steps; ++step) {
+        const size_t step_off = (size_t) step * (size_t) n_seq;
+
+        ggml_tensor * w1_prev = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w_m1, prev), rank, 1, n_seq);
+        ggml_tensor * w2_i    = ggml_view_3d(ctx0, w2_k, rank, top_k, n_seq,
+                w2_k->nb[1], w2_k->nb[2], step_off * w2_k->nb[2]);
+        ggml_tensor * bias    = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, w2_i, w1_prev), top_k, n_seq);
+        ggml_tensor * base_i  = ggml_view_2d(ctx0, base_k, top_k, n_seq,
+                base_k->nb[1], step_off * base_k->nb[1]);
+        ggml_tensor * col     = ggml_add(ctx0, base_i, bias);
+
+        ggml_tensor * best_k  = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, col), 1, n_seq);
+        ggml_tensor * ids_i   = ggml_view_3d(ctx0, topk_ids_f, 1, top_k, n_seq,
+                topk_ids_f->nb[0], topk_ids_f->nb[1], step_off * topk_ids_f->nb[1]);
+        ggml_tensor * tok_f   = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ids_i, best_k), n_seq);
+        prev = ggml_cast(ctx0, tok_f, GGML_TYPE_I32);
+
+        ggml_tensor * prev_2d = ggml_reshape_2d(ctx0, prev, n_seq, 1);
+        out_ids = out_ids ? ggml_concat(ctx0, out_ids, prev_2d, 1) : prev_2d;
+    }
+
+    return out_ids;
 }

@@ -599,12 +599,15 @@ bool llama_batch_allocr::init(
         }
 
         llama_pos cur_seq_pos[LLAMA_MAX_SEQ];
+        int32_t   cur_seq_scope[LLAMA_MAX_SEQ];
         for (uint32_t s = 0; s < n_seq_max; ++s) {
-            cur_seq_pos[s] = -1;
+            cur_seq_pos[s]   = -1;
+            cur_seq_scope[s] =  0;
         }
 
         for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            const llama_pos pos = batch.pos[i];
+            const llama_pos pos   = batch.pos[i];
+            const int32_t   scope = attn_scope.empty() ? 0 : attn_scope[i];
 
             for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
                 const llama_seq_id seq_id = batch.seq_id[i][s];
@@ -616,12 +619,14 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                // allow position reset when switching to a separate attention scope
+                if (scope == cur_seq_scope[seq_id] && pos < cur_seq_pos[seq_id]) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }
 
-                cur_seq_pos[seq_id] = pos;
+                cur_seq_pos[seq_id]   = pos;
+                cur_seq_scope[seq_id] = scope;
             }
         }
     }
@@ -774,6 +779,26 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
+    // scoped sequences (e.g. TiDAR draft/canvas) only batch with sequences of identical remaining scope pattern
+    auto remaining_scopes = [&](const seq_set_t & ss) {
+        std::vector<int32_t> scopes;
+        if (attn_scope.empty()) {
+            return scopes;
+        }
+        bool has_nz = false;
+        for (int32_t idx : seq_set_map[ss]) {
+            if (!used[idx]) {
+                scopes.push_back(attn_scope[idx]);
+                has_nz |= (attn_scope[idx] != 0);
+            }
+        }
+        if (!has_nz) {
+            scopes.clear();
+        }
+        return scopes;
+    };
+    std::vector<int32_t> ref_scopes;
+
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
         if (used[i]) {
@@ -793,6 +818,15 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         // accept only increasing sequence ids
         if (sequential) {
             add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+        }
+
+        if (add && !attn_scope.empty()) {
+            auto cur_scopes = remaining_scopes(seq_set[i]);
+            if (cur_seq_set.empty()) {
+                ref_scopes = std::move(cur_scopes);
+            } else if (cur_scopes != ref_scopes || (!ref_scopes.empty() && (cur_seq_set.size() + 1) * ref_scopes.size() > n_ubatch)) {
+                add = false;
+            }
         }
 
         if (add) {
@@ -1064,6 +1098,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_data.reserve(n_tokens);
 
     seq_set_t seq_set_unq;
+    bool has_ubatch_scope = false;
 
     for (size_t i = 0; i < idxs.size(); ++i) {
         if (use_token) {
@@ -1102,7 +1137,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->span_type[i] = span_type[idxs[i]];
         }
         if (!attn_scope.empty()) {
-            udata->attn_scope[i] = attn_scope[idxs[i]];
+            const int32_t sc = attn_scope[idxs[i]];
+            udata->attn_scope[i] = sc;
+            has_ubatch_scope = has_ubatch_scope || sc != 0;
         }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -1151,7 +1188,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
-        /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
+        /*.attn_scope   =*/ has_ubatch_scope ? udata->attn_scope.data() : nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -1575,7 +1612,7 @@ bool llama_batch_ext::set_span_type(int32_t span, int32_t type) {
 }
 
 bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
-    if (idx < 0 || idx >= (int32_t) tokens.size() || scope < 0) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || scope < LLAMA_ATTN_SCOPE_SPEC_BIDIR) {
         return false;
     }
     tokens[idx].attn_scope = scope;
