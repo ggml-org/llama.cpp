@@ -1122,6 +1122,13 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
+                    // vllm-d3 has the same projector as Qwen3-VL, only the text model tells them apart
+                    char decision_type[64];
+                    if (text_model && llama_model_meta_val_str(text_model, "qwen35.decision.type", decision_type, sizeof(decision_type)) >= 0
+                            && std::string(decision_type) == "vllm-d3") {
+                        models.v->hparams.video_max_frames       = 32;
+                        models.v->hparams.video_max_frame_tokens = 196; // 200704 pixels
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:

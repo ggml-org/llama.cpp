@@ -2035,7 +2035,7 @@ For lfm3-d1 and lfm3-d1-omni, the media are prepared as the reference does: an i
 
 For clef and cloudflare-clef-omni, the files are grouped by kind, as the models were trained: images, then audio clips, then videos. A video is rejected by cloudflare-clef-omni.
 
-vllm-d3 also reads videos (data URLs `data:video/...;base64,...`, in `videos`, `files` or as `video_url` parts of chat messages), placed after its images, as the reference does: 2 frames per second, at least 4 and at most 32 frames spread over the whole video, each frame kept at its stored size before it is resized to at most 200704 pixels. The limits are read from the multimodal projector (`video_max_frames`, `video_max_frame_tokens`): a projector converted without them samples up to 768 frames, as Qwen3-VL does. Video input needs a build with `MTMD_VIDEO` and `ffmpeg` in `PATH`. The frames of a video take many tokens (about 196 for every two frames at the largest size), they must fit in `--ubatch-size` with the rest of the prompt.
+vllm-d3 also reads videos (data URLs `data:video/...;base64,...`, in `videos`, `files` or as `video_url` parts of chat messages), placed after its images, as the reference does: 2 frames per second, at least 4 and at most 32 frames spread over the whole video, each frame kept at its stored size before it is resized to at most 200704 pixels. Video input needs a build with `MTMD_VIDEO` and `ffmpeg` in `PATH`. The frames of a video take many tokens (about 196 for every two frames at the largest size), they must fit in `--ubatch-size` with the rest of the prompt.
 
 *Response:*
 
