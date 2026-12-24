@@ -2044,7 +2044,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             const char * name = ggml_get_name(cur);
             tensors_by_name.emplace_back(name, cur);
-            if (!has_host_exps && is_host && strstr(name, "exps.") != nullptr) {
+            if (!has_host_exps && is_host && strstr(name, "exps.weight") != nullptr) {
                 has_host_exps = true;
             }
         }
