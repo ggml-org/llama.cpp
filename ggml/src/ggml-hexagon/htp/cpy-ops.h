@@ -50,7 +50,7 @@ struct htp_copy_transpose_params {
     uint32_t in_buf_size;
     uint32_t out_buf_size;
     uint32_t total_tiles;
-    uint8_t  elem_size;
+    uint32_t elem_size;
     uint8_t  packed;         // packed gather period in vectors (0 = unpacked, 1 = pow2, 2..8 = non-pow2)
     uint8_t  log2_m;         // log2(gather lanes per element)
     uint8_t  log2_r;         // log2(gcd(ne0, epv)) when packed, else log2(epv)
@@ -143,11 +143,44 @@ static inline void htp_copy_convert_solve_layout(
 
 #define HTP_COPY_TRANSPOSE_BLK_BYTES  (64 * 1024)
 #define HTP_COPY_TRANSPOSE_MAX_PERIOD 8
+#define HTP_COPY_TRANSPOSE_MAX_VEC_ES 4096
+
+static inline bool htp_copy_transpose_vec_layout_build(
+    struct htp_copy_transpose_params * tp, uint32_t blk_bytes, uint32_t max_heads, uint32_t pad) {
+    const uint32_t es = tp->elem_size;
+    if (es <= 128 || es > HTP_COPY_TRANSPOSE_MAX_VEC_ES || es % 128 || pad > 128 || pad % 128 ||
+        blk_bytes < 4 * es ||
+        tp->ne[0] < 2 || tp->ne[1] < 2) {
+        return false;
+    }
+
+    const uint32_t blkk = MIN(MIN(tp->ne[1], max_heads), (blk_bytes / 2 - pad) / es);
+    const uint32_t in_stride = blkk * es + pad;
+    if (blkk < 2) {
+        return false;
+    }
+    const uint32_t blk0 = MIN(tp->ne[0], blk_bytes / in_stride);
+    tp->blk0 = blk0;
+    tp->blkk = blkk;
+    tp->n0b = 1 + (tp->ne[0] - 1) / blk0;
+    tp->nkb = 1 + (tp->ne[1] - 1) / blkk;
+    tp->in_stride = in_stride;
+    tp->out_stride = blk0 * es;
+    tp->in_buf_size = blk0 * in_stride;
+    tp->out_buf_size = blkk * tp->out_stride;
+    tp->packed = tp->log2_m = tp->log2_r = 0;
+    return true;
+}
 
 static inline bool htp_copy_transpose_layout_build(struct htp_copy_transpose_params * tp, uint32_t blk_bytes) {
     const uint32_t ne0  = tp->ne[0];
     const uint32_t nek  = tp->ne[1];
     const uint32_t es   = tp->elem_size;
+    if (es > 128) {
+        // Longer head strips pay off for large transposes; keep contiguous input DMA for short ones.
+        const uint32_t cap = ne0 <= 512 ? 24 : es <= 256 ? 8 : 12;
+        return htp_copy_transpose_vec_layout_build(tp, blk_bytes, cap, 0);
+    }
     const uint32_t epv  = 128 / es;
 
     uint32_t blk0;
