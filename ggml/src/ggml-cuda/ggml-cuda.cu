@@ -792,19 +792,38 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 // must be granted explicitly here. With virtual devices, grant access
                 // on the backing *physical* devices (deduplicated, since several
                 // virtual devices can map to the same physical GPU).
+                // Pascal GPUs (sm_6x) have an 8-entry hardware peer_id table; always
+                // map the owning physical device first and cap peers at 8 on Pascal
+                // rigs to avoid cuMemSetAccess CUDA_ERROR_TOO_MANY_PEERS on >= 9 GPUs.
                 std::vector<CUmemAccessDesc> access_descs;
                 bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
                 const int device_count = ggml_cuda_info().device_count;
+                bool is_pascal_rig = false;
+                for (int id = 0; id < device_count; ++id) {
+                    const int cc = ggml_cuda_info().devices[id].cc;
+                    if (cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA) {
+                        is_pascal_rig = true;
+                        break;
+                    }
+                }
+                CUmemAccessDesc self_access = {};
+                self_access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                self_access.location.id = physical_device;
+                self_access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                access_descs.push_back(self_access);
+                physical_seen[physical_device] = true;
+                size_t peer_count = 0;
                 for (int id = 0; id < device_count; ++id) {
                     const int id_physical = ggml_cuda_get_physical_device(id);
-                    if (id_physical != physical_device) {
-                        int can_access_peer = 0;
-                        CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
-                        if (!can_access_peer) {
-                            continue;
-                        }
-                    }
                     if (physical_seen[id_physical]) {
+                        continue;
+                    }
+                    if (is_pascal_rig && peer_count >= 8) {
+                        break;
+                    }
+                    int can_access_peer = 0;
+                    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
+                    if (!can_access_peer) {
                         continue;
                     }
                     physical_seen[id_physical] = true;
@@ -813,6 +832,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.location.id = id_physical;
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
+                    ++peer_count;
                 }
                 CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
             } else {
