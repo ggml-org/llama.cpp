@@ -100,12 +100,26 @@ void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     compute_model_outputs();
 }
 
+// The nodes, their sources, and the tensors that these are views of.
+static std::vector<const ggml_tensor *> get_graph_tensors(const ggml_cgraph * cgraph) {
+    std::vector<const ggml_tensor *> tensors;
+    tensors.reserve(6 * cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        tensors.push_back(cgraph->nodes[i]);
+        for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+            for (const ggml_tensor * t = src; t != nullptr; t = t->op == GGML_OP_VIEW ? t->src[0] : t->view_src) {
+                tensors.push_back(t);
+            }
+        }
+    }
+    return tensors;
+}
+
 // llama keeps separate graphs for batches with and without outputs, so a cache hit can come from a
 // graph built in other memory. The decoder then still points at the old graph's tensors.
+// A graph built in the memory of an earlier one can have the same nodes and other inputs, so compare all tensors.
 bool GgmlOvDecoder::is_bound_to(const ggml_cgraph * cgraph) const {
-    return m_cgraph == cgraph && cgraph->n_nodes > 0 && m_node_info_list.size() == (size_t) cgraph->n_nodes &&
-           m_node_info_list.front().node == cgraph->nodes[0] &&
-           m_node_info_list.back().node == cgraph->nodes[cgraph->n_nodes - 1];
+    return m_cgraph == cgraph && m_graph_tensors == get_graph_tensors(cgraph);
 }
 
 GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::shared_ptr<ov::Node>> & model_weights) {
@@ -478,6 +492,7 @@ static std::string get_tensor_graph_input_ov_name(const GgmlOvDecoder * decoder,
 }
 
 void GgmlOvDecoder::set_input_output() {
+    m_graph_tensors = get_graph_tensors(m_cgraph);
     m_moe_tiled_replaced.clear();
     m_has_moe_block = false;
     for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {

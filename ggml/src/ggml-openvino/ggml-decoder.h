@@ -904,6 +904,8 @@ private:
     void validate_cgraph() const;
 
     ggml_cgraph * m_cgraph = nullptr;
+    // the tensors of m_cgraph that this decoder points at, for is_bound_to()
+    std::vector<const ggml_tensor *> m_graph_tensors;
     // static decoders only: the first node of m_cgraph that has a tensor as a source
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
     void build_first_user();
