@@ -1440,7 +1440,15 @@ struct llama_moe_cache::impl {
                 has_unalloc = true;
             }
         }
-        probed.clear(); // free unused before allocating
+        if (!probed.empty()) {
+            size_t unused_bytes = 0;
+            for (const auto & buf : probed) {
+                unused_bytes += ggml_backend_buffer_get_size(buf.get());
+            }
+            LLAMA_LOG_WARN("%s: %s: %zu probe buffer(s) (%.2f MiB) were not reused\n", __func__,
+                ggml_backend_dev_name(ggml_backend_buft_get_device(d.buft)), probed.size(), unused_bytes/1024.0/1024.0);
+            probed.clear(); // free unused before allocating
+        }
 
         if (has_unalloc) {
             d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache"));
