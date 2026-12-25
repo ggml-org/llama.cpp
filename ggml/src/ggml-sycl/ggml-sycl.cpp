@@ -95,6 +95,7 @@
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
+#include "ggml-sycl/inkling2.hpp"
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -114,6 +115,8 @@ int g_ggml_sycl_fa_dpas = 1;
 int g_ggml_sycl_lightning_indexer = 0;
 int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
 int g_ggml_sycl_lightning_indexer_xmx_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+int g_ggml_sycl_fa_dpas_f16_kv = 0;
+int g_ggml_sycl_fa_dpas_q8_0_retile = 0;
 int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
@@ -460,6 +463,23 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_lightning_indexer = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER", 0);
         g_ggml_sycl_lightning_indexer_xmx_types = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES", GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT);
         g_ggml_sycl_lightning_indexer_xmx_shapes = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
+        g_ggml_sycl_fa_dpas_f16_kv = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_KV", 0);
+        if (g_ggml_sycl_fa_dpas_f16_kv != 0 && g_ggml_sycl_fa_dpas_f16_kv != 1) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_F16_KV=%d: unsupported, disabling (supported: 0, 1)\n",
+                          g_ggml_sycl_fa_dpas_f16_kv);
+            g_ggml_sycl_fa_dpas_f16_kv = 0;
+        }
+        g_ggml_sycl_fa_dpas_q8_0_retile = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_Q8_0_RETILE", 0);
+        if (g_ggml_sycl_fa_dpas_q8_0_retile != 0 && g_ggml_sycl_fa_dpas_q8_0_retile != 1) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_Q8_0_RETILE=%d: unsupported, disabling (supported: 0, 1)\n",
+                          g_ggml_sycl_fa_dpas_q8_0_retile);
+            g_ggml_sycl_fa_dpas_q8_0_retile = 0;
+        }
+        if (!g_ggml_sycl_fa_dpas) {
+            // the F16-KV / q8_0-retile arms apply only when the DPAS path is active
+            g_ggml_sycl_fa_dpas_f16_kv = 0;
+            g_ggml_sycl_fa_dpas_q8_0_retile = 0;
+        }
         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
@@ -607,6 +627,8 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_types);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_shapes);
+        GGML_LOG_INFO("  GGML_SYCL_FA_DPAS_F16_KV: %d\n", g_ggml_sycl_fa_dpas_f16_kv);
+        GGML_LOG_INFO("  GGML_SYCL_FA_DPAS_Q8_0_RETILE: %d\n", g_ggml_sycl_fa_dpas_q8_0_retile);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_FAST: %d\n", g_ggml_sycl_enable_commu_fast);
@@ -7480,6 +7502,9 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 
     const ggml_backend_buffer_type_t device_buft = ggml_backend_sycl_buffer_type(ctx->device);
 
+    // the last node of a fused Inkling 2 depth mix, which runs its OUT_PROD in a SYCL kernel instead of oneMKL
+    int depth_mix_end = -1;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
@@ -7500,6 +7525,15 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
             opt_for_reorder_id(ctx, node->src[0]);
+        }
+
+        if (g_ggml_sycl_enable_fusion && i > depth_mix_end) {
+            if (const int n = ggml_sycl_inkling2_depth_mix_nodes(cgraph, i)) {
+                depth_mix_end = i + n - 1;
+            }
+        }
+        if (i <= depth_mix_end) {
+            continue;
         }
 
         switch (node_op) {

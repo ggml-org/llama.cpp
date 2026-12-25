@@ -1305,7 +1305,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
 
         // may apply exp_probs_b_vl is input is from mtmd
         ASSERT_EMBD_OR_TOKEN(ubatch);
-        const bool is_media = ubatch.embd != nullptr;
+        const bool is_media = ubatch.has_embd();
         if (is_media) {
             if (layer.ffn_exp_probs_b_vl) {
                 exp_probs_b = layer.ffn_exp_probs_b_vl;

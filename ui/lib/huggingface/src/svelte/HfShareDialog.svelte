@@ -46,6 +46,8 @@
 		buildTrace: (scope: string, includeAttachments: boolean) => Promise<HfTraceFile>;
 		onShared?: (url: string) => void;
 		onCopyLink: (url: string) => void;
+		/** The app's own way to sign out, when more than the account is signed out. */
+		onSignOut?: () => void;
 		/** The app's own view of a shared scope's messages, shown once it is shared. */
 		sharedMessages?: Snippet<[string]>;
 		/**
@@ -61,6 +63,7 @@
 		initialScope,
 		onCopyLink,
 		onShared,
+		onSignOut,
 		open = $bindable(),
 		scopes,
 		sharedMessages,
@@ -268,7 +271,7 @@
 		{:else}
 			<form class="contents" onsubmit={handleShare}>
 				<div class="flex flex-col gap-4">
-					<HfAccountPanel {account} disabled={isSharing} />
+					<HfAccountPanel {account} disabled={isSharing} {onSignOut} />
 
 					{#if account.isReadOnly && signIn}
 						{@render signIn()}

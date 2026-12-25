@@ -2,8 +2,8 @@
  * huggingFace - the Hugging Face account Llama Chat is signed in with
  *
  * The account, its sign-in and the upload of a trace live in @ggml-org/llama-huggingface;
- * this file says who the app is. One sign-in serves sharing and the Hub's MCP server: it starts
- * in the share dialog or on that server's card, and either shows the account once there is one.
+ * this file says who the app is. The sign-in is in the share dialog, and the Hub's MCP server uses
+ * it too when it has no sign-in of its own.
  */
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
@@ -37,6 +37,27 @@ export const huggingFace = new HfAccount({
 	shareScope: HUGGING_FACE_SHARE_SCOPE,
 	storagePrefix: STORAGE_APP_NAME
 });
+
+let signOutListeners: (() => Promise<void>)[] = [];
+
+/**
+ * Hear the user sign out of Hugging Face, to end what else is signed in with it. Returns the
+ * function that stops. An account signed out because the Hub refused its token is not heard.
+ */
+export function onHuggingFaceSignOut(listener: () => Promise<void>): () => void {
+	signOutListeners.push(listener);
+
+	return () => {
+		signOutListeners = signOutListeners.filter((other) => other !== listener);
+	};
+}
+
+/** Signs out of Hugging Face as a whole: the account, and what listens for it. */
+export async function signOutOfHuggingFace(): Promise<void> {
+	huggingFace.signOut();
+
+	await Promise.all(signOutListeners.map((listener) => listener()));
+}
 
 /** Whether the Search Hugging Face models setting is on. */
 export function isHuggingFaceModelSearchOn(): boolean {

@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -34,6 +35,7 @@ struct llama_cparams {
     float yarn_beta_slow;
 
     bool embeddings;
+    bool embeddings_input_dev;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
@@ -48,6 +50,8 @@ struct llama_cparams {
     bool auto_ftkm;
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
+    bool fused_out_prod;     // weighted sums as an outer product instead of a transposed copy and mul_mat
+    bool auto_fop;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool no_perf;
@@ -60,6 +64,8 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+
+    std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host

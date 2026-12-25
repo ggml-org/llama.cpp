@@ -1,0 +1,21 @@
+{
+    "schema_version": 1,
+    "hexagon": {
+        "sdk_repository": "snapdragon-toolchain/hexagon-sdk",
+        "sdk_version": "6.7.0.0",
+        "sdk_builds": ["6.7.0.1"],
+        "tools_version": "21.0.04"
+    },
+    "targets": {
+        "android": {
+            "image": "ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf",
+            "ndk_major": 29
+        },
+        "linux": {
+            "image": "ghcr.io/snapdragon-toolchain/arm64-linux:v0.8@sha256:1cd251b4a1b1b62bafd52857b948daf3d41064934adbd01ab9fa6f0760d69456"
+        },
+        "windows": {
+            "native": true
+        }
+    }
+}

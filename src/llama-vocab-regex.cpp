@@ -18,13 +18,13 @@ uint32_t cats_from_cpt(uint32_t cpt) {
 
     uint32_t res = 0;
     if (flags.is_number)      { res |= CAT_N; }
-    if (flags.is_letter)      { res |= flags.is_uppercase ? CAT_LU : flags.is_lowercase ? CAT_LL : CAT_LO; }
+    if (flags.is_letter)      { res |= flags.is_uppercase ? CAT_LU : flags.is_lowercase ? CAT_LL : flags.is_titlecase ? CAT_LT : CAT_LO; }
     if (flags.is_accent_mark) { res |= CAT_M; }
     if (flags.is_punctuation) { res |= CAT_P; }
     if (flags.is_symbol)      { res |= CAT_S; }
     if (flags.is_whitespace)  { res |= CAT_SPACE; }
-    if ('0' <= cpt && cpt <= '9') { res |= CAT_DIGIT; }
-    if ((res & (CAT_LU | CAT_LL | CAT_LO | CAT_M | CAT_N)) || cpt == '_') { res |= CAT_WORD; }
+    if (flags.is_decimal)     { res |= CAT_DIGIT; }
+    if (flags.is_letter || flags.is_accent_mark || flags.is_number || cpt == '_') { res |= CAT_WORD; }
     if (unicode_cpt_is_han(cpt)) { res |= CAT_HAN; }
     return res;
 }
@@ -141,10 +141,10 @@ cset none_of(std::initializer_list<cset> sets) {
     return ~any_of(sets);
 }
 
-const cset L     = cats(CAT_LU | CAT_LL | CAT_LO);
+const cset L     = cats(CAT_LU | CAT_LL | CAT_LT | CAT_LO);
 const cset Lu    = cats(CAT_LU);
 const cset Ll    = cats(CAT_LL);
-const cset Lt    = cats(CAT_LO);
+const cset Lt    = cats(CAT_LT);
 const cset Lm    = cats(CAT_LO);
 const cset Lo    = cats(CAT_LO);
 const cset M     = cats(CAT_M);
