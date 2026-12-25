@@ -340,6 +340,7 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
     append(graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
         visit(graph->nodes[i]);
+        append(decoder.is_flat_kv_heads_read(graph->nodes[i]));  // depends on the kind of the buffer
     }
     append(graph->n_leafs);
     for (int i = 0; i < graph->n_leafs; ++i) {

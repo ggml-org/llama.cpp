@@ -559,6 +559,12 @@ void GgmlOvDecoder::set_input_output() {
     find_flat_kv_rows();
 }
 
+// Only host-readable buffers of the OpenVINO buffer type: the backend counts every write into them, but host code can write into a host buffer directly.
+bool GgmlOvDecoder::can_keep_kv_heads(const ggml_tensor * buf) {
+    return buf->buffer != nullptr && ggml_backend_buft_is_openvino(buf->buffer->buft) &&
+           !ggml_openvino_buffer_is_remote(buf);
+}
+
 // Finds the flat KV buffers of whisper.cpp that this graph can read and write by rows (see "Whisper KV cache" in dev_doc/README.md). A buffer that the graph touches in any other way keeps the whole-buffer translation.
 // The rows are named by node index, because the tensor names of the first graph after the buffer is allocated differ from the later ones.
 void GgmlOvDecoder::find_flat_kv_rows() {
@@ -588,11 +594,15 @@ void GgmlOvDecoder::find_flat_kv_rows() {
     std::map<const ggml_tensor *, int> writes;  // CPY -> its index
     std::set<const ggml_tensor *> write_views;
     std::set<const ggml_tensor *> bufs;
+    std::set<const ggml_tensor *> graph_views;  // a part of a split graph can have an attention without its views
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         const ggml_tensor * node = m_cgraph->nodes[i];
-        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        if (node->op == GGML_OP_VIEW) {
+            graph_views.insert(node);
+        } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
             const int op_case = compute_op_case(node);
             if ((op_case == 1 || op_case == 2) && is_rows_view(node->src[1]) && is_rows_view(node->src[2]) &&
+                graph_views.count(node->src[1]) != 0 && graph_views.count(node->src[2]) != 0 &&
                 node->src[1] != node->src[2] && reads.count(node->src[1]) == 0 && reads.count(node->src[2]) == 0) {
                 reads[node->src[1]] = i;
                 reads[node->src[2]] = i;
@@ -697,6 +707,11 @@ void GgmlOvDecoder::find_flat_kv_rows() {
                 if (bufs.count(src) != 0 && !(j == 0 && (is_read || is_write_view))) {
                     drop(src);
                 }
+                // any other view of the buffer, also one that is not a node of this graph
+                if (src->view_src != nullptr && bufs.count(src->view_src) != 0 && reads.count(src) == 0 &&
+                    write_views.count(src) == 0) {
+                    drop(src->view_src);
+                }
                 // a read view feeds its attention only, a write view its CPY only
                 if (reads.count(src) != 0 && !(reads.at(src) == i && (j == 1 || j == 2))) {
                     drop(src->view_src);
@@ -738,15 +753,13 @@ void GgmlOvDecoder::find_flat_kv_rows() {
     }
 
     // An attention whose K and V the graph does not write (whisper's cross attention in the decoder) reads them in attention layout. The rows are the same for every token of an audio window, so the backend transposes them once into a copy, not in every call.
-    // Only for host-readable buffers of the OpenVINO buffer type: the backend counts every write into them, but host code can write into a host buffer directly.
-    std::set<ggml_backend_buffer_t> written;
+    std::set<const ggml_tensor *> written;
     for (const auto & write : m_flat_kv_writes) {
-        written.insert(write.first->src[1]->view_src->buffer);
+        written.insert(write.first->src[1]->view_src);
     }
     auto read_only = [&](const ggml_tensor * view) {
-        const ggml_tensor * buf = view->view_src;
-        return m_flat_kv_reads.count(view) != 0 && buf->buffer != nullptr && written.count(buf->buffer) == 0 &&
-               ggml_backend_buft_is_openvino(buf->buffer->buft) && !ggml_openvino_buffer_is_remote(buf);
+        return m_flat_kv_reads.count(view) != 0 && written.count(view->view_src) == 0 &&
+               can_keep_kv_heads(view->view_src);
     };
     for (const auto & read : reads) {
         const ggml_tensor * attn = m_cgraph->nodes[read.second];

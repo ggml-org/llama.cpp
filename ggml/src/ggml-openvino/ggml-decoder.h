@@ -447,6 +447,9 @@ public:
     // True if such a view is read in attention layout instead, [1, n_head, rows, head_size]: the graph does not write its buffer, so the model input is the copy that the backend keeps in that layout (ggml_openvino_kv_heads_tensor).
     bool is_flat_kv_heads_read(const ggml_tensor * view) const { return m_flat_kv_heads.count(view) != 0; }
 
+    // Can the backend keep a copy of the rows of this flat KV buffer in attention layout?
+    static bool can_keep_kv_heads(const ggml_tensor * buf);
+
     // True if the node is a CPY that writes new rows into whisper's flat KV buffer (see find_flat_kv_rows). The model output is then these rows alone, bound over the rows of the buffer.
     bool is_flat_kv_write(const ggml_tensor * node) const { return m_flat_kv_writes.count(node) != 0; }
 
