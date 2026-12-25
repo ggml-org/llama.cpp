@@ -18736,14 +18736,14 @@ static int32_t find_first_set(uint32_t x) {
 // Command buffer reuse. The first computation of a graph is recorded normally and the second one is captured.
 // Later computations replay the capture while the graph's nodes stay the same.
 
-// The perf logger, serialized submissions, result checking and fusion statistics need every graph to be recorded.
+// The perf logger, serialized submissions, the pending work limit, result checking and fusion statistics need every graph to be recorded.
 static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
 #ifdef GGML_VULKAN_CHECK_RESULTS
     GGML_UNUSED(ctx);
     return false;
 #else
     static const bool disabled = getenv("GGML_VK_DISABLE_GRAPH_REPLAY") != nullptr;
-    return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
+    return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions && !ctx->device->limit_pending_work &&
            !ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed);
 #endif
 }
