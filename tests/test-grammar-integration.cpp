@@ -1511,6 +1511,42 @@ static void test_json_schema() {
         }
     );
 
+    test_schema(
+        "optional literal star property",
+        R"""({
+            "type": "object",
+            "properties": {"*": {"type": "integer"}},
+            "additionalProperties": false
+        })""",
+        {
+            R"""({})""",
+            R"""({"*": 1})""",
+        },
+        {
+            R"""({"*": 1, "*": 2})""",
+            R"""({"a": 1})""",
+        }
+    );
+
+    test_schema(
+        "literal star property with additional properties",
+        R"""({
+            "type": "object",
+            "properties": {"*": {"type": "integer"}},
+            "required": ["*"],
+            "additionalProperties": {"type": "string"}
+        })""",
+        {
+            R"""({"*": 1})""",
+            R"""({"*": 1, "a": "x", "b": "y"})""",
+        },
+        {
+            R"""({"a": "x"})""",
+            R"""({"*": "x"})""",
+            R"""({"*": 1, "a": 2})""",
+        }
+    );
+
     // Properties (from: https://json-schema.org/understanding-json-schema/reference/object#properties)
     test_schema(
         "object properties, additionalProperties: true",
