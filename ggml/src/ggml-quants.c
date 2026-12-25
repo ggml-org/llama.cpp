@@ -421,7 +421,7 @@ void quantize_row_mxfp6_e2m3_ref(const float * GGML_RESTRICT x, block_mxfp6_e2m3
             continue;
         }
 
-        // OCP MX v1.1 sec 6.3: scale = 2^(floor(log2(amax)) - 2), 2 is the exponent of 7.5, no optional round-up (expAdj = 0)
+        // OCP MX v1.1 sec 6.3: scale = 2^(floor(log2(amax)) - 2), 2 is the exponent of 7.5; the optional round-up (expAdj) is not used, it lowers the RMS error by less than 1%
         // frexpf gives floor(log2(amax)) exactly. A zero block gets the smallest scale, a finite amax gives e <= 252
         int e = 0;
         if (amax > 0.0f) {

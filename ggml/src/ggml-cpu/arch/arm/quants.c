@@ -828,15 +828,15 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, con
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
     const int8x16x4_t values = vld1q_s8_x4(kvalues_mxfp6_e2m3);
-    // each 32-bit lane gets one 3-byte group (4 codes)
-    static const uint8_t idx_lo[16] = {  0,  1,  2, 255,  3,  4,  5, 255,  6,  7,  8, 255,  9, 10, 11, 255 };
-    static const uint8_t idx_hi[16] = { 12, 13, 14, 255, 15, 16, 17, 255, 18, 19, 20, 255, 21, 22, 23, 255 };
+    // each 16-bit lane gets the 2 bytes that hold 2 codes, 4 bits too high in the odd lanes
+    static const uint8_t idx_lo[16] = {  0,  1,  1,  2,  3,  4,  4,  5,  6,  7,  7,  8,  9, 10, 10, 11 };
+    static const uint8_t idx_hi[16] = { 12, 13, 13, 14, 15, 16, 16, 17, 18, 19, 19, 20, 21, 22, 22, 23 };
+    static const int16_t shifts[8]  = { 0, -4, 0, -4, 0, -4, 0, -4 };
     const uint8x16_t ilo = vld1q_u8(idx_lo);
     const uint8x16_t ihi = vld1q_u8(idx_hi);
-    const uint32x4_t m0  = vdupq_n_u32(0x0000003F);
-    const uint32x4_t m1  = vdupq_n_u32(0x00003F00);
-    const uint32x4_t m2  = vdupq_n_u32(0x003F0000);
-    const uint32x4_t m3  = vdupq_n_u32(0x3F000000);
+    const int16x8_t  sh  = vld1q_s16(shifts);
+    const uint16x8_t m0  = vdupq_n_u16(0x003F);
+    const uint16x8_t m1  = vdupq_n_u16(0x3F00);
 
     float sumf = 0;
     for (int ib = 0; ib < nb; ++ib) {
@@ -847,10 +847,9 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, con
         // one code per byte, then the int8 values
         int8x16_t q6[2];
         for (int h = 0; h < 2; ++h) {
-            const uint32x4_t t = vreinterpretq_u32_u8(vqtbl2q_u8(raw, h == 0 ? ilo : ihi));
-            const uint32x4_t c = vorrq_u32(vorrq_u32(vandq_u32(t, m0), vandq_u32(vshlq_n_u32(t, 2), m1)),
-                                           vorrq_u32(vandq_u32(vshlq_n_u32(t, 4), m2), vandq_u32(vshlq_n_u32(t, 6), m3)));
-            q6[h] = vqtbl4q_s8(values, vreinterpretq_u8_u32(c));
+            const uint16x8_t u = vshlq_u16(vreinterpretq_u16_u8(vqtbl2q_u8(raw, h == 0 ? ilo : ihi)), sh);
+            const uint16x8_t c = vorrq_u16(vandq_u16(u, m0), vandq_u16(vshlq_n_u16(u, 2), m1));
+            q6[h] = vqtbl4q_s8(values, vreinterpretq_u8_u16(c));
         }
 
         const int32x4_t p = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q6[0], vld1q_s8(y[ib].qs)), q6[1], vld1q_s8(y[ib].qs + 16));
