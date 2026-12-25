@@ -1023,20 +1023,15 @@ shared int8_t kvalues_mxfp4[16];
 
 #if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
 // Cover all scale bytes accepted by ggml_validate_row_data.
-// ue4m3_to_fp32_build() masks the exponent and mantissa, but checks the full byte for 0 and 0x7F.
+// ue4m3_to_fp32_build() masks the exponent and mantissa, but checks the full byte for 0x7F.
 shared float ue4m3_fp32_lut[256];
 
 float ue4m3_to_fp32_build(uint u) {
-    if (u == 0u || u == 127u) {
-        return 0.0;
-    }
-    const uint exp = (u >> 3) & 15u;
-    const uint man = u & 7u;
-    if (exp == 0u) {
-        return float(man) * (1.0 / 512.0);
-    }
-    const uint bits = (exp + 120u) << 23 | (man << 20);
-    return uintBitsToFloat(bits);
+    // Without branches. The codes below 8 are subnormal: they get an implicit 1 here, which is 1/64, and it is subtracted again.
+    const uint code = u & 127u;
+    const bool subnormal = code < 8u;
+    const float value = uintBitsToFloat((code << 20) + ((subnormal ? 121u : 120u) << 23)) - (subnormal ? 1.0 / 64.0 : 0.0);
+    return u == 127u ? 0.0 : value;
 }
 #endif
 

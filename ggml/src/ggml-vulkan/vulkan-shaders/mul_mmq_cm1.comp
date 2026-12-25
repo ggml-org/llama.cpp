@@ -17,12 +17,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
-#include "types.glsl"
 #ifndef MUL_MAT_ID
 #include "mul_mm_schedule.glsl"
 #endif
 
-#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
+#define KVALUES_IQ4NL_I8
+#include "int8_decode.glsl"
+
+#if defined(SCALES16)
 #define KSCALES 2
 #else
 #define KSCALES 1
@@ -30,10 +32,6 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
-#if defined(A_TYPE_PACKED16)
-layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
-#endif
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
@@ -119,10 +117,6 @@ const uint KS_STRIDE_B = XE2 ? BN * (BK / 4) : BK / 4;
 
 #include "mul_weight_scale.glsl"
 
-#if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
-#define HAS_MIN
-#endif
-
 shared uint32_t buf_a_qs[BM * QSIZE];
 #ifdef HAS_MIN
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
@@ -155,15 +149,7 @@ uint min_slot;
 bool min_clear;
 #endif
 
-#if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
-shared int8_t cm1_kvalues[16];
-#endif
-
-#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4)
 #define LOAD_VEC_A 8
-#else
-#define LOAD_VEC_A (4 * QUANT_R)
-#endif
 #define LOAD_VEC_B 16
 
 const uint CM_ELEMS = (TM * TN) / WARP;
@@ -210,26 +196,8 @@ void main() {
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
 #endif
-#if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_iq4nl_const[gl_LocalInvocationIndex];
-    }
-    barrier();
-#elif defined(DATA_A_MXFP4)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_mxfp4_const[gl_LocalInvocationIndex];
-    }
-    barrier();
-#elif defined(DATA_A_NVFP4)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_mxfp4_const[gl_LocalInvocationIndex];
-    }
-#if !defined(USE_OCP_FP4)
-    for (uint i = gl_LocalInvocationIndex; i < 256u; i += BLOCK_SIZE) {
-        ue4m3_fp32_lut[i] = ue4m3_to_fp32_build(i);
-    }
-#endif
-    barrier();
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
 #endif
 
     const uint blocks_m = (p.M + BM - 1) / BM;
