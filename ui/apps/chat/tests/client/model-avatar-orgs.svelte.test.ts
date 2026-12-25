@@ -3,11 +3,14 @@
 // caller that names one flag keeps control of what the avatar shows.
 
 import { activateMcp } from '../helpers/mcp';
+import ModelsSelectorListWrapper from './components/ModelsSelectorListWrapper.svelte';
 import ModelAvatar from '#lib/components/app/models/ModelAvatar.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { HuggingFaceService } from '#lib/services/index.ts';
+import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/models.js';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
 // the base-model tag resolves the base org without a Hub lookup
@@ -68,4 +71,49 @@ describe('model avatar orgs', () => {
 
 		expect(avatars(screen.container)).toBe(1);
 	});
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+it('keeps the quantizer badge mounted when a model option is refreshed', async () => {
+	vi.spyOn(HuggingFaceService, 'getBaseModel').mockResolvedValue({ name: 'Qwen3-8B', org: 'Qwen' });
+	const model = { ...option, tags: [] };
+	const screen = render(ModelAvatar, { option: model });
+	const badge = () => screen.container.querySelector('[title="org"]');
+
+	await expect.poll(badge).toBeTruthy();
+	const original = badge();
+
+	await screen.rerender({ option: { ...model } });
+	expect(badge()).toBe(original);
+
+	await screen.rerender({ option: { ...model, model: 'other/Qwen3-8B-GGUF:Q8_0' } });
+	await expect.poll(() => screen.container.querySelector('[title="other"]')).toBeTruthy();
+});
+
+it('keeps the quantizer badge mounted as the download advances', async () => {
+	vi.spyOn(HuggingFaceService, 'getBaseModel').mockResolvedValue({ name: 'Qwen3-8B', org: 'Qwen' });
+	let downloadedBytes = $state(10);
+
+	vi.spyOn(modelsStore.status, 'getDownloadEntries').mockImplementation(() => [
+		{
+			isPaused: false,
+			progress: { downloadedBytes, files: {}, totalBytes: 100 },
+			repoWithTag: option.model
+		}
+	]);
+	const screen = render(ModelsSelectorListWrapper, {
+		currentModel: null,
+		groups: { available: [] }
+	});
+	const badge = () => screen.container.querySelector('[title="org"]');
+
+	await expect.poll(badge).toBeTruthy();
+	const original = badge();
+
+	downloadedBytes = 20;
+	await expect.element(screen.getByText('20%')).toBeVisible();
+	expect(badge()).toBe(original);
 });

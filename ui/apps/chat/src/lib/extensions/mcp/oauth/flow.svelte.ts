@@ -10,7 +10,9 @@
  * BroadcastChannel to every tab of the app.
  */
 
+import { HF_OAUTH_SCOPE_SEPARATOR, isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import type { MCPServerConfig } from '@ggml-org/llama-mcp';
+import { HUGGING_FACE_SCOPES } from '#lib/constants/index.ts';
 import {
 	findMcpSignInOffer,
 	MCP_OAUTH_CALLBACK_PARAM,
@@ -59,6 +61,14 @@ export interface McpOAuthCallbackOutcome {
 	/** The window was a sign-in popup: it is done and can close. */
 	closeWindow: boolean;
 	result: McpOAuthResult | null;
+}
+
+/**
+ * The scopes a sign-in asks for, where the app knows them: without any, it asks for all the
+ * server lists, and the Hub lists write access to every repository, jobs and endpoints.
+ */
+function scopeFor(url: string): string | undefined {
+	return isHuggingFaceMcpUrl(url) ? HUGGING_FACE_SCOPES.join(HF_OAUTH_SCOPE_SEPARATOR) : undefined;
 }
 
 /** A plain sentence for an OAuth error code the authorization page sent back. */
@@ -278,6 +288,7 @@ class McpOAuthFlow {
 			const { auth } = await MCPService.loadSdk();
 			const outcome = await auth(provider, {
 				fetchFn: mcpOAuthFetch(useProxy),
+				scope: scopeFor(server.url),
 				serverUrl: server.url
 			});
 

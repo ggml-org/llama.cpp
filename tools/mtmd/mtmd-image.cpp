@@ -962,8 +962,23 @@ mtmd_image_size mtmd_image_preprocessor_qwen3vl::smart_resize(int width, int hei
 
 bool mtmd_image_preprocessor_qwen3vl::get_video_frame_size(int n_frames, int width, int height, mtmd_image_size & out) const {
     // Qwen3VLVideoProcessor (and Lfm3VlVideoProcessor) size: shortest_edge 4096, longest_edge 25165824, temporal_patch_size 2
-    out = smart_resize(width, height, hparams.patch_size * hparams.n_merge, 4096, 25165824, n_frames, 2);
+    const int     factor      = hparams.patch_size * hparams.n_merge;
+    const int64_t min_pixels  = 4096;
+    if (hparams.video_max_frame_tokens <= 0) {
+        out = smart_resize(width, height, factor, min_pixels, 25165824, n_frames, 2);
+        return true;
+    }
+    // cap_pixels_per_frame of Qwen3VLVideoProcessor: an even frame count shares max_frames * frame_cap pixels, each frame at most frame_cap
+    const int     n          = n_frames + n_frames % 2;
+    const int64_t frame_cap  = (int64_t) hparams.video_max_frame_tokens * factor * factor;
+    const int64_t longest    = hparams.video_max_frames > 0 ? frame_cap * hparams.video_max_frames : 25165824;
+    const int64_t per_frame  = std::max(std::min(frame_cap, longest / n), (int64_t) (min_pixels * 1.05));
+    out = smart_resize(width, height, factor, min_pixels, per_frame * n, n, 2);
     return true;
+}
+
+int mtmd_image_preprocessor_qwen3vl::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::preprocess_video_frame(const mtmd_image_u8 & img) const {
@@ -2236,6 +2251,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);
     return output;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const mtmd_image_u8 & img) const {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
+    const int max_tokens = hparams.video_max_frame_tokens;
+
+    const mtmd_image_size original_size = img.get_size();
+    const mtmd_image_size target_size   = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+
+    mtmd_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 //

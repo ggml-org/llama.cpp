@@ -59,6 +59,38 @@ void ggml_cl_conv_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     const cl_int d1 = dst->op_params[7];
     const cl_int d2 = dst->op_params[8];
 
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+    const bool gmem_offsets_aligned =
+        offset0 % backend_ctx->alignment == 0 &&
+        offset1 % backend_ctx->alignment == 0 &&
+        offsetd % backend_ctx->alignment == 0;
+    const size_t gmem_hash = gmem_offsets_aligned && backend_ctx->adreno_use_bin_kernels && backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? Conv3D_GMEM::get_hash(backend_ctx->device, dst) : 0;
+    if (gmem_hash != 0) {
+        auto it = backend_ctx->conv3d_gmem_cache.find(gmem_hash);
+        if (it == backend_ctx->conv3d_gmem_cache.end()) {
+            const std::string name = Conv3D_GMEM::program_name(dst);
+            auto program_it = backend_ctx->conv3d_gmem_programs.find(name);
+            if (program_it == backend_ctx->conv3d_gmem_programs.end()) {
+                size_t bin_size = 0;
+                const auto * binary = (const char *) backend_ctx->get_adreno_bin_kernel(name, &bin_size);
+                cl_program program = binary && bin_size ? build_program_from_binary(backend_ctx->context, backend_ctx->device, binary, "", bin_size, false) : nullptr;
+                program_it = backend_ctx->conv3d_gmem_programs.emplace(name, program).first;
+            }
+            Conv3D_GMEM * conv = program_it->second ? Conv3D_GMEM::create(backend_ctx->context, backend_ctx->device, backend_ctx->queue, program_it->second, backend_ctx->profiling_info, dst) : nullptr;
+            it = backend_ctx->conv3d_gmem_cache.emplace(gmem_hash, conv).first;
+        }
+        if (it->second) {
+            it->second->enqueue(
+                extra0->data_device, offset0, extra1->data_device, offset1, extrad->data_device, offsetd,
+                OD, OH, OW,
+                ID, H, W,
+                (cl_uint) s0, (cl_uint) d0,
+                (cl_uint) p0, (cl_uint) p1, (cl_uint) p2, dst);
+            return;
+        }
+    }
+#endif
+
     const cl_ulong cl_nb00 = nb00/ggml_type_size(src0->type);
     const cl_ulong cl_nb01 = nb01/ggml_type_size(src0->type);
     const cl_ulong cl_nb02 = nb02/ggml_type_size(src0->type);

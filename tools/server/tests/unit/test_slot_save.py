@@ -195,6 +195,10 @@ def test_slot_erase():
     assert match_regex("(Whiskers|Flana)+", res.body["content"])
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
+    # out-of-range id is rejected, not wrapped
+    res = server.make_request("POST", f"/slots/{server.n_slots}?action=erase")
+    assert res.status_code == 400
+
     # erase slot 1
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
