@@ -79,12 +79,12 @@ class TestLoraSharedInputMerge(unittest.TestCase):
         self.assertEqual(set(out), {"blk.1.attn_qkv.weight", "blk.1.attn_gate.weight"})
         self.assertIs(out["blk.1.attn_qkv.weight"], qkv)
 
-    def test_merge_is_skipped_where_the_base_is_not_merged(self):
-        # a pre-quantized base converts without merging, and the LoRA has to match it
+    def test_pre_quantized_base_config_still_merges_the_lora(self):
+        # --base may point to an FP8 checkpoint while the GGUF comes from the full precision one
         qkv, gate = self.lora(12, 4, 0), self.lora(5, 4, 1)
         out = self.merge([("blk.0.attn_qkv.weight", 0, qkv), ("blk.0.attn_gate.weight", 0, gate)],
                          quantization_config={"quant_method": "fp8"})
-        self.assertEqual(set(out), {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight"})
+        self.assertEqual(set(out), {"blk.0.attn_qkv_gate.weight"})
 
 
 if __name__ == "__main__":
