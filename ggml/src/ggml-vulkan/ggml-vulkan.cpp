@@ -1901,11 +1901,6 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
     return params;
 }
 
-// CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
-static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
-    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
-}
-
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
     const uint32_t C = 16;
     const uint32_t LDP = GGML_VK_GDN_CM_LDP;
@@ -3131,7 +3126,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const bool first_call = vec.empty();
             for (size_t i = 0; i < tile_configs.size(); i++) {
                 const auto& tc = tile_configs[i];
-                if (tc.narrow_n_max != 0 && (key.mul_mat_id || device->disable_narrow_mul_mat)) {
+                if (tc.narrow_n_max != 0 && device->disable_narrow_mul_mat) {
                     continue;
                 }
 
@@ -3355,9 +3350,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_mmq_k = {{s_warptile_mmq_k, s_mmq_wg_denoms_k, s_align}, {m_warptile_mmq_k, m_mmq_wg_denoms_k, m_align}, {l_warptile_mmq_k, l_mmq_wg_denoms_k, l_align}};
         std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmqid_wg_denoms, s_align}, {m_warptile_mmqid, m_mmqid_wg_denoms, m_align}, {l_warptile_mmqid, l_mmqid_wg_denoms, l_align}};
 
-        const vk_tile_config narrow_n16 = {{128, 32, 16, 64, 0}, {32, 16, 1}, 64, 16};
+        // BK=128 puts more loads in flight per K step.
+        const vk_tile_config narrow_n16 = {{128, 32, 16, 128, 0}, {32, 16, 1}, 128, 16};
         const vk_tile_config narrow_n32 = {{128, 32, 32, 128, 0}, {32, 32, 1}, 128, 32};
-        for (auto * tc : {&tc_mm, &tc_mmq, &tc_mmq_k}) {
+        for (auto * tc : {&tc_mm, &tc_mmq, &tc_mmq_k, &tc_mmqid}) {
             tc->push_back(narrow_n16);
             tc->push_back(narrow_n32);
         }
@@ -3963,11 +3959,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (m > crossover_medium_m && n > crossover_medium_n) return 1;
             return 0;
         };
-        device->matmul_id_tile_selector = [](ggml_type /*type_b*/, uint32_t /*m*/, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
+        device->matmul_id_tile_selector = [](ggml_type /*type_b*/, uint32_t /*m*/, uint32_t n, uint32_t rows_per_expert, uint32_t /*shader_core_count*/,
                                              const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
+            // An expert only gets its share of the rows, so pick the tile by that. The busiest experts get about twice the
+            // average, and a tile that covers them saves a second pass over their weights.
+            n = std::min(n, 2 * rows_per_expert);
+            for (uint32_t i = 0; i < configs.size(); ++i) {
+                if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+            }
             uint32_t last = (uint32_t)configs.size() - 1;
-            if (configs.size() == 2) {
+            while (last > 0 && configs[last].narrow_n_max != 0) --last;
+            if (last == 0) return 0;
+            if (last == 1) {
                 uint32_t crossover = configs[0].unaligned->wg_denoms[1];
                 return (n > crossover) ? 1 : 0;
             }
@@ -8086,9 +8090,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        ggml_type type_b, uint32_t m, uint32_t n, bool mul_mat_id) {
+        ggml_type type_b, uint32_t m, uint32_t n, bool mul_mat_id, uint32_t rows_per_expert = 0) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(type_b, m, n, 0, ctx->device->shader_core_count, configs);
+    uint32_t idx = selector(type_b, m, n, rows_per_expert, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
     return configs[idx].align;
 }
@@ -9980,12 +9984,24 @@ static uint32_t ggml_vk_fp8_max_m_rows(const vk_device & device, const ggml_tens
     return m_max - m_max % m_align;
 }
 
+// The narrow coopmat2 matmul tiles beat mul_mat_vec above 4 columns. The exceptions are matrices with few rows of f32, or of a type that
+// uses the integer mat-vec.
+static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device, const ggml_tensor * src0) {
+    if (!device->coopmat2 || device->disable_narrow_mul_mat) {
+        return mul_mat_vec_max_cols;
+    }
+    const bool few_rows = src0->ne[1] < ggml_vk_mul_mmq_small_n_min_rows(device);
+    const bool int8 = device->pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_SUBGROUP][src0->type][0][0] &&
+                      ggml_vk_should_use_mmvq(device, src0->ne[1], mul_mat_vec_max_cols, src0->ne[0], src0->type);
+    return few_rows && (src0->type == GGML_TYPE_F32 || int8) ? mul_mat_vec_max_cols : 4;
+}
+
 static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor * dst, bool allow_native_fp8) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
     // Multiple columns require a single batch.
-    if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(device) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
+    if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(device, src0) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
 
@@ -10254,8 +10270,8 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     GGML_ASSERT(mmp_map != nullptr);
 
-    // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
-    const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
+    // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 128 (the narrow tiles).
+    const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 128) : ne10;
     const bool y_needs_k_padding = ne10 != y_staged_row_stride;
 
     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type ||
@@ -10268,11 +10284,11 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, qx_needs_dequant ? f16_type : src0->type, y_kernel_type,
                                                             ne02, stride_batch_x, ne12, stride_batch_y);
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, true));
+    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, true, rows_per_expert));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
-    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
@@ -11246,7 +11262,9 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
         use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
     }
 
-    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    // The bf16 mat-vec shader only takes f32 B; bf16 x bf16 uses the bf16 matmul.
+    const bool bf16_f32 = src0->type == GGML_TYPE_BF16 && dst->src[1]->type == GGML_TYPE_F32;
+    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || bf16_f32 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
