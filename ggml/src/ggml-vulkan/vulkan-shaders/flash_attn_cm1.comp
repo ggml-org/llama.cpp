@@ -762,7 +762,7 @@ void main() {
                         Psh[col * psh_stride + row / 4][row % 4] = FLOAT_TYPE(0.0f);
                     } else {
                         const FLOAT_TYPE Pf = FLOAT_TYPE(exp(float(sfsh[row / 4 + col * sfshstride][row % 4]) - Mf[r]));
-                        Lf[r] += Pf;
+                        Lf[r] += float(Pf);
                         Psh[col * psh_stride + row / 4][row % 4] = Pf;
                     }
                 }
@@ -790,7 +790,7 @@ void main() {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
                     const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
-                        Lf[r + vec_idx] += Pf[vec_idx];
+                        Lf[r + vec_idx] += float(Pf[vec_idx]);
                     }
                     Psh[col * psh_stride + row / 4] = Pf;
 #endif
