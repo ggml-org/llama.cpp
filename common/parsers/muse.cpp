@@ -95,6 +95,21 @@ common_chat_params muse_dialect::init(
 
         auto aside = p.rule("aside", analysis | preamble);
 
+        // Tool-turn to a recipient that is none of the reserved channels (self/commentary/user) or the declared tools: degrade to content instead of failing the whole parse. The model emits bare " to=<name><|message|>args" turns when the prompt offers tools as plain text (no tools array), and a peg miss there would 500 the whole request. The recipient name is structural; only the payload is content. Negate evaluates right after " to=" is consumed, so the alternatives below deliberately exclude that prefix.
+        auto reserved_recipient = p.choice();
+        reserved_recipient |= p.literal("self") + message;
+        reserved_recipient |= p.literal("commentary") + message;
+        reserved_recipient |= p.literal("user") + message;
+        // Declared names are reserved only when their ATEM rules are actually in the grammar (tool_choice != none): under an active grammar the model cannot emit the bare form, so treating it as content would shadow nothing. Without tool rules (no tools array, or tool_choice none) every recipient is fair game.
+        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            foreach_function(inputs.tools, [&](size_t, const json & tool) {
+                reserved_recipient |= p.literal(std::string(tool.at("function").at("name"))) + message;
+            });
+        }
+        auto unknown_tool_turn = p.rule("unknown-tool-turn",
+            start + p.literal(" to=") + p.negate(reserved_recipient) + p.until(message) + message
+                + p.content(p.until(eom)) + p.optional(eom));
+
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
 
@@ -155,10 +170,12 @@ common_chat_params muse_dialect::init(
             }
 
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
+            return p.zero_or_more(start + (aside | unknown_tool_turn))
+                + (tool_calls | unknown_tool_turn | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        return p.zero_or_more(start + (aside | unknown_tool_turn))
+            + (unknown_tool_turn | (start + final_msg));
     });
 
     if (include_grammar) {
