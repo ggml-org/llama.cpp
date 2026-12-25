@@ -1446,26 +1446,36 @@ struct test_scale : public test_case {
     }
 };
 
+// x as a view of a wider tensor: rows are padded, so the tensor is not contiguous
+static ggml_tensor * new_padded_view(ggml_context * ctx, ggml_type type, const std::array<int64_t, 4> & ne) {
+    ggml_tensor * big = ggml_new_tensor_4d(ctx, type, ne[0] + 4, ne[1], ne[2], ne[3]);
+    ggml_set_name(big, "big");
+    return ggml_view_4d(ctx, big, ne[0], ne[1], ne[2], ne[3], big->nb[1], big->nb[2], big->nb[3], 0);
+}
+
 // GGML_OP_SILU_BACK
 struct test_silu_back : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     float eps;
+    const bool view_x;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, eps);
+        return VARS_TO_STR4(type, ne, eps, view_x);
     }
 
     test_silu_back(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
-            float eps = 1e-6f)
-        : type(type), ne(ne), eps(eps) {}
+            float eps = 1e-6f,
+            bool view_x = false)
+        : type(type), ne(ne), eps(eps), view_x(view_x) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(a, "a");
 
-        ggml_tensor * grad = ggml_new_tensor(ctx, type, 4, ne.data());
+        // note: ggml_silu_back(ctx, a, b) takes (grad, x): despite its name, this tensor is the forward input x
+        ggml_tensor * grad = view_x ? new_padded_view(ctx, type, ne) : ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(grad, "grad");
 
         ggml_tensor * out = ggml_silu_back(ctx, a, grad);
@@ -1616,21 +1626,23 @@ struct test_rms_norm_back : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const float eps;
+    const bool view_x;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, eps);
+        return VARS_TO_STR4(type, ne, eps, view_x);
     }
 
     test_rms_norm_back(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
-            float eps = 1e-6f)
-        : type(type), ne(ne), eps(eps) {}
+            float eps = 1e-6f,
+            bool view_x = false)
+        : type(type), ne(ne), eps(eps), view_x(view_x) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(a, "a");
 
-        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * b = view_x ? new_padded_view(ctx, type, ne) : ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_rms_norm_back(ctx, a, b, eps);
@@ -4529,6 +4541,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1)); // view test, inplace
     test_cases.emplace_back(new test_scale(GGML_TYPE_F16, {10, 10, 10, 10}, 2.0f, 1.0f, false, 1));
     test_cases.emplace_back(new test_silu_back());
+    test_cases.emplace_back(new test_silu_back(GGML_TYPE_F32, {64, 5, 4, 3}, 1e-6f, true)); // strided x
     test_cases.emplace_back(new test_sigmoid_back());
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
@@ -4540,6 +4553,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
             test_cases.emplace_back(new test_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, false, eps, true));
             test_cases.emplace_back(new test_rms_norm_back(GGML_TYPE_F32, { n, 5, 4, 3 }, eps));
+            test_cases.emplace_back(new test_rms_norm_back(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true)); // strided x
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false, true));
