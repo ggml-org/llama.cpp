@@ -1371,6 +1371,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
             }
+            if (ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_SMALL_N_INT8_CM2) {
+                return { sizeof(vk_mul_mmq_small_n_push_constants), 4 };
+            }
             return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
@@ -1598,7 +1601,9 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+    if (node->op == GGML_OP_MUL_MAT && ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_SMALL_N_INT8_CM2) {
+        anchor = ggml_vk_mul_mmq_small_n_pipeline(ctx->device, node);
+    } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {

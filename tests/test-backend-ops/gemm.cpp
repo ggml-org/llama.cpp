@@ -1218,6 +1218,24 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // int8 matmuls for a few columns: K-quants split k between subgroups by blocks, so cover 1 to 5 blocks and a long k
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                              GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_NVFP4,
+                              GGML_TYPE_MXFP4, GGML_TYPE_Q2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ1_S,
+                              GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS }) {
+        for (int n : { 4, 8, 9, 16 }) {
+            for (int k : { 256, 512, 768, 1024, 1280, 5120 }) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1025, n, k, { 1, 1 }, { 1, 1 }));
+            }
+        }
+    }
+    for (int scale_gran : { 1, 2 }) {
+        for (int n : { 4, 16 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K,  GGML_TYPE_F32, 1025, n, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1025, n, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.

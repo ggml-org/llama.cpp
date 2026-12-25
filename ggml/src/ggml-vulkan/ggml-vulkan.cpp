@@ -4450,6 +4450,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
 
+    if (device->mul_mmq_small_n_support) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t cols = i == 0 ? 8 : 16;
+            const std::string suffix = "_n" + std::to_string(cols);
+            // The subgroups of a large workgroup together read a longer contiguous part of the weights, and that is faster. With
+            // 16 columns, it is not worth the additional shared memory.
+            const uint32_t wg_size = cols == 8 ? 256 : 128;
+            for (uint32_t pair_bit = 0; pair_bit < 3; ++pair_bit) {
+                ggml_vk_create_pipeline2(device, device->pipeline_quantize_mmq_small_n[i][pair_bit], "quantize_mmq_small_n" + suffix + "_" + std::to_string(pair_bit), quantize_mmq_small_n_len, quantize_mmq_small_n_data, "main", 2, sizeof(vk_quantize_mmq_small_n_push_constants), {1, 1, 1}, { cols, pair_bit }, 1, true, true, 32);
+            }
+#define CREATE_MMQ_SMALL_N(TYPE, type) \
+            ggml_vk_create_pipeline2(device, device->pipeline_mul_mmq_small_n[TYPE][i], "mul_mmq_small_n_" #type + suffix, mul_mmq_small_n_ ## type ## _cm2_len, mul_mmq_small_n_ ## type ## _cm2_data, "main", 4, sizeof(vk_mul_mmq_small_n_push_constants), {(uint32_t)mul_mmq_small_n_rows, cols, 1}, { cols, wg_size }, 1, true, true, 32)
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q3_K,   q3_k);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q4_K,   q4_k);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q5_K,   q5_k);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q6_K,   q6_k);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q4_0,   q4_0);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q8_0,   q8_0);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ2_XXS, iq2_xxs);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ3_S,   iq3_s);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ4_XS, iq4_xs);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ4_NL, iq4_nl);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_NVFP4,  nvfp4);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_MXFP4,  mxfp4);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q2_0,   q2_0);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q4_1,   q4_1);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q5_0,   q5_0);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_Q5_1,   q5_1);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ1_S,  iq1_s);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ1_M,  iq1_m);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ2_XS, iq2_xs);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ2_S,  iq2_s);
+            CREATE_MMQ_SMALL_N(GGML_TYPE_IQ3_XXS, iq3_xxs);
+#undef CREATE_MMQ_SMALL_N
+        }
+    }
+
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
@@ -6507,6 +6544,23 @@ vk_device ggml_vk_get_device(size_t idx) {
                 }
 #endif
             }
+
+            // mul_mmq_small_n_cm2.comp multiplies int8 matrices with K = 32 and fp16 matrices with K = 16.
+            const auto has_shape = [&](VkComponentTypeKHR type, VkComponentTypeKHR acc, uint32_t k, uint32_t n) {
+                return std::any_of(cm_props.begin(), cm_props.end(), [&](const VkCooperativeMatrixPropertiesKHR & prop) {
+                    return prop.scope == VK_SCOPE_SUBGROUP_KHR && !prop.saturatingAccumulation && prop.AType == type && prop.BType == type &&
+                           prop.CType == acc && prop.ResultType == acc && prop.MSize == mul_mmq_small_n_rows && prop.KSize == k && prop.NSize == n;
+                });
+            };
+            bool has_shapes = true;
+            for (uint32_t n : { 8, 16 }) {
+                has_shapes &= has_shape(VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, 32, n) &&
+                              has_shape(VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, 16, n);
+            }
+            device->mul_mmq_small_n_support = has_shapes && device->coopmat2 && device->coopmat2_decode_vector &&
+                                              device->shader_int64 && device->buffer_device_address &&
+                                              device->subgroup_clustered && device->subgroup_require_full_support && device->subgroup_size_control &&
+                                              device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
 
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
                 // No suitable matmul mode found
@@ -9508,6 +9562,98 @@ static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
     return device->architecture == AMD_GCN ? mul_mat_small_k_max_m_gcn : mul_mat_small_k_max_m;
 }
 
+vk_pipeline ggml_vk_mul_mmq_small_n_pipeline(const vk_device & device, const ggml_tensor * dst) {
+    return device->pipeline_mul_mmq_small_n[dst->src[0]->type][dst->src[1]->ne[1] <= 8 ? 0 : 1];
+}
+
+// The quantizer stores the values of B in the order in which the matmul loads those of A. A load of A has two words of 4 values, for
+// example one in the low and one in the high nibbles. Which words of a group of 32 values these are depends on the type: they are
+// w and w + (1 << pair bit). It must match word_index() in int8_decode.glsl.
+static uint32_t ggml_vk_mul_mmq_small_n_pair_bit(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return 2;
+        case GGML_TYPE_NVFP4:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// With fewer rows, mul_mmq_small_n does not have enough workgroups to keep the cores busy.
+static int64_t ggml_vk_mul_mmq_small_n_min_rows(const vk_device & device) {
+    return mul_mmq_small_n_rows * std::max<int64_t>(1, CEIL_DIV((int64_t)device->shader_core_count, 3));
+}
+
+static bool ggml_vk_can_use_mul_mmq_small_n(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return ggml_vk_mul_mmq_small_n_pipeline(device, dst) != nullptr &&
+        src1->ne[1] >= mul_mmq_small_n_min_cols && src1->ne[1] <= mul_mmq_small_n_max_cols &&
+        src0->ne[1] >= ggml_vk_mul_mmq_small_n_min_rows(device) && src0->ne[0] % 256 == 0 &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && (!dst->src[2] || ggml_is_contiguous(dst->src[2])) &&
+        ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        ggml_vk_src1_prec_allows_q8(dst);
+}
+
+static void ggml_vk_mul_mmq_small_n(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const uint32_t m = (uint32_t)src0->ne[1];
+    const uint32_t k = (uint32_t)src0->ne[0];
+    const uint32_t n = (uint32_t)src1->ne[1];
+
+    vk_pipeline pipeline = ggml_vk_mul_mmq_small_n_pipeline(ctx->device, dst);
+    vk_pipeline to_quant = ctx->device->pipeline_quantize_mmq_small_n[n <= 8 ? 0 : 1][ggml_vk_mul_mmq_small_n_pair_bit(src0->type)];
+    const uint32_t cols = pipeline->wg_denoms[1];
+
+    if (ctx->epilogue) {
+        GGML_ASSERT(ctx->epilogue->anchor_pipeline == pipeline.get());
+        pipeline = ctx->epilogue->pipeline;
+    } else if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, pipeline)) {
+        pipeline = recompiled;
+    }
+
+    // 256 values of a column take 288 bytes
+    const uint64_t y_sz = (uint64_t)ROUNDUP_POW2(n, cols) * (k / 256) * 288;
+    if (ctx->prealloc_size_y < y_sz) {
+        ctx->prealloc_size_y = y_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, to_quant, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer d_y = { ctx->prealloc_y, 0, y_sz };
+    if (ctx->prealloc_y_last_pipeline_used != to_quant.get() ||
+        ctx->prealloc_y_last_tensor_used != src1 ||
+        ctx->prealloc_y_last_k_padded) {
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        // a workgroup quantizes 8 times 256 values
+        const uint32_t groups   = CEIL_DIV(n * (k / 256), 8);
+        const uint32_t groups_x = std::min(groups, ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+        const vk_quantize_mmq_small_n_push_constants pc = { n, k };
+        ggml_vk_dispatch_pipeline(ctx, subctx, to_quant, { ggml_vk_tensor_subbuffer(ctx, src1), d_y }, pc, { groups_x, CEIL_DIV(groups, groups_x), 1 });
+        ctx->prealloc_y_last_pipeline_used = to_quant.get();
+        ctx->prealloc_y_last_tensor_used = src1;
+        ctx->prealloc_y_last_k_padded = false;
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    const ggml_tensor * scale = dst->src[2];
+    const vk_mul_mmq_small_n_push_constants pc = { m, n, k, !scale ? 0u : ggml_is_scalar(scale) ? 1u : 2u };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, src0), d_y, ggml_vk_tensor_subbuffer(ctx, dst), scale ? ggml_vk_tensor_subbuffer(ctx, scale) : d_y }, pc, { m, n, 1 });
+    ctx->prealloc_y_need_sync = true;
+}
+
 // With K this small, the mat-vec and matmul shaders leave most lanes idle.
 static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -9917,7 +10063,12 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
         get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         return VK_MUL_MAT_VEC_TRANSPOSED;
     }
-    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
+    if ((ctx->num_additional_fused_ops == 0 || ctx->epilogue) && ggml_vk_can_use_mul_mmq_small_n(ctx->device, dst) &&
+        get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0 &&
+        (!dst->src[2] || get_misalign_bytes(ctx, dst->src[2]) == 0)) {
+        return VK_MUL_MAT_SMALL_N_INT8_CM2;
+    }
+    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to ggml_vk_mul_mat_vec_max_cols)
     // when ne12 and ne13 are one.
     if (ggml_vk_use_mul_mat_vec(ctx->device, dst, ctx->num_additional_fused_ops == 0)) {
         return VK_MUL_MAT_VEC;
@@ -9980,6 +10131,10 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             break;
         case VK_MUL_MAT_VEC_TRANSPOSED:
             ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
+            break;
+        case VK_MUL_MAT_SMALL_N_INT8_CM2:
+            ggml_vk_mul_mmq_small_n(ctx, subctx, src0, src1, dst);
+            folded = true;
             break;
         case VK_MUL_MAT_VEC:
             ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
@@ -21527,7 +21682,9 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
         const uint64_t k     = node->src[1]->ne[0];
         const uint64_t batch = node->ne[2] * node->ne[3];
         std::string    name  = ggml_op_name(node->op);
-        if ((node->op == GGML_OP_MUL_MAT && ggml_vk_use_mul_mat_vec(device, node, fusion_name == nullptr)) ||
+        if (node->op == GGML_OP_MUL_MAT && ggml_vk_can_use_mul_mmq_small_n(device, node)) {
+            name += "_SMALL_N";
+        } else if ((node->op == GGML_OP_MUL_MAT && ggml_vk_use_mul_mat_vec(device, node, fusion_name == nullptr)) ||
             (node->op == GGML_OP_MUL_MAT_ID && ggml_vk_use_mul_mat_vec_id(device, node))) {
             name += "_VEC";
         }

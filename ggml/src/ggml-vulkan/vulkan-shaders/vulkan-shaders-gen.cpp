@@ -785,6 +785,12 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_bf16_x4_native", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4_native_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
 
+    string_to_spv("quantize_mmq_small_n", "quantize_mmq_small_n.comp", {});
+    for (std::string t : {"q3_k", "q4_k", "q5_k", "q6_k", "q4_0", "q8_0", "iq2_xxs", "iq3_s", "iq4_xs", "iq4_nl", "nvfp4", "mxfp4",
+                          "q2_0", "q4_1", "q5_0", "q5_1", "iq1_s", "iq1_m", "iq2_xs", "iq2_s", "iq3_xxs"}) {
+        string_to_spv("mul_mmq_small_n_" + t, "mul_mmq_small_n_cm2.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}}, true, false, true);
+    }
+
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "uvec4"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "uvec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);
