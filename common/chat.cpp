@@ -491,7 +491,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     } else {
                         tc.arguments = args.dump();
                     }
-                    if (tool_call.contains("id")) {
+                    if (tool_call.contains("id") && !tool_call.at("id").is_null()) {
                         tc.id = tool_call.at("id");
                     }
                     msg.tool_calls.push_back(tc);
@@ -502,13 +502,13 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
-            if (message.contains("reasoning_content")) {
+            if (message.contains("reasoning_content") && !message.at("reasoning_content").is_null()) {
                 msg.reasoning_content = message.at("reasoning_content");
             }
-            if (message.contains("name")) {
+            if (message.contains("name") && !message.at("name").is_null()) {
                 msg.tool_name = message.at("name");
             }
-            if (message.contains("tool_call_id")) {
+            if (message.contains("tool_call_id") && !message.at("tool_call_id").is_null()) {
                 msg.tool_call_id = message.at("tool_call_id");
             }
             {
