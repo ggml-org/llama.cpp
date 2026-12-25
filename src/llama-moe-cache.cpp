@@ -239,19 +239,13 @@ struct moe_cache_lru {
         return res;
     }
 
-    // give an unused slot to expert e of layer il, -1 if all the slots are in use
-    int32_t take_unused(int32_t il, int32_t e) {
-        if (n_filled == n_slots) {
-            return -1;
-        }
-        // slots move to the end of a list when they are filled, so the unused ones are at the start of list 0
-        const int32_t s = head[0];
-        GGML_ASSERT(s >= 0 && key_of[s] < 0);
-        assign(s, il, e);
-        return s;
+    // an unused slot, -1 if all the slots are in use
+    // slots move to the end of a list when they are filled, so the unused ones are at the start of list 0
+    int32_t unused() const {
+        return n_filled < n_slots ? head[0] : -1;
     }
 
-    // give slot s to expert e of layer il, in place of the expert that it has
+    // give slot s to expert e of layer il, in place of the expert that it has, after use()
     void assign(int32_t s, int32_t il, int32_t e) {
         if (key_of[s] >= 0) {
             slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
@@ -259,7 +253,6 @@ struct moe_cache_lru {
             n_filled++;
         }
         const int32_t key = make_key(il, e);
-        use(il, key);
         key_of[s] = key;
         slot_map[il][e] = s;
         move(s, class_of(key));
@@ -361,15 +354,7 @@ struct moe_cache_lru {
         std::sort(misses.begin(), misses.end());
         for (int32_t e : misses) {
             const int32_t s = victim(il);
-            if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
-            } else {
-                n_filled++;
-            }
-            const int32_t key = make_key(il, e);
-            key_of[s] = key;
-            slots[e]  = s;
-            move(s, class_of(key));
+            assign(s, il, e);
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -1230,7 +1215,7 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     host_stats stats_host;
-    host_stats stats_host_large; // large batches: hits are experts uploaded from the host tier, misses are read from the model files
+    stats stats_tier;  // expert tensors uploaded for large batches: hits are in the host tier, misses are read from the model files
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1252,7 +1237,6 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     size_t host_size = 0; // host RAM tier between the device cache and the model files
-    bool   host_large = true; // large batches read and fill the host tier, LLAMA_MOE_CACHE_HOST_LARGE=0 turns it off
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1532,9 +1516,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * env_host_large = getenv("LLAMA_MOE_CACHE_HOST_LARGE"); env_host_large != nullptr && *env_host_large != '\0') {
-            host_large = atoi(env_host_large) != 0;
-        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -2607,6 +2588,11 @@ struct llama_moe_cache::impl {
         return ib != it->second.end() ? &*ib : nullptr;
     }
 
+    const binding * find_binding_backend(const ggml_tensor * w, ggml_backend_t backend) const {
+        const auto it = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        return it != devices.end() ? find_binding_dev(w, (int32_t) (it - devices.begin())) : nullptr;
+    }
+
     // the binding of w on the device of layer il
     const binding * find_binding(const ggml_tensor * w, int32_t il) const {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
@@ -2669,14 +2655,13 @@ struct llama_moe_cache::impl {
         }
         stats_host.hits   += n_hit;
         stats_host.misses += host_fills.size();
-        host_miss.assign(device_fills.size(), 0);
-        size_t ih = 0;
+        for (const auto & fill : host_fills) {
+            g.host_valid[fill.slot] = 0;
+        }
+        host_miss.resize(device_fills.size());
         for (size_t i = 0; i < device_fills.size(); ++i) {
-            while (ih < host_fills.size() && host_fills[ih].expert < device_fills[i].expert) {
-                ih++;
-            }
             uint32_t & valid = g.host_valid[g.host_lru.slot_map[il][device_fills[i].expert]];
-            host_miss[i] = valid != g.host_valid_all() || (ih < host_fills.size() && host_fills[ih].expert == device_fills[i].expert);
+            host_miss[i] = valid != g.host_valid_all();
             valid = g.host_valid_all(); // copy() reads the misses of all the expert tensors
         }
         return true;
@@ -2686,88 +2671,104 @@ struct llama_moe_cache::impl {
     bool in_device_cache(int32_t il, int32_t e) const {
         const int32_t ig = layers[il].ig;
         const group & g  = groups[ig];
-        return !is_borrowed(ig) && !g.dev.dev_newer && g.lru.slot_map[il] != nullptr && g.lru.slot_map[il][e] < g.n_slots;
+        // the large ubatches overwrite the borrowed banks
+        // dev_newer: a graph looks up this group on the device, the host does not know the cache
+        if (is_borrowed(ig) || g.dev.dev_newer || g.lru.slot_map[il] == nullptr) {
+            return false;
+        }
+        return g.lru.slot_map[il][e] < g.n_slots;
+    }
+
+    // upload size bytes at src_offs of the host experts w, host is their place in the host tier, nullptr if they have none
+    void upload_model(ggml_backend_t backend, const ggml_tensor * w, size_t src_offs, ggml_tensor * dst, size_t dst_offs, size_t size, uint8_t * host) {
+        const uint8_t * src = (const uint8_t *) w->data + src_offs;
+        if (reader && !pins.has(w)) {
+            uploads.push_back({ dst, dst_offs, src, size, host });
+            return;
+        }
+        if (host != nullptr) {
+            memcpy(host, src, size);
+            src = host;
+        }
+        ggml_backend_tensor_set_async(backend, dst, src, dst_offs, size);
     }
 
     // large batches fill the unused slots of the host tier, then the slots of the experts that are in the device cache too
-    // they evict nothing else, so the experts used in generation stay in one of the caches
-    // offset is the start of an expert, size can end with a part of the next expert, or be only that part: it pads the last expert
-    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-        const bool use_reader = reader && !pins.has(w);
-
-        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
-        const binding * b = host_large && it_dev != devices.end() ? find_binding_dev(w, (int32_t) (it_dev - devices.begin())) : nullptr;
-        group * tier = b != nullptr ? &host_tier(groups[layers[b->il].ig]) : nullptr;
-        if (tier == nullptr || tier->n_host_slots == 0) {
-            if (use_reader) {
-                uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
-            }
-            return use_reader;
-        }
-
-        const int32_t   pil         = layers[b->il].phys_il >= 0 ? layers[b->il].phys_il : b->il;
-        const int32_t * slots       = tier->host_lru.slot_map[pil];
-        const size_t    expert_size = w->nb[2];
-        const int64_t   first       = offset/expert_size;
-        const int64_t   last        = first + size/expert_size; // exclusive
-        const size_t    padding     = size%expert_size;
-        const uint32_t  bit         = 1u << b->ip;
-        GGML_ASSERT(offset%expert_size == 0);
-
-        // no upload from the replaced slots is pending: the caller synchronized the backend and large batches do not upload their experts
-        moe_cache_lru & lru = tier->host_lru;
-        int32_t next_slot = 0;
-        for (int64_t e = first; e < last; ++e) {
-            if (slots[e] < tier->n_host_slots) {
+    // they evict nothing else, so a large batch does not remove the experts used in generation from both caches
+    // a replaced slot has no upload pending: large batches copy its expert on the device
+    void fill_host_slots(group & tier, int32_t il, int64_t first, int64_t end) {
+        moe_cache_lru & lru   = tier.host_lru;
+        const int32_t * slots = lru.slot_map[il];
+        int32_t scan = 0;
+        for (int32_t e = (int32_t) first; e < end; ++e) {
+            if (slots[e] < lru.n_slots) {
                 continue;
             }
-            int32_t slot = lru.take_unused(pil, (int32_t) e);
+            int32_t slot = lru.unused();
             if (slot < 0) {
-                while (next_slot < lru.n_slots && !in_device_cache(lru.key_layer(lru.key_of[next_slot]), lru.key_expert(lru.key_of[next_slot]))) {
-                    next_slot++;
+                while (scan < lru.n_slots && !in_device_cache(lru.key_layer(lru.key_of[scan]), lru.key_expert(lru.key_of[scan]))) {
+                    scan++;
                 }
-                if (next_slot == lru.n_slots) {
-                    break;
+                if (scan == lru.n_slots) {
+                    return;
                 }
-                slot = next_slot++;
-                lru.assign(slot, pil, (int32_t) e);
+                slot = scan++;
             }
-            tier->host_valid[slot] = 0;
+            lru.use(il, lru.make_key(il, e));
+            lru.assign(slot, il, e);
+            tier.host_valid[slot] = 0;
+        }
+    }
+
+    // offset is the start of an expert, size can end with a part of the next expert, or be only that part: it pads the last expert
+    // returns false if w has no host tier
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+        const binding * b = find_binding_backend(w, backend);
+        if (b == nullptr) {
+            return false;
+        }
+        group & tier = host_tier(groups[layers[b->il].ig]);
+        if (tier.n_host_slots == 0) {
+            return false;
         }
 
-        auto has_slot = [&](int64_t e) { return slots[e] < tier->n_host_slots; };
-        auto is_valid = [&](int64_t e) { return has_slot(e) && (tier->host_valid[slots[e]] & bit) != 0; };
+        const int32_t  pil         = layers[b->il].phys_il >= 0 ? layers[b->il].phys_il : b->il;
+        const size_t   expert_size = w->nb[2];
+        const int64_t  first       = offset/expert_size;
+        const int64_t  end         = first + size/expert_size;
+        const size_t   padding     = size%expert_size;
+        const uint32_t bit         = 1u << b->ip;
+        GGML_ASSERT(offset%expert_size == 0);
 
-        // consecutive experts are uploaded together, from the slots of the tier only when these are consecutive in the same chunk
-        for (int64_t e = first; e < last; ) {
+        fill_host_slots(tier, pil, first, end);
+        const int32_t * slots = tier.host_lru.slot_map[pil];
+        auto has_slot = [&](int64_t e) { return slots[e] < tier.n_host_slots; };
+        auto is_valid = [&](int64_t e) { return has_slot(e) && (tier.host_valid[slots[e]] & bit) != 0; };
+
+        // consecutive experts are uploaded together, those with a slot only when their slots are consecutive in the same chunk
+        for (int64_t e = first; e < end; ) {
             const int32_t slot    = slots[e];
             const bool    in_tier = has_slot(e);
             const bool    valid   = is_valid(e);
             int64_t n = 1;
-            while (e + n < last && has_slot(e + n) == in_tier && is_valid(e + n) == valid &&
-                    (!in_tier || (slots[e + n] == slot + n && (slot + n) % tier->host_chunk_slots != 0))) {
+            while (e + n < end && has_slot(e + n) == in_tier && is_valid(e + n) == valid &&
+                    (!in_tier || (slots[e + n] == slot + n && (slot + n) % tier.host_chunk_slots != 0))) {
                 n++;
             }
-            const size_t    offs = e*expert_size;
-            const size_t    run  = n*expert_size;
-            const uint8_t * src  = (const uint8_t *) w->data + offs;
-            uint8_t       * host = in_tier ? tier->host_slot(b->ip, slot) : nullptr;
+            const size_t offs     = e*expert_size;
+            const size_t run_size = n*expert_size;
+            uint8_t    * host     = in_tier ? tier.host_slot(b->ip, slot) : nullptr;
             if (valid) {
-                ggml_backend_tensor_set_async(backend, dst, host, offs, run);
-                stats_host_large.hits  += n;
-                stats_host_large.bytes += run;
+                ggml_backend_tensor_set_async(backend, dst, host, offs, run_size);
+                stats_tier.hits  += n;
+                stats_tier.bytes += run_size;
             } else {
-                if (use_reader) {
-                    uploads.push_back({ dst, offs, src, run, host });
-                } else if (in_tier) {
-                    memcpy(host, src, run);
-                    ggml_backend_tensor_set_async(backend, dst, host, offs, run);
-                } else {
-                    ggml_backend_tensor_set_async(backend, dst, src, offs, run);
-                }
-                stats_host_large.misses += n;
-                for (int64_t i = 0; in_tier && i < n; ++i) {
-                    tier->host_valid[slot + i] |= bit;
+                upload_model(backend, w, offs, dst, offs, run_size, host);
+                stats_tier.misses += n;
+            }
+            if (in_tier) {
+                for (int64_t i = 0; i < n; ++i) {
+                    tier.host_valid[slot + i] |= bit;
                 }
             }
             e += n;
@@ -2776,37 +2777,25 @@ struct llama_moe_cache::impl {
             // the padding only has to be valid data
             static const uint8_t zeros[512] = {};
             GGML_ASSERT(padding <= sizeof(zeros));
-            ggml_backend_tensor_set_async(backend, dst, zeros, last*expert_size, padding);
+            ggml_backend_tensor_set_async(backend, dst, zeros, end*expert_size, padding);
         }
         return true;
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
-        if (it_dev == devices.end()) {
-            return 0;
-        }
-        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        const binding * pb = find_binding_backend(w, backend);
         if (pb == nullptr) {
             return 0;
         }
         const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
-        // the large ubatches overwrite the borrowed banks
-        if (is_borrowed(layers[b.il].ig)) {
-            return 0;
-        }
-        // a graph that looks up this group on the device: the host does not know the cache
-        if (g.dev.dev_newer) {
-            return 0;
-        }
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
-        const int32_t * slots = g.lru.slot_map[pil];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
+        if (!in_device_cache(pil, (int32_t) e)) {
             return 0;
         }
+        const int32_t * slots = g.lru.slot_map[pil];
         int64_t n = 1;
         while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
@@ -2911,7 +2900,6 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
             if (use_host_cache) {
                 const int32_t * slots_host = gt.host_lru.slot_map[pil];
                 llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, gt.host_chunk_slots, false,
@@ -2922,14 +2910,7 @@ struct llama_moe_cache::impl {
                 // the misses of the host tier are read into its slots, with direct I/O when it is on, and uploaded from there
                 llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, gt.host_chunk_slots, true,
                         [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
-                    const uint8_t * src = (const uint8_t *) w->data + (size_t) fill.expert*expert_size;
-                    uint8_t * host = gt.host_slot(ip, host_slot);
-                    if (use_reader) {
-                        uploads.push_back({ bank, (size_t) fill.slot*expert_size, src, n*expert_size, host });
-                    } else {
-                        memcpy(host, src, n*expert_size);
-                        ggml_backend_tensor_set_async(backend, bank, host, (size_t) fill.slot*expert_size, n*expert_size);
-                    }
+                    upload_model(backend, w, (size_t) fill.expert*expert_size, bank, (size_t) fill.slot*expert_size, n*expert_size, gt.host_slot(ip, host_slot));
                     stats_host.reads++;
                     stats_host.bytes += n*expert_size;
                 });
@@ -2939,12 +2920,7 @@ struct llama_moe_cache::impl {
                     if (!g.host) {
                         read_upload(w, (size_t) fill.expert*expert_size, bank, (size_t) fill.slot*expert_size, n*expert_size);
                     } else {
-                        const uint8_t * src = (const uint8_t *) w->data + (size_t) fill.expert*expert_size;
-                        if (use_reader) {
-                            uploads.push_back({ bank, (size_t) fill.slot*expert_size, src, n*expert_size });
-                        } else {
-                            ggml_backend_tensor_set_async(backend, bank, src, (size_t) fill.slot*expert_size, n*expert_size);
-                        }
+                        upload_model(backend, w, (size_t) fill.expert*expert_size, bank, (size_t) fill.slot*expert_size, n*expert_size, nullptr);
                     }
                     bytes += n*expert_size;
                 });
@@ -3387,9 +3363,9 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
-        if (stats_host_large.hits + stats_host_large.misses > 0) {
+        if (stats_tier.hits + stats_tier.misses > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu expert tensors uploaded from the host cache, %.2f MiB, %zu from the model files\n",
-                stats_host_large.hits, stats_host_large.bytes/1024.0/1024.0, stats_host_large.misses);
+                stats_tier.hits, stats_tier.bytes/1024.0/1024.0, stats_tier.misses);
         }
         const size_t n_host = stats_host.hits + stats_host.misses;
         if (n_host > 0 || stats_host.fallback_experts > 0) {
@@ -3661,7 +3637,14 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 }
 
 bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    return pimpl->upload_experts(backend, w, dst, offset, size);
+    if (pimpl->upload_experts(backend, w, dst, offset, size)) {
+        return true;
+    }
+    if (!pimpl->reader || pimpl->pins.has(w)) {
+        return false;
+    }
+    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    return true;
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
@@ -3770,6 +3753,8 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
     res.hits          = pimpl->stats_host.hits;
     res.misses        = pimpl->stats_host.misses;
     res.fallback      = pimpl->stats_host.fallback_experts;
+    res.large_hits    = pimpl->stats_tier.hits;
+    res.large_misses  = pimpl->stats_tier.misses;
     return res;
 }
 

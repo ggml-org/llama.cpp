@@ -180,6 +180,8 @@ struct llama_test_moe_cache_host_info {
     size_t  hits;          // of those, served by the host tier
     size_t  misses;        // of those, read into the host tier
     size_t  fallback;      // of those, read without the host tier
+    size_t  large_hits;    // expert tensors that large batches uploaded from the host tier
+    size_t  large_misses;  // and from the model files
 };
 
 LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
