@@ -10,3 +10,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);
+// fused HC down projection MUL_MAT -> SCALE -> [VIEW] -> SILU. mid_dst is the SILU node, rows below
+// n_silu get silu(y); lo_dst is the SCALE node, the inject rows get y
+void ggml_cuda_op_dsv4_hc_mlp(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        ggml_tensor * mid_dst, ggml_tensor * lo_dst, int64_t n_silu, float s, float b);

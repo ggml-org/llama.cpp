@@ -241,6 +241,74 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     return true;
 }
 
+// fused HC down projection: MUL_MAT -> SCALE -> [VIEW] -> SILU. the kernel applies the SCALE params
+// and the SILU epilogue per row: rows < n_silu go to the SILU node (feeding the up matmul), the inject
+// rows go to the SCALE node (feeding hc_combine). the up matmul must exist, else the chain is dead
+static int ggml_cuda_try_fuse_hc_mlp(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->ne[1] != 1) {
+        return 0;
+    }
+    const ggml_tensor * x = mm->src[1];
+    if (x->type != GGML_TYPE_F32 || x->ne[1] != 1 || !ggml_is_contiguous(x)) {
+        return 0;
+    }
+
+    const int scale_idx = i + 1;
+    if (scale_idx >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * scale = cgraph->nodes[scale_idx];
+    if (scale->op != GGML_OP_SCALE || scale->src[0] != mm) {
+        return 0;
+    }
+    const ggml_tensor * lo = scale;  // a non-view node is its own dst
+    if (lo->type != GGML_TYPE_F32 || lo->ne[1] != 1) {
+        return 0;
+    }
+
+    // the SILU node reads lo directly, or through a lo view of the inject variant
+    int silu_idx = -1;
+    for (int j = scale_idx + 1; j < cgraph->n_nodes && j <= scale_idx + 3; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SILU &&
+                (n->src[0] == lo || (n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == lo && n->src[0]->view_offs == 0))) {
+            silu_idx = j;
+            break;
+        }
+    }
+    if (silu_idx < 0) {
+        return 0;
+    }
+    const ggml_tensor * silu = cgraph->nodes[silu_idx];
+    const int64_t n_silu = silu->src[0] == lo ? lo->ne[0] : silu->src[0]->ne[0];
+    if (n_silu <= 0 || n_silu > lo->ne[0] || silu->ne[0] != n_silu) {
+        return 0;
+    }
+
+    bool has_up = false;
+    for (int j = silu_idx + 1; j < cgraph->n_nodes && j <= silu_idx + 8; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT &&
+                (cgraph->nodes[j]->src[0] == silu || cgraph->nodes[j]->src[1] == silu)) {
+            has_up = true;
+            break;
+        }
+    }
+    if (!has_up) {
+        return 0;
+    }
+
+    const int out_nodes[] = { scale_idx, silu_idx };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, silu_idx - i + 1, out_nodes, 2, nullptr, true)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_mlp(*cuda_ctx, mm->src[0], x, (ggml_tensor *) silu, (ggml_tensor *) lo, n_silu,
+            ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1));
+    return silu_idx - i;
+}
+
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
@@ -2054,6 +2122,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
+        }
+    }
+
+    // HC down projection: MUL_MAT -> SCALE -> [VIEW] -> SILU
+    if (node->op == GGML_OP_MUL_MAT && cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (int n = ggml_cuda_try_fuse_hc_mlp(cuda_ctx, cgraph, i)) {
+            return n;
         }
     }
 

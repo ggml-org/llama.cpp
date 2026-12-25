@@ -1,7 +1,9 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "unary.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -299,6 +301,71 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbb0 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             eps, n_iter);
+}
+
+// HC down projection with a SCALE + SILU epilogue: one block per row of W.
+// rows < n_silu are the mid rows the up matmul reads, the rest are the inject rows
+template <int BLOCK_SIZE>
+static __global__ void dsv4_hc_mlp_q8_0(
+        const char * w,        // Q8_0 [k, n_rows]: row r at w + r * w_nb1
+        const float * x,       // F32 [k], contiguous
+        float * mid_dst,       // F32 [n_silu], contiguous
+        char * lo_dst,         // row r at lo_dst + r * lo_nb0
+        int64_t lo_nb0,
+        int64_t n_silu,
+        int64_t k,
+        int64_t w_nb1,
+        float s, float b) {
+    __shared__ float s_sum[BLOCK_SIZE / WARP_SIZE];
+
+    const int64_t row = blockIdx.x;
+    const block_q8_0 * w_row = (const block_q8_0 *) (w + row * w_nb1);
+
+    float acc = 0.0f;
+    for (int64_t ib = threadIdx.x; ib < k / QK8_0; ib += BLOCK_SIZE) {
+        const block_q8_0 & bq = w_row[ib];
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < QK8_0; ++j) {
+            dot += (float) bq.qs[j] * x[ib * QK8_0 + j];
+        }
+
+        acc += (float) bq.d * dot;
+    }
+
+    acc = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(acc, s_sum);
+
+    if (threadIdx.x == 0) {
+        const float y = acc * s + b;
+        if (row < n_silu) {
+            mid_dst[row] = ggml_cuda_op_silu_single(y);
+        } else {
+            *(float *) (lo_dst + row * lo_nb0) = y;
+        }
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_mlp(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        ggml_tensor * mid_dst, ggml_tensor * lo_dst, int64_t n_silu, float s, float b) {
+    GGML_ASSERT(w->type == GGML_TYPE_Q8_0 && w->ne[0] % QK8_0 == 0);
+    GGML_ASSERT(w->ne[0] == x->ne[0]);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == 1 && ggml_is_contiguous(x));
+    GGML_ASSERT(mid_dst->type == GGML_TYPE_F32 && mid_dst->ne[1] == 1 && mid_dst->ne[0] == n_silu);
+    GGML_ASSERT(lo_dst->type == GGML_TYPE_F32 && lo_dst->ne[1] == 1 && lo_dst->ne[0] >= n_silu);
+
+    GGML_TENSOR_LOCALS(size_t, nbw, w,      nb);
+    GGML_TENSOR_LOCALS(size_t, nbl, lo_dst, nb);
+
+    constexpr int block_size = 256;
+
+    const dim3 grid_dims((unsigned) w->ne[1], 1, 1);
+    const dim3 block_dims(block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(dsv4_hc_mlp_q8_0<block_size>, launch_params,
+            (const char *) w->data, (const float *) x->data, (float *) mid_dst->data, (char *) lo_dst->data,
+            nbl0, n_silu, w->ne[0], nbw1, s, b);
 }
 
 template <typename T>
