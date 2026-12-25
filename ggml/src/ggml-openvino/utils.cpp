@@ -1886,6 +1886,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     if (!cache_disabled) {
         const int64_t cache_lookup_start_time = ggml_time_us();
         std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
+        r_ctx->use_prompt_key_locked(key);
         key_seen = r_ctx->decoder_cache.find(key) != r_ctx->decoder_cache.end();
         cache_lookup_time += ggml_time_us() - cache_lookup_start_time;
     }

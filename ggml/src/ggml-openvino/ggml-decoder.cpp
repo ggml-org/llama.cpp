@@ -3843,6 +3843,10 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_MUL_MAT_ID:
+            // The activations are [n_embd, n_used or 1, n_tokens]. With one token, the reshape that adds dim 1 matches that dim first.
+            if (m_node_dynamic_dims[node->src[1]] == 1 && node->src[1]->ne[1] == 1 && node->src[1]->ne[2] == 1) {
+                m_node_dynamic_dims[node->src[1]] = 2;
+            }
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:

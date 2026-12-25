@@ -47,6 +47,8 @@ struct graph_key {
     size_t names_hash = 0;
     // Token count that the shapes of split inputs leave out, 0 if they hold no token count. Not part of the comparison, see decoder_runtime_ctx::fixed_tokens.
     int64_t split_tokens = 0;
+    // A graph with one token and split inputs, see ov_runtime_context::use_prompt_key_locked(). Not part of the comparison.
+    bool one_split_token = false;
 
     graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
@@ -142,7 +144,9 @@ struct graph_key {
         }
 
         // The decoder marks the token axis of external embedding inputs dynamic for all their consumers.
-        // The other inputs leave out the token count too, so prompts of different lengths share a model. One token keeps its own key.
+        // The other inputs leave out the token count too, so prompts of different lengths share a model.
+        // The dims of size 1 do not tell which one is the token dim, so one token keeps its own key.
+        one_split_token = n_tokens == 1 && !external_inputs.empty();
         for (const auto & [index, src] : external_inputs) {
             const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
             std::string shape = std::string("split_input_") + src->name;
@@ -185,6 +189,27 @@ struct graph_key {
                first_node_name == other.first_node_name &&
                last_node_name == other.last_node_name && input_srcs == other.input_srcs &&
                weight_buffer_ids == other.weight_buffer_ids && names_hash == other.names_hash;
+    }
+
+    // Can a model converted from this graph, a prompt with split inputs, run the one-token graph `one`?
+    bool runs_one_token(const graph_key & one) const {
+        return split_tokens > 1 && names_hash == one.names_hash && n_nodes == one.n_nodes && n_leaves == one.n_leaves &&
+               first_node_name == one.first_node_name && last_node_name == one.last_node_name &&
+               weight_buffer_ids == one.weight_buffer_ids &&
+               std::equal(input_srcs.begin(), input_srcs.end(), one.input_srcs.begin(), one.input_srcs.end(),
+                          [](const std::string & any, const std::string & src) {
+                              // a dim of any token count (-1) stands for the one token (1)
+                              size_t i = 0;
+                              size_t j = 0;
+                              while (i < any.size() && j < src.size()) {
+                                  if (any[i] == '-' && src[j] == '1') {
+                                      i++;
+                                  } else if (any[i++] != src[j++]) {
+                                      return false;
+                                  }
+                              }
+                              return i == any.size() && j == src.size();
+                          });
     }
 };
 
@@ -327,6 +352,20 @@ struct ov_runtime_context {
         }
         lru_keys.splice(lru_keys.end(), lru_keys, it->second.lru);
         return it->second.ctx;
+    }
+
+    // A one-token graph of a split model takes the key of the prompt graph, so both run on one compiled model and the device holds the weights once.
+    void use_prompt_key_locked(graph_key & key) const {
+        if (!key.one_split_token) {
+            return;
+        }
+        for (const auto & [prompt, slot] : decoder_cache) {
+            if (slot.ctx->fixed_tokens == 0 && prompt.runs_one_token(key)) {
+                key = prompt;
+                key.split_tokens = 0;
+                return;
+            }
+        }
     }
 
     // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
