@@ -2542,6 +2542,9 @@ static bool htp_kparams_solve_sum_rows(
             (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_F16)) {
             return false;
         }
+        if (op->op == GGML_OP_MEAN && dst->type != GGML_TYPE_F32) {
+            return false;
+        }
         if (dst->ne[0] != 1 ||
             dst->ne[1] != src0->ne[1] ||
             dst->ne[2] != src0->ne[2] ||
