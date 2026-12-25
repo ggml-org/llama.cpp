@@ -923,6 +923,8 @@ struct vk_device_struct {
     uint32_t coopmat_fp8_m {};
     uint32_t coopmat_fp8_n {};
     uint32_t coopmat_fp8_k {};
+    bool quant_fp8_matmul {};
+    float quant_fp8_w_scale {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
@@ -994,6 +996,8 @@ struct vk_device_struct {
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
+    // [0]=S16 (64x16), [1]=S32 (64x32), [2]=S64 (64x64), [3]=L128 (128x128)
+    std::array<vk_pipeline, 4> pipeline_matmul_q_f8_cm1[GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
