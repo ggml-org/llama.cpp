@@ -21,15 +21,15 @@ namespace {
 struct cohere2moe_dialect final : common_chat_dialect {
     const char * name() const override { return "Cohere2 MoE"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec cohere2moe_dialect::spec(
+common_chat_params cohere2moe_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     const std::string TURN_START    = "<|START_OF_TURN_TOKEN|>";
     const std::string TURN_END      = "<|END_OF_TURN_TOKEN|>";
@@ -87,7 +87,7 @@ common_chat_dialect_spec cohere2moe_dialect::spec(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
         auto end               = p.end();
 
@@ -137,15 +137,13 @@ common_chat_dialect_spec cohere2moe_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         data.grammar_triggers = {
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, ACTION_START }
         };
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

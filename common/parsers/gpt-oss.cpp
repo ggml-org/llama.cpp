@@ -9,15 +9,15 @@ struct gpt_oss_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
     }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec gpt_oss_dialect::spec(
+common_chat_params gpt_oss_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the gpt-oss template
     auto adjusted_messages = json::array();
@@ -79,7 +79,7 @@ common_chat_dialect_spec gpt_oss_dialect::spec(
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_assistant = p.token("<|start|>") + p.literal("assistant");
         auto start           = p.rule("start", start_assistant);
         auto end             = p.rule("end", p.token("<|end|>"));
@@ -159,11 +159,9 @@ common_chat_dialect_spec gpt_oss_dialect::spec(
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
         });
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

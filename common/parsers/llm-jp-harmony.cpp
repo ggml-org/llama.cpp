@@ -12,15 +12,15 @@ struct llm_jp_harmony_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high" });
     }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec llm_jp_harmony_dialect::spec(
+common_chat_params llm_jp_harmony_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     // Copy reasoning to the "thinking" field as expected by the template
     auto adjusted_messages = json::array();
@@ -82,7 +82,7 @@ common_chat_dialect_spec llm_jp_harmony_dialect::spec(
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // tokenizer space after special tokens; not p.space() since GBNF `space` allows one space only
         auto sp          = p.chars("[ ]", 0, -1);
         auto channel_tag = p.literal("<|channel|>") + sp;
@@ -158,7 +158,7 @@ common_chat_dialect_spec llm_jp_harmony_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         data.grammar_triggers = {
@@ -168,8 +168,6 @@ common_chat_dialect_spec llm_jp_harmony_dialect::spec(
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|start\\|>\\s*assistant(<\\|channel\\|>\\s*(?:commentary|analysis)\\s+to)" }
         };
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

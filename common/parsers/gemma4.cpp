@@ -163,16 +163,6 @@ class gemma4_mapper final : public common_chat_peg_mapper {
     }
 };
 
-class gemma4_parser final : public common_chat_peg_parser {
-  public:
-    using common_chat_peg_parser::common_chat_peg_parser;
-
-  protected:
-    std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const override {
-        return std::make_unique<gemma4_mapper>(msg);
-    }
-};
-
 using gemma4 = gemma4_mapper;
 
 struct depth_guard {
@@ -447,15 +437,15 @@ class gemma4_schema_parser {
 struct gemma4_dialect final : common_chat_dialect {
     const char * name() const override { return "Gemma4"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec gemma4_dialect::spec(
+common_chat_params gemma4_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -503,7 +493,7 @@ common_chat_dialect_spec gemma4_dialect::spec(
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.optional(p.token("<|turn>") + p.literal("model\n")));
         auto channel_start = p.token("<|channel>");
         auto channel_end = p.token("<channel|>");
@@ -582,11 +572,13 @@ common_chat_dialect_spec gemma4_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
+            data.parser.build_grammar(builder, !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
         });
     }
 
-    data.parser = std::make_shared<gemma4_parser>(std::move(arena));
+    data.mapper = [](common_chat_msg & msg, const common_peg_ast_arena & ast, const common_peg_parse_result & res) {
+        gemma4_mapper(msg).from_ast(ast, res);
+    };
 
     return data;
 }

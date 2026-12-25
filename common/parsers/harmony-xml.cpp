@@ -6,15 +6,15 @@ namespace {
 struct harmony_xml_dialect final : common_chat_dialect {
     const char * name() const override { return "Harmony XML"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec harmony_xml_dialect::spec(
+common_chat_params harmony_xml_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -59,7 +59,7 @@ common_chat_dialect_spec harmony_xml_dialect::spec(
     static const std::string PARAM_OPEN  = "<rfl:parameter name=\"";
     static const std::string PARAM_CLOSE = "\n</rfl:parameter>";
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
 
         auto eog = p.choice();
@@ -205,7 +205,7 @@ common_chat_dialect_spec harmony_xml_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         if (data.grammar_lazy) {
@@ -215,8 +215,6 @@ common_chat_dialect_spec harmony_xml_dialect::spec(
             };
         }
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

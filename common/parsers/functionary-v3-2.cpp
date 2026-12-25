@@ -6,15 +6,15 @@ namespace {
 struct functionary_v3_2_dialect final : common_chat_dialect {
     const char * name() const override { return "Functionary v3.2"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec functionary_v3_2_dialect::spec(
+common_chat_params functionary_v3_2_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -31,7 +31,7 @@ common_chat_dialect_spec functionary_v3_2_dialect::spec(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // Functionary v3.2 format:
         // - Normal content: >>>all\n{content}
         // - Tool calls: >>>function_name\n{json_args}
@@ -90,7 +90,7 @@ common_chat_dialect_spec functionary_v3_2_dialect::spec(
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         // Grammar trigger for when the model starts outputting a tool call
@@ -99,8 +99,6 @@ common_chat_dialect_spec functionary_v3_2_dialect::spec(
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, ">>>(?!all)" }
         };
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

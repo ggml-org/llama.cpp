@@ -146,28 +146,18 @@ class minimax_m3_mapper final : public common_chat_peg_mapper {
     }
 };
 
-class minimax_m3_parser final : public common_chat_peg_parser {
-  public:
-    using common_chat_peg_parser::common_chat_peg_parser;
-
-  protected:
-    std::unique_ptr<common_chat_peg_mapper> make_mapper(common_chat_msg & msg) const override {
-        return std::make_unique<minimax_m3_mapper>(msg);
-    }
-};
-
 struct minimax_m3_dialect final : common_chat_dialect {
     const char * name() const override { return "MiniMax-M3"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec minimax_m3_dialect::spec(
+common_chat_params minimax_m3_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -220,7 +210,7 @@ common_chat_dialect_spec minimax_m3_dialect::spec(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.prefix(GEN_PROMPT, THINK_START);
         auto end = p.end();
 
@@ -380,7 +370,7 @@ common_chat_dialect_spec minimax_m3_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         data.grammar_triggers = {
@@ -388,7 +378,9 @@ common_chat_dialect_spec minimax_m3_dialect::spec(
         };
     }
 
-    data.parser = std::make_shared<minimax_m3_parser>(std::move(arena));
+    data.mapper = [](common_chat_msg & msg, const common_peg_ast_arena & ast, const common_peg_parse_result & res) {
+        minimax_m3_mapper(msg).from_ast(ast, res);
+    };
 
     return data;
 }

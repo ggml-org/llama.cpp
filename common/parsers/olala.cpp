@@ -13,15 +13,15 @@ struct olala_dialect final : common_chat_dialect {
         jinja::caps_set_reasoning_effort_levels(caps, { "none", "low", "medium", "high" });
     }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec olala_dialect::spec(
+common_chat_params olala_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
@@ -58,7 +58,7 @@ common_chat_dialect_spec olala_dialect::spec(
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
-    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto channel_start = p.token("<|channel_start|>");
         auto channel_end   = p.token("<|channel_end|>");
         auto open_content  = p.token("<|content|>");
@@ -114,11 +114,9 @@ common_chat_dialect_spec olala_dialect::spec(
         // The grammar scans for the trigger itself, so the sampler runs it from the first token
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
         });
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

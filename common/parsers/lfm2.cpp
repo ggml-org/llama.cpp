@@ -16,7 +16,7 @@ struct lfm2_dialect final : common_chat_dialect {
 
     const char * name() const override { return tool_list_tokens ? "LFM2" : "LFM2.5"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
@@ -25,10 +25,10 @@ struct lfm2_dialect final : common_chat_dialect {
 // (except dotted names and JSON literals true/false/null).
 // Always wrapped in <|tool_call_start|>[name(args)]<|tool_call_end|> with optional <think> reasoning.
 // tool_list_tokens preserves LFM2 system tool-list markers.
-common_chat_dialect_spec lfm2_dialect::spec(
+common_chat_params lfm2_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     const std::string TOOL_CALL_START = "<|tool_call_start|>";
     const std::string TOOL_CALL_END   = "<|tool_call_end|>";
@@ -77,7 +77,7 @@ common_chat_dialect_spec lfm2_dialect::spec(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto arena = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PROMPT);
         auto end = p.end();
 
@@ -110,15 +110,13 @@ common_chat_dialect_spec lfm2_dialect::spec(
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         data.grammar_triggers = {
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOL_CALL_START }
         };
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

@@ -5,15 +5,15 @@ namespace {
 struct qwen3_coder_dialect final : common_chat_dialect {
     const char * name() const override { return "Qwen3-Coder"; }
 
-    common_chat_dialect_spec spec(
+    common_chat_params init(
             const common_chat_template & tmpl,
             const autoparser::generation_params & inputs) const override;
 };
 
-common_chat_dialect_spec qwen3_coder_dialect::spec(
+common_chat_params qwen3_coder_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    common_chat_dialect_spec data;
+    common_chat_params data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
 
@@ -88,7 +88,7 @@ common_chat_dialect_spec qwen3_coder_dialect::spec(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto arena = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
 
         // The template strips the newline before </think>, so leave it out of the reasoning
@@ -214,11 +214,9 @@ common_chat_dialect_spec qwen3_coder_dialect::spec(
         // The grammar scans for the triggers itself, so the sampler runs it from the first token
         data.grammar_lazy = false;
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            arena.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
         });
     }
-
-    data.parser = std::make_shared<common_chat_peg_parser>(std::move(arena));
 
     return data;
 }

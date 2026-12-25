@@ -972,18 +972,19 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
     return force_tool_calls ? section : optional(section);
 }
 
-common_chat_peg_parser::common_chat_peg_parser(common_peg_arena arena) :
-    arena_(arena.empty()
-        ? build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); })
-        : std::move(arena)) {}
-
-std::unique_ptr<common_chat_peg_mapper> common_chat_peg_parser::make_mapper(common_chat_msg & msg) const {
-    return std::make_unique<common_chat_peg_mapper>(msg);
+static const common_peg_arena & default_peg_arena() {
+    static const auto arena =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return arena;
 }
 
-common_chat_parse_result common_chat_peg_parser::parse(const common_chat_input & input,
-                                                       bool                      is_partial,
-                                                       bool                      debug) const {
+common_chat_parser::common_chat_parser(common_peg_arena arena, common_chat_ast_mapper mapper) :
+    arena_(arena.empty() ? default_peg_arena() : std::move(arena)),
+    mapper_(std::move(mapper)) {}
+
+common_chat_parse_result common_chat_parser::parse(const common_chat_input & input,
+                                                   bool                      is_partial,
+                                                   bool                      debug) {
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
@@ -995,14 +996,21 @@ common_chat_parse_result common_chat_peg_parser::parse(const common_chat_input &
     common_peg_parse_context ctx(input.text, input.tokens, flags);
     auto parse_result = arena_.parse(ctx);
 
+    auto map_ast = [&](common_chat_msg & msg) {
+        if (mapper_) {
+            mapper_(msg, ctx.ast, parse_result);
+        } else {
+            common_chat_peg_mapper(msg).from_ast(ctx.ast, parse_result);
+        }
+    };
+
     if (parse_result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
         // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
         if (is_partial && parse_result.end > 0) {
             common_chat_msg msg;
             msg.role = "assistant";
-            auto mapper = make_mapper(msg);
-            mapper->from_ast(ctx.ast, parse_result);
+            map_ast(msg);
 
             if (ctx.is_debug()) {
                 fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
@@ -1015,9 +1023,7 @@ common_chat_parse_result common_chat_peg_parser::parse(const common_chat_input &
 
     common_chat_msg msg;
     msg.role = "assistant";
-
-    auto mapper = make_mapper(msg);
-    mapper->from_ast(ctx.ast, parse_result);
+    map_ast(msg);
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());

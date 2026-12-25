@@ -320,15 +320,15 @@ struct server_task {
         return ids;
     }
 
-    void apply_chat_session(const common_chat_session & session) {
-        if (!session.has_template()) {
+    void apply_chat(const common_chat_params & chat) {
+        if (!chat.has_template()) {
             return;
         }
 
-        session.apply_sampling(params.sampling);
-        params.chat_dialect = session.dialect();
-        params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        chat.apply_sampling(params.sampling);
+        params.chat_dialect = chat.dialect;
+        params.antiprompt.insert(params.antiprompt.end(), chat.additional_stops.begin(), chat.additional_stops.end());
+        params.message_spans = tokens.find_message_spans(chat.message_delimiters);
     }
 
     void add_child(int id_parent, int id_child) {

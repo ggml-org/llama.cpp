@@ -1229,21 +1229,19 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
 
     const bool tokenized = !specials.ids.empty();
 
-    common_chat_session_params session_params;
-    session_params.debug = detailed_debug;
+    common_chat_params chat = common_chat_templates_apply(tmpls, tc.params);
+    chat.debug = detailed_debug;
     if (tokenized) {
-        session_params.tokenize = [&](const std::string & text) {
-            return fake_input(fake_tokenize(specials, text));
-        };
+        chat.initial_input = fake_input(fake_tokenize(specials, chat.generation_prompt));
     }
-    common_chat_session session(tmpls, nullptr, tc.params, session_params);
-    const auto * parser = session.parser().peg_arena();
+    common_chat_session session = chat.start_session();
+    const auto * parser = &session.parser().peg_arena();
     GGML_ASSERT(parser != nullptr);
     common_params_sampling sampling;
-    session.apply_sampling(sampling);
+    chat.apply_sampling(sampling);
     if (detailed_debug) {
         LOG_DBG("Using parser: \n%s\n", parser->dump(parser->root()).c_str());
-        LOG_DBG("Generation prompt: '%s'\n", session.generation_prompt().c_str());
+        LOG_DBG("Generation prompt: '%s'\n", chat.generation_prompt.c_str());
     }
 
     for (const auto & rule : tc.expect_rules) {
@@ -1254,7 +1252,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         }
     }
 
-    if (tc.expect_grammar && session.grammar().empty()) {
+    if (tc.expect_grammar && chat.grammar.empty()) {
         throw std::runtime_error("expected a grammar constraining the tool calls, but none was produced");
     }
 
@@ -1334,7 +1332,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
 
     // A response format must be enforced by an eager grammar
     if (!tc.params.json_schema.empty()) {
-        if (session.grammar().empty()) {
+        if (chat.grammar.empty()) {
             throw std::runtime_error("json_schema is set but no grammar was produced");
         }
         if (sampling.grammar_lazy) {
@@ -1343,10 +1341,10 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
 
     // Test grammar if present in params
-    if (!session.grammar().empty()) {
-        auto grammar = build_grammar(session.grammar());
+    if (!chat.grammar.empty()) {
+        auto grammar = build_grammar(chat.grammar);
         if (!grammar) {
-            throw std::runtime_error("Failed to build grammar: " + session.grammar());
+            throw std::runtime_error("Failed to build grammar: " + chat.grammar);
         }
 
         // In production, grammar triggers match against the full generated text
@@ -1359,7 +1357,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         // budget sampler inhibits grammar application while inside thinking blocks —
         // triggers inside <think>...</think> are suppressed.
         bool use_reasoning_budget_path = false;
-        if (sampling.grammar_lazy && !session.thinking_end_tags().empty()) {
+        if (sampling.grammar_lazy && !chat.thinking_end_tags.empty()) {
             use_reasoning_budget_path = true;
             for (const auto & trigger : sampling.grammar_triggers) {
                 if (trigger.type != COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
@@ -1376,8 +1374,8 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             // Reasoning-budget path: simulate thinking-aware trigger detection.
             // Walk through full_input tracking thinking state; only match triggers
             // when outside thinking blocks.
-            const auto & think_start = session.thinking_start_tag();
-            const auto & think_ends  = session.thinking_end_tags();
+            const auto & think_start = chat.thinking_start_tag;
+            const auto & think_ends  = chat.thinking_end_tags;
 
             bool in_thinking = false;
             for (size_t i = 0; i < full_input.size(); ++i) {
@@ -1520,7 +1518,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                         std::to_string(result.matched_codepoints) + " codepoints): " +
                         (result.matched_prefix.size() > 100 ? result.matched_prefix.substr(0, 100) + "..." : result.matched_prefix) +
                         "\n\n>>> Expected next: " + result.expected_description +
-                        "\n\n>>> Grammar: " + session.grammar();
+                        "\n\n>>> Grammar: " + chat.grammar;
                 } else {
                     error_msg =
                         "Grammar match failed:\n\n"
@@ -1531,7 +1529,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
                         (result.matched_prefix.size() > 100 ? result.matched_prefix.substr(0, 100) + "..." : result.matched_prefix) +
                         "\n\n>>> Failing character: " + result.failing_char +
                         "\n\n>>> Expected: " + result.expected_description +
-                        "\n\n>>> Grammar: " + session.grammar();
+                        "\n\n>>> Grammar: " + chat.grammar;
                 }
                 throw std::runtime_error(error_msg);
             }
@@ -1555,8 +1553,8 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
         reconstruction_inputs.add_generation_prompt = false;
 
         auto reconstruction_params = common_chat_templates_apply(tmpls, reconstruction_inputs);
-        std::string reconstructed  = reconstruction_params.prompt().str();
-        std::string expected_text  = session.prompt().str() + tc.input;
+        std::string reconstructed  = reconstruction_params.prompt.str();
+        std::string expected_text  = chat.prompt.str() + tc.input;
         bool match = reconstructed == expected_text ||
             (reconstructed.size() > expected_text.size() &&
              reconstructed.compare(0, expected_text.size(), expected_text) == 0);
@@ -3738,7 +3736,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
                 auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-                if (!string_ends_with(params.prompt().str(), "<turn|>\n<|turn>model\n")) {
+                if (!string_ends_with(params.prompt.str(), "<turn|>\n<|turn>model\n")) {
                     throw std::runtime_error("Missing generation prompt for Gemma 4");
                 }
             }
@@ -3751,7 +3749,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
                 auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-                if (string_ends_with(params.prompt().str(), "<|turn>model\n")) {
+                if (string_ends_with(params.prompt.str(), "<|turn>model\n")) {
                     throw std::runtime_error("Gemma 4: generation prompt was modified despite add_generation_prompt=false");
                 }
             }
@@ -3770,11 +3768,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
                 auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-                if (params.prompt().str().find("Let me check.\n\n") != std::string::npos) {
+                if (params.prompt.str().find("Let me check.\n\n") != std::string::npos) {
                     throw std::runtime_error("StepFun 3.5: content not trimmed");
                 }
 
-                if (params.prompt().str().find("I am thinking.\n\n") != std::string::npos) {
+                if (params.prompt.str().find("I am thinking.\n\n") != std::string::npos) {
                     throw std::runtime_error("StepFun 3.5: reasoning_content not trimmed");
                 }
             }
@@ -3796,14 +3794,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
                 auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-                if (params.prompt().str().find("First part.\n\n") != std::string::npos ||
-                    params.prompt().str().find("Second part.\n\n") != std::string::npos) {
+                if (params.prompt.str().find("First part.\n\n") != std::string::npos ||
+                    params.prompt.str().find("Second part.\n\n") != std::string::npos) {
                     throw std::runtime_error("StepFun 3.5: text content parts not trimmed");
                 }
 
                 // the trimmed text itself must still be present
-                if (params.prompt().str().find("First part.") == std::string::npos ||
-                    params.prompt().str().find("Second part.") == std::string::npos) {
+                if (params.prompt.str().find("First part.") == std::string::npos ||
+                    params.prompt.str().find("Second part.") == std::string::npos) {
                     throw std::runtime_error("StepFun 3.5: text content parts missing after trim");
                 }
             }
@@ -5476,7 +5474,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
             // generation_prompt is non-empty for thinking models, so error_pos
             // is offset by generation_prompt.size() into the session's full input.
-            assert(!params.generation_prompt().empty());
+            assert(!params.generation_prompt.empty());
 
             std::string bad_input =
                 "Thinking.\n"
@@ -5489,7 +5487,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             bool got_out_of_range = false;
             std::string error_msg;
             try {
-                params.finish(common_chat_input(bad_input));
+                params.start_session().finish(common_chat_input(bad_input));
             } catch (const std::out_of_range & e) {
                 got_out_of_range = true;
                 error_msg = e.what();
@@ -6558,7 +6556,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             ])"));
             inputs.tools                 = deferred_tools;
             inputs.add_generation_prompt = true;
-            const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+            const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
             assert_contains(prompt, "<tool_response>\n<additional_tools>\n{\"name\": \"buy\"");
             assert_equals(true, prompt.find("\"name\": \"buy\"") > prompt.find("</tools>"));
             assert_not_contains(prompt, "defer_loading");
@@ -8836,7 +8834,7 @@ static void test_inkling2_media_blocks() {
         common_chat_templates_inputs inputs;
         inputs.messages = { msg };
         inputs.add_generation_prompt = false;
-        return common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
     assert_equals(U + M + E + U + T + "a" + E,                 render({ M, "a" }));
@@ -8871,7 +8869,7 @@ static void test_media_marker_marks() {
         inputs.messages              = { msg };
         inputs.use_jinja             = use_jinja;
         inputs.add_generation_prompt = true;
-        const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt();
+        const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
 
         std::string media;
         bool fake_is_text = false;
@@ -8942,10 +8940,10 @@ static void test_template_generation_prompt() {
 
         auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-        assert_contains(params.prompt().str(), system_msg.content);
-        assert_contains(params.prompt().str(), message_user.content);
-        assert_equals(expected_generation_prompt, params.generation_prompt());
-        assert_ends_with(params.prompt().str(), expected_generation_prompt);
+        assert_contains(params.prompt.str(), system_msg.content);
+        assert_contains(params.prompt.str(), message_user.content);
+        assert_equals(expected_generation_prompt, params.generation_prompt);
+        assert_ends_with(params.prompt.str(), expected_generation_prompt);
     };
 
     {
@@ -8970,19 +8968,19 @@ static void test_template_generation_prompt() {
         tool_inputs.add_generation_prompt = true;
         tool_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         auto tool_parser = common_chat_templates_apply(tmpls.get(), tool_inputs);
-        assert_equals(false, tool_parser.grammar_lazy());
-        assert_equals(true, tool_parser.grammar_triggers().empty());
+        assert_equals(false, tool_parser.grammar_lazy);
+        assert_equals(true, tool_parser.grammar_triggers.empty());
         const std::string complete_call = R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)";
         auto accepts_grammar = [&](const std::string & output) {
-            auto grammar = build_grammar(tool_parser.grammar());
-            return match_string_detailed(fake_tokenize({}, tool_parser.generation_prompt() + output), grammar.get()).success;
+            auto grammar = build_grammar(tool_parser.grammar);
+            return match_string_detailed(fake_tokenize({}, tool_parser.generation_prompt + output), grammar.get()).success;
         };
         assert_equals(true, accepts_grammar(complete_call));
         assert_equals(false, accepts_grammar("No tool needed."));
         const std::string no_suffix = R"(<|tools_prefix|>[{"special_function":{"arg1":1}}])";
         assert_equals(true, accepts_grammar(no_suffix));
         assert_equals(false, accepts_grammar(R"(<|tools_prefix|>[{"special_function":{"arg1":1}})"));
-        assert_msg_equals(message_assist_call, tool_parser.finish(common_chat_input(no_suffix)), true);
+        assert_msg_equals(message_assist_call, tool_parser.start_session().finish(common_chat_input(no_suffix)), true);
 
         for (const auto & malformed : {
                 R"(<|tools_prefix|>[{"unknown":{"arg1":1}}]<|tools_suffix|>)",
@@ -8995,7 +8993,7 @@ static void test_template_generation_prompt() {
                 auto parser = common_chat_templates_apply(tmpls.get(), inputs);
                 bool has_calls = false;
                 try {
-                    has_calls = !parser.finish(common_chat_input(malformed)).tool_calls.empty();
+                    has_calls = !parser.start_session().finish(common_chat_input(malformed)).tool_calls.empty();
                 } catch (const std::runtime_error &) {
                     // Invalid complete envelopes may fail parsing instead of becoming content.
                 }
@@ -9011,13 +9009,13 @@ static void test_template_generation_prompt() {
         thinking_inputs.messages = { system_msg, message_user };
         thinking_inputs.enable_thinking = true;
         auto thinking_params = common_chat_templates_apply(tmpls.get(), thinking_inputs);
-        assert_contains(thinking_params.prompt().str(), "<|developer_start|>Deliberation: enabled\n");
-        assert_equals(true, thinking_params.supports_thinking());
-        assert_equals(std::string("<|inner_prefix|>"), thinking_params.thinking_start_tag());
-        assert_equals(size_t(1), thinking_params.thinking_end_tags().size());
-        assert_equals(std::string("<|inner_suffix|>"), thinking_params.thinking_end_tags()[0]);
+        assert_contains(thinking_params.prompt.str(), "<|developer_start|>Deliberation: enabled\n");
+        assert_equals(true, thinking_params.supports_thinking);
+        assert_equals(std::string("<|inner_prefix|>"), thinking_params.thinking_start_tag);
+        assert_equals(size_t(1), thinking_params.thinking_end_tags.size());
+        assert_equals(std::string("<|inner_suffix|>"), thinking_params.thinking_end_tags[0]);
         bool has_tool_delimiter = false;
-        for (const auto & delimiter : thinking_params.message_delimiters().delimiters) {
+        for (const auto & delimiter : thinking_params.message_delimiters.delimiters) {
             if (delimiter.role == COMMON_CHAT_ROLE_TOOL && delimiter.delimiter == "<|tool_output_start|>") {
                 has_tool_delimiter = true;
             }
@@ -9027,7 +9025,7 @@ static void test_template_generation_prompt() {
         auto no_thinking_inputs = thinking_inputs;
         no_thinking_inputs.enable_thinking = false;
         auto no_thinking_params = common_chat_templates_apply(tmpls.get(), no_thinking_inputs);
-        assert_contains(no_thinking_params.prompt().str(), "<|developer_start|>Deliberation: disabled\n");
+        assert_contains(no_thinking_params.prompt.str(), "<|developer_start|>Deliberation: disabled\n");
 
         common_chat_msg assistant_history = simple_assist_msg("Previous answer", "Previous reasoning");
         common_chat_msg user_followup;
@@ -9038,7 +9036,7 @@ static void test_template_generation_prompt() {
         history_inputs.messages = { system_msg, message_user, assistant_history, user_followup };
         auto history_params = common_chat_templates_apply(tmpls.get(), history_inputs);
         assert_contains(
-            history_params.prompt().str(),
+            history_params.prompt.str(),
             "<|assistant_start|><|inner_prefix|>Previous reasoning<|inner_suffix|>Previous answer"
             "<|assistant_end|><|user_start|>Follow up<|user_end|><|assistant_start|>");
 
@@ -9047,7 +9045,7 @@ static void test_template_generation_prompt() {
         tool_history_inputs.tools = { special_function_tool };
         auto tool_history_params = common_chat_templates_apply(tmpls.get(), tool_history_inputs);
         assert_contains(
-            tool_history_params.prompt().str(),
+            tool_history_params.prompt.str(),
             "<|assistant_start|><|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}]"
             "<|tools_suffix|><|tool_output_start|>Sunny<|tool_output_end|><|assistant_end|>"
             "<|user_start|>Follow up<|user_end|><|assistant_start|>");
@@ -9074,7 +9072,7 @@ static void test_template_generation_prompt() {
         multi_tool_history_inputs.tools = { special_function_tool, special_function_tool_with_optional_param };
         auto multi_tool_history_params = common_chat_templates_apply(tmpls.get(), multi_tool_history_inputs);
         assert_contains(
-            multi_tool_history_params.prompt().str(),
+            multi_tool_history_params.prompt.str(),
             "<|assistant_start|><|inner_prefix|>Need tool results<|inner_suffix|>Calling tools"
             "<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}, "
             "{\"special_function_with_opt\": {\"arg1\": 2, \"arg2\": 3}}]<|tools_suffix|>"
@@ -9094,7 +9092,7 @@ static void test_template_generation_prompt() {
         media_inputs.messages = { system_msg, media_user };
         auto media_params = common_chat_templates_apply(tmpls.get(), media_inputs);
         assert_contains(
-            media_params.prompt().str(),
+            media_params.prompt.str(),
             "<|user_start|>Describe this image: <|image|> and transcribe this audio: <|audio|><|user_end|>");
 
         common_chat_msg reserved_user;
@@ -9104,7 +9102,7 @@ static void test_template_generation_prompt() {
         reserved_inputs.messages = { system_msg, reserved_user };
         auto reserved_params = common_chat_templates_apply(tmpls.get(), reserved_inputs);
         assert_contains(
-            reserved_params.prompt().str(),
+            reserved_params.prompt.str(),
             "<|user_start|>Explain <|assistant_start|> and <|tools_prefix|> literally.<|user_end|>");
 
         // Apertus uses enable_thinking; reasoning_effort kwargs do not select a level.
@@ -9113,8 +9111,8 @@ static void test_template_generation_prompt() {
         auto max_inputs = thinking_inputs;
         max_inputs.chat_template_kwargs["reasoning_effort"] = R"("max")";
         assert_equals(
-            common_chat_templates_apply(tmpls.get(), low_inputs).prompt().str(),
-            common_chat_templates_apply(tmpls.get(), max_inputs).prompt().str());
+            common_chat_templates_apply(tmpls.get(), low_inputs).prompt.str(),
+            common_chat_templates_apply(tmpls.get(), max_inputs).prompt.str());
     }
 
     {
@@ -9190,7 +9188,7 @@ static void test_template_generation_prompt() {
         inputs.messages              = { message_user, message_assist_call_thoughts, tool_msg };
         inputs.add_generation_prompt = true;
         auto params = common_chat_templates_apply(tmpls.get(), inputs);
-        assert_contains(params.prompt().str(), "<think>I'm\nthinking</think>");
+        assert_contains(params.prompt.str(), "<think>I'm\nthinking</think>");
     }
 
     {
@@ -9225,27 +9223,27 @@ static void test_template_generation_prompt() {
         max_inputs.messages = { system_msg, message_user };
         max_inputs.chat_template_kwargs["reasoning_effort"] = R"("max")";
         auto max_params = common_chat_templates_apply(tmpls.get(), max_inputs);
-        assert_contains(max_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_contains(max_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         auto high_inputs = max_inputs;
         high_inputs.chat_template_kwargs["reasoning_effort"] = R"("high")";
         auto high_params = common_chat_templates_apply(tmpls.get(), high_inputs);
-        assert_not_contains(high_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(high_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         auto low_inputs = max_inputs;
         low_inputs.chat_template_kwargs["reasoning_effort"] = R"("low")";
         auto low_params = common_chat_templates_apply(tmpls.get(), low_inputs);
-        assert_not_contains(low_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(low_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         common_chat_templates_inputs default_effort_inputs;
         default_effort_inputs.messages = { system_msg, message_user };
         auto default_effort_params = common_chat_templates_apply(tmpls.get(), default_effort_inputs);
-        assert_not_contains(default_effort_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(default_effort_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         auto non_thinking_max_inputs = max_inputs;
         non_thinking_max_inputs.enable_thinking = false;
         auto non_thinking_max_params = common_chat_templates_apply(tmpls.get(), non_thinking_max_inputs);
-        assert_not_contains(non_thinking_max_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(non_thinking_max_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         common_chat_templates_inputs response_format_inputs;
         response_format_inputs.messages = { system_msg, message_user };
@@ -9253,19 +9251,19 @@ static void test_template_generation_prompt() {
         response_format_inputs.json_schema =
             R"({"type":"object","properties":{"answer":{"type":"string"}}})";
         auto response_format_params = common_chat_templates_apply(tmpls.get(), response_format_inputs);
-        const auto tools_pos = response_format_params.prompt().str().find("## Tools");
-        const auto response_format_pos = response_format_params.prompt().str().find(
+        const auto tools_pos = response_format_params.prompt.str().find("## Tools");
+        const auto response_format_pos = response_format_params.prompt.str().find(
             "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
         if (tools_pos == std::string::npos || response_format_pos == std::string::npos || tools_pos > response_format_pos) {
-            LOG_ERR("Expected response format after tools\nActual: %s\n", response_format_params.prompt().str().c_str());
+            LOG_ERR("Expected response format after tools\nActual: %s\n", response_format_params.prompt.str().c_str());
             common_log_flush(common_log_main());
             throw std::runtime_error("Test failed");
         }
-        assert_contains(response_format_params.prompt().str(), R"("answer": {"type": "string"})");
+        assert_contains(response_format_params.prompt.str(), R"("answer": {"type": "string"})");
 
         response_format_inputs.json_schema = "{}";
         auto json_object_params = common_chat_templates_apply(tmpls.get(), response_format_inputs);
-        assert_contains(json_object_params.prompt().str(),
+        assert_contains(json_object_params.prompt.str(),
                         "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}");
 
         common_chat_msg assistant_history;
@@ -9280,30 +9278,30 @@ static void test_template_generation_prompt() {
         common_chat_templates_inputs default_history_inputs;
         default_history_inputs.messages = { message_user, assistant_history, user_followup };
         auto default_history_params = common_chat_templates_apply(tmpls.get(), default_history_inputs);
-        assert_contains(default_history_params.prompt().str(), "<｜Assistant｜></think>Previous answer");
+        assert_contains(default_history_params.prompt.str(), "<｜Assistant｜></think>Previous answer");
 
         auto drop_thinking_inputs = default_history_inputs;
         drop_thinking_inputs.chat_template_kwargs["drop_thinking"] = "false";
         auto drop_thinking_params = common_chat_templates_apply(tmpls.get(), drop_thinking_inputs);
-        assert_contains(drop_thinking_params.prompt().str(), "<｜Assistant｜><think>Previous reasoning</think>Previous answer");
+        assert_contains(drop_thinking_params.prompt.str(), "<｜Assistant｜><think>Previous reasoning</think>Previous answer");
 
         auto preserve_reasoning_inputs = default_history_inputs;
         preserve_reasoning_inputs.chat_template_kwargs["preserve_reasoning"] = "true";
         auto preserve_reasoning_params = common_chat_templates_apply(tmpls.get(), preserve_reasoning_inputs);
-        assert_contains(preserve_reasoning_params.prompt().str(), "<｜Assistant｜><think>Previous reasoning</think>Previous answer");
+        assert_contains(preserve_reasoning_params.prompt.str(), "<｜Assistant｜><think>Previous reasoning</think>Previous answer");
         assert_equals(true, common_chat_templates_get_caps(tmpls.get()).at("supports_preserve_reasoning").get<bool>());
 
         auto no_preserve_reasoning_inputs = default_history_inputs;
         no_preserve_reasoning_inputs.chat_template_kwargs["preserve_reasoning"] = "false";
         auto no_preserve_reasoning_params = common_chat_templates_apply(tmpls.get(), no_preserve_reasoning_inputs);
-        assert_contains(no_preserve_reasoning_params.prompt().str(), "<｜Assistant｜></think>Previous answer");
+        assert_contains(no_preserve_reasoning_params.prompt.str(), "<｜Assistant｜></think>Previous answer");
 
         common_chat_msg empty_tool_call = simple_assist_msg("", "", "empty_args", "{}");
         common_chat_templates_inputs empty_tool_inputs;
         empty_tool_inputs.messages = { message_user, empty_tool_call };
         empty_tool_inputs.tools    = { empty_args_tool };
         auto empty_tool_params = common_chat_templates_apply(tmpls.get(), empty_tool_inputs);
-        assert_contains(empty_tool_params.prompt().str(),
+        assert_contains(empty_tool_params.prompt.str(),
                         "<｜DSML｜invoke name=\"empty_args\">\n\n</｜DSML｜invoke>");
     }
 
@@ -9322,29 +9320,29 @@ static void test_template_generation_prompt() {
         high_inputs.messages = { system_msg, message_user };
         high_inputs.chat_template_kwargs["reasoning_effort"] = R"("high")";
         auto high_params = common_chat_templates_apply(tmpls.get(), high_inputs);
-        assert_contains(high_params.prompt().str(), deepseek_v4_reasoning_effort_max);
+        assert_contains(high_params.prompt.str(), deepseek_v4_reasoning_effort_max);
 
         auto max_inputs = high_inputs;
         max_inputs.chat_template_kwargs["reasoning_effort"] = R"("max")";
         auto max_params = common_chat_templates_apply(tmpls.get(), max_inputs);
-        assert_contains(max_params.prompt().str(), deepseek_v4_flash_0731_reasoning_effort_max);
+        assert_contains(max_params.prompt.str(), deepseek_v4_flash_0731_reasoning_effort_max);
 
         auto low_inputs = high_inputs;
         low_inputs.chat_template_kwargs["reasoning_effort"] = R"("low")";
         auto low_params = common_chat_templates_apply(tmpls.get(), low_inputs);
-        assert_not_contains(low_params.prompt().str(), deepseek_v4_reasoning_effort_max);
-        assert_not_contains(low_params.prompt().str(), deepseek_v4_flash_0731_reasoning_effort_max);
+        assert_not_contains(low_params.prompt.str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(low_params.prompt.str(), deepseek_v4_flash_0731_reasoning_effort_max);
 
         common_chat_templates_inputs default_effort_inputs;
         default_effort_inputs.messages = { system_msg, message_user };
         auto default_effort_params = common_chat_templates_apply(tmpls.get(), default_effort_inputs);
-        assert_not_contains(default_effort_params.prompt().str(), deepseek_v4_reasoning_effort_max);
-        assert_not_contains(default_effort_params.prompt().str(), deepseek_v4_flash_0731_reasoning_effort_max);
+        assert_not_contains(default_effort_params.prompt.str(), deepseek_v4_reasoning_effort_max);
+        assert_not_contains(default_effort_params.prompt.str(), deepseek_v4_flash_0731_reasoning_effort_max);
 
         auto non_thinking_max_inputs = max_inputs;
         non_thinking_max_inputs.enable_thinking = false;
         auto non_thinking_max_params = common_chat_templates_apply(tmpls.get(), non_thinking_max_inputs);
-        assert_not_contains(non_thinking_max_params.prompt().str(), deepseek_v4_flash_0731_reasoning_effort_max);
+        assert_not_contains(non_thinking_max_params.prompt.str(), deepseek_v4_flash_0731_reasoning_effort_max);
 
         common_chat_templates_inputs response_format_inputs;
         response_format_inputs.messages = { system_msg, message_user };
@@ -9352,9 +9350,9 @@ static void test_template_generation_prompt() {
         response_format_inputs.json_schema =
             R"({"type":"object","properties":{"answer":{"type":"string"}}})";
         auto response_format_params = common_chat_templates_apply(tmpls.get(), response_format_inputs);
-        assert_contains(response_format_params.prompt().str(),
+        assert_contains(response_format_params.prompt.str(),
                         "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-        assert_contains(response_format_params.prompt().str(), R"("answer": {"type": "string"})");
+        assert_contains(response_format_params.prompt.str(), R"("answer": {"type": "string"})");
     }
 
     {
@@ -9393,10 +9391,10 @@ static void test_developer_role_to_system_workaround() {
         auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
         // The developer role should have been changed to system
-        if (params.prompt().str().find("<|developer|>") != std::string::npos) {
+        if (params.prompt.str().find("<|developer|>") != std::string::npos) {
             throw std::runtime_error("Test failed: developer role was not changed to system");
         }
-        if (params.prompt().str().find("<|system|>You are a helpful developer assistant.<|end|>") == std::string::npos) {
+        if (params.prompt.str().find("<|system|>You are a helpful developer assistant.<|end|>") == std::string::npos) {
             throw std::runtime_error("Test failed: system message not found in output");
         }
         LOG_ERR("Test 1 passed: developer role changed to system\n");
@@ -9421,23 +9419,23 @@ static void test_translate_gemma() {
     inputs.chat_template_kwargs["target_lang_code"] = R"("fr")";
 
     auto params = common_chat_templates_apply(tmpls.get(), inputs);
-    assert_contains(params.prompt().str(), "English (en) to French (fr) translator");
-    assert_contains(params.prompt().str(), "into French:\n\n\nHey there!<end_of_turn>\n");
-    assert_equals(std::string("<start_of_turn>model\n"), params.generation_prompt());
-    assert_ends_with(params.prompt().str(), params.generation_prompt());
+    assert_contains(params.prompt.str(), "English (en) to French (fr) translator");
+    assert_contains(params.prompt.str(), "into French:\n\n\nHey there!<end_of_turn>\n");
+    assert_equals(std::string("<start_of_turn>model\n"), params.generation_prompt);
+    assert_ends_with(params.prompt.str(), params.generation_prompt);
 
     // typed text parts are joined into one item
     inputs.messages = { message_user_parts };
     params = common_chat_templates_apply(tmpls.get(), inputs);
-    assert_contains(params.prompt().str(), "into French:\n\n\nHey\nthere<end_of_turn>\n");
+    assert_contains(params.prompt.str(), "into French:\n\n\nHey\nthere<end_of_turn>\n");
 
     // assistant prefill is appended after the generation prompt
     inputs.messages               = { message_user, message_assist_prefill_content };
     inputs.add_generation_prompt  = false;
     inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
     params = common_chat_templates_apply(tmpls.get(), inputs);
-    assert_equals(std::string("<start_of_turn>model\nHello, "), params.generation_prompt());
-    assert_ends_with(params.prompt().str(), "Hey there!<end_of_turn>\n<start_of_turn>model\nHello, ");
+    assert_equals(std::string("<start_of_turn>model\nHello, "), params.generation_prompt);
+    assert_ends_with(params.prompt.str(), "Hey there!<end_of_turn>\n<start_of_turn>model\nHello, ");
 }
 
 // Verify reasoning-trace retention rules in the DeepSeek-V4 template:
@@ -9476,7 +9474,7 @@ static void test_deepseek_v4_thinking_retention() {
         inputs.add_generation_prompt = false;
         inputs.chat_template_kwargs["thinking"]     = "true";
         inputs.chat_template_kwargs["drop_thinking"] = drop_thinking ? "true" : "false";
-        return common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
     // No tools, drop_thinking=false: all reasoning is retained.
@@ -9551,7 +9549,7 @@ static void test_deepseek_v4_tool_result_ordering() {
         common_chat_templates_inputs inputs;
         inputs.messages = messages;
         inputs.add_generation_prompt = false;
-        return common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
     // Results sent out of order are reordered to match the tool call order.
@@ -9588,7 +9586,7 @@ static void test_deepseek_v4_1_message_fields() {
         inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages_json));
         inputs.add_generation_prompt = add_generation_prompt;
         inputs.enable_thinking = false;
-        return common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
     assert_equals(std::string("<｜User｜>q<｜action｜>"),
@@ -9611,7 +9609,7 @@ static void test_deepseek_v4_1_message_fields() {
         inputs.add_generation_prompt = true;
         inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
         assert_equals("<｜User｜>Hey there!" + expected + "<｜Assistant｜><think>",
-                      common_chat_templates_apply(tmpls.get(), inputs).prompt().str());
+                      common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
     }
 
     {
@@ -9624,7 +9622,7 @@ static void test_deepseek_v4_1_message_fields() {
         inputs.add_generation_prompt = true;
         inputs.enable_thinking = false;
         inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        auto session = common_chat_templates_apply(tmpls.get(), inputs).start_session();
         const auto & msg = session.finish(common_chat_input(std::string(
             "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_time\">\n"
             "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")));
@@ -9659,29 +9657,29 @@ static void test_raon_prompt() {
 
     // a leading developer message is rendered as the system turn (the template itself rejects "developer")
     {
-        const auto prompt = render({ developer_msg, message_user }, false).prompt().str();
+        const auto prompt = render({ developer_msg, message_user }, false).prompt.str();
         assert_equals(std::string(
             "<|im_start|>system\nYou are RAON.<|im_end|>\n"
             "<|im_start|>user\nHey there!<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n"), prompt);
-        assert_equals(render({ system_msg, message_user }, false).prompt().str(), prompt);
+        assert_equals(render({ system_msg, message_user }, false).prompt.str(), prompt);
     }
 
     // with tools the system text follows the tool block in the same system turn
     {
-        const auto prompt = render({ developer_msg, message_user }, true).prompt().str();
+        const auto prompt = render({ developer_msg, message_user }, true).prompt.str();
         assert_equals(true, string_starts_with(prompt, "<|im_start|>system\n# Tools\n\n"));
         assert_contains(prompt, "\"name\": \"special_function\"");
         assert_contains(prompt, "</IMPORTANT>\n\nYou are RAON.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n");
         assert_not_contains(prompt, "developer");
-        assert_equals(render({ system_msg, message_user }, true).prompt().str(), prompt);
+        assert_equals(render({ system_msg, message_user }, true).prompt.str(), prompt);
     }
 
     // reasoning off closes the think envelope in the generation prompt
     {
         const auto params = render({ message_user }, false, /* enable_thinking = */ false);
-        assert_equals(std::string("<|im_start|>assistant\n<think></think>\n\n"), params.generation_prompt());
-        assert_ends_with(params.prompt().str(), params.generation_prompt());
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>\n\n"), params.generation_prompt);
+        assert_ends_with(params.prompt.str(), params.generation_prompt);
     }
 
     // assistant history as HF apply_chat_template renders it: kept reasoning and tool calls after the last query, an earlier turn's reasoning kept by default and dropped with truncate_history_thinking=true
@@ -9694,7 +9692,7 @@ static void test_raon_prompt() {
         common_chat_msg r1; r1.role = "tool"; r1.tool_call_id = "call_1"; r1.content = "one";
         common_chat_msg r2; r2.role = "tool"; r2.tool_call_id = "call_2"; r2.content = "two";
         common_chat_msg user_q; user_q.role = "user"; user_q.content = "Call it twice.";
-        assert_ends_with(render({ user_q, calls, r1, r2 }, true).prompt().str(), std::string(
+        assert_ends_with(render({ user_q, calls, r1, r2 }, true).prompt.str(), std::string(
             "<|im_start|>user\n"
             "Call it twice.<|im_end|>\n"
             "<|im_start|>assistant\n"
@@ -9743,7 +9741,7 @@ static void test_raon_prompt() {
                 "<|im_start|>user\n"
                 "Again.<|im_end|>\n"
                 "<|im_start|>assistant\n"
-                "<think>\n"), common_chat_templates_apply(tmpls.get(), inputs).prompt().str());
+                "<think>\n"), common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
         }
 
         // by default (the template defaults truncate_history_thinking to false) the earlier turn keeps the reasoning split out of its content
@@ -9760,7 +9758,7 @@ static void test_raon_prompt() {
                 "<|im_start|>user\n"
                 "Again.<|im_end|>\n"
                 "<|im_start|>assistant\n"
-                "<think>\n"), render({ user_q, old, again }, false).prompt().str());
+                "<think>\n"), render({ user_q, old, again }, false).prompt.str());
         }
     }
 
@@ -9770,7 +9768,7 @@ static void test_raon_prompt() {
         inputs.messages               = { message_user, simple_assist_msg("Hello, ") };
         inputs.add_generation_prompt  = false;
         inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
-        assert_ends_with(common_chat_templates_apply(tmpls.get(), inputs).prompt().str(),
+        assert_ends_with(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(),
                          std::string("<|im_start|>assistant\n<think>\n\n</think>\n\nHello, "));
     }
 
@@ -9785,24 +9783,24 @@ static void test_raon_prompt() {
         const std::string generation_prompt  = "<|im_start|>assistant\n<think>\n";
 
         assert_equals(system_turn + second_system_turn + user_turn + generation_prompt,
-                      render({ system_msg, second_system, message_user }, false).prompt().str());
+                      render({ system_msg, second_system, message_user }, false).prompt.str());
         assert_equals(system_turn + user_turn + second_system_turn + generation_prompt,
-                      render({ system_msg, message_user, second_system }, false).prompt().str());
+                      render({ system_msg, message_user, second_system }, false).prompt.str());
         assert_equals(user_turn + system_turn + generation_prompt,
-                      render({ message_user, developer_msg }, false).prompt().str());
+                      render({ message_user, developer_msg }, false).prompt.str());
 
         // A system instruction can start a conversation without a user message.
-        assert_equals(system_turn + generation_prompt, render({ system_msg }, false).prompt().str());
+        assert_equals(system_turn + generation_prompt, render({ system_msg }, false).prompt.str());
     }
 
     // A closing tag in the answer is literal, even after an initial reasoning block.
     {
         const auto literal = simple_assist_msg("The answer quotes </think>.");
-        assert_contains(render({ message_user, literal, message_user }, false).prompt().str(),
+        assert_contains(render({ message_user, literal, message_user }, false).prompt.str(),
                         "<|im_start|>assistant\n<think></think>\n\nThe answer quotes </think>.<|im_end|>\n");
 
         const auto with_reasoning = simple_assist_msg("<think>Reasoning.</think>\n\nThe answer quotes </think>.");
-        assert_contains(render({ message_user, with_reasoning, message_user }, false).prompt().str(),
+        assert_contains(render({ message_user, with_reasoning, message_user }, false).prompt.str(),
                         "<|im_start|>assistant\n<think>\nReasoning.\n</think>\n\nThe answer quotes </think>.<|im_end|>\n");
     }
 }
@@ -9825,7 +9823,7 @@ static void test_prompt_parts() {
     inputs.messages = { msg };
 
     // special tokens from the template and from the user must end up in different parts
-    auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt();
+    auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(3, prompt.parts.size());
     assert_equals(std::string("<s><|user|>"), prompt.parts[0].text);
     assert_equals(false, prompt.parts[0].is_input());
@@ -9837,7 +9835,7 @@ static void test_prompt_parts() {
 
     // the legacy path has no marking, everything is template text
     inputs.use_jinja = false;
-    prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt();
+    prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(1, prompt.parts.size());
     assert_equals(false, prompt.parts[0].is_input());
 }
@@ -9869,7 +9867,7 @@ static void test_tool_choice_prompt_hints() {
     )jinja";
     auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "", "");
     const auto render = [&](const common_chat_templates_inputs & inputs) {
-        return common_chat_templates_apply(tmpls.get(), inputs).prompt().str();
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
     common_chat_msg message;
@@ -9937,15 +9935,16 @@ static void test_chat_session() {
         "</function>\n"
         "</tool_call>";
 
-    // the session renders the prompt and parses the output fed to it in small chunks
+    // the chat params render the prompt, and a session parses output fed to it in small chunks
     {
-        common_chat_session session(tmpls.get(), nullptr, inputs);
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
 
-        assert_contains(session.prompt().str(), "\"name\": \"special_function\"");
-        assert_contains(session.prompt().str(), "<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>\n");
-        assert_equals(false, session.grammar().empty());
-        assert_equals(std::string("<|im_start|>assistant\n<think>\n"), session.generation_prompt());
+        assert_contains(params.prompt.str(), "\"name\": \"special_function\"");
+        assert_contains(params.prompt.str(), "<|im_start|>user\nHey there!<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_equals(false, params.grammar.empty());
+        assert_equals(std::string("<|im_start|>assistant\n<think>\n"), params.generation_prompt);
 
+        common_chat_session session = params.start_session();
         const std::string thinking = "I'm\nthinking\n</think>\n\n";
         for (size_t i = 0; i < thinking.size(); i += 3) {
             session.feed(common_chat_input(thinking.substr(i, 3)));
@@ -9958,10 +9957,13 @@ static void test_chat_session() {
         assert_msg_equals(simple_assist_msg("", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
     }
 
-    // a copy does not see what is fed to the original
+    // multiple sessions from one common_chat_params get independent parsers and state
     {
-        common_chat_session a(tmpls.get(), nullptr, inputs);
-        common_chat_session b = a;
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_session a = params.start_session();
+        common_chat_session b = params.start_session();
+        assert_equals(true, &a.parser() != &b.parser());
+        assert_equals(false, a.parser().peg_arena().empty());
         a.feed(common_chat_input(output));
         assert_equals(true, b.msg().empty());
         b.feed(common_chat_input("I'm\nthinking\n</think>\n\nHello"));
@@ -9977,28 +9979,30 @@ static void test_chat_session() {
         cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
         cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
 
-        common_chat_session session(tmpls.get(), nullptr, cont);
+        auto params = common_chat_templates_apply(tmpls.get(), cont);
         assert_equals(std::string("<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, "),
-                      session.generation_prompt());
+                      params.generation_prompt);
+        common_chat_session session = params.start_session();
         assert_msg_equals(simple_assist_msg("Hello, ", "I'm thinking"), session.msg());
         session.feed(common_chat_input("world!"));
         assert_equals(std::string("Hello, world!"), session.msg().content);
 
-        common_chat_session_params echo;
-        echo.echo = true;
-        common_chat_session echoed(tmpls.get(), nullptr, cont, echo);
+        auto echoed_params = common_chat_templates_apply(tmpls.get(), cont);
+        echoed_params.echo = true;
+        common_chat_session echoed = echoed_params.start_session();
         assert_equals(true, echoed.msg().empty());
     }
 
-    // dialect names and copying sessions with shared parsers across dedicated subclasses
+    // dialect names and custom AST mappers across independent sessions
     {
         common_chat_session empty;
         assert_equals(std::string("Content-only"), empty.dialect());
 
         auto gemma4_tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
-        common_chat_session g1(gemma4_tmpls.get(), nullptr, inputs);
-        assert_equals(std::string("Gemma4"), g1.dialect());
-        common_chat_session g2 = g1;
+        auto gemma4_params = common_chat_templates_apply(gemma4_tmpls.get(), inputs);
+        assert_equals(std::string("Gemma4"), gemma4_params.dialect);
+        common_chat_session g1 = gemma4_params.start_session();
+        common_chat_session g2 = gemma4_params.start_session();
         g1.feed(common_chat_input("<|channel>thought\n<channel|>Hi"));
         assert_equals(true, g2.msg().empty());
         assert_msg_equals(
@@ -10006,8 +10010,24 @@ static void test_chat_session() {
             g2.finish(common_chat_input("<|channel>thought\n<channel|><|tool_call>call:special_function{arg1:1}<tool_call|>")));
 
         auto auto_tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
-        common_chat_session a(auto_tmpls.get(), nullptr, inputs);
+        auto a = common_chat_templates_apply(auto_tmpls.get(), inputs).start_session();
         assert_equals(std::string("Autoparser"), a.dialect());
+
+        common_chat_params custom_params;
+        custom_params.dialect = "Custom-mapper";
+        custom_params.mapper  = [](common_chat_msg & msg, const common_peg_ast_arena & ast, const common_peg_parse_result & res) {
+            ast.visit(res, [&](const common_peg_ast_node & node) {
+                if (node.tag == "content") {
+                    msg.content = "mapped:" + node.sanitized_text();
+                }
+            });
+        };
+
+        common_chat_session s1 = custom_params.start_session();
+        common_chat_session s2 = custom_params.start_session();
+        assert_equals(std::string("mapped:a"),  s1.feed(common_chat_input("a")).content);
+        assert_equals(std::string("mapped:ab"), s1.finish(common_chat_input("b")).content);
+        assert_equals(std::string("mapped:x"),  s2.finish(common_chat_input("x")).content);
     }
 }
 
@@ -10022,11 +10042,12 @@ static void test_qwen4_chat_session() {
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
 
     {
-        common_chat_session session(tmpls.get(), nullptr, inputs);
-        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(std::string("<|im_start|>assistant\n<think>"), params.generation_prompt);
         // the reasoning budget closes with the bare tag, the template never writes a newline before it
-        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
+        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(params.thinking_end_tags).dump());
 
+        common_chat_session session = params.start_session();
         const std::string output =
             "I'm\nthinking</think>"
             "Let me check."
@@ -10045,8 +10066,9 @@ static void test_qwen4_chat_session() {
     {
         common_chat_templates_inputs off = inputs;
         off.enable_thinking = false;
-        common_chat_session session(tmpls.get(), nullptr, off);
-        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
+        auto params = common_chat_templates_apply(tmpls.get(), off);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), params.generation_prompt);
+        common_chat_session session = params.start_session();
         session.feed(common_chat_input("Hello, world!"));
         assert_msg_equals(simple_assist_msg("Hello, world!"), session.finish());
     }
@@ -10059,8 +10081,9 @@ static void test_qwen4_chat_session() {
         cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
         cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
 
-        common_chat_session session(tmpls.get(), nullptr, cont);
-        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
+        auto params = common_chat_templates_apply(tmpls.get(), cont);
+        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), params.generation_prompt);
+        common_chat_session session = params.start_session();
         session.feed(common_chat_input("world!"));
         assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
     }
@@ -10068,8 +10091,8 @@ static void test_qwen4_chat_session() {
     // tool results are their own turn, "<|im_start|>tool"
     {
         bool found = false;
-        common_chat_session session(tmpls.get(), nullptr, inputs);
-        for (const auto & d : session.message_delimiters().delimiters) {
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        for (const auto & d : params.message_delimiters.delimiters) {
             found |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
         }
         assert_equals(true, found);
@@ -10148,8 +10171,8 @@ static void test_reasoning_budget_tokens_per_request() {
         {"reasoning_budget_tokens", 0},
     };
     std::vector<raw_buffer> out_files;
-    common_chat_session     out_session;
-    auto llama_params = oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_session);
+    common_chat_params      out_chat;
+    auto llama_params = oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_chat);
 
     // The per-request value must win over the server default (-1).
     if (!llama_params.contains("reasoning_budget_tokens")) {
@@ -10182,8 +10205,8 @@ static void test_reasoning_budget_message_per_request() {
         {"reasoning_budget_message", per_request_message},
     };
     std::vector<raw_buffer> out_files;
-    common_chat_session     out_session;
-    auto llama_params = oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_session);
+    common_chat_params      out_chat;
+    auto llama_params = oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_chat);
 
     // The per-request value must win over the server default.
     if (!llama_params.contains("reasoning_budget_message")) {
@@ -10395,7 +10418,7 @@ int main(int argc, char ** argv) {
                 auto         tmpls   = read_templates(path);
                 auto         parts   = string_split(path, "/");
                 const auto & name    = parts[parts.size() - 1];
-                const auto   dialect = common_chat_templates_apply(tmpls.get(), inputs).dialect();
+                const auto   dialect = common_chat_templates_apply(tmpls.get(), inputs).dialect;
                 std::cout << "| " << name << " | " << dialect << " |\n";
             } catch (const std::exception & e) {
                 std::cerr << "Failed to process " << argv[i] << ": " << e.what() << '\n';
