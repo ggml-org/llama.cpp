@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import re
 
-from typing import Callable, Iterable, TYPE_CHECKING, Sequence
+from pathlib import Path
+from typing import Any, Callable, Iterable, TYPE_CHECKING, Sequence
 
 import torch
 
@@ -184,9 +185,38 @@ class Gemma3Model(TextModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+def _is_gemma3_causal_text_model(dir_model: Path) -> bool:
+    config_file = dir_model / "config.json"
+    if not config_file.is_file():
+        return False
+    with open(config_file, encoding="utf-8") as f:
+        config = json.load(f)
+    # transformers treats a missing use_bidirectional_attention as causal
+    return config.get("architectures") == ["Gemma3TextModel"] and config.get("use_bidirectional_attention") is not True
+
+
+# Gemma3TextModel is also used by causal decoders (e.g. microsoft/harrier-oss-v1), not only by EmbeddingGemma
+@ModelBase.register_hparams_loader(_is_gemma3_causal_text_model)
+def _load_gemma3_causal_text_model_hparams(dir_model: Path) -> dict[str, Any]:
+    logger.info("gguf: detected causal Gemma3TextModel checkpoint")
+    hparams = ModelBase.load_hparams(dir_model, False, guess=False)
+    hparams["architectures"] = ["Gemma3CausalTextModel"]
+    return hparams
+
+
+@ModelBase.register("Gemma3CausalTextModel")
+@ModelBase.example("hf-tiny-v2/tiny-random-Gemma3TextModel")
+class Gemma3CausalTextModel(Gemma3Model):
+    model_arch = gguf.MODEL_ARCH.GEMMA3
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self._try_set_pooling_type()
+
+
 @ModelBase.register("Gemma3TextModel")
 # [TAG_HF_EXAMPLE_GATED] google/embeddinggemma-300m is gated
-@ModelBase.example("hf-tiny-v2/tiny-random-Gemma3TextModel")
+@ModelBase.example("unsloth/embeddinggemma-300m")
 class EmbeddingGemma(Gemma3Model):
     model_arch = gguf.MODEL_ARCH.GEMMA_EMBEDDING
     module_paths = []
