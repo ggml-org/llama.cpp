@@ -71,6 +71,13 @@ struct callback_data {
     void save_tensor_for_layer(struct ggml_tensor * t) {
         GGML_ASSERT(t->type == GGML_TYPE_F32);
 
+        // The rest of this tool expects the outputs of every layer but the last (n_layers - 1 of
+        // them), which is what architectures that name only those "l_out" deliver. qwen4exp names
+        // every layer's output, so the extra ones are dropped here.
+        if ((int) (is_eval_pos ? v_pos : v_neg).size() == n_layers - 1) {
+            return;
+        }
+
         if (ctx_ggml == nullptr) {
             // alloc a new ctx_ggml if needed
             struct ggml_init_params params_ggml = {
@@ -83,9 +90,30 @@ struct callback_data {
 
         // copy tensor data
         auto n_bytes = ggml_nbytes(t);
-        struct ggml_tensor * t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], t->ne[1]);
-        t_layer->data = malloc(n_bytes); // TODO @ngxson : get rid of this malloc somehow
-        ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        struct ggml_tensor * t_layer = nullptr;
+        if (ggml_n_dims(t) == 3) {
+            // A wide residual [n_embd, n_streams, n_tokens] (qwen4exp): keep the mean over the
+            // streams, which is the [n_embd, n_tokens] state the model's own readout uses.
+            const int64_t n_embd = t->ne[0], n_streams = t->ne[1], n_tok = t->ne[2];
+            std::vector<float> wide(n_embd * n_streams * n_tok);
+            ggml_backend_tensor_get(t, wide.data(), 0, n_bytes);
+            t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, n_embd, n_tok);
+            float * mean = (float *) malloc(sizeof(float) * n_embd * n_tok);
+            for (int64_t k = 0; k < n_tok; k++) {
+                for (int64_t i = 0; i < n_embd; i++) {
+                    float sum = 0.0f;
+                    for (int64_t s = 0; s < n_streams; s++) {
+                        sum += wide[(k * n_streams + s) * n_embd + i];
+                    }
+                    mean[k * n_embd + i] = sum / (float) n_streams;
+                }
+            }
+            t_layer->data = mean;
+        } else {
+            t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], t->ne[1]);
+            t_layer->data = malloc(n_bytes); // TODO @ngxson : get rid of this malloc somehow
+            ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        }
         ggml_set_name(t_layer, ggml_get_name(t));
         //print_debug_tensor(t_layer);
 
@@ -328,14 +356,16 @@ static std::vector<std::string> ctrlvec_load_prompt_file(std::string path, bool 
 
 static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * cb_data = (callback_data *) user_data;
-    static const char * l_out_name = "l_out";
-    const bool is_l_out = strncmp(t->name, l_out_name, strlen(l_out_name)) == 0;
+    // "l_out" is a layer's output in most architectures; "l_last" is the same thing where
+    // the residual is several streams wide.
+    const bool is_l_out = strncmp(t->name, "l_out", 5) == 0 || strncmp(t->name, "l_last", 6) == 0;
 
     if (ask) {
         return is_l_out;
     }
 
-    if (!is_l_out || t->ne[1] != cb_data->n_tokens) {
+    const int64_t n_tokens_seen = ggml_n_dims(t) == 3 ? t->ne[2] : t->ne[1];
+    if (!is_l_out || n_tokens_seen != cb_data->n_tokens) {
         return true;
     }
 
