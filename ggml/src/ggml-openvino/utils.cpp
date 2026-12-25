@@ -33,7 +33,14 @@
 #include <openvino/core/shape.hpp>
 #include <openvino/core/type/float16.hpp>
 #include <openvino/frontend/manager.hpp>
+#include <openvino/op/add.hpp>
+#include <openvino/op/concat.hpp>
+#include <openvino/op/constant.hpp>
+#include <openvino/op/matmul.hpp>
+#include <openvino/op/multiply.hpp>
 #include <openvino/openvino.hpp>
+#include <openvino/pass/constant_folding.hpp>
+#include <openvino/pass/manager.hpp>
 #include <openvino/runtime/compiled_model.hpp>
 #include <openvino/runtime/infer_request.hpp>
 #include <openvino/runtime/intel_gpu/ocl/ocl.hpp>
@@ -1301,6 +1308,90 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     return get_ov_input_tensor(ggml_decoder, param_name);
 }
 
+static bool try_standalone_rope(std::shared_ptr<ov::Model> & original, const std::shared_ptr<GgmlOvDecoder> & decoder,
+                                const ggml_tensor * node) {
+    if (node->op != GGML_OP_ROPE || node->type != GGML_TYPE_F32 || decoder->get_ctx_size() > 0 ||
+        (node->op_params[2] != GGML_ROPE_TYPE_NORMAL && node->op_params[2] != GGML_ROPE_TYPE_NEOX) ||
+        ggml_openvino_rope_sincos() != ggml_openvino_rope_sincos_mode::HOST) {
+        return false;
+    }
+    const bool neox = node->op_params[2] == GGML_ROPE_TYPE_NEOX;
+    const size_t tokens = node->ne[2];
+    const size_t dims = node->op_params[1];
+    constexpr size_t max_weights = (8u << 20) / sizeof(float);
+    if (!tokens || !dims || dims % 2 || dims > max_weights / 2 / dims / tokens) {
+        return false;
+    }
+    auto model = original->clone();
+    const auto params = model->get_parameters();
+    for (const auto & param : params) {
+        const auto & name = param->get_friendly_name();
+        const auto * input = decoder->get_input_ggml_tensor(name);
+        if (input && (input == node->src[1] || input == node->src[2])) {
+            if (!ggml_is_contiguous(input) || ggml_openvino_buffer_is_remote(input)) {
+                return false;
+            }
+            auto value = std::make_shared<ov::op::v0::Constant>(get_ov_input_tensor(decoder, name));
+            param->output(0).replace(value->output(0));
+            model->remove_parameter(param);
+        }
+    }
+    if (model->get_parameters().size() != 1) {
+        return false;
+    }
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConstantFolding>();
+    manager.run_passes(model);
+    for (const auto & operation : model->get_ordered_ops()) {
+        auto sum = ov::as_type_ptr<ov::op::v1::Add>(operation);
+        if (!sum) {
+            continue;
+        }
+        auto first = ov::as_type_ptr<ov::op::v1::Multiply>(sum->get_input_node_shared_ptr(0));
+        auto second = ov::as_type_ptr<ov::op::v1::Multiply>(sum->get_input_node_shared_ptr(1));
+        if (!first || !second) {
+            continue;
+        }
+        auto cosine = ov::as_type_ptr<ov::op::v0::Constant>(first->get_input_node_shared_ptr(1));
+        auto sine = ov::as_type_ptr<ov::op::v0::Constant>(second->get_input_node_shared_ptr(1));
+        if (!cosine || !sine || cosine->get_shape() != ov::Shape{1, tokens, 1, dims} ||
+            sine->get_shape() != cosine->get_shape()) {
+            continue;
+        }
+        const auto input = first->input_value(0);
+        const auto & shape = input.get_partial_shape();
+        if (shape.is_dynamic() || shape.size() != 4 || shape[1] != node->ne[2] || shape[3] != node->op_params[1] ||
+            shape != sum->get_output_partial_shape(0)) {
+            continue;
+        }
+        const auto cos_values = cosine->cast_vector<float>();
+        const auto sin_values = sine->cast_vector<float>();
+        const ov::Shape matrix_shape{1, tokens, 2 * dims, dims};
+        std::vector<float> weights(ov::shape_size(matrix_shape), 0.0f);
+        for (size_t token = 0; token < tokens; ++token) {
+            for (size_t col = 0; col < dims; ++col) {
+                const size_t index = token * dims + col;
+                const size_t partner = neox ? (col + dims / 2) % dims : col ^ 1;
+                auto set = [&](size_t row, float value) {
+                    const size_t entry = (token * 2 * dims + row) * dims + col;
+                    const float high = static_cast<float>(ov::float16(value));
+                    weights[entry] = high;
+                    weights[entry + dims * dims] = value - high;
+                };
+                set(col, cos_values[index]);
+                set(partner, col < partner ? -sin_values[index] : sin_values[index]);
+            }
+        }
+        auto coefficients = std::make_shared<ov::op::v0::Constant>(ov::element::f32, matrix_shape, weights);
+        auto pair = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{input, input}, -1);
+        auto rotation = std::make_shared<ov::op::v0::MatMul>(pair, coefficients);
+        ov::replace_node(sum, rotation);
+        original = std::move(model);
+        return true;
+    }
+    return false;
+}
+
 enum ggml_status naive_compute(ggml_cgraph * cgraph,
                                ov::Core & core,
                                const std::string & device,
@@ -1313,6 +1404,7 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     decoder->device = device;
     auto input_model = std::make_shared<ov::frontend::ggml::InputModel>(decoder);
     auto model = ov::frontend::ggml::FrontEnd::convert(input_model, naive);
+    const bool rope_dot = device == "NPU" && cgraph->n_nodes == 1 && try_standalone_rope(model, decoder, cgraph->nodes[0]);
     if (ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_IR")) {
         ov::serialize(model, "IR_naive.xml");
     }
@@ -1357,6 +1449,11 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
 
     // Defer writeback until inference finishes because input and output buffers can overlap.
     infer_request->infer();
+    if (rope_dot && ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+        const auto devices = infer_request->get_compiled_model().get_property(ov::execution_devices);
+        GGML_LOG_INFO("ggml-openvino: standalone RoPE host coefficients + residual MatMul completed on %s\n",
+                      devices.empty() ? "unknown" : devices.front().c_str());
+    }
 
     // Copy the results back in graph order. Every computed node is a model output here, and ggml-alloc gives the
     // memory of a node to a later node once nothing reads it (in whisper's conv graph both IM2COL results and
