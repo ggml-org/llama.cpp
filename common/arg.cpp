@@ -593,6 +593,14 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
+    // infer MTP from the main model GGUF when no draft is specified and no sidecar was found
+    if (spec_types_is_default(params) && !params.model.path.empty()) {
+        const auto types_gguf = common_speculative_types_from_gguf(params.model.path);
+        if (!types_gguf.empty()) {
+            params.speculative.types = types_gguf;
+        }
+    }
+
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
