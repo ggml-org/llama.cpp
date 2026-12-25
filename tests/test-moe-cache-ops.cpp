@@ -1092,6 +1092,95 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
     return ggml_backend_dev_offload_op(dev, &probe);
 }
 
+static test_result test_no_cacheable_layer(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override partial_overrides[] = {
+        { R"(\.ffn_gate_exps\.)", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    const llama_model_tensor_buft_override cpu_exps_overrides[] = {
+        llm_ffn_exps_cpu_override(),
+        { nullptr, nullptr },
+    };
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 64;
+
+    const auto make_model = [&](bool no_alloc, int32_t n_gpu_layers, const llama_model_tensor_buft_override * overrides) {
+        llama_model_params mp = llama_model_default_params();
+        mp.devices               = devs;
+        mp.load_mtp              = true;
+        mp.no_alloc              = no_alloc;
+        mp.n_gpu_layers          = n_gpu_layers;
+        mp.tensor_buft_overrides = overrides;
+        return llama_model_ptr(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    };
+
+    for (const bool no_alloc : { false, true }) {
+        // all experts on GPU: no layer has its experts in CPU memory
+        llama_model_ptr model_gpu = make_model(no_alloc, 999, nullptr);
+        if (!model_gpu) {
+            err = "failed to create GPU model";
+            return TEST_FAIL;
+        }
+        cp.moe_cache_size = 0;
+        if (!llama_context_ptr(llama_init_from_model(model_gpu.get(), cp))) {
+            err = std::string("failed to create non-cached context (no_alloc=") + (no_alloc ? "true)" : "false)");
+            return TEST_FAIL;
+        }
+        cp.moe_cache_size = 6144*1024;
+        if (llama_context_ptr(llama_init_from_model(model_gpu.get(), cp))) {
+            err = std::string("expected context creation to fail with all experts on GPU (no_alloc=") + (no_alloc ? "true)" : "false)");
+            return TEST_FAIL;
+        }
+
+        // only part of each layer's experts in CPU memory
+        llama_model_ptr model_partial = make_model(no_alloc, 999, partial_overrides);
+        if (!model_partial) {
+            err = "failed to create partial-CPU-expert model";
+            return TEST_FAIL;
+        }
+        if (llama_context_ptr(llama_init_from_model(model_partial.get(), cp))) {
+            err = std::string("expected context creation to fail with only partial CPU experts (no_alloc=") + (no_alloc ? "true)" : "false)");
+            return TEST_FAIL;
+        }
+
+        // all experts in CPU memory, but no layer assigned to the GPU device
+        llama_model_ptr model_no_offload = make_model(no_alloc, 0, cpu_exps_overrides);
+        if (!model_no_offload) {
+            err = "failed to create non-offloaded model";
+            return TEST_FAIL;
+        }
+        if (llama_context_ptr(llama_init_from_model(model_no_offload.get(), cp))) {
+            err = std::string("expected context creation to fail when no layer is assigned to GPU (no_alloc=") + (no_alloc ? "true)" : "false)");
+            return TEST_FAIL;
+        }
+
+        // valid cacheable setup: offloaded layers with all routed experts in CPU memory
+        llama_model_ptr model_valid = make_model(no_alloc, 999, cpu_exps_overrides);
+        if (!model_valid) {
+            err = "failed to create valid cacheable model";
+            return TEST_FAIL;
+        }
+        if (!llama_context_ptr(llama_init_from_model(model_valid.get(), cp))) {
+            err = std::string("failed to create valid MoE cache context (no_alloc=") + (no_alloc ? "true)" : "false)");
+            return TEST_FAIL;
+        }
+    }
+
+    return TEST_OK;
+}
+
+static test_case no_cacheable_layer_case() {
+    return { "no cacheable layer", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_no_cacheable_layer(dev, err);
+    } };
+}
+
 static test_case borrow_case() {
     return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
         return test_borrow(dev, err);
@@ -1152,9 +1241,11 @@ int main(void) {
 
         auto tests = ops;
         const auto type = ggml_backend_dev_type(dev);
-        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
-                ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
-            tests.push_back(borrow_case());
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            tests.push_back(no_cacheable_layer_case());
+            if (ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
+                tests.push_back(borrow_case());
+            }
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
