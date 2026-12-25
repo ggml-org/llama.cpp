@@ -4,31 +4,46 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-#define MAX_CLASS 32
+#define BLOCK_SIZE 256
+#define MAX_IDS    256
 
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer I32 { int     v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32 { float   v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer I64 { int64_t v[]; };
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-I32 lru;
-F32 crf;
-I64 last_use;
-I64 clock_;
-F32 decay;
-int n_slots;
-int n_class;
-int n_decay;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer I64 { int64_t v[]; };
+
+layout(push_constant) uniform parameter {
+    I32 ids;      // [n_ids], only for cache_assign
+    I32 dst;      // [n_ids, 4], only for cache_assign
+    I32 map;      // only for cache_assign
+    I32 lru;
+    F32 crf;
+    I64 last_use;
+    I64 clock;
+    F32 decay;
+    int layer;
+    int n_slots;
+    int n_expert;
+    int n_layer;
+    int n_class;
+    int n_decay;
+    int n_ids;    // only for cache_assign
+    int n_tokens; // only for cache_assign
+} p;
 
 // lru: key, prev, next and class of each slot, head and tail of each class list, the slots in use,
 // then the log of the last assign: hits, misses, tokens, then (expert, slot) of each hit and of each miss
-#define KEY(s)  lru.v[(s)]
-#define PREV(s) lru.v[n_slots + (s)]
-#define NEXT(s) lru.v[2*n_slots + (s)]
-#define LIST(s) lru.v[3*n_slots + (s)]
-#define HEAD(c) lru.v[4*n_slots + (c)]
-#define TAIL(c) lru.v[4*n_slots + n_class + (c)]
-#define NFILL   lru.v[4*n_slots + 2*n_class]
-#define LOG(i)  lru.v[4*n_slots + 2*n_class + 1 + (i)]
+#define KEY(s)  p.lru.v[(s)]
+#define PREV(s) p.lru.v[p.n_slots + (s)]
+#define NEXT(s) p.lru.v[2*p.n_slots + (s)]
+#define LIST(s) p.lru.v[3*p.n_slots + (s)]
+#define HEAD(c) p.lru.v[4*p.n_slots + (c)]
+#define TAIL(c) p.lru.v[4*p.n_slots + p.n_class + (c)]
+#define NFILL   p.lru.v[4*p.n_slots + 2*p.n_class]
+#define LOG(i)  p.lru.v[4*p.n_slots + 2*p.n_class + 1 + (i)]
+#define LOG_EXPERT(k) LOG(3 + 2*(k))
+#define LOG_SLOT(k)   LOG(3 + 2*(k) + 1)
 
 void cache_move(const int s, const int c) {
     const int from = LIST(s);
@@ -59,19 +74,20 @@ void cache_move(const int s, const int c) {
     LIST(s) = c;
 }
 
-void cache_use(const int il, const int key) {
-    const int64_t now = clock_.v[il];
-    const int64_t d   = now - last_use.v[key];
-    precise const float r = fma(crf.v[key], d < int64_t(n_decay) ? decay.v[int(d)] : 0.0f, 1.0f);
-    crf.v[key]      = r;
-    last_use.v[key] = now;
+// returns the new CRF
+float cache_use(const int key) {
+    const int64_t now = p.clock.v[p.layer];
+    const int64_t d   = now - p.last_use.v[key];
+    const float   crf = fma(p.crf.v[key], d < int64_t(p.n_decay) ? p.decay.v[int(d)] : 0.0f, 1.0f);
+    p.crf.v[key]      = crf;
+    p.last_use.v[key] = now;
+    return crf;
 }
 
-int cache_class_of(const int key) {
-    const float r = crf.v[key];
+int cache_class(const float crf) {
     int c = 0;
-    for (int i = 1; i < n_class; ++i) {
-        c += r >= decay.v[n_decay + i] ? 1 : 0;
+    for (int i = 1; i < p.n_class; ++i) {
+        c += crf >= p.decay.v[p.n_decay + i] ? 1 : 0;
     }
     return c;
 }

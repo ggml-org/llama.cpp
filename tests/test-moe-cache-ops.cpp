@@ -103,7 +103,7 @@ struct cache_ref {
         list_of()[s] = c;
     }
 
-    // update the CRF of a key at its use, fma rounds the same on the host and on the devices
+    // update the CRF of a key at its use
     void use(int il, int32_t key) {
         const int64_t d = clock[il] - last_use[key];
         crf[key]      = fmaf(crf[key], d < n_decay ? decay[d] : 0.0f, 1.0f);

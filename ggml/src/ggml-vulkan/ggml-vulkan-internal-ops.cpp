@@ -8,10 +8,10 @@
 // the MoE expert cache: ggml-cuda/internal-ops.cu describes the three ops and their tensors, tests/test-moe-cache-ops.cpp has a reference
 // the shaders read and write all the tensors through buffer device addresses, the one binding is not used
 
-#define VK_CACHE_MAX_EXPERT 1024 // see cache_assign.comp
+#define VK_CACHE_MAX_EXPERT 1024 // see cache_assign.comp and cache_lru.glsl
 #define VK_CACHE_MAX_IDS    256
 #define VK_CACHE_MAX_CLASS  32
-#define VK_CACHE_FILL_WG    2
+#define VK_CACHE_FILL_WG    4
 
 static uint64_t ggml_vk_tensor_bda(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
     const vk_subbuffer buf = ggml_vk_tensor_subbuffer(ctx, t, true);
@@ -43,6 +43,22 @@ static bool ggml_vk_cache_state_supported(
         ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4;
 }
 
+// ids, dst and map are NULL for book
+static vk_op_cache_lru_push_constants ggml_vk_cache_lru_push_constants(
+        const ggml_backend_vk_context * ctx, const ggml_tensor * op, const ggml_tensor * ids, const ggml_tensor * dst, const ggml_tensor * map,
+        const ggml_tensor * lru, const ggml_tensor * crf, const ggml_tensor * last_use, const ggml_tensor * clock, const ggml_tensor * decay) {
+    const auto bda = [&](const ggml_tensor * t) { return t != nullptr ? ggml_vk_tensor_bda(ctx, t) : 0; };
+
+    const int32_t n_class = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+
+    return {
+        bda(ids), bda(dst), bda(map), bda(lru), bda(crf), bda(last_use), bda(clock), bda(decay),
+        op->op_params[GGML_INTERNAL_OP_PARAMS + 0], op->op_params[GGML_INTERNAL_OP_PARAMS + 1],
+        (int32_t) crf->ne[0], (int32_t) crf->ne[1], n_class, (int32_t) (decay->ne[0] - n_class),
+        ids != nullptr ? (int32_t) ggml_nelements(ids) : 0, ids != nullptr ? (int32_t) ggml_nrows(ids) : 0,
+    };
+}
+
 static bool ggml_vk_cache_assign_supported(const vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
     // not with a share (the carry), see ggml-cuda/internal-ops.cu: that lookup stays on the host
@@ -65,17 +81,8 @@ static bool ggml_vk_cache_assign_supported(const vk_device & device, const ggml_
 }
 
 static void ggml_vk_cache_assign(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
-    const ggml_tensor * ids     = dst->src[0];
-    const ggml_tensor * crf     = dst->src[3];
-    const ggml_tensor * decay   = dst->src[6];
-    const int32_t       n_class = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
-
-    const vk_op_cache_assign_push_constants pc = {
-        ggml_vk_tensor_bda(ctx, ids), ggml_vk_tensor_bda(ctx, dst), ggml_vk_tensor_bda(ctx, dst->src[1]), ggml_vk_tensor_bda(ctx, dst->src[2]),
-        ggml_vk_tensor_bda(ctx, crf), ggml_vk_tensor_bda(ctx, dst->src[4]), ggml_vk_tensor_bda(ctx, dst->src[5]), ggml_vk_tensor_bda(ctx, decay),
-        dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1], (int32_t) crf->ne[0],
-        n_class, (int32_t) (decay->ne[0] - n_class), (int32_t) ggml_nelements(ids), (int32_t) ggml_nrows(ids),
-    };
+    const vk_op_cache_lru_push_constants pc = ggml_vk_cache_lru_push_constants(
+        ctx, dst, dst->src[0], dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_cache_assign, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cache_assign, { ggml_vk_tensor_subbuffer(ctx, dst, true) }, pc, { 1, 1, 1 });
@@ -83,21 +90,14 @@ static void ggml_vk_cache_assign(ggml_backend_vk_context * ctx, vk_context & sub
 
 static bool ggml_vk_cache_book_supported(const vk_device & device, const ggml_tensor * op) {
     return ggml_vk_cache_state_supported(device, op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
-        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->src[1] != nullptr && op->src[1]->ne[0] <= VK_CACHE_MAX_IDS;
 }
 
 // in place on lru
 static void ggml_vk_cache_book(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
-    const ggml_tensor * crf     = dst->src[2];
-    const ggml_tensor * decay   = dst->src[5];
-    const int32_t       n_class = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
-
-    const vk_op_cache_book_push_constants pc = {
-        ggml_vk_tensor_bda(ctx, dst), ggml_vk_tensor_bda(ctx, crf), ggml_vk_tensor_bda(ctx, dst->src[3]), ggml_vk_tensor_bda(ctx, dst->src[4]),
-        ggml_vk_tensor_bda(ctx, decay),
-        dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1], (int32_t) crf->ne[0], (int32_t) crf->ne[1],
-        n_class, (int32_t) (decay->ne[0] - n_class),
-    };
+    const vk_op_cache_lru_push_constants pc = ggml_vk_cache_lru_push_constants(
+        ctx, dst, nullptr, nullptr, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
 
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_cache_book, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cache_book, { ggml_vk_tensor_subbuffer(ctx, dst, true) }, pc, { 1, 1, 1 });
@@ -160,35 +160,17 @@ static void ggml_vk_cache_fill(ggml_backend_vk_context * ctx, vk_context & subct
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, dst, true) }, pc, { VK_CACHE_FILL_WG, 1, 1 });
 }
 
-static bool ggml_vk_internal_op_is(const ggml_tensor * node, const char * id) {
-    const char * node_id = ggml_internal_op_id(node);
-    return node_id != nullptr && strcmp(node_id, id) == 0;
-}
-
-bool ggml_vk_internal_op_is_cache_fill(const ggml_tensor * node) {
-    return ggml_vk_internal_op_is(node, "ggml_internal_cache_fill");
-}
-
-std::vector<const ggml_tensor *> ggml_vk_internal_op_writes(const ggml_tensor * node) {
-    if (ggml_vk_internal_op_is(node, "ggml_internal_cache_assign")) {
-        return { node->src[1], node->src[2], node->src[3], node->src[4] }; // map, lru, crf, last_use
-    }
-    if (ggml_vk_internal_op_is(node, "ggml_internal_cache_book")) {
-        return { node->src[2], node->src[3], node->src[4] }; // crf, last_use, clock
-    }
-    return {};
-}
-
 struct ggml_vk_internal_op {
     const char * id;
     bool (*supported)(const vk_device & device, const ggml_tensor * op);
     void (*forward)(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst);
+    uint32_t src_write_mask;
 };
 
 static const ggml_vk_internal_op ggml_vk_internal_ops[] = {
-    { "ggml_internal_cache_assign", ggml_vk_cache_assign_supported, ggml_vk_cache_assign },
-    { "ggml_internal_cache_book",   ggml_vk_cache_book_supported,   ggml_vk_cache_book   },
-    { "ggml_internal_cache_fill",   ggml_vk_cache_fill_supported,   ggml_vk_cache_fill   },
+    { "ggml_internal_cache_assign", ggml_vk_cache_assign_supported, ggml_vk_cache_assign, 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 }, // map, lru, crf, last_use
+    { "ggml_internal_cache_book",   ggml_vk_cache_book_supported,   ggml_vk_cache_book,   1u << 2 | 1u << 3 | 1u << 4           }, // crf, last_use, clock
+    { "ggml_internal_cache_fill",   ggml_vk_cache_fill_supported,   ggml_vk_cache_fill,   0                                     },
 };
 
 static const ggml_vk_internal_op * ggml_vk_internal_op_find(const ggml_tensor * op) {
@@ -204,16 +186,23 @@ static const ggml_vk_internal_op * ggml_vk_internal_op_find(const ggml_tensor * 
     return nullptr;
 }
 
+uint32_t ggml_vk_internal_op_src_write_mask(const ggml_tensor * node) {
+    const ggml_vk_internal_op * iop = ggml_vk_internal_op_find(node);
+    return iop != nullptr ? iop->src_write_mask : 0;
+}
+
+bool ggml_vk_internal_op_is_cache_fill(const ggml_tensor * node) {
+    const ggml_vk_internal_op * iop = ggml_vk_internal_op_find(node);
+    return iop != nullptr && iop->forward == ggml_vk_cache_fill;
+}
+
 bool ggml_vk_internal_op_supported(const vk_device & device, const ggml_tensor * op) {
     const ggml_vk_internal_op * iop = ggml_vk_internal_op_find(op);
     return iop != nullptr && iop->supported(device, op);
 }
 
-bool ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+void ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
     const ggml_vk_internal_op * iop = ggml_vk_internal_op_find(dst);
-    if (iop == nullptr) {
-        return false;
-    }
+    GGML_ASSERT(iop != nullptr);
     iop->forward(ctx, subctx, dst);
-    return true;
 }
