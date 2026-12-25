@@ -1100,6 +1100,9 @@ class GGUFWriter:
     def add_sliding_window(self, value: int) -> None:
         self.add_uint32(Keys.Attention.SLIDING_WINDOW.format(arch=self.arch), value)
 
+    def add_sliding_window_sink_tokens(self, value: int) -> None:
+        self.add_uint32(Keys.Attention.SLIDING_WINDOW_SINK_TOKENS.format(arch=self.arch), value)
+
     def add_block_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.BLOCK_SIZE.format(arch=self.arch), value)
 

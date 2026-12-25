@@ -1228,7 +1228,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa, hparams.n_swa_sink, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
@@ -1241,7 +1241,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !llama_hparams::is_masked_swa(n_swa, hparams.n_swa_sink, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = false;
                             break;
                         }
@@ -1351,6 +1351,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
+    //       sink positions below n_swa_sink stay in the cache, so the purged range starts after them
     for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
         if (seq_pos_max_rm[s] == -1) {
             continue;
@@ -1360,11 +1361,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         auto & cells = v_cells[seq_to_stream[s]];
 
-        if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
-            LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
-                    __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+        const llama_pos pos_min = std::max(cells.seq_pos_min(s), (llama_pos) hparams.n_swa_sink);
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+        if (pos_min <= seq_pos_max_rm[s]) {
+            LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
+                    __func__, pos_min, seq_pos_max_rm[s], s);
+
+            seq_rm(s, pos_min, seq_pos_max_rm[s] + 1);
         }
     }
 
@@ -1494,7 +1497,7 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
 }
 
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
-static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
+static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, uint32_t n_swa_sink, llama_swa_type swa_type) {
     std::vector<llama_kv_rows_slice> res(n_slices);
 
     if (n_slices == 1) {
@@ -1509,7 +1512,8 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 
     // the cells below these positions are masked by the SWA for all tokens of the slice
     // only for SWA types that mask more cells as the token position grows
-    if (n_swa == 0 || (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
+    // with sink tokens the old cells are not ordered by position, so keep all cells of the sequence
+    if (n_swa == 0 || n_swa_sink > 0 || (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
         return res;
     }
 
@@ -1540,7 +1544,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
-    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, hparams.n_swa_sink, swa_type);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
@@ -1835,6 +1839,7 @@ struct args_set_input_attn_mask {
     const std::vector<uint32_t>       & seq_to_stream;
 
     uint32_t       n_swa;
+    uint32_t       n_swa_sink;
     llama_swa_type swa_type;
 
     int64_t n_kv;
@@ -1856,8 +1861,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const auto & v_cells       = args.v_cells;
     const auto & seq_to_stream = args.seq_to_stream;
 
-    const uint32_t       n_swa    = args.n_swa;
-    const llama_swa_type swa_type = args.swa_type;
+    const uint32_t       n_swa      = args.n_swa;
+    const uint32_t       n_swa_sink = args.n_swa_sink;
+    const llama_swa_type swa_type   = args.swa_type;
 
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
@@ -1996,7 +2002,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (swa) {
                     // see llama_non_causal_type
                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, n_swa_sink, swa_type, p0, p1)) {
                         goto skip;
                     }
                 }
@@ -2054,7 +2060,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const llama_swa_mask_params * swa) const {
+    const uint32_t       n_swa_mask      = swa ? swa->n_swa      : n_swa;
+    const uint32_t       n_swa_sink_mask = swa ? swa->n_swa_sink : hparams.n_swa_sink;
+    const llama_swa_type swa_type_mask   = swa ? swa->swa_type   : swa_type;
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2066,7 +2076,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, hparams.n_swa_sink, swa_type), data, n_rows);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -2093,10 +2103,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         // see llama_non_causal_type
         // only the SWA cache (or the SWA layers of a single cache) become non-causal
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
-            causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+            causal_attn = swa_type_mask == LLAMA_SWA_TYPE_NONE;
         }
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
-            causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+            causal_attn = swa_type_mask != LLAMA_SWA_TYPE_NONE;
         }
 
         //const int64_t t_start = ggml_time_us();
@@ -2106,8 +2116,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.ubatch           =*/ ubatch,
             /*.v_cells          =*/ v_cells,
             /*.seq_to_stream    =*/ seq_to_stream,
-            /*.n_swa            =*/ n_swa,
-            /*.swa_type         =*/ swa_type,
+            /*.n_swa            =*/ n_swa_mask,
+            /*.n_swa_sink       =*/ n_swa_sink_mask,
+            /*.swa_type         =*/ swa_type_mask,
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
@@ -2558,7 +2569,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const bool is_masked = llama_hparams::is_masked_swa(n_swa, hparams.n_swa_sink, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
             }
@@ -3414,8 +3425,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const llama_swa_mask_params * swa) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, swa);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

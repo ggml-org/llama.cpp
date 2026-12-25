@@ -195,6 +195,9 @@ struct llama_hparams {
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
     // the size of the sliding window (0 - no SWA)
     uint32_t n_swa = 0;
+    // number of leading tokens that stay in the sliding window forever (0 - no sinks)
+    // the window then covers the last (n_swa - n_swa_sink) tokens in addition to the sinks
+    uint32_t n_swa_sink = 0;
 
     // see llama_non_causal_type
     // note: for SWA_FULL, older tokens (outside the current ubatch) are still window-clipped
@@ -495,6 +498,10 @@ struct llama_hparams {
 
     bool is_swa(uint32_t il) const;
 
+    // whether the KV cache of layer il lives in the SWA cache
+    // a layer that shares KV from another layer uses the cache of its source
+    bool is_swa_kv(uint32_t il) const;
+
     bool is_indexer_full(uint32_t il) const;
 
     void set_recr_pattern(uint32_t n_pattern, bool dense_first = false);
@@ -577,7 +584,7 @@ struct llama_hparams {
     // note: inlined on purpose for performance reasons
     // TODO: think of a better place for this function
     // TODO: pack the SWA params in a struct?
-    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1) {
+    static bool is_masked_swa(uint32_t n_swa, uint32_t n_swa_sink, llama_swa_type swa_type, llama_pos p0, llama_pos p1) {
         assert(p0 >= 0 && p1 >= 0);
 
         switch (swa_type) {
@@ -586,6 +593,15 @@ struct llama_hparams {
                 } break;
             case LLAMA_SWA_TYPE_STANDARD:
                 {
+                    if (n_swa_sink > 0) {
+                        if (p0 < (llama_pos) n_swa_sink) {
+                            return false;
+                        }
+                        if (p1 - p0 >= (int32_t) (n_swa - n_swa_sink)) {
+                            return true;
+                        }
+                        break;
+                    }
                     if (p1 - p0 >= (int32_t) n_swa) {
                         return true;
                     }

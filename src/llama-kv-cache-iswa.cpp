@@ -50,12 +50,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const  layer_share_cb & share) : unified(unified) {
 
     // chain filters
+    // a layer that shares KV from another layer uses the cache of its source
     const layer_filter_cb filter_base = [&](int32_t il) {
         if (filter && !filter(il)) {
             return false;
         }
 
-        return !model.hparams.is_swa(il);
+        return !model.hparams.is_swa_kv(il);
     };
 
     const layer_filter_cb filter_swa  = [&](int32_t il) {
@@ -63,7 +64,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             return false;
         }
 
-        return  model.hparams.is_swa(il);
+        return  model.hparams.is_swa_kv(il);
     };
 
     const uint32_t size_base = kv_size;
