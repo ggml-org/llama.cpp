@@ -341,6 +341,7 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_TQ1_G   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -366,7 +367,7 @@ static int test_vec_dot_q(bool verbose) {
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_TQ1_G
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -489,6 +490,103 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+// TQ1_G (Loyal Puli): blocks written by hand in the published order must decode to (t - 1) * gain * scale,
+// and the CPU dot product (SIMD where available) must agree with the reference decode on arbitrary bytes.
+static int test_tq1_g(bool verbose) {
+    static_assert(GGML_TYPE_TQ1_G == 144, "TQ1_G tensor type");
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_TQ1_G);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_TQ1_G);
+    if (qfns->blck_size != 256 || qfns->type_size != 58) {
+        return 1;
+    }
+    const float gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+    const uint8_t svals[3] = {104, 128, 152}; // scales 0.5, 1 and 2, exact in float
+
+    int layout_failures = 0;
+    uint32_t seed = 7;
+    for (int b = 0; b < 32; ++b) {
+        int t[256];
+        for (int e = 0; e < 256; ++e) {
+            seed = seed * 1103515245u + 12345u;
+            t[e] = (int) ((seed >> 16) % 3);
+        }
+        uint8_t blk[58] = {0};
+        for (int j = 0; j < 32; ++j) {
+            int v = 0;
+            for (int n = 0; n < 5; ++n) v = v * 3 + t[32*n + j];
+            blk[j] = (uint8_t) ((v * 256 + 242) / 243);
+        }
+        for (int j = 0; j < 16; ++j) {
+            int v = 0;
+            for (int n = 0; n < 5; ++n) v = v * 3 + t[160 + 16*n + j];
+            blk[32 + j] = (uint8_t) ((v * 256 + 242) / 243);
+        }
+        for (int j = 0; j < 4; ++j) {
+            int v = 0;
+            for (int n = 0; n < 4; ++n) v = v * 3 + t[240 + 4*n + j];
+            blk[48 + j] = (uint8_t) ((v * 256 + 80) / 81);
+        }
+        int gi[16];
+        for (int c = 0; c < 16; ++c) {
+            gi[c] = (b + 3*c) % 4;
+            blk[52 + c/4] |= (uint8_t) (gi[c] << (2*(c%4)));
+        }
+        blk[56] = svals[b % 3];
+        blk[57] = svals[(b + 1) % 3];
+        float w[256];
+        qfns->to_float(blk, w, 256);
+        for (int e = 0; e < 256; ++e) {
+            const float sc = blk[56 + e/128] == 104 ? 0.5f : blk[56 + e/128] == 128 ? 1.0f : 2.0f;
+            layout_failures += w[e] != (float) (t[e] - 1) * gain[gi[e/16]] * sc;
+        }
+    }
+
+    const int nb = 16;
+    std::vector<uint8_t> xq(58 * nb);
+    std::vector<float>   xf(256 * nb), yf(256 * nb), yd(256 * nb);
+    for (auto & v : xq) {
+        seed = seed * 1103515245u + 12345u;
+        v = (uint8_t) (seed >> 16);
+    }
+    for (int b = 0; b < nb; ++b) {
+        xq[58*b + 56] = (uint8_t) (110 + b);
+        xq[58*b + 57] = (uint8_t) (140 - b);
+    }
+    for (auto & v : yf) {
+        seed = seed * 1103515245u + 12345u;
+        v = (float) ((int) ((seed >> 16) % 2001) - 1000) / 1000.0f;
+    }
+    qfns->to_float(xq.data(), xf.data(), 256 * nb);
+    const auto * q8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    std::vector<uint8_t> yq(ggml_row_size(GGML_TYPE_Q8_K, 256 * nb));
+    q8->from_float(yf.data(), yq.data(), 256 * nb);
+    // Q8_K has no to_float: each block is a float scale, 256 int8 values and 16 int16 sums
+    const size_t q8_size = ggml_row_size(GGML_TYPE_Q8_K, 256);
+    for (int b = 0; b < nb; ++b) {
+        float d;
+        memcpy(&d, yq.data() + b*q8_size, sizeof(d));
+        const int8_t * qs = (const int8_t *) (yq.data() + b*q8_size + sizeof(float));
+        for (int i = 0; i < 256; ++i) {
+            yd[256*b + i] = d * qs[i];
+        }
+    }
+    double ref = 0.0, mag = 0.0;
+    for (int i = 0; i < 256 * nb; ++i) {
+        ref += (double) xf[i] * yd[i];
+        mag += fabs((double) xf[i] * yd[i]);
+    }
+    float got = 0.0f;
+    qfns_cpu->vec_dot(256 * nb, &got, 0, xq.data(), 0, yq.data(), 0, 1);
+    const double rel = fabs(got - ref) / mag;
+    const bool dot_failed = rel > 1e-5;
+
+    if (layout_failures || dot_failed || verbose) {
+        printf("tq1_g published layout:              %s (%d values differ)\n", RESULT_STR[layout_failures != 0], layout_failures);
+        printf("tq1_g dot product vs reference:      %s (relative difference %g)\n", RESULT_STR[dot_failed], rel);
+    }
+    return layout_failures != 0 || dot_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -513,6 +611,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_tq1_g(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

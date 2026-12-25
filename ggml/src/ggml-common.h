@@ -313,6 +313,19 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// Ternary with a gain per 16 weights and a log scale per 128 (the Loyal Puli format), 1.8125 bpw.
+// w = (t - 1) * gain[g] * 2^((s - 128) / 24), gain = {0.62, 0.86, 1.12, 1.48}.
+// Trits are stored exactly as in TQ1_0. Chunk c (weights 16c..16c+15) has gain index
+// (g[c/4] >> 2*(c%4)) & 3 and log scale s[c/8].
+#define QK_TQ1_G 256
+typedef struct {
+    uint8_t qs[48];
+    uint8_t qh[4];
+    uint8_t g[4];
+    uint8_t s[2];
+} block_tq1_g;
+static_assert(sizeof(block_tq1_g) == 58, "wrong tq1_g block size/padding");
+
 //
 // Super-block quantization structures
 //

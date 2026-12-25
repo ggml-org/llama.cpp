@@ -330,6 +330,23 @@ struct llama_layer {
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate = nullptr;
+
+    // Loyal Puli: per-input-channel scale and 512-point Hadamard before each matmul, per-row scale after
+    struct ggml_tensor * rot          = nullptr;
+    struct ggml_tensor * wq_in        = nullptr;
+    struct ggml_tensor * wq_out       = nullptr;
+    struct ggml_tensor * wk_in        = nullptr;
+    struct ggml_tensor * wv_in        = nullptr;
+    struct ggml_tensor * wo_in        = nullptr;
+    struct ggml_tensor * wo_out       = nullptr;
+    struct ggml_tensor * wqkv_gate_in  = nullptr;
+    struct ggml_tensor * wqkv_gate_out = nullptr;
+    struct ggml_tensor * ffn_gate_in  = nullptr;
+    struct ggml_tensor * ffn_gate_out = nullptr;
+    struct ggml_tensor * ffn_up_in    = nullptr;
+    struct ggml_tensor * ffn_up_out   = nullptr;
+    struct ggml_tensor * ffn_down_in  = nullptr;
+    struct ggml_tensor * ffn_down_out = nullptr;
     struct ggml_tensor * wqkv_gate_b = nullptr;
     // K2 Horizon MoVA
     struct ggml_tensor * attn_v_gate   = nullptr;
@@ -849,6 +866,10 @@ struct llama_model {
     std::vector<uint64_t> engram_multipliers;
 
     struct ggml_tensor * tok_embd   = nullptr;
+    struct ggml_tensor * tok_embd_in  = nullptr; // Loyal Puli
+    struct ggml_tensor * tok_embd_rot = nullptr;
+    struct ggml_tensor * output_in    = nullptr;
+    struct ggml_tensor * output_rot   = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;
     struct ggml_tensor * tok_norm   = nullptr;

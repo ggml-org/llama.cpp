@@ -2586,6 +2586,158 @@ void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+// ====================== TQ1_G: ternary, gain per 16, log scale per 128 (Loyal Puli)
+
+static const float tq1_g_gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+
+static const float tq1_g_scale_tab[256] = {
+    0.0248031411f, 0.0255299285f, 0.0262780134f, 0.0270480178f, 0.0278405845f, 0.0286563765f, 0.0294960719f, 0.0303603727f,
+    0.03125f, 0.032165695f, 0.0331082232f, 0.0340783671f, 0.0350769386f, 0.0361047722f, 0.0371627212f, 0.0382516719f,
+    0.0393725336f, 0.0405262373f, 0.0417137444f, 0.0429360531f, 0.0441941731f, 0.0454891622f, 0.0468220972f, 0.048194088f,
+    0.0496062823f, 0.051059857f, 0.0525560267f, 0.0540960357f, 0.055681169f, 0.0573127531f, 0.0589921437f, 0.0607207455f,
+    0.0625f, 0.06433139f, 0.0662164465f, 0.0681567341f, 0.0701538771f, 0.0722095445f, 0.0743254423f, 0.0765033439f,
+    0.0787450671f, 0.0810524747f, 0.0834274888f, 0.0858721063f, 0.0883883461f, 0.0909783244f, 0.0936441943f, 0.0963881761f,
+    0.0992125645f, 0.102119714f, 0.105112053f, 0.108192071f, 0.111362338f, 0.114625506f, 0.117984287f, 0.121441491f,
+    0.125f, 0.12866278f, 0.132432893f, 0.136313468f, 0.140307754f, 0.144419089f, 0.148650885f, 0.153006688f,
+    0.157490134f, 0.162104949f, 0.166854978f, 0.171744213f, 0.176776692f, 0.181956649f, 0.187288389f, 0.192776352f,
+    0.198425129f, 0.204239428f, 0.210224107f, 0.216384143f, 0.222724676f, 0.229251012f, 0.235968575f, 0.242882982f,
+    0.25f, 0.25732556f, 0.264865786f, 0.272626936f, 0.280615509f, 0.288838178f, 0.297301769f, 0.306013376f,
+    0.314980268f, 0.324209899f, 0.333709955f, 0.343488425f, 0.353553385f, 0.363913298f, 0.374576777f, 0.385552704f,
+    0.396850258f, 0.408478856f, 0.420448214f, 0.432768285f, 0.445449352f, 0.458502024f, 0.47193715f, 0.485765964f,
+    0.5f, 0.51465112f, 0.529731572f, 0.545253873f, 0.561231017f, 0.577676356f, 0.594603539f, 0.612026751f,
+    0.629960537f, 0.648419797f, 0.66741991f, 0.68697685f, 0.707106769f, 0.727826595f, 0.749153554f, 0.771105409f,
+    0.793700516f, 0.816957712f, 0.840896428f, 0.865536571f, 0.890898705f, 0.917004049f, 0.9438743f, 0.971531928f,
+    1.0f, 1.02930224f, 1.05946314f, 1.09050775f, 1.12246203f, 1.15535271f, 1.18920708f, 1.2240535f,
+    1.25992107f, 1.29683959f, 1.33483982f, 1.3739537f, 1.41421354f, 1.45565319f, 1.49830711f, 1.54221082f,
+    1.58740103f, 1.63391542f, 1.68179286f, 1.73107314f, 1.78179741f, 1.8340081f, 1.8877486f, 1.94306386f,
+    2.0f, 2.05860448f, 2.11892629f, 2.18101549f, 2.24492407f, 2.31070542f, 2.37841415f, 2.448107f,
+    2.51984215f, 2.59367919f, 2.66967964f, 2.7479074f, 2.82842708f, 2.91130638f, 2.99661422f, 3.08442163f,
+    3.17480206f, 3.26783085f, 3.36358571f, 3.46214628f, 3.56359482f, 3.6680162f, 3.7754972f, 3.88612771f,
+    4.0f, 4.11720896f, 4.23785257f, 4.36203098f, 4.48984814f, 4.62141085f, 4.75682831f, 4.89621401f,
+    5.0396843f, 5.18735838f, 5.33935928f, 5.4958148f, 5.65685415f, 5.82261276f, 5.99322844f, 6.16884327f,
+    6.34960413f, 6.5356617f, 6.72717142f, 6.92429256f, 7.12718964f, 7.33603239f, 7.5509944f, 7.77225542f,
+    8.0f, 8.23441792f, 8.47570515f, 8.72406197f, 8.97969627f, 9.24282169f, 9.51365662f, 9.79242802f,
+    10.0793686f, 10.3747168f, 10.6787186f, 10.9916296f, 11.3137083f, 11.6452255f, 11.9864569f, 12.3376865f,
+    12.6992083f, 13.0713234f, 13.4543428f, 13.8485851f, 14.2543793f, 14.6720648f, 15.1019888f, 15.5445108f,
+    16.0f, 16.4688358f, 16.9514103f, 17.4481239f, 17.9593925f, 18.4856434f, 19.0273132f, 19.584856f,
+    20.1587372f, 20.7494335f, 21.3574371f, 21.9832592f, 22.6274166f, 23.290451f, 23.9729137f, 24.6753731f,
+    25.3984165f, 26.1426468f, 26.9086857f, 27.6971703f, 28.5087585f, 29.3441296f, 30.2039776f, 31.0890217f,
+    32.0f, 32.9376717f, 33.9028206f, 34.8962479f, 35.9187851f, 36.9712868f, 38.0546265f, 39.1697121f
+};
+
+static inline float tq1_g_scale(uint8_t s) {
+    return tq1_g_scale_tab[s];
+}
+
+// trits of chunk c as -1, 0, +1. Chunks 0..9 are digit c/2 of qs[16*(c%2) + k], chunks 10..14 are
+// digit c-10 of qs[32 + k], chunk 15 is digit k/4 of qh[k%4] (the TQ1_0 order).
+static inline void tq1_g_chunk(const block_tq1_g * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT t) {
+    static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    for (int k = 0; k < 16; ++k) {
+        uint8_t q;
+        if (c < 10) {
+            q = x->qs[16*(c % 2) + k] * pow3[c / 2];
+        } else if (c < 15) {
+            q = x->qs[32 + k] * pow3[c - 10];
+        } else {
+            q = x->qh[k % 4] * pow3[k / 4];
+        }
+        t[k] = (int8_t) ((((uint16_t) q) * 3) >> 8) - 1;
+    }
+}
+
+void dequantize_row_tq1_g(const block_tq1_g * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_G == 0);
+    const int64_t nb = k / QK_TQ1_G;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float sc[2] = { tq1_g_scale(x[i].s[0]), tq1_g_scale(x[i].s[1]) };
+        for (int c = 0; c < 16; ++c) {
+            int8_t t[16];
+            tq1_g_chunk(&x[i], c, t);
+            const float a = tq1_g_gain[(x[i].g[c / 4] >> (2 * (c % 4))) & 3] * sc[c / 8];
+            for (int j = 0; j < 16; ++j) {
+                *y++ = (float) t[j] * a;
+            }
+        }
+    }
+}
+
+// Reference quantizer: mean-abs scale per 128, best gain per 16. Puli's own weights are converted, not quantized.
+void quantize_row_tq1_g_ref(const float * GGML_RESTRICT x, block_tq1_g * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_G == 0);
+    const int64_t nb = k / QK_TQ1_G;
+    for (int64_t i = 0; i < nb; ++i, x += QK_TQ1_G) {
+        uint8_t trit[QK_TQ1_G];
+        memset(&y[i], 0, sizeof(block_tq1_g));
+        for (int h = 0; h < 2; ++h) {
+            float amean = 0.0f;
+            for (int j = 0; j < 128; ++j) {
+                amean += fabsf(x[128*h + j]);
+            }
+            amean /= 128.0f;
+            int s = amean > 0.0f ? (int) lroundf(24.0f * log2f(amean)) + 128 : 0;
+            s = s < 0 ? 0 : s > 255 ? 255 : s;
+            y[i].s[h] = (uint8_t) s;
+            const float sc = tq1_g_scale((uint8_t) s);
+            for (int c = 8*h; c < 8*h + 8; ++c) {
+                int best = 0;
+                float best_err = INFINITY;
+                for (int g = 0; g < 4; ++g) {
+                    const float a = sc * tq1_g_gain[g];
+                    float err = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const float v = x[16*c + j];
+                        const float t = fminf(1.0f, fmaxf(-1.0f, roundf(v / a)));
+                        err += (v - t * a) * (v - t * a);
+                    }
+                    if (err < best_err) {
+                        best_err = err;
+                        best = g;
+                    }
+                }
+                y[i].g[c / 4] |= (uint8_t) (best << (2 * (c % 4)));
+                const float a = sc * tq1_g_gain[best];
+                for (int j = 0; j < 16; ++j) {
+                    trit[16*c + j] = (uint8_t) (fminf(1.0f, fmaxf(-1.0f, roundf(x[16*c + j] / a))) + 1.0f);
+                }
+            }
+        }
+        for (int j = 0; j < 32; ++j) {
+            int v = 0;
+            for (int n = 0; n < 5; ++n) {
+                v = v * 3 + trit[32*n + j];
+            }
+            y[i].qs[j] = (uint8_t) ((v * 256 + 242) / 243);
+        }
+        for (int j = 0; j < 16; ++j) {
+            int v = 0;
+            for (int n = 0; n < 5; ++n) {
+                v = v * 3 + trit[160 + 16*n + j];
+            }
+            y[i].qs[32 + j] = (uint8_t) ((v * 256 + 242) / 243);
+        }
+        for (int j = 0; j < 4; ++j) {
+            int v = 0;
+            for (int n = 0; n < 4; ++n) {
+                v = v * 3 + trit[240 + 4*n + j];
+            }
+            y[i].qh[j] = (uint8_t) ((v * 256 + 80) / 81);
+        }
+    }
+}
+
+size_t quantize_tq1_g(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void) quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_G, n_per_row);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_tq1_g_ref(src, (block_tq1_g *) qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
+}
+
 size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_PTQ1_0, n_per_row);
@@ -5812,6 +5964,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
             } break;
+        case GGML_TYPE_TQ1_G:
+            break; // every byte pattern decodes to finite weights
         case GGML_TYPE_IQ1_S:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq1_s, data, nb);
