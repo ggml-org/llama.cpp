@@ -809,3 +809,26 @@ void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & 
 
     reg = (type4x4) reg_f;
 }
+
+// Loyal Puli ternary: il is the 16-weight chunk, which has one gain and one log scale
+template <typename type4x4>
+void dequantize_tq1_g(device const block_tq1_g * xb, short il, thread type4x4 & reg) {
+    const float a = kvalues_tq1_g_gain[(xb->g[il/4] >> (2*(il%4))) & 3] * kvalues_tq1_g_scale[xb->s[il/8]];
+
+    float4x4 reg_f;
+    if (il < 15) {
+        device const uchar * q = xb->qs + (il < 10 ? 16*(il%2) : 32);
+        const uchar p = kvalues_tq1_g_pow3[il < 10 ? il/2 : il - 10];
+        for (short k = 0; k < 16; ++k) {
+            const uchar v = (uchar) (q[k] * p);
+            reg_f[k/4][k%4] = (float) ((((ushort) v) * 3) >> 8) - 1.0f;
+        }
+    } else {
+        for (short k = 0; k < 16; ++k) {
+            const uchar v = (uchar) (xb->qh[k%4] * kvalues_tq1_g_pow3[k/4]);
+            reg_f[k/4][k%4] = (float) ((((ushort) v) * 3) >> 8) - 1.0f;
+        }
+    }
+
+    reg = (type4x4) (reg_f * a);
+}

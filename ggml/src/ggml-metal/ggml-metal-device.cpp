@@ -1277,6 +1277,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_IQ4_XS;
                 smem = 32*sizeof(float);
             } break;
+        case GGML_TYPE_TQ1_G:
+            {
+                nsg = N_SG_TQ1_G;
+                nr0 = N_R0_TQ1_G;
+                smem = 256*sizeof(uint16_t)*4 + 256*sizeof(uint16_t); // trit tables, half precision
+            } break;
         case GGML_TYPE_TQ2_0:
             {
                 nsg = N_SG_TQ2_0;

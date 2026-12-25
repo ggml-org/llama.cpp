@@ -3491,6 +3491,155 @@ kernel void kernel_mul_mv_tq2_0_f32(
     kernel_mul_mv_tq2_0_f32_impl<N_R0_TQ2_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+// Loyal Puli ternary: 8 threads per block, four blocks per pass. Thread h takes qs bytes 4h..4h+3
+// (weights 32n + j), qs bytes 32+2h and 33+2h (weights 160 + 16n + j) and, for h < 4, qh[h]
+// (weights 240 + 4n + h). A byte's five trits come from a 256-entry table in threadgroup memory.
+template<int nr0, typename args_t>
+void kernel_mul_mv_tq1_g_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    threadgroup half4 * lut4 = (threadgroup half4 *) shmem;             // trits 0..3 of a byte, as -1, 0, +1
+    threadgroup half  * lut1 = (threadgroup half  *) (shmem + 256*8);  // trit 4
+
+    for (short q = sgitg*N_SIMDWIDTH + tiisg; q < 256; q += NSG*N_SIMDWIDTH) {
+        float4 v;
+        FOR_UNROLL (short n = 0; n < 4; ++n) {
+            v[n] = (float) ((((ushort) (uchar) (q * kvalues_tq1_g_pow3[n])) * 3) >> 8) - 1.0f;
+        }
+        lut4[q] = (half4) v;
+        lut1[q] = (half) ((((ushort) (uchar) (q * 81)) * 3) >> 8) - 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nb = args.ne00/QK_K;
+
+    const int r0 = tgpig.x;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    device const block_tq1_g * ax[nr0];
+    for (int row = 0; row < nr0; ++row) {
+        const uint64_t offset0 = (first_row + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+        ax[row] = (device const block_tq1_g *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[nr0] = {0.f};
+
+    constexpr short NBLOCK = 4;
+    constexpr short NB     = N_SIMDWIDTH/NBLOCK;
+
+    const short blk = tiisg / NB;
+    const short h   = tiisg % NB;
+    const short hi  = h >= 4 ? 1 : 0;
+
+    for (int ib = blk; ib < nb; ib += NBLOCK) {
+        device const float * yb = y + ib*QK_K;
+
+        // inputs transposed so that one float4 holds the four table digits of a byte
+        float4 ya[4];
+        float  ya4[4];
+        FOR_UNROLL (short n = 0; n < 5; ++n) {
+            const float4 v = *((device const float4 *) (yb + 32*n + 4*h));
+            FOR_UNROLL (short k = 0; k < 4; ++k) {
+                if (n < 4) { ya[k][n] = v[k]; } else { ya4[k] = v[k]; }
+            }
+        }
+        float4 yq[2];
+        float  yq4[2];
+        FOR_UNROLL (short n = 0; n < 5; ++n) {
+            const float2 v = *((device const float2 *) (yb + 160 + 16*n + 2*h));
+            FOR_UNROLL (short k = 0; k < 2; ++k) {
+                if (n < 4) { yq[k][n] = v[k]; } else { yq4[k] = v[k]; }
+            }
+        }
+        float4 yh = 0.f;
+        if (h < 4) {
+            FOR_UNROLL (short n = 0; n < 4; ++n) {
+                yh[n] = yb[240 + 4*n + h];
+            }
+        }
+
+        FOR_UNROLL (short row = 0; row < nr0; ++row) {
+            device const block_tq1_g & xb = ax[row][ib];
+            device const ushort * q16 = (device const ushort *) xb.qs;
+
+            const ushort w0 = q16[2*h];
+            const ushort w1 = q16[2*h + 1];
+            const ushort wq = q16[16 + h];
+
+            float4 a4 = float4(lut4[w0 & 0xFF]) * ya[0];
+            float  a1 = float(lut1[w0 & 0xFF]) * ya4[0];
+            a4 += float4(lut4[w0 >> 8])   * ya[1];  a1 += float(lut1[w0 >> 8])   * ya4[1];
+            a4 += float4(lut4[w1 & 0xFF]) * ya[2];  a1 += float(lut1[w1 & 0xFF]) * ya4[2];
+            a4 += float4(lut4[w1 >> 8])   * ya[3];  a1 += float(lut1[w1 >> 8])   * ya4[3];
+
+            float4 b4 = float4(lut4[wq & 0xFF]) * yq[0] + float4(lut4[wq >> 8]) * yq[1];
+            float  b1 = float(lut1[wq & 0xFF]) * yq4[0] + float(lut1[wq >> 8]) * yq4[1];
+
+            device const ushort * g16 = (device const ushort *) xb.g;
+            const uint g = (uint) g16[0] | ((uint) g16[1] << 16);
+            const float s0 = kvalues_tq1_g_scale[xb.s[0]];
+            const float s1 = kvalues_tq1_g_scale[xb.s[1]];
+
+            // digit n of the first group is chunk 2n + hi; chunks 0..7 use s0
+            float total = s0 * (a4[0] * kvalues_tq1_g_gain[(g >> (2*(0 + hi))) & 3] +
+                                a4[1] * kvalues_tq1_g_gain[(g >> (2*(2 + hi))) & 3] +
+                                a4[2] * kvalues_tq1_g_gain[(g >> (2*(4 + hi))) & 3] +
+                                a4[3] * kvalues_tq1_g_gain[(g >> (2*(6 + hi))) & 3]) +
+                          s1 * (a1    * kvalues_tq1_g_gain[(g >> (2*(8 + hi))) & 3] +
+                                b4[0] * kvalues_tq1_g_gain[(g >> 20) & 3] +
+                                b4[1] * kvalues_tq1_g_gain[(g >> 22) & 3] +
+                                b4[2] * kvalues_tq1_g_gain[(g >> 24) & 3] +
+                                b4[3] * kvalues_tq1_g_gain[(g >> 26) & 3] +
+                                b1    * kvalues_tq1_g_gain[(g >> 28) & 3]);
+            if (h < 4) {
+                total += s1 * kvalues_tq1_g_gain[(g >> 30) & 3] * dot(float4(lut4[xb.qh[h]]), yh);
+            }
+            sumf[row] += total;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+        const float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = sum_all;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_tq1_g_f32")]]
+kernel void kernel_mul_mv_tq1_g_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_tq1_g_f32_impl<N_R0_TQ1_G, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
 //
 // matrix-vector multiplication
 //
