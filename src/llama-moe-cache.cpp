@@ -1029,8 +1029,19 @@ struct llama_moe_cache::impl {
 
         // banks and their views
         ggml_context_ptr ctx;
-        std::vector<ggml_backend_buffer_ptr> bufs;
+        ggml_backend_buffer_ptr buf;
+        std::vector<ggml_backend_buffer_ptr> additional_bufs;
         size_t buf_size = 0;
+
+        template <typename F>
+        void for_each_buffer(F && f) const {
+            if (buf) {
+                f(buf.get());
+            }
+            for (const auto & additional_buf : additional_bufs) {
+                f(additional_buf.get());
+            }
+        }
 
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
@@ -1418,7 +1429,7 @@ struct llama_moe_cache::impl {
         if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("failed to initialize buffer for MoE cache");
         }
-        d.bufs.push_back(std::move(*it));
+        d.additional_bufs.push_back(std::move(*it));
         probed.erase(it);
         return true;
     }
@@ -1429,7 +1440,7 @@ struct llama_moe_cache::impl {
             return;
         }
         if (no_alloc) {
-            d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, true, "MoE cache"));
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, true, "MoE cache");
             return;
         }
 
@@ -1451,7 +1462,7 @@ struct llama_moe_cache::impl {
         }
 
         if (has_unalloc) {
-            d.bufs.push_back(llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache"));
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache");
         } else {
             // alloc_buf normally initializes views
             for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
@@ -1459,13 +1470,17 @@ struct llama_moe_cache::impl {
                     throw std::runtime_error("failed to initialize view for MoE cache");
                 }
             }
+            if (!d.additional_bufs.empty()) {
+                d.buf = std::move(d.additional_bufs.back());
+                d.additional_bufs.pop_back();
+            }
         }
 
         d.buf_size = 0;
-        for (const auto & buf : d.bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
-            d.buf_size += ggml_backend_buffer_get_size(buf.get());
-        }
+        d.for_each_buffer([&](ggml_backend_buffer_t buf) {
+            ggml_backend_buffer_clear(buf, 0);
+            d.buf_size += ggml_backend_buffer_get_size(buf);
+        });
     }
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1905,9 +1920,7 @@ struct llama_moe_cache::impl {
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
-            for (const auto & buf : d.bufs) {
-                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            }
+            d.for_each_buffer([](ggml_backend_buffer_t buf) { ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS); });
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
@@ -3584,8 +3597,8 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
-        if (!d.bufs.empty()) {
-            res[ggml_backend_buffer_get_type(d.bufs.front().get())] += d.buf_size;
+        if (d.buf) {
+            res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
         }
     }
     if (pimpl->buf_host) {
