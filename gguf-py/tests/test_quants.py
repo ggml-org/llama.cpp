@@ -210,7 +210,8 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
             pyq = gguf.quants.quantize(special, qtype)
             ggq = ggml_quants.quantize(special, qtype)
             assert compare_tensors(pyq, ggq, qtype), "MXFP6 special blocks quantize differently"
-            assert compare_tensors(gguf.quants.dequantize(ggq, qtype), ggml_quants.dequantize(ggq, qtype), qtype), "MXFP6 special blocks dequantize differently"
+            # the sign bit of the C NAN depends on the compiler, so do not compare the bits
+            np.testing.assert_array_equal(gguf.quants.dequantize(ggq, qtype), ggml_quants.dequantize(ggq, qtype))
             logger.info("MXFP6 E2M3 special blocks match C")
 
         rc = r.copy(order="C")
