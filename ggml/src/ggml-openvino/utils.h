@@ -149,13 +149,18 @@ struct graph_key {
         one_split_token = n_tokens == 1 && !external_inputs.empty();
         for (const auto & [index, src] : external_inputs) {
             const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
-            std::string shape = std::string("split_input_") + src->name;
-            for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
-                const bool token_dim = dim > 0 && n_tokens > 1 && src->ne[dim] == n_tokens;
-                if (token_dim) {
+            // Other dims can have the size of the token dim, e.g. the used experts in [n_embd, n_expert_used, n_tokens]. The token dim is the last one.
+            int token_dim = 0;
+            for (int dim = 1; dim < GGML_MAX_DIMS && n_tokens > 1; ++dim) {
+                if (src->ne[dim] == n_tokens) {
+                    token_dim = dim;
                     split_tokens = n_tokens;
                 }
-                shape += ":" + std::to_string(token_dim || (dim == 1 && dynamic_tokens) ? -1 : src->ne[dim]);
+            }
+            std::string shape = std::string("split_input_") + src->name;
+            for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                const bool is_token_dim = dim > 0 && (dim == token_dim || (dim == 1 && dynamic_tokens));
+                shape += ":" + std::to_string(is_token_dim ? -1 : src->ne[dim]);
             }
             input_srcs[index] = std::move(shape);
         }

@@ -3738,7 +3738,8 @@ static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     auto res = ggml_backend_openvino_device_supports_op_impl(dev, op);
-    if (res.is_supported && uses_host_persistent_data(op)) {
+    // The static path (NPU) needs the whole graph, so it also runs the ops that read weights in host memory.
+    if (res.is_supported && !ggml_openvino_is_static() && uses_host_persistent_data(op)) {
         res = {false, "host weights or KV cache"};
     }
     const bool supported = res.is_supported;
