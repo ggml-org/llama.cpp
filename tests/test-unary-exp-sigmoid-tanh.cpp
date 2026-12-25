@@ -59,6 +59,7 @@ static std::vector<float> make_edge_values(void) {
         80.0f,
         88.0f,
         88.37f,
+        88.7f,
         88.72f,
         89.0f,
         103.0f,
@@ -111,22 +112,15 @@ static bool matches_exp(float x, float y) {
     if (std::isinf(x)) {
         return x > 0.0f ? (std::isinf(y) && y > 0.0f) : (y == 0.0f && !std::signbit(y));
     }
-    const double ref = exp_ref((double) x);
-    if (std::isinf(ref) || ref > (double) FLT_MAX) {
+    const double ref   = exp_ref((double) x);
+    const float  ref_f = (float) ref;
+    if (std::isinf(ref_f)) {
         return std::isinf(y) && y > 0.0f;
     }
-    // ggml_v_expf may flush inputs >= 88.38f to +inf (per routine spec) or return accurate finite values
-    if (x >= 88.38f && std::isinf(y) && y > 0.0f) {
-        return true;
-    }
-    // Inputs below ~-103.972f underflow float32 to +0.0f
-    if (x <= -104.0f) {
+    if (ref_f == 0.0f) {
         return y == 0.0f && !std::signbit(y);
     }
-    if (x <= -87.33f && y == 0.0f && !std::signbit(y)) {
-        return true;
-    }
-    return std::isfinite(y) && std::fabs((double) y - ref) <= 1e-6 + 1e-5 * std::fabs(ref);
+    return std::isfinite(y) && y > 0.0f && std::fabs((double) y - (double) ref_f) <= 1e-6 + 1e-5 * std::fabs((double) ref_f);
 }
 
 static bool matches_sigmoid(float x, float y) {
@@ -237,6 +231,51 @@ int main(void) {
     }
     printf("tail lengths: %d mismatches %s\n", tail_bad, tail_bad == 0 ? "OK" : "FAIL");
     fails += tail_bad != 0;
+
+    // 4. Check the +-0.125f tanh polynomial/exp cutoff seam:
+    //    - Strictly monotonic inside the degree-7 polynomial branch (|x| < 0.125f) and across the seam itself
+    //    - Tight continuity across adjacent floats on the exp branch (bounded by ggml_v_expf's ~1.5 ULP error)
+    int seam_bad = 0;
+    for (float sign : { 1.0f, -1.0f }) {
+        std::vector<float> seq;
+        float cur = sign * 0.125f;
+        for (int k = 0; k < 8; ++k) {
+            cur = std::nextafter(cur, -std::numeric_limits<float>::infinity());
+        }
+        for (int k = 0; k < 17; ++k) {
+            seq.push_back(cur);
+            cur = std::nextafter(cur, std::numeric_limits<float>::infinity());
+        }
+        struct ggml_init_params params = { (size_t) 4 << 20, NULL, false };
+        struct ggml_context * ctx = ggml_init(params);
+        struct ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) seq.size());
+        memcpy(a->data, seq.data(), seq.size() * sizeof(float));
+        struct ggml_tensor * y = ggml_tanh(ctx, a);
+        struct ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_graph_compute_with_ctx(ctx, gf, 1);
+        const float * py = (const float *) y->data;
+        for (size_t k = 1; k < seq.size(); ++k) {
+            const bool in_poly_or_seam = (std::fabs(seq[k - 1]) < 0.125f || std::fabs(seq[k]) < 0.125f);
+            if (in_poly_or_seam) {
+                if (!(py[k - 1] <= py[k])) {
+                    printf("  [seam sign=%+.0f] non-monotonic across poly/cutoff at k=%zu: tanh(%.9g)=%.9g > tanh(%.9g)=%.9g\n",
+                           sign, k, seq[k - 1], py[k - 1], seq[k], py[k]);
+                    seam_bad++;
+                }
+            } else {
+                // On the exp branch (|x| >= 0.125f), (1 - e)/(1 + e) amplifies ggml_v_expf's ~1.5 ULP error by ~4-5x
+                if (py[k - 1] - py[k] > 1e-6f) {
+                    printf("  [seam sign=%+.0f] step dip > 1e-6 at k=%zu: tanh(%.9g)=%.9g > tanh(%.9g)=%.9g\n",
+                           sign, k, seq[k - 1], py[k - 1], seq[k], py[k]);
+                    seam_bad++;
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
+    printf("tanh cutoff seam: %d mismatches %s\n", seam_bad, seam_bad == 0 ? "OK" : "FAIL");
+    fails += seam_bad != 0;
 
     printf(fails == 0 ? "all exp/sigmoid/tanh checks passed\n" : "%d exp/sigmoid/tanh checks FAILED\n", fails);
     return fails == 0 ? 0 : 1;
