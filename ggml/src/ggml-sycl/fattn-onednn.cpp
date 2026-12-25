@@ -96,12 +96,14 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     if (g_ggml_sycl_fa_onednn_max_kv > 0 && n_kv > g_ggml_sycl_fa_onednn_max_kv) {
         return false;
     }
+    // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
+    const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
     // gate for the following cases
     // 1. the mask is optional: without one the SDPA graph has no Add node (e.g. vision encoders)
     // 2. types other than f16 need different logical_tensor declaration
     // 3. the mask must be shape [1, 1, q, seq]
     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && !any_slices))) {
         return false;
     }
     if (sinks) {
@@ -115,7 +117,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     }
     // K and V must share head_dim: the SDPA graph uses a single `d` for both.
     const int64_t d = K->ne[0];
-    if (V->ne[0] != d || Q->ne[3] != 1) {
+    if (V->ne[0] != d || (Q->ne[3] != 1 && !any_slices)) {
         return false;
     }
     // GQA must divide evenly.

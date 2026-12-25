@@ -53,7 +53,7 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
 
     const bool f16kv    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
     const bool quant_kv = (K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && V->type == K->type;
-    if (!(quant_kv || (f16kv && g_ggml_sycl_fa_dpas_f16_kv)) || Q->type != GGML_TYPE_F32 ||
+    if (!(quant_kv || f16kv) || Q->type != GGML_TYPE_F32 ||
         (sinks && sinks->type != GGML_TYPE_F32)) {
         return false;
     }
@@ -74,10 +74,11 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     } else if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
         return false;
     }
-    if (f16kv) {
-        // D=256 decode: single token at G >= 6 (below that the default kernel wins on most B70 shapes) or ne01*G <= 32
+    if (f16kv && Q->ne[1] == 1) {
+        // single-token F16 decode stays behind the experimental knob (D=256, G >= 6);
+        // multi-query F16 slices (2..31, e.g. QSA) always use DPAS
         const int64_t G = Q->ne[2] / K->ne[2];
-        if (K->ne[0] != 256 || (Q->ne[1] == 1 && G < 6) || Q->ne[1] * G > 32) {
+        if (!g_ggml_sycl_fa_dpas_f16_kv || K->ne[0] != 256 || G < 6) {
             return false;
         }
     }
@@ -348,8 +349,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                 }
                 // the dims of this sub-group lie in one V block
-                const int vb  = (DPS * w) / QK4_0;
-                const int vd0 = (DPS * w) % QK4_0;
+                [[maybe_unused]] const int vb  = (DPS * w) / QK4_0;
+                [[maybe_unused]] const int vd0 = (DPS * w) % QK4_0;
 
                 // the K/V row of key j and whether it is a real key. Keys past k_end repeat key k_begin
                 // (kv_rows: keys past k_end and padding read row 0); their scores are -inf.
@@ -387,7 +388,11 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             const int q   = e - key * RV;
                             bool      jv;
                             const int j   = kv_row(t0 + key, jv);
-                            v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
+                            if constexpr (KR) {
+                                v[i] = jv ? ((const sycl::uint4 *) (base + (int64_t) j * nb))[q] : sycl::uint4(0u, 0u, 0u, 0u);
+                            } else {
+                                v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
+                            }
                         }
                     }
 #pragma unroll
@@ -406,7 +411,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 };
 
                 // the NQ + 1 dwords of block b: of tile key kk in SLM, or of a row that starts 2 ph bytes into dword row[0]
-                auto load_block = [&](const uint32_t * row, int ph, int kk, int b, uint32_t * wv) {
+                [[maybe_unused]] auto load_block = [&](const uint32_t * row, int ph, int kk, int b, uint32_t * wv) {
                     const int wd = (2 * ph + BB * b) / 4;
                     if constexpr (ST) {
                         GGML_UNUSED(row);
@@ -425,7 +430,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 
                 // start loading the rows of keys t0 .. t0 + TK - 1 into L1 while the current phase computes
                 auto prefetch_rows = [&](const char * base, int64_t nb, int t0) {
-                    constexpr int NL = RW * 4 / 64 + 1; // cache lines per row
+                    constexpr int NL = F16 ? RW * 4 / 64 : RW * 4 / 64 + 1; // cache lines per row
                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
@@ -467,29 +472,29 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             s[tt] = 0.0f;
                         }
                         if constexpr (F16) {
-                            // S = Q K^T in 16-dim hf-hf dpas chunks: lane = key column (b operand = its 16 f16
-                            // dims), A operand lanes = the chunk's dims (one Q f16 per row per lane). The Q
-                            // scale is folded into the staged f16 Q, f32 accumulate inside dpas.
+                            // S = Q K^T in 16-dim hf-hf dpas chunks: load K once per chunk and reuse across all TC row tiles.
+                            GGML_UNUSED(kr);
+                            GGML_UNUSED(kp);
 #pragma unroll
-                            for (int tt = 0; tt < TC; ++tt) {
-                                const int t = ch * TC + tt;
-                                if (t < RT) {
+                            for (int ct = 0; ct < NC; ++ct) {
+                                fa_dpas_int8 kv8;
+                                if constexpr (ST) {
+                                    const int w0 = (kg * 16 + lane) * SW + ct * 8;
+                                    kv8 = fa_dpas_int8{ (int) sKV[w0 + 0], (int) sKV[w0 + 1], (int) sKV[w0 + 2],
+                                                        (int) sKV[w0 + 3], (int) sKV[w0 + 4], (int) sKV[w0 + 5],
+                                                        (int) sKV[w0 + 6], (int) sKV[w0 + 7] };
+                                } else {
+                                    // direct reads: supported() guarantees 16-byte-aligned rows
+                                    const char * kq = kb + (int64_t) ct * 32;
+                                    const fa_dpas_int4 kv0 = *reinterpret_cast<const fa_dpas_int4 *>(kq);
+                                    const fa_dpas_int4 kv1 = *reinterpret_cast<const fa_dpas_int4 *>(kq + 16);
+                                    kv8 = fa_dpas_int8{ kv0[0], kv0[1], kv0[2], kv0[3],
+                                                        kv1[0], kv1[1], kv1[2], kv1[3] };
+                                }
 #pragma unroll
-                                    for (int ct = 0; ct < NC; ++ct) {
-                                        fa_dpas_int8 kv8;
-                                        if constexpr (ST) {
-                                            const int w0 = (kg * 16 + lane) * SW + ct * 8;
-                                            kv8 = fa_dpas_int8{ (int) sKV[w0 + 0], (int) sKV[w0 + 1], (int) sKV[w0 + 2],
-                                                                (int) sKV[w0 + 3], (int) sKV[w0 + 4], (int) sKV[w0 + 5],
-                                                                (int) sKV[w0 + 6], (int) sKV[w0 + 7] };
-                                        } else {
-                                            // direct reads: supported() guarantees 16-byte-aligned rows
-                                            const char * kq = kb + (int64_t) ct * 32;
-                                            const fa_dpas_int4 kv0 = *reinterpret_cast<const fa_dpas_int4 *>(kq);
-                                            const fa_dpas_int4 kv1 = *reinterpret_cast<const fa_dpas_int4 *>(kq + 16);
-                                            kv8 = fa_dpas_int8{ kv0[0], kv0[1], kv0[2], kv0[3],
-                                                                kv1[0], kv1[1], kv1[2], kv1[3] };
-                                        }
+                                for (int tt = 0; tt < TC; ++tt) {
+                                    const int t = ch * TC + tt;
+                                    if (t < RT) {
                                         fa_dpas_f16(sQ8[(t * NC + ct) * 16 + lane], kv8, s[tt]);
                                     }
                                 }
@@ -865,22 +870,56 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 #undef FATTN_DPAS_D
 }
 
-// experimental F16-KV arm (GGML_SYCL_FA_DPAS_F16_KV=1): D=256 decode shapes only
-// (single token, or verify batches up to 32 rows). supported() gates the same shapes, the knob
-// and the 16-byte alignment of the K/V rows, so no per-arm alignment checks are needed here.
+// F16-KV arm: multi-query batches (2..31) at all DPAS head sizes, plus experimental single-token D=256 decode
+// (GGML_SYCL_FA_DPAS_F16_KV=1). supported() guarantees 16-byte alignment of K/V rows.
 static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
 
-    GGML_ASSERT(K->ne[0] == 256);
-    const int G    = Q->ne[2] / K->ne[2];
-    const int ne01 = Q->ne[1];
+    const int  D      = K->ne[0];
+    const int  G      = Q->ne[2] / K->ne[2];
+    const int  ne01   = Q->ne[1];
+    const bool rows16 = ne01 * G <= 16;
 
-    // single token: staged 64-key tiles; else unstaged 32-row tiles, which split any row count over work-groups
-    if (ne01 == 1 && G <= 16) {
-        fattn_dpas_case<256, 1, 4, 1, 1, false, true>(ctx, dst);
-    } else {
-        fattn_dpas_case<256, 2, 8, 2, 0, false, true>(ctx, dst);
+    switch (D) {
+        case 64:
+            if (rows16) {
+                fattn_dpas_case<64, 1, 8, 1, 1, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<64, 2, 8, 2, 1, false, true>(ctx, dst);
+            }
+            break;
+        case 96:
+            if (rows16) {
+                fattn_dpas_case<96, 1, 8, 1, 1, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<96, 2, 8, 2, 1, false, true>(ctx, dst);
+            }
+            break;
+        case 128:
+            if (rows16) {
+                fattn_dpas_case<128, 1, 8, 1, 1, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<128, 2, 4, 1, 1, false, true>(ctx, dst);
+            }
+            break;
+        case 256:
+            // 16-row shapes: staged 64-key tiles; 32-row shapes: unstaged 128-key tiles
+            if (rows16) {
+                fattn_dpas_case<256, 1, 4, 1, 1, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<256, 2, 8, 2, 0, false, true>(ctx, dst);
+            }
+            break;
+        case 512:
+            if (rows16) {
+                fattn_dpas_case<512, 1, 8, 1, 0, false, true>(ctx, dst);
+            } else {
+                fattn_dpas_case<512, 2, 8, 2, 0, false, true>(ctx, dst);
+            }
+            break;
+        default:
+            GGML_ABORT("fattn-dpas: unsupported head size %d", D);
     }
 }
 

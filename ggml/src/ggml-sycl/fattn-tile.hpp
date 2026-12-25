@@ -1258,7 +1258,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     // partial chunk with the out-of-bounds checked iteration.
     const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit;
     GGML_SYCL_FA_TILE_DEBUG("[FA-TILE] DKQ=%d DV=%d gqa=%d q=%lld n_kv=%lld gqa_opt=%d\n",
-                            DKQ, DV, gqa_ratio, (long long) Q->ne[1], (long long) K->ne[1], (int) use_gqa_opt);
+                            DKQ, DV, gqa_ratio, (long long) Q->ne[1], (long long) (use_kv_rows ? dst->src[5]->ne[0] : K->ne[1]), (int) use_gqa_opt);
 
     if constexpr (!use_kv_rows && DKQ == DV && ((DV == 64 && !use_logit_softcap) || DV == 128)) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
