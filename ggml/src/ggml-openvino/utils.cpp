@@ -2982,10 +2982,15 @@ static uint64_t static_variant_fp(const static_graph_args & a,
                                   const decoder_runtime_ctx & e,
                                   const ov_static_variant_key & k) {
     // out_ids is bound at a fixed length, so the output count is part of the static shape
+    std::string signature = "static-1 out=" + std::to_string(k.output_len);
+    if (a.m_params.is_cacheless_attn) {
+        // so is the length of the pooling index (cls)
+        signature += " rows=" + std::to_string(a.m_params.cacheless_output_rows);
+    }
     return ggml_openvino_model_fingerprint(a.cgraph, a.device, true, a.m_params.rope_params, 16,
                                            static_model_salt(e.cache_base_extra, k.prefill, a.chunk, k.attention_size,
                                                              k.attention_size_swa, !k.prefill && e.decode_unfold),
-                                           "static-1 out=" + std::to_string(k.output_len));
+                                           signature);
 }
 
 // The weights file and NPUW bank of a graph's blobs: one per model, or the graph's own when its weights differ from
