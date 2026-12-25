@@ -1365,6 +1365,9 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+    GGML_ASSERT(src0->ne[0] % ggml_blck_size(src0->type) == 0);
+    GGML_ASSERT(src1->ne[0] % ggml_blck_size(src1->type) == 0);
+
     // the FWHT writes F32 only, a BF16 dst takes the general path
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref && dst->type == GGML_TYPE_F32) {
@@ -1737,6 +1740,9 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    GGML_ASSERT(src0->ne[0] % ggml_blck_size(src0->type) == 0);
+    GGML_ASSERT(src1->ne[0] % ggml_blck_size(src1->type) == 0);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

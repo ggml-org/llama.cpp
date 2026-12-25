@@ -3454,6 +3454,8 @@ struct ggml_tensor * ggml_mul_mat_ext(
         struct ggml_tensor  * scale_b) {
     GGML_ASSERT(ggml_can_mul_mat(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
+    GGML_ASSERT(a->ne[0] % ggml_blck_size(a->type) == 0);
+    GGML_ASSERT(b->ne[0] % ggml_blck_size(b->type) == 0);
     GGML_ASSERT(!ggml_needs_scale(a->type) || scale_a != NULL);
     if (ggml_needs_scale(b->type)) {
         GGML_LOG_ERROR("%s: tensor type %s is currently not supported as operand b\n",
@@ -3546,6 +3548,8 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1); // ids is 2d
     GGML_ASSERT(ids->ne[1] == b->ne[2]); // must have an expert list per b row
     GGML_ASSERT(as->ne[0] == b->ne[0]); // can_mul_mat
+    GGML_ASSERT(as->ne[0] % ggml_blck_size(as->type) == 0);
+    GGML_ASSERT(b->ne[0] % ggml_blck_size(b->type) == 0);
     GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
 
     const int64_t ne[4] = { as->ne[1], ids->ne[0], b->ne[2], 1 };
