@@ -3936,8 +3936,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #undef MATMUL_SHADERS
 
-    // Set up tile selector functions
-    if (device->coopmat2) {
+    // Set up tile selector functions, only when the device is created. Other threads may be using them after that.
+    if (!requested && device->coopmat2) {
         device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t shader_core_count,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
@@ -3977,7 +3977,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (n > crossover_medium) return 1;
             return 0;
         };
-    } else {
+    } else if (!requested) {
         device->matmul_tile_selector = [](ggml_type /*type_b*/, uint32_t m, uint32_t n, uint32_t /*rows_per_expert*/, uint32_t /*shader_core_count*/,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
