@@ -1,0 +1,72 @@
+#version 450
+
+// Quantizes B for mul_mmq_small_n_cm2.comp: f32 to int8, with an fp16 scale per 32 values, and the sum of those values times the scale.
+//
+// B is stored in tiles of BN columns, and K in blocks of BK = 256 values, which are 8 groups of 32. A tile has for each block:
+//   [group][column][32 int8 values], [column][8 fp16 scales, 8 fp16 sums]
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(constant_id = 0) const uint BN = 8;
+const uint BK = 256;
+// A group is 8 words of 4 values. An invocation of the matmul reads the words w and w + (1 << PAIR_BIT), so they are stored
+// next to each other. Which words that are depends on the type of A.
+layout(constant_id = 1) const uint PAIR_BIT = 0;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint N;
+    uint K;
+} p;
+
+layout(binding = 0) readonly buffer X { vec4 data_x[]; };
+layout(binding = 1) writeonly buffer Y   { uint data_y[]; };
+layout(binding = 1) writeonly buffer Y16 { float16_t data_y16[]; };
+
+const uint BLOCK_WORDS = BN * (BK + 32) / 4;   // a block of a tile
+const uint SCALES_WORDS = BN * BK / 4;         // where its scales start
+
+// Moves bit PAIR_BIT of w to bit 0.
+uint pair_order(const uint w) {
+    const uint low = bitfieldExtract(w, 0, int(PAIR_BIT)), high = w >> (PAIR_BIT + 1);
+    return (((high << PAIR_BIT) | low) << 1) | ((w >> PAIR_BIT) & 1u);
+}
+
+void main() {
+    // Each subgroup of 32 quantizes a block of a column, and 4 invocations share a group.
+    const uint blocks = p.K / BK;
+    const uint index = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_NumSubgroups + gl_SubgroupID;
+    if (index >= p.N * blocks) {
+        return;
+    }
+    const uint i = gl_SubgroupInvocationID;
+    const vec4 v0 = data_x[index * 64 + i * 2];
+    const vec4 v1 = data_x[index * 64 + i * 2 + 1];
+
+    const vec4 a = max(abs(v0), abs(v1));
+    const float max_abs = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 4);
+    const float scale = max_abs > 0 ? max_abs / 127.0 : 1.0;
+    const float inv_scale = 1.0 / scale;
+    const ivec4 q0 = ivec4(round(v0 * inv_scale));
+    const ivec4 q1 = ivec4(round(v1 * inv_scale));
+    const ivec4 q = q0 + q1;
+    const int sum = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 4);
+
+    const uint col = index / blocks, block = index % blocks, group = i / 4, word = i % 4 * 2;
+    const uint start = (col / BN * blocks + block) * BLOCK_WORDS;
+    const uint values = start + (group * BN + col % BN) * 8;
+    data_y[values + pair_order(word)]     = pack32(i8vec4(q0));
+    data_y[values + pair_order(word + 1)] = pack32(i8vec4(q1));
+    if (i % 4 == 0) {
+        const uint header = (start + SCALES_WORDS + col % BN * 8) * 2;
+        data_y16[header + group]     = float16_t(scale);
+        data_y16[header + 8 + group] = float16_t(scale * float(sum));
+    }
+}

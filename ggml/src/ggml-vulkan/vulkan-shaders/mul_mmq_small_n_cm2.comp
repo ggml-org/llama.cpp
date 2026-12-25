@@ -1,0 +1,307 @@
+#version 450
+
+// int8 matmul for a few columns (4 to 16) and quantized weights. quantize_mmq_small_n.comp quantizes B to int8 first.
+//
+// A workgroup computes a tile of BM x BN. K is processed in blocks of BK = 256 values, which are 8 groups of 32. That is one block of a
+// K-quant, or 8 of q8_0. The subgroups take turns with the blocks, and their sums are added up at the end.
+//
+// For each group: sum += dot product * scale of A * scale of B
+// For types with mins, an fp16 matmul over the groups adds: min of A * sum of the values of B * scale of B
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_NV_cooperative_matrix_decode_vector : require
+#extension GL_EXT_buffer_reference : require
+
+const uint SG_SIZE = 32;
+const uint BM = 16;                        // rows of a tile
+const uint BK = 256;
+layout(constant_id = 0) const uint BN = 8; // columns of a tile: 8 or 16
+
+layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint WG_SIZE = 256;
+const uint NUM_SG = WG_SIZE / SG_SIZE;     // subgroups of a workgroup
+
+layout(push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint weight_scale; // of the tensor: 0 none, 1 one value, 2 one per row
+#ifdef EPILOGUE
+    // element offsets into the tensors a generated epilogue reads and writes (see store_hook.glsl)
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
+} p;
+
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer S { float data_s[]; };
+
+#define STORE_DEFAULT(idx, v) data_d[idx] = v
+#include "store_hook.glsl"
+#define DECODE_IN_CALLBACK
+#include "int8_decode.glsl"
+
+// B is stored in tiles of BN columns. A tile has for each block:
+//     [group][column][32 int8 values]
+//     [column][8 fp16 scales of the groups, 8 fp16 sums of the values of the groups times their scale]
+const uint B_BLOCK  = BN * (BK + 32) / 16;    // size of a block of a tile, in elements of data_b
+const uint B_SCALES = BN * BK / 16;           // where its scales start
+
+struct group_b { uint64_t qs[4]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer decode_buf_b { group_b values; };
+
+// With a scale for each 16 values, a group of B is loaded as two matrices. Each has 16 of the values, and 0 for the others.
+#ifdef SCALES16
+const uint PARTS = 2;
+#else
+const uint PARTS = 1;
+#endif
+
+// The order of the 32 values of a group does not matter, as long as it is the same in A and B (see ggml_vk_mul_mmq_small_n_pair_bit).
+// It is chosen so that an invocation needs few loads. On NVIDIA, an invocation decodes the values i to i + 3 and i + 16 to i + 19 of
+// the matrix, so those are the two parts of a pair (see int8_decode.glsl). For q4_K, the words of 4 values are ordered like this:
+//     words of the matrix    0 1 2 3   4 5 6 7
+//     words of the group     0 2 4 6   1 3 5 7
+
+// These are i / 32, (i / 4) % 4 and (i / 16) % 2, written to allow better commoning of the loads and the decoding between the callbacks,
+// like in the other decode functions.
+uint group_of_value(const uint i) { return (i & 0xE0) / 32; }
+uint pair_of(const uint i) { const uint v = i & 0x1F; return v / 4 - v / 16 * 4; }
+uint part_of(const uint i) { return i / 16 - i / 32 * 2; }
+
+// The callbacks of coopMatLoadTensorNV. They return the 4 values from pos[1] on, or one value. pos[1] is the position in a block of A,
+// or in a group of B.
+//
+// Older NVIDIA drivers only use the callbacks for one value. Those call the callback for 4 values, and the compiler has to see that this
+// is the same call for all 4. It does with first_of_4, but not with i & ~3 or i - i % 4: nvfp4 is more than twice as slow then.
+uint first_of_4(const uint i) { return i - uvec4(0, 1, 2, 3)[i % 4]; }
+
+i8vec4 load_a4(const in decode_buf_a a, const in uint block[2], const in uint pos[2]) {
+    return unpack8(int32_t(decode_a(a, group_of_value(pos[1]), pair_of(pos[1]))[part_of(pos[1])]));
+}
+int8_t load_a1(const in decode_buf_a a, const in uint block[2], const in uint pos[2]) {
+    return load_a4(a, block, uint[2](pos[0], first_of_4(pos[1])))[pos[1] % 4];
+}
+
+i8vec4 load_b4(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    return unpack8(int32_t(b.values.qs[pair_of(pos[1])] >> (part_of(pos[1]) * 32)));
+}
+int8_t load_b1(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    return load_b4(b, block, uint[2](pos[0], first_of_4(pos[1])))[pos[1] % 4];
+}
+
+#ifdef SCALES16
+// Only the values that go with the first or the second scale of a group. Without a branch, both matrices share the load.
+i8vec4 load_b4_first(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    const i8vec4 x = load_b4(b, block, pos);
+    return pos[1] / 8 % 2 == 0 ? x : i8vec4(0);
+}
+i8vec4 load_b4_second(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    const i8vec4 x = load_b4(b, block, pos);
+    return pos[1] / 8 % 2 == 1 ? x : i8vec4(0);
+}
+int8_t load_b1_first(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    return load_b4_first(b, block, uint[2](pos[0], first_of_4(pos[1])))[pos[1] % 4];
+}
+int8_t load_b1_second(const in decode_buf_b b, const in uint block[2], const in uint pos[2]) {
+    return load_b4_second(b, block, uint[2](pos[0], first_of_4(pos[1])))[pos[1] % 4];
+}
+#endif
+
+#define ACC(T) coopmat<T, gl_ScopeSubgroup, BM, BN, gl_MatrixUseAccumulator>
+
+// The block in registers
+coopmat<int8_t, gl_ScopeSubgroup, BM, 32, gl_MatrixUseA> mat_a[8];
+coopmat<int8_t, gl_ScopeSubgroup, 32, BN, gl_MatrixUseB> mat_b[PARTS][8];
+uvec4 header_b;             // 8 scales or 8 sums of a column of B, as fp16
+uint scales_a[2 * PARTS];   // pairs of fp16 scales of A
+#ifdef HAS_MIN
+f16vec4 mins_a;             // the mins of 4 groups of a row of A
+#endif
+
+uint sg;          // the subgroup
+// Two invocations share the scales and mins of a row of A, and the scales and sums of a column of B.
+uint line;        // the row and the column
+uint upper;       // 0 for the groups 0 to 3 of A and the scales of B, 1 for the groups 4 to 7 of A and the sums of B
+
+shared uint sh_scale_a[NUM_SG][BM * 4 * PARTS];   // [row][pairs of scales]
+shared uvec4 sh_scale_b[NUM_SG][BN];              // [column][8 scales]
+#ifdef HAS_MIN
+// The matmul with the mins has K = 16, but a block only has 8 groups. The rest stays 0.
+shared f16vec4 sh_min_a[NUM_SG][BM * 4];   // [row][16]
+shared uvec4 sh_sum_b[NUM_SG][BN * 2];     // [column][16]
+#endif
+shared float sh_sum[NUM_SG][BM * BN];
+
+ACC(float) sum;
+
+// index is that of the scale in the row of A.
+float add_scaled(const in uint32_t row, const in uint32_t col, const in float dot, const in float total, const in uint32_t index, const in uint32_t subgroup) {
+    const uint g = index / PARTS;
+    const float scale_a = unpack_scale_pair(sh_scale_a[subgroup][row * 4 * PARTS + index / 2])[index % 2];
+    const float scale_b = unpackHalf2x16(sh_scale_b[subgroup][col][g / 2])[g % 2];
+    return fma(dot, scale_a * scale_b, total);
+}
+
+// The row of the pair of scales t of an invocation, and the index of its first scale in the row.
+uvec2 scale_position(const uint t) {
+#if BLOCK_GROUPS == 1
+    // The scales are far apart. It is faster when the loads of an invocation are for two rows.
+    return uvec2(t * 8 + gl_SubgroupInvocationID / 4, gl_SubgroupInvocationID % 4 * 2);
+#else
+    return uvec2(line, upper * 4 * PARTS + t * 2);
+#endif
+}
+
+void load_scales(const uint first_a, const uint row_blocks) {
+    [[unroll]] for (uint t = 0; t < 2 * PARTS; ++t) {
+        const uvec2 pos = scale_position(t);
+        scales_a[t] = scale_pair_a((first_a + pos.x * row_blocks) * BK_BYTES, pos.y);
+    }
+#ifdef HAS_MIN
+    [[unroll]] for (uint t = 0; t < 4; ++t) {
+        mins_a[t] = float16_t(min_a((first_a + line * row_blocks) * BK_BYTES, upper * 4 + t));
+    }
+#endif
+}
+
+// Loads the block of A and B with its scales, mins and sums into registers.
+void load_inputs(const uint first_row, const uint first_col, const uint block) {
+    const uint row_blocks = p.K / BK;
+    const uint first_a = first_row * row_blocks + block;
+    const uint first_b = (first_col / BN * row_blocks + block) * B_BLOCK;
+
+    load_scales(first_a, row_blocks);
+    header_b = data_b[first_b + B_SCALES + gl_SubgroupInvocationID % (2 * BN)];
+
+    tensorLayoutNV<2> layout_a = createTensorLayoutNV(2);
+    layout_a = setTensorLayoutBlockSizeNV(layout_a, 1, BK);
+    layout_a = setTensorLayoutDimensionNV(layout_a, p.M, p.K);
+    layout_a = setTensorLayoutStrideNV(layout_a, row_blocks, 1);
+    tensorLayoutNV<2> layout_b = createTensorLayoutNV(2);
+    layout_b = setTensorLayoutBlockSizeNV(layout_b, 1, 32);
+    layout_b = setTensorLayoutDimensionNV(layout_b, BN, 32);
+    const tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+#if BK_BYTES % 16 != 0
+    a_misalign = block * BK_BYTES % 16;
+#endif
+    [[unroll]] for (uint g = 0; g < 8; ++g) {
+        // With the block in the slice, the NVIDIA compiler would share fewer loads.
+        coopMatLoadTensorNV(mat_a[g], data_a_u128, block * BK_BYTES / 16, sliceTensorLayoutNV(layout_a, first_row, BM, g * 32, 32), load_a1, load_a4);
+        const uint b_start = first_b + g * BN * 2;
+#ifdef SCALES16
+        coopMatLoadTensorNV(mat_b[0][g], data_b, b_start, layout_b, transpose, load_b1_first, load_b4_first);
+        coopMatLoadTensorNV(mat_b[1][g], data_b, b_start, layout_b, transpose, load_b1_second, load_b4_second);
+#else
+        coopMatLoadTensorNV(mat_b[0][g], data_b, b_start, layout_b, transpose, load_b1, load_b4);
+#endif
+    }
+}
+
+// Puts the scales, mins and sums of the block into shared memory.
+void store_scales() {
+    [[unroll]] for (uint t = 0; t < 2 * PARTS; ++t) {
+        const uvec2 pos = scale_position(t);
+        sh_scale_a[sg][pos.x * 4 * PARTS + pos.y / 2] = scales_a[t];
+    }
+#ifdef HAS_MIN
+    sh_min_a[sg][line * 4 + upper] = mins_a;
+#endif
+    if (line < BN) {
+        if (upper == 0) {
+            sh_scale_b[sg][line] = header_b;
+        }
+#ifdef HAS_MIN
+        else {
+            sh_sum_b[sg][line * 2] = header_b;
+        }
+#endif
+    }
+}
+
+// Multiplies the block in the registers and adds the results to the sums of the tile.
+void multiply_accumulate() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    store_scales();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    [[unroll]] for (uint g = 0; g < 8; ++g) {
+        [[unroll]] for (uint part = 0; part < PARTS; ++part) {
+            const ACC(int32_t) dot = coopMatMulAdd(mat_a[g], mat_b[part][g], ACC(int32_t)(0));
+            coopMatPerElementNV(sum, ACC(float)(dot), add_scaled, sum, g * PARTS + part, sg);
+        }
+    }
+
+#ifdef HAS_MIN
+    coopmat<float16_t, gl_ScopeSubgroup, BM, 16, gl_MatrixUseA> mins;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, BN, gl_MatrixUseB> sums;
+    coopMatLoad(mins, sh_min_a[sg], 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(sums, sh_sum_b[sg], 0, 2, gl_CooperativeMatrixLayoutColumnMajor);
+    sum = coopMatMulAdd(mins, sums, sum);
+#endif
+}
+
+void main() {
+    sg = gl_SubgroupID;
+    upper = gl_SubgroupInvocationID % 2;
+    line = gl_SubgroupInvocationID / 2;
+
+    // The last tile moves up to end with the last row, because partial loads are slow. So M must be at least BM.
+    const uint first_row = min(gl_WorkGroupID.x * BM, p.M - BM);
+    const uint first_col = gl_WorkGroupID.y * BN;
+
+    sum = ACC(float)(0);
+#ifdef HAS_MIN
+    sh_min_a[sg][line * 4 + 2 + upper] = f16vec4(0);
+    if (line < BN && upper == 0) {
+        sh_sum_b[sg][line * 2 + 1] = uvec4(0);
+    }
+#endif
+    const uint blocks = p.K / BK;
+    if (sg < blocks) {
+        const uint count = (blocks - sg + NUM_SG - 1) / NUM_SG;   // blocks of this subgroup
+        // The workgroups start at different blocks, so that they do not all read the same part of B at the same time.
+        uint k = gl_WorkGroupID.x % count;
+        load_inputs(first_row, first_col, sg + k * NUM_SG);
+        // The next block is loaded at the end of an iteration, so that the compiler can overlap the loads with the math of the current
+        // one. With a for loop, it would put a branch between the loads of the first block.
+        uint j = 0;
+        [[dont_unroll]] do {
+            multiply_accumulate();
+            if (j + 1 < count) {
+                k = k + 1 < count ? k + 1 : 0;
+                load_inputs(first_row, first_col, sg + k * NUM_SG);
+            }
+        } while (++j < count);
+    }
+    coopMatStore(sum, sh_sum[sg], 0, BM, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+
+    // Half of the invocations store one result with 8 columns, and all store two with 16.
+    const uint first = gl_SubgroupID * SG_SIZE + gl_SubgroupInvocationID;
+    [[unroll]] for (uint j = 0; j < BM * BN; j += WG_SIZE) {
+        const uint i = first + j;
+        if (i >= BM * BN) {
+            break;
+        }
+        const uint row = first_row + i % BM, col = first_col + i / BM;
+        float total = 0;
+        [[unroll]] for (uint s = 0; s < NUM_SG; ++s) {
+            total += sh_sum[s][i];
+        }
+        if (p.weight_scale != 0) {
+            total *= data_s[p.weight_scale == 2 ? row : 0];
+        }
+        // The rows before the tile's own are in the previous one.
+        if (col < p.N && row >= gl_WorkGroupID.x * BM) {
+            store_result(col * p.M + row, total);
+        }
+    }
+}

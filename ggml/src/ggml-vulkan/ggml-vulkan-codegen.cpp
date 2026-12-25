@@ -1400,6 +1400,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
             }
             switch (ggml_vk_mul_mat_path(ctx, node)) {
+                case VK_MUL_MAT_SMALL_N_INT8_CM2:
+                    return { sizeof(vk_mul_mmq_small_n_push_constants), 4 };
                 case VK_MUL_MAT_VEC:
                     return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
                 // These paths apply weight scales in a later dispatch.
@@ -1685,6 +1687,8 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
         anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
     } else if (path == VK_MUL_MAT_SMALL_K) {
         anchor = ggml_vk_mul_mat_small_k_pipeline(ctx->device, node);
+    } else if (path == VK_MUL_MAT_SMALL_N_INT8_CM2) {
+        anchor = ggml_vk_mul_mmq_small_n_pipeline(ctx->device, node);
     } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
