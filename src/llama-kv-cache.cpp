@@ -1850,7 +1850,7 @@ struct args_set_input_attn_mask {
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
-  //const auto & hparams = args.hparams;
+    const auto & hparams = args.hparams;
     const auto & ubatch  = args.ubatch;
 
     const auto & v_cells       = args.v_cells;
@@ -1883,6 +1883,21 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // the last position of the scope 0 tokens of each sequence, see llama_hparams::isolated_prefix
+    const bool isolated = !causal && hparams.isolated_prefix && ubatch->attn_scope;
+
+    llama_pos seq_prefix_end[LLAMA_MAX_SEQ];
+    if (isolated) {
+        std::fill(seq_prefix_end, seq_prefix_end + LLAMA_MAX_SEQ, -1);
+
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->attn_scope[i] == 0) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                seq_prefix_end[seq_id] = std::max(seq_prefix_end[seq_id], ubatch->pos[i]);
+            }
+        }
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -1902,6 +1917,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                   llama_pos p0 = -1;
             const llama_pos p1 = ubatch->pos[iq];
+
+            const llama_pos p_max = isolated && ubatch->attn_scope[iq] == 0 ? seq_prefix_end[seq_id] : INT32_MAX;
 
             // for M-RoPE
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
@@ -1990,6 +2007,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                             }
                         }
                     }
+                }
+
+                if (!causal && p0 > p_max) {
+                    goto skip;
                 }
 
                 // apply SWA if any
