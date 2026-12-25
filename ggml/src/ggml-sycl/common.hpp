@@ -175,6 +175,8 @@ enum ggml_sycl_lightning_indexer_xmx_type {
 static constexpr int GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT = 7;
 extern int g_ggml_sycl_lightning_indexer_xmx_types;
 extern int g_ggml_sycl_lightning_indexer_xmx_shapes;
+extern int g_ggml_sycl_fa_dpas_f16_kv;
+extern int g_ggml_sycl_fa_dpas_q8_0_retile;
 extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
