@@ -410,6 +410,47 @@ void test_basic(testing & t) {
         });
     });
 
+    t.test("until", [](testing & t) {
+        t.test("matches delimiters starting with the first and the last ASCII codepoint", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) {
+                return p.until_one_of({ std::string(1, '\0'), "\x7F" });
+            });
+            for (const auto & input : { std::string("ab\0", 3), std::string("ab\x7F") }) {
+                auto ctx    = common_peg_parse_context(input);
+                auto result = parser.parse(ctx);
+                t.assert_equal("success", true, result.success());
+                t.assert_equal("end", (size_t) 2, result.end);
+            }
+        });
+
+        common_peg_tokens tokens;
+        tokens.ids.emplace("<a>", 0);
+        tokens.tokens.emplace(0, common_peg_token{ "<a>", LLAMA_TOKEN_ATTR_CONTROL });
+
+        t.test("matches a token delimiter only as a token", [&](testing & t) {
+            common_peg_parser_builder p(tokens);
+            p.set_root(p.until(p.token("<a>")));
+            auto parser = p.build();
+
+            // the first <a> is spelled by text tokens, the second is the special token
+            auto ctx    = common_peg_parse_context("<a>x<a>", { 1, 1, 1, 1, 0, -1, -1 });
+            auto result = parser.parse(ctx);
+            t.assert_equal("success", true, result.success());
+            t.assert_equal("end", (size_t) 4, result.end);
+        });
+
+        t.test("matches a delimiter of a token and a literal", [&](testing & t) {
+            common_peg_parser_builder p(tokens);
+            p.set_root(p.until(p.token("<a>") + p.literal("x")));
+            auto parser = p.build();
+
+            auto ctx    = common_peg_parse_context("<a>y<a>x", { 0, -1, -1, 1, 0, -1, -1, 1 });
+            auto result = parser.parse(ctx);
+            t.assert_equal("success", true, result.success());
+            t.assert_equal("end", (size_t) 4, result.end);
+        });
+    });
+
     t.test("recursive rules", [](testing &t) {
         // Test simple number
         t.test("simple_number", [](testing &t) {

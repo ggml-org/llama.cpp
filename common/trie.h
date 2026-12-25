@@ -2,6 +2,7 @@
 
 #include "unicode.h"
 
+#include <bitset>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -48,6 +49,9 @@ struct common_trie {
     // every token id used by a pattern, the input is split so these match as single symbols
     std::set<int32_t> tokens;
 
+    // ASCII codepoints a pattern starts with
+    std::bitset<128> ascii_starts;
+
     common_trie() {
         create_node(); // root node
     }
@@ -60,8 +64,19 @@ struct common_trie {
 
     enum match_result { NO_MATCH, PARTIAL_MATCH, COMPLETE_MATCH };
 
+    // Check if a pattern uses the token at pos
+    bool is_pattern_token(const std::vector<int32_t> & token_map, size_t pos) const {
+        return !tokens.empty() && pos < token_map.size() && token_map[pos] >= 0 && tokens.find(token_map[pos]) != tokens.end();
+    }
+
     // Read the symbol at pos. It is a token if a pattern uses the token at pos, else a UTF-8 codepoint.
     step next(std::string_view sv, const std::vector<int32_t> & token_map, size_t pos) const;
+
+    // Check if a pattern may start at pos (pos < sv.size()). False only for ASCII that starts no pattern, which callers can skip without next and check_at.
+    bool may_start_at(std::string_view sv, const std::vector<int32_t> & token_map, size_t pos) const {
+        const unsigned char c = sv[pos];
+        return c >= 128 || ascii_starts[c] || is_pattern_token(token_map, pos);
+    }
 
     // Check if a delimiter starts at the given position
     match_result check_at(std::string_view sv, size_t start_pos) const;

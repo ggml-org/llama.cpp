@@ -827,6 +827,13 @@ struct parser_executor {
         std::vector<common_peg_invalid_utf8> invalid_utf8;
 
         while (pos < ctx.input.size()) {
+            if (!matcher.may_start_at(ctx.input, ctx.tokens, pos)) {
+                // Plain ASCII that starts no delimiter, no need to decode and match it
+                pos++;
+                last_valid_pos = pos;
+                continue;
+            }
+
             auto step = matcher.next(ctx.input, ctx.tokens, pos);
 
             if (step.status == utf8_parse_result::INCOMPLETE && ctx.is_lenient()) {
