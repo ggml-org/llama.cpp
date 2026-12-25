@@ -2065,6 +2065,12 @@ class tinyBLAS_Q0_AVX {
 
 #if defined(__AVX2__) && defined(__F16C__)
 // Templated functions for gemm of dimensions 4xN
+#if (defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__)
+    static constexpr bool kUseShiftedQ40 = false;
+#else
+    static constexpr bool kUseShiftedQ40 = std::is_same_v<TA, block_q4_0>;
+#endif
+
     template <int RN>
     NOINLINE void gemm4xN(int64_t m0, int64_t m, int64_t n0, int64_t n) {
         int64_t ytiles = (m - m0) / 4;
@@ -2083,15 +2089,23 @@ class tinyBLAS_Q0_AVX {
                 uint64_t a_delta = ((uint64_t)A[lda * (ii + 3) + l].d << 48) | ((uint64_t)A[lda * (ii + 2) + l].d << 32) | ((uint64_t)A[lda * (ii + 1) + l].d << 16) | (A[lda * (ii + 0) + l].d);
                 // Convert delta values for four blocks to float values
                 __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, a_delta));
-                __m256i avec0 = load(A + lda * (ii + 0) + l);
-                __m256i avec1 = load(A + lda * (ii + 1) + l);
-                __m256i avec2 = load(A + lda * (ii + 2) + l);
-                __m256i avec3 = load(A + lda * (ii + 3) + l);
+                __m256i avec0 = load_a(A + lda * (ii + 0) + l);
+                __m256i avec1 = load_a(A + lda * (ii + 1) + l);
+                __m256i avec2 = load_a(A + lda * (ii + 2) + l);
+                __m256i avec3 = load_a(A + lda * (ii + 3) + l);
                 for (int64_t j = 0; j < RN; ++j) {
-                        __m128 db = _mm_set1_ps(unhalf(B[ldb * (jj + j) + l].d));
-                        // Computation of product of delta values for four blocks and replicate it across 256 bit lane
-                        __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
-                        dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
+                    __m128 db = _mm_set1_ps(unhalf(B[ldb * (jj + j) + l].d));
+                    // Computation of product of delta values for four blocks and replicate it across 256 bit lane
+                    __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
+                    dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
+                    if constexpr (kUseShiftedQ40) {
+                        __m256i bvec = load(B + ldb * (jj + j) + l);
+                        __m256i boff = shifted_bias(bvec);
+                        Cv[j][0] = madd(_mm256_shuffle_ps(dvec, dvec, 0),   shifted_dot(avec0, bvec, boff), Cv[j][0]);
+                        Cv[j][1] = madd(_mm256_shuffle_ps(dvec, dvec, 85),  shifted_dot(avec1, bvec, boff), Cv[j][1]);
+                        Cv[j][2] = madd(_mm256_shuffle_ps(dvec, dvec, 170), shifted_dot(avec2, bvec, boff), Cv[j][2]);
+                        Cv[j][3] = madd(_mm256_shuffle_ps(dvec, dvec, 255), shifted_dot(avec3, bvec, boff), Cv[j][3]);
+                    } else {
                         // Computation of dot product and multiplication with appropriate delta value products
                         Cv[j][0] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
                                     updot(_mm256_sign_epi8(avec0, avec0),
@@ -2109,6 +2123,7 @@ class tinyBLAS_Q0_AVX {
                                     updot(_mm256_sign_epi8(avec3, avec3),
                                             _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec3)),
                                     Cv[j][3]);
+                    }
                 }
             }
 
@@ -2141,32 +2156,47 @@ class tinyBLAS_Q0_AVX {
                 __m256i bvec1 = load(B + ldb * (jj + 1) + l);
                 __m256i bvec2 = load(B + ldb * (jj + 2) + l);
                 __m256i bvec3 = load(B + ldb * (jj + 3) + l);
+                __m256i boff0, boff1, boff2, boff3;
+                if constexpr (kUseShiftedQ40) {
+                    boff0 = shifted_bias(bvec0);
+                    boff1 = shifted_bias(bvec1);
+                    boff2 = shifted_bias(bvec2);
+                    boff3 = shifted_bias(bvec3);
+                }
                 for (int64_t i = 0; i < RM; ++i) {
                     __m128 da = _mm_set1_ps(unhalf((A[lda * (ii + i) + l].d)));
                     // Computation of product of delta values for four blocks and replicate it across 256 bit lane
                     __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
                     dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
-                    // Computation of dot product and multiplication with appropriate delta value products
-                    Cv[0][i] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec0, load(A + lda * (ii + i) + l))),
-                                    Cv[0][i]);
-                    Cv[1][i] = madd(_mm256_shuffle_ps(dvec, dvec, 85),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec1, load(A + lda * (ii + i) + l))),
-                                    Cv[1][i]);
-                    Cv[2][i] = madd(_mm256_shuffle_ps(dvec, dvec, 170),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec2, load(A + lda * (ii + i) + l))),
-                                    Cv[2][i]);
-                    Cv[3][i] = madd(_mm256_shuffle_ps(dvec, dvec, 255),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec3, load(A + lda * (ii + i) + l))),
-                                    Cv[3][i]);
+                    if constexpr (kUseShiftedQ40) {
+                        __m256i avec = load_a(A + lda * (ii + i) + l);
+                        Cv[0][i] = madd(_mm256_shuffle_ps(dvec, dvec, 0),   shifted_dot(avec, bvec0, boff0), Cv[0][i]);
+                        Cv[1][i] = madd(_mm256_shuffle_ps(dvec, dvec, 85),  shifted_dot(avec, bvec1, boff1), Cv[1][i]);
+                        Cv[2][i] = madd(_mm256_shuffle_ps(dvec, dvec, 170), shifted_dot(avec, bvec2, boff2), Cv[2][i]);
+                        Cv[3][i] = madd(_mm256_shuffle_ps(dvec, dvec, 255), shifted_dot(avec, bvec3, boff3), Cv[3][i]);
+                    } else {
+                        // Computation of dot product and multiplication with appropriate delta value products
+                        Cv[0][i] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
+                                        updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
+                                                                load(A + lda * (ii + i) + l)),
+                                                _mm256_sign_epi8(bvec0, load(A + lda * (ii + i) + l))),
+                                        Cv[0][i]);
+                        Cv[1][i] = madd(_mm256_shuffle_ps(dvec, dvec, 85),
+                                        updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
+                                                                load(A + lda * (ii + i) + l)),
+                                                _mm256_sign_epi8(bvec1, load(A + lda * (ii + i) + l))),
+                                        Cv[1][i]);
+                        Cv[2][i] = madd(_mm256_shuffle_ps(dvec, dvec, 170),
+                                        updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
+                                                                load(A + lda * (ii + i) + l)),
+                                                _mm256_sign_epi8(bvec2, load(A + lda * (ii + i) + l))),
+                                        Cv[2][i]);
+                        Cv[3][i] = madd(_mm256_shuffle_ps(dvec, dvec, 255),
+                                        updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
+                                                                load(A + lda * (ii + i) + l)),
+                                                _mm256_sign_epi8(bvec3, load(A + lda * (ii + i) + l))),
+                                        Cv[3][i]);
+                    }
                 }
             }
             for (int64_t j = 0; j < 4; ++j)
@@ -2306,6 +2336,25 @@ class tinyBLAS_Q0_AVX {
         res = _mm256_madd_epi16(_mm256_set1_epi16(1), _mm256_maddubs_epi16(u, s));
 #endif
         return _mm256_cvtepi32_ps(res);
+    }
+
+    inline __m256i load_a(const TA *b) {
+        if constexpr (kUseShiftedQ40) {
+            return denibble(b->qs);
+        } else {
+            return load(b);
+        }
+    }
+
+    static inline __m256i shifted_bias(__m256i s) {
+        return _mm256_maddubs_epi16(_mm256_set1_epi8(8), s);
+    }
+
+    // Exact: sum((u - 8) * s) = sum(u * s) - sum(8 * s) with u in [0..15], s in [-128..127];
+    // pairwise products lie in [-3840..+3810] and bias in [-2048..+2032], so int16 diff never overflows.
+    static inline __m256 shifted_dot(__m256i u, __m256i s, __m256i bias) {
+        return _mm256_cvtepi32_ps(
+            _mm256_madd_epi16(_mm256_set1_epi16(1), _mm256_sub_epi16(_mm256_maddubs_epi16(u, s), bias)));
     }
 
     static inline __m256i denibble(const uint8_t *p) {
