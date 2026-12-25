@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -620,10 +621,6 @@ struct ggml_backend_opencl_context {
     cl_context context;
     cl_command_queue queue;
 
-    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialized = false;
-
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
     // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
@@ -769,6 +766,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
+    cl_kernel kernel_pool_2d_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -986,6 +984,7 @@ struct ggml_backend_opencl_context {
                 relu.kernel_leaky_relu,
                 col2im_1d.kernel_f32,
                 col2im_1d.kernel_f16,
+                kernel_pool_2d_f32,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -1078,6 +1077,18 @@ struct ggml_backend_opencl_context {
 #endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
@@ -1425,6 +1436,9 @@ struct ggml_tensor_extra_cl_q8_0 {
     size_t size_q = 0;
     size_t size_d = 0;
 
+    // the Adreno GEMM layout: q and d transposed at set_tensor
+    bool transposed = false;
+
     ~ggml_tensor_extra_cl_q8_0() {
         reset();
     }
@@ -1451,6 +1465,7 @@ struct ggml_tensor_extra_cl_q8_0 {
         d_img = nullptr;
         size_q = 0;
         size_d = 0;
+        transposed = false;
     }
 };
 
@@ -2589,7 +2604,7 @@ cl_program build_program_from_binary(
         const std::string & compile_opts, size_t bin_size = 0);
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
-std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx);
+std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx, bool fast_math = true);
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);

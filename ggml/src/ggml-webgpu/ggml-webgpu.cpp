@@ -3389,7 +3389,9 @@ static webgpu_encoded_op ggml_webgpu_glu(webgpu_context & ctx,
         dst_binding = 2;
         entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, 1, src1));
     }
-    entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, dst_binding, dst));
+    if (!decisions->inplace && !decisions->overlap) {
+        entries.push_back(ggml_webgpu_make_tensor_bind_group_entry(ctx, dst_binding, dst));
+    }
 
     uint32_t wg_x;
     uint32_t wg_y;
@@ -4742,6 +4744,38 @@ static void ggml_backend_webgpu_buffer_get_tensor_n(ggml_backend_buffer_t       
     WEBGPU_CPU_PROFILE_TOTAL_END(get_tensor_n, buf_ctx->global_ctx);
 }
 
+static bool ggml_backend_webgpu_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
+                                                  const ggml_tensor *   src,
+                                                  ggml_tensor *         dst) {
+    ggml_backend_buffer_t src_buffer = src->view_src ? src->view_src->buffer : src->buffer;
+    if (src_buffer->buft != buffer->buft || src_buffer == buffer) {
+        return false;
+    }
+
+    const size_t size = ggml_nbytes(src);
+    if (size == 0) {
+        return true;
+    }
+
+    const size_t src_offset = ggml_webgpu_tensor_offset(src);
+    const size_t dst_offset = ggml_webgpu_tensor_offset(dst);
+    if ((src_offset | dst_offset | size) % 4 != 0) {
+        return false;
+    }
+
+    auto * src_ctx = static_cast<ggml_backend_webgpu_buffer_context *>(src_buffer->context);
+    auto * dst_ctx = static_cast<ggml_backend_webgpu_buffer_context *>(buffer->context);
+    if (src_ctx->global_ctx != dst_ctx->global_ctx) {
+        return false;
+    }
+
+    wgpu::CommandEncoder encoder = dst_ctx->global_ctx->device.CreateCommandEncoder();
+    encoder.CopyBufferToBuffer(src_ctx->buffer, src_offset, dst_ctx->buffer, dst_offset, size);
+    wgpu::CommandBuffer commands = encoder.Finish();
+    dst_ctx->global_ctx->queue.Submit(1, &commands);
+    return true;
+}
+
 static void ggml_backend_webgpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     WEBGPU_LOG_DEBUG("ggml_backend_webgpu_buffer_clear(" << buffer << ", " << (uint32_t) value << ")");
     WEBGPU_CPU_PROFILE_TOTAL_START(clear);
@@ -4762,7 +4796,7 @@ static ggml_backend_buffer_i ggml_backend_webgpu_buffer_interface = {
     /* .get_tensor      = */ ggml_backend_webgpu_buffer_get_tensor,
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
-    /* .cpy_tensor      = */ NULL,  // TODO: optional, implement this
+    /* .cpy_tensor      = */ ggml_backend_webgpu_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_webgpu_buffer_clear,
     /* .reset           = */ NULL,  // TODO: optional, think it coordinates with
     /* .set_tensor_n    = */ ggml_backend_webgpu_buffer_set_tensor_n,

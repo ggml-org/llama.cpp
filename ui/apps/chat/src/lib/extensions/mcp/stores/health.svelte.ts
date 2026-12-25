@@ -17,8 +17,12 @@ import {
 	type ServerCapabilities
 } from '@ggml-org/llama-mcp';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
+import { isMcpAuthRejected } from '#lib/extensions/mcp/constants/index.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
-import { refreshHuggingFaceAccount } from '#lib/extensions/mcp/hf-account.ts';
+import {
+	dropRefusedHuggingFaceAccount,
+	refreshHuggingFaceAccount
+} from '#lib/extensions/mcp/hf-account.ts';
 import type {
 	HealthCheckParams,
 	HealthCheckState,
@@ -43,7 +47,7 @@ function createConnectionErrorLog(message: string): MCPConnectionLog {
 export interface McpHealthHost {
 	autoReconnect(serverName: string): Promise<void>;
 	buildServerConfig(
-		entry: Pick<HealthCheckParams, 'headers' | 'url' | 'useProxy'>
+		entry: Pick<HealthCheckParams, 'headers' | 'id' | 'url' | 'useProxy'>
 	): MCPServerConfig | undefined;
 	getExistingConnection(serverId: string): MCPConnection | undefined;
 	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection): void;
@@ -142,7 +146,7 @@ export class MCPHealthCheckManager {
 			status: HealthCheckStatus.CONNECTING
 		});
 
-		// a server set to use the Hugging Face account is signed in with its token, renewed when due
+		// the Hub's MCP server may take the Hugging Face account's token, renewed when due
 		await refreshHuggingFaceAccount(server);
 
 		// a config for every entry with a URL
@@ -201,6 +205,14 @@ export class MCPHealthCheckManager {
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'Unknown error occurred';
+
+			// without the account's token the server may work, or ask for its own sign-in
+			if (
+				isMcpAuthRejected(message) &&
+				dropRefusedHuggingFaceAccount(server, serverConfig.headers)
+			) {
+				return this.run(server, promoteToActive);
+			}
 
 			if (logs.at(-1)?.phase !== MCPConnectionPhase.ERROR) {
 				logs.push(createConnectionErrorLog(message));
