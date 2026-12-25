@@ -84,7 +84,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         return ubatch;
     }
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd) {
+    if (ubatch.has_embd()) {
         throw std::runtime_error("DSV4 coupled embedding ubatches are not supported");
     }
 

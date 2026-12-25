@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -55,6 +56,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -284,9 +286,6 @@ public:
     const int64_t n_expert;
 };
 
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
-
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
 #define LLAMA_MAX_DECISION_SPANS 1024
@@ -352,6 +351,7 @@ public:
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_rep_stride = 1;
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
@@ -946,8 +946,8 @@ struct llm_graph_params {
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
+                (!ubatch.has_embd() && !other.ubatch.has_embd()) ||
+                (ubatch.token && other.ubatch.token && ubatch.has_embd() && other.ubatch.has_embd())
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
             (!ubatch.embd_row   == !other.ubatch.embd_row);
@@ -1392,6 +1392,8 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
@@ -1420,7 +1422,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * mask  = nullptr,
+            ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

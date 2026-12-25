@@ -809,9 +809,11 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | GGML_SYCL_DEBUG   | 0 (default) or 1 | Enable log function: GGML_SYCL_DEBUG() for common debug. |
 | GGML_SYCL_DEV_DEBUG   | 0 (default) or 1 | Enable log function: GGML_SYCL_DEV_DEBUG() for developmental purposes by replacing GGML_SYCL_DEBUG() in special codes. Restore to GGML_SYCL_DEBUG() before committing code.|
 | GGML_SYCL_DEV2DEV_MEMCPY | 0 (default), 1, 2 | Choose the method of dev2dev memory copy.<br>Value: <br>*  0: SYCL API (default), only support dGPUs.<br>* 1: L0 API -- Better performance, only support dGPUs, found to lead to abnormal crash in some case. <br>* 2: Host Forward -- Most stable method for all cases (including iGPU + dGPU*N), but with lower performance (-2% to -5%).<br>SYCL & L0 API are easy to be impacted by Intel GPU driver issue. When you meet the garbled output or crash issues in multiple GPUs case, try with this debug flag to work around or check the issue.|
+| GGML_SYCL_ENABLE_COMMU_FAST | 0 (default) or 1 | Enable fast communication between GPUs for `-sm tensor` on Linux when the GPUs share a SYCL context. Driver issues can cause failures in some workloads. |
 | GGML_SYCL_ENABLE_FLASH_ATTN | 1 (default) or 0| Enable Flash-Attention. It can reduce memory usage. The performance impact depends on the LLM.|
 | GGML_SYCL_ENABLE_OPT | 0 or 1 (default)| Enable optimize features for Intel GPUs. (Recommended to 0 for Intel devices older than Gen 10) |
-| GGML_SYCL_ENABLE_GRAPH | 0 (default) or 1 | Enable running computations through SYCL Graphs feature. Disabled by default because SYCL Graph is still in development, performance depends on model and device. [1.](#sycl-graph-footnote) |
+| GGML_SYCL_ENABLE_GRAPH | 0 (default) or 1 | Enable running computations through SYCL Graphs feature. Disabled by default because SYCL Graph is still in development, performance depends on model and device. [1.](#sycl-graph-support) |
+| GGML_SYCL_GRAPH_RECORD_THRESHOLD | 8 (default) or positive integer | To improve the effectiveness of saving SYCL graphs, set the number of consecutive times a SYCL graph must remain stable before it is recorded. Only used with `GGML_SYCL_ENABLE_GRAPH=1`. [1.](#sycl-graph-support) |
 | GGML_SYCL_GRAPH_EVICTION_TIMEOUT | 10 (default) or positive integer | Seconds a cached SYCL graph can go unused before it is evicted. Checked on a sweep that runs every half of this timeout. |
 | GGML_SYCL_ENABLE_HOST_PINNED_MEM | 0 or 1 (default) | Enable host pinned memory to speed up copy data from host to device. When disable it, host memory will common malloc() on CPU. Disable it when use `--load-mode mlock`.|
 | GGML_SYCL_HOST_PINNED_MEM_2G | 0 (default) or 1 | Limit the max memory allocation to be no more than 2GB when enable host pinned memory. USM allocations above 2 GiB take the relaxed/large-allocation path, which serializes H2D copies with compute and prevents copy/compute overlap. It will impact the startup time. Need more test. Depend on `GGML_SYCL_ENABLE_HOST_PINNED_MEM=1`.|
@@ -822,6 +824,8 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | GGML_SYCL_FA_ONEDNN | 1 (default) or 0 | Enable the oneDNN fused SDPA (flash-attention) path on supported GPUs. Set to 0 to always use the native SYCL flash-attention kernel. |
 | GGML_SYCL_FA_ONEDNN_MAX_KV | 0 (default, disabled) or positive integer | By default (0), all sequences are handled by the oneDNN fused SDPA path, regardless of KV length; a positive value caps that length, past which sequences fall back to the native kernel. If GPU driver watchdog resets (DEVICE_LOST) occur during long-context inference, set this near the context depth where they start, e.g. 24576. |
 | GGML_SYCL_FA_DPAS | 1 (default) or 0 | Enable the XMX flash-attention kernel for a q4_0 or q8_0 KV cache (`-ctk q4_0 -ctv q4_0` or `-ctk q8_0 -ctv q8_0`) on Xe2 or newer GPUs (Arc B-series, Lunar Lake, Panther Lake, Wildcat Lake). It reads the quantized cache directly for decode and batches of up to 31 tokens, head sizes 64, 96, 128, 256 and 512, up to 32 query heads per KV head. Set to 0 to use the native SYCL flash-attention kernels. |
+| GGML_SYCL_FA_DPAS_F16_KV | 0 (default) or 1 | Set to 1 to run flash attention for an F16 KV cache (`-ctk f16 -ctv f16`) at head size 256 on the XMX kernel of `GGML_SYCL_FA_DPAS`, on Xe2 or newer GPUs. It applies to single-token decode with at least 6 query heads per KV head and to small batches of up to 31 tokens, such as speculative-decoding verification (draft tokens plus one) while batch tokens x query heads per KV head is at most 32; other shapes keep the default kernel. Faster at long context. Has no effect when `GGML_SYCL_FA_DPAS=0`. Any other numeric value is reported with a warning in the log and treated as 0. Experimental. |
+| GGML_SYCL_FA_DPAS_Q8_0_RETILE | 0 (default) or 1 | Set to 1 to use 64-key instead of 128-key tiles in the XMX kernel of `GGML_SYCL_FA_DPAS` for single-token decode with a q8_0 KV cache at head size 256 and at most 16 query heads per KV head; other shapes are unchanged. Faster at long context. Has no effect when `GGML_SYCL_FA_DPAS=0`. Any other numeric value is reported with a warning in the log and treated as 0. |
 | GGML_SYCL_ENABLE_VMM | 0 or 1 (default) | Enable the virtual-memory device pool. |
 | GGML_SYCL_ENABLE_MKL_FA | 1 (default) or 0 | Enable oneMKL GEMM flash attention for XMX-accelerated prompt processing with quantized KV cache. Automatically activates during prefill (prompt processing) when all conditions are met: (1) flash-attn enabled (`-fa` or `--flash-attn on`), (2) KV cache quantized (`--cache-type-k q8_0 --cache-type-v q8_0` or other `*_0/*_1` types), (3) batch size ≥ 1024 (`--batch-size 1024`), (4) prompt length ≥ 1024 tokens. Set to 0 to force the TILE kernel for A/B testing. Example minimum command: `llama-cli -m model.gguf -fa -ngl 99 --cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 -p "your prompt"` |
 | GGML_SYCL_LIGHTNING_INDEXER | 0 (default) or 1 | Enable vectorized lightning-indexer kernels for floating-point keys. For batches of at least 8 tokens on supported devices, XMX uses the hardware-supported combinations and the operand precision selected by `GGML_SYCL_DYNAMIC_PRECISION`, with f32 accumulation (`GGML_SYCL_DYNAMIC_PRECISION=F32` uses the vector kernel). Unsupported types and layouts use the existing kernel. |
@@ -854,16 +858,27 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | GGML_SYCL_USM_SYSTEM | 0 (default) or 1 | Enable experimental support for [USM system allocations](https://github.khronos.org/SYCL_Reference/iface/usm_basic_concept.html#system-allocations) for large GPU buffers. This requires enough host memory for model weights and caches, an Intel Xe2+ GPU such as BMG or newer and supported on Linux only, with CONFIG_DRM_XE_GPUSVM enabled. |
 | GGML_SYCL_VRAM_CHECK | 1 (default) or 0 | Workaround for BMG (Arc B-series) and PVC (Data Center GPU Max) GPUs, where the Level Zero driver accepts device allocations beyond VRAM and the overflow goes to system RAM with no error. Inference then runs many times slower, and host memory can be exhausted when a model does not fit (e.g. `-ngl 999`, see https://github.com/intel/compute-runtime/issues/1047). When enabled, a model or split buffer that does not fit in the device's free memory is refused and the model load fails with an error. On a multi-tile PVC card each tile is checked on its own. Set to 0 to disable. The former name `GGML_SYCL_BMG_VRAM_CHECK` is still honored when `GGML_SYCL_VRAM_CHECK` is not set. |
 
-1. <a id="sycl-graph-footnote"></a>SYCL Graph support (`GGML_SYCL_ENABLE_GRAPH=1`) is limited to single-GPU workloads and may also depend on the model architecture and kernels in use.
-   Performance depends on how often a recorded graph can be reused, which will vary by workload.
-   For this reason, it is recommended to measure performance both with and without graphs enabled on your workloads.
+#### SYCL Graph Support
 
-   To check whether graphs are supported for your workload, enable INFO logging (`-lv 4`) and look for `enabling SYCL graphs` or `disabling SYCL graphs`.
-   Support may differ between prefill and decode, so check the status for the phases that matter to you.
-   DEBUG logging (`-lv 5`) reports why graphs are disabled.
+SYCL Graph support (`GGML_SYCL_ENABLE_GRAPH=1`) is limited to single-GPU workloads and may also depend on the model architecture and kernels in use.
+Performance depends on how often a recorded graph can be reused, which will vary by workload.
+For this reason, it is recommended to measure performance both with and without graphs enabled on your workloads.
 
-   Then benchmark with your preferred tool, such as `llama-bench`.
-   For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
+To check whether graphs are supported for your workload, enable INFO logging (`-lv 4`) and look for `enabling SYCL graphs` or `disabling SYCL graphs`.
+Support may differ between prefill and decode, so check the status for the phases that matter to you.
+DEBUG logging (`-lv 5`) reports why graphs are disabled.
+
+Recording a graph costs more time than one replay saves, so a graph only pays off when the same graph is used many times in a row.
+The default `GGML_SYCL_GRAPH_RECORD_THRESHOLD` of 8 skips graphs that repeat only briefly. There are two scenarios where the default may need tuning:
+
+1. Prompt processing with a small `--ubatch-size`: for ubatch sizes smaller than 32, it is recommended to use `256 / ubatch`.
+   This prevents recording graphs that will only repeat briefly (the KV length changes every 256 tokens, so the same graph repeats for `256 / ubatch` chunks in a row).
+
+2. Speculative decoding: with a `--spec-draft-n-max` larger than 8, use at least that option's value.
+   In tests with a draft model, the default of 8 removed most of the slowdown for `--spec-draft-n-max` up to 8.
+
+Then benchmark with your preferred tool, such as `llama-bench`.
+For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
 
 ### Flash-attention kernels
 

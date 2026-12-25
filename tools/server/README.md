@@ -173,6 +173,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+| `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
@@ -243,6 +244,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
+| `--prompt-hints [on\|off]` | add tool-choice hints to chat prompts ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_PROMPT_HINTS) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
 | `--reasoning-effort LEVEL` | reasoning effort level given to the chat template: 'default' to keep the template default,<br/>or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default)<br/>(env: LLAMA_ARG_REASONING_EFFORT) |
@@ -433,6 +435,15 @@ Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP se
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
 
+### Llama Chat's settings in ui.json
+
+Llama Chat keeps its settings in `${XDG_CONFIG_HOME:-~/.config}/llama/ui.json` (`%APPDATA%\llama\ui.json` on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape `--ui-config-file` takes, and never holds the API key or the MCP servers. Sending with Enter and the MCP switch also stay in each browser, as their defaults depend on it.
+
+- `GET /storage/settings`: `{"writable", "path", "settings"}`, with `settings` null until the file exists.
+- `POST /storage/settings` with the settings object: replaces the file.
+
+The file is read and written only with `--cors-origins` other than `*` and on a loopback address or with `--api-key`. Elsewhere `GET` answers `{"writable": false}` and the settings stay in each browser.
+
 ### CORS
 
 By default the server reflects any `Origin` header back with credentials allowed. This matches the old, always-on `*` behavior and is fine as long as the server only exposes stateless, read-only endpoints.
@@ -495,6 +506,8 @@ llama-server.exe -m models\7B\ggml-model.gguf -c 2048
 
 The above command will start a server that by default listens on `127.0.0.1:9931`.
 You can consume the endpoints with Postman or NodeJS with axios library. You can visit the web front end at the same url.
+
+By default, `llama serve` with a model uses a background router and starts it if needed. Models started from different terminals use the same host and port. See [Service mode (run as daemon)](#service-mode-run-as-daemon).
 
 ### Docker
 
@@ -810,6 +823,21 @@ This endpoint also supports multimodal embeddings. See the documentation for the
    2: Euclidean/L2
   >2: P-Norm
 ```
+
+`pool_groups`: Return one pooled embedding per group of ranges, instead of one per input. Each group is a list of `[start, end)` ranges. The ranges of a group can be disjoint, and can overlap other groups. Requires `--pooling mean`, `cls` or `last`, and exactly one text input. After the ranges are cut at every bound, a request can have at most 64 pieces. With `cls` or `last` pooling, the output of a group is its first or last token.
+
+`pool_unit`: Unit of the `pool_groups` ranges, `token` (default) or `byte`. With `token`, the positions are the ones returned by `/tokenize` with `add_special: true`. With `byte`, the positions are byte offsets in `content` (a string), and a range covers every token that it overlaps. If the tokenizer changes the text (for example, WordPiece removes accents), `byte` returns an error and `token` must be used.
+
+Example:
+
+```json
+{
+  "content": "Paris is the capital of France.",
+  "pool_groups": [[[1, 2]], [[4, 5], [6, 7]], [[1, 7]]]
+}
+```
+
+The response has the same shape as without `pool_groups`, with one row in `embedding` per group.
 
 ### POST `/reranking`: Rerank documents according to a given query
 
@@ -1512,6 +1540,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
+`prompt_hints`: Boolean override for the `--prompt-hints` server default (on by default). When enabled, the server can append a hint to the last user message to improve response. Plain `auto` and `required` leave the prompt unchanged.
+
 `reasoning_effort`: If `none`, reasoning/thinking is disabled. Otherwise, the value is made available to the jinja template.
 
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
@@ -2023,7 +2053,7 @@ Image input needs a model that supports it (for example: openjev, clef, cloudfla
 
 Images can be given in two ways, and both can be used in the same request:
 
-- The `files` field, or its aliases `images` and `audio`.
+- The `files` field, or its aliases `images`, `audio` and `videos` (`videos` only for vllm-d3).
 - A `state` made of chat messages, either an array of messages or an object with a `messages` array. An `image_url` part in the `content` of a message is taken as an image, in the same format as chat completions. Only data URLs are accepted. For lfm2-d1-omni, an `input_audio` part is taken as an audio clip, as base64 data.
 
 All the images are placed before the state in the prompt, the ones from `files`, `images` and `audio` first. The image parts are removed from the state.
@@ -2031,6 +2061,8 @@ All the images are placed before the state in the prompt, the ones from `files`,
 For lfm3-d1 and lfm3-d1-omni, the media are prepared as the reference does: an image above 1638400 pixels is first downscaled to it (with a multimodal projector converted with `image_input_max_pixels`), audio at another sample rate is resampled with a windowed sinc, and the frames of a video keep their stored size, without the pixel aspect ratio.
 
 For clef and cloudflare-clef-omni, the files are grouped by kind, as the models were trained: images, then audio clips, then videos. A video is rejected by cloudflare-clef-omni.
+
+vllm-d3 also reads videos (data URLs `data:video/...;base64,...`, in `videos`, `files` or as `video_url` parts of chat messages), placed after its images, as the reference does: 2 frames per second, at least 4 and at most 32 frames spread over the whole video, each frame kept at its stored size before it is resized to at most 200704 pixels. Video input needs a build with `MTMD_VIDEO` and `ffmpeg` in `PATH`. The frames of a video take many tokens (about 196 for every two frames at the largest size), they must fit in `--ubatch-size` with the rest of the prompt.
 
 *Response:*
 
@@ -2370,6 +2402,7 @@ Note:
     - If a model is running but updated or removed from the source, it will be unloaded
     - If a model is not running, it will be added or updated according to the source
 2. When the model is loaded, the info from `/v1/models` is forwarded to router's `/v1/models`. This includes metadata about the model and the runtime instance.
+3. The top-level `context_length` of an entry is the per-request usable context window, i.e. the value clients should size their requests with: the slot context of the running instance, which is the allocated `--ctx-size` padded and split by `--parallel`, capped by `--kv-unified-per-slot` and by the trained maximum. A model that is not loaded reports the value computed from the configuration it will load with: its preset with the router's explicit command-line arguments applied on top, then the router's own settings for options that are still unset. In most setups the value therefore does not change when the model loads or unloads, but the value reported before load is not guaranteed to match. For example, when `--ctx-size` is unset, `--fit` may shrink the context to the free device memory at load time, so the value reported before load is an upper bound. When a preset `ctx-size`, `parallel` or `kv-unified-per-slot` is malformed or out of range (such as a negative value, `parallel = 0`, or a `--parallel` × `--kv-unified-per-slot` pool larger than `INT32_MAX`), `context_length` is left out instead of guessed, and it only appears if the model loads and reports its slot context.
 
 Each object in `data` has the same `architecture` object as [`GET /v1/models`](#get-v1models-openai-compatible-model-info-api) of a direct server. The server computes both arrays offline. It does not load the model, download files, or run inference. `output_modalities` comes from the GGUF metadata, plus `audio` when the projector file can generate speech. `input_modalities` comes from the projector file. A native decision model shows `decisions` before its first load, after unload, and while it sleeps:
 
@@ -2674,30 +2707,92 @@ Response:
 }
 ```
 
-### Running as a service
+## Service mode (run as daemon)
 
-The `llama` binary can keep a router running in the background and manage it with `llama service`:
+Use `llama serve` to run several models on the same host and port without starting a [router](#using-multiple-models) yourself. The first command starts the router in the background. You can then start another model from a different terminal without changing the address in your client.
 
 ```sh
-llama service start [--port 9931] [--host 127.0.0.1] [--models-max 4] ...
-llama service status
-llama service stop      # stops every model it runs, like a container daemon
-llama service restart   # same options as the last start
-llama service run       # in the foreground, for systemd or launchd
+llama serve -hf ggml-org/gemma-3-1b-it-GGUF -c 8192 --alias gemma
 ```
 
-The service is a router that also listens on a UNIX socket, `service.sock` in the user config directory (`~/.config/llama.cpp` on Linux and macOS, `%APPDATA%\llama.cpp` on Windows). The socket serves the whole router API without an API key, plus a few routes only available there:
+Use `"model": "gemma"` in your requests. **You must specify a model even when only one is running.** If your client sends a fixed model name, use that name with `--alias`.
 
-- `GET /service/status`: pid, address, build and the running models
-- `POST /service/spawn`: start a model with its own arguments, as `llama serve` would. Body: `{"args": ["-hf", "...", "-c", "8192"], "cwd": "...", "env": {...}, "name": "...", "replace": false}`. The arguments win over the ones the service was started with; the router-controlled ones (host, port, API key, SSL, `--models-*`) are dropped. Relative model paths are resolved against `cwd`, and only these environment variables are forwarded: the ones known to the argument table (`LLAMA_ARG_*`, `HF_TOKEN`, `LLAMA_CACHE`) and the backend and device selection ones (`GGML_*`, `CUDA_*`, `HIP_*`, `ROCR_*`, `HSA_*`, `MUSA_*`, `SYCL_*`, `ONEAPI_*`, `ZE_*`, for ex. `CUDA_VISIBLE_DEVICES`). The others are ignored with a warning in the service log. A running model of the same name is an error unless `replace` is set.
-- `POST /service/stop`: shut the service down
-- `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs
+The terminal shows the model's output. Ctrl+C or closing the terminal unloads that model when the last attached log stream holding it closes. **The router keeps running** and still owns the port.
 
-A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
+### Manage the service
 
-Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
+You can also start the router before loading any models. Run these commands with the `llama` binary:
 
-On Windows, a service started from an SSH session stops when the session ends, as OpenSSH kills every process of the session. Start it from a local console instead.
+```sh
+llama service start --host 127.0.0.1 --port 9931 --models-max 4
+llama service status    # show the address, socket path, build and running models
+llama service restart   # reuse the running service's arguments
+llama service stop      # stop the router and all its models
+```
+
+For systemd or launchd, use `llama service run` to keep the router in the foreground. On Windows, start the service from a local console. Windows OpenSSH stops processes started over SSH when the session ends.
+
+### Things to watch for
+
+- **Router options apply to all models.**
+  - When `llama serve` starts the service, it passes along `--host`, `--port`, `--api-key`, `--agent`, `--models-max` and other router options.
+  - If the service is already running, omit these options or match its current settings, including defaults and values from environment variables.
+  - If you set `LLAMA_API_KEY` or `LLAMA_ARG_API_KEY_FILE`, `llama serve` refuses to start the model when the service uses different keys or has authentication disabled.
+- **Clients can access other cached models.**
+  - With `--host 0.0.0.0`, remote clients that can access the router can also list and load other models in its cache.
+  - `--no-models-autoload` only changes the default. Clients can still use `?autoload=true` or `POST /models/load`.
+- **Restarting the service stops all models.**
+  - `llama service start` does not reconfigure a running service. Use `llama service restart` to change its settings.
+  - New arguments replace the entire previous set. Include any authentication options you want to keep.
+- **Start models with `llama serve`, not `llama service start`.**
+  - Specify a model with `-m`, `-hf`, `-mu` or `-dr`. The command fails if a model with the same name is already running.
+  - Without a model, or when `-hf` points to a preset repo, `llama serve` runs a separate foreground router.
+  - `llama-server` never connects to the background service.
+- **An idle model can be evicted.**
+  - The router can unload a model to stay within `--models-max` or `--models-memory-margin`.
+  - An evicted model keeps its `/models` entry with `"source": "spawned"` and `"evicted": true` in its status. The next request reloads it with the same arguments.
+  - After an explicit unload or a crash, the original cache or preset entry of the same name reappears, if one exists.
+
+### Service socket and endpoints
+
+`llama service` talks to the router over a UNIX socket. Run `llama service status` to see its path. By default, `service.sock` is in `~/.llama` on Linux and macOS or `%LOCALAPPDATA%\llama` on Windows, or in `$LLAMA_HOME` when it is set. The same directory contains `service.json` (PID, address and startup arguments) and `service.log` (background output). A service started by an older build keeps its files in `~/.config/llama.cpp` (`%APPDATA%\llama.cpp` on Windows), where `llama service` finds it until it stops.
+
+**Anyone with access to the socket can use the entire router API without an API key**, even when `--api-key` is set on the HTTP listener. Keep the socket and its directory private.
+
+```sh
+curl --unix-socket "$HOME/.llama/service.sock" http://localhost/service/status
+```
+
+To expose the same API on a standalone router, run `llama-server --service-sock PATH` without a model. The path must end in `.sock`. Unlike `--host PATH.sock`, `--service-sock` adds these endpoints, available only on the service socket:
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /service/status` | Get the PID, address, socket path, build and running models. |
+| `POST /service/spawn` | Start a model with its own arguments and return its name. See below. |
+| `GET /service/logs?model=NAME` | Read recent model output. Add `&follow=1` to stream new output. With `&follow=1&lease=1`, the model unloads when the last stream with a lease disconnects. |
+| `POST /service/stop` | Stop the router and all its models. |
+
+#### `POST /service/spawn`
+
+Example request body:
+
+```json
+{
+  "args": ["-m", "model.gguf", "-c", "8192"],
+  "cwd": "/home/user/models",
+  "env": {"CUDA_VISIBLE_DEVICES": "0"},
+  "name": "local",
+  "replace": false,
+  "check_router_options": true
+}
+```
+
+The response `{"model": "local"}` confirms that the router started the model. Check `GET /models` for load status. Unlike `llama serve`, a direct spawn request does not open a log stream or hold a lease.
+
+- `args` overrides the service's model arguments. Relative model paths are resolved against `cwd`.
+- `name` defaults to the name derived from the model arguments. Set `replace` to `true` to unload a running model of the same name first.
+- Router options cannot change the running service. Set `check_router_options` to `true` to reject conflicting options as `llama serve` does. By default, the service skips this check.
+- `env` accepts string values. The service forwards variables known to the argument parser, `LLAMA_CACHE`, and backend or device variables with the prefixes `GGML_`, `CUDA_`, `HIP_`, `ROCR_`, `HSA_`, `MUSA_`, `SYCL_`, `ONEAPI_` and `ZE_`. With `check_router_options`, it uses `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE` only to check authentication settings. It ignores other router-reserved and unknown variables and logs a warning.
 
 ## API errors
 
@@ -2776,10 +2871,10 @@ Apart from error types supported by OAI, we also have custom types that are spec
 
 ### Custom default Llama Chat preferences
 
-You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and enable rendering Markdown in user messages with this command:
+You can specify default preferences for Llama Chat using `--ui-config <JSON config>` or `--ui-config-file <path to JSON config>`. For example, you can disable pasting long text as attachments and hide the generation statistics with this command:
 
 ```bash
-./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "renderUserContentAsMarkdown": true}'
+./llama-server -m model.gguf --ui-config '{"pasteLongTextToFileLen": 0, "showMessageStats": false}'
 ```
 
 You can also set the DPI used when parsing a PDF as images (default 108), e.g. 216 for dense tables:
