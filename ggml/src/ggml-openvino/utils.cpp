@@ -379,6 +379,9 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
     }
     append(params.n_rs_slots);
     append(params.has_rs_rollback);
+    if (decoder.has_fixed_split_input(graph_id.split_tokens)) {
+        append(graph_id.split_tokens);
+    }
     // A model converted from a one-token graph with one KV head cannot run more tokens (can_run_tokens()). The
     // signature has no shapes, so the flag keeps its blob apart from the model converted again for a longer prompt.
     append(decoder.is_token_dim_ambiguous());
@@ -1832,6 +1835,28 @@ static void host_get_rows_compute(const ggml_cgraph * cgraph) {
     }
 }
 
+// One part of a model that is split between backends: another backend computes an input, or most of a weight buffer belongs to the other parts.
+static bool is_split_part(const ggml_cgraph * cgraph, const graph_key & key) {
+    if (std::any_of(key.input_srcs.begin(), key.input_srcs.end(),
+                    [](const std::string & src) { return src.compare(0, 12, "split_input_") == 0; })) {
+        return true;
+    }
+    std::unordered_set<const ggml_tensor *> weights;
+    std::unordered_map<ggml_backend_buffer_t, size_t> used;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+            const ggml_tensor * root = src != nullptr && src->view_src != nullptr ? src->view_src : src;
+            if (root != nullptr && root->buffer != nullptr &&
+                root->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_is_openvino(root->buffer) && weights.insert(root).second) {
+                used[root->buffer] += ggml_backend_buffer_get_alloc_size(root->buffer, root);
+            }
+        }
+    }
+    return std::any_of(used.begin(), used.end(),
+                       [](const auto & u) { return u.second < ggml_backend_buffer_get_size(u.first) / 2; });
+}
+
 enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
     const auto & config = ggml_openvino_get_compile_config();
@@ -1946,6 +1971,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             // A model converted from a one-token graph may have the token dim in the wrong place for more tokens
             // (GLM-4.7-Flash -fa off: a warm-up decode, then a prompt). Convert again; that model also runs decode.
             if (cache_hit && !ggml_decoder->can_run_tokens(c_params.input_len)) {
+                cache_hit = false;
+                reconvert = true;
+            }
+            if (cache_hit && entry->fixed_tokens != 0 && entry->fixed_tokens != key.split_tokens) {
                 cache_hit = false;
                 reconvert = true;
             }
@@ -2252,6 +2281,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             if (imported) {
                 decoder_end_time = conversion_end_time = compile_end_time = ggml_time_us();
             } else {
+                // The parts of a split model compile one after the other. If one part dropped the weights that it uploads, the next one would write all of them again from the model file.
+                // They are released after a pass over all parts (see below).
+                ggml_openvino_evict_defer_scope defer_scope(is_split_part(cgraph, key));
                 auto model_weights = GgmlOvDecoder::create_weight_nodes(cgraph);
 
                 ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
@@ -2276,17 +2308,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 const ov::AnyMap & compile_config = model_cache_dir.empty() ? config : mc_config;
                 ov::CompiledModel compiled_model;
                 auto remote_context = ggml_openvino_get_remote_context(device);
-                bool other_graphs;
-                {
-                    std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-                    other_graphs = r_ctx->decoder_cache.size() > 1;
-                }
                 {
                     ggml_openvino_spill_trim_scope trim_scope;
-                    // A model split into several graphs compiles them one after the other: if each compile dropped the
-                    // weights it uploads, the next one would write all of them again from the model file. Only the
-                    // first graph drops them; the others are released after a pass over all graphs (see below).
-                    ggml_openvino_evict_defer_scope defer_scope(other_graphs);
                     if (remote_context.has_value()) {
                         compiled_model = core.compile_model(model, remote_context.value(), compile_config);
                     } else {
@@ -2351,6 +2374,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                                        ggml_decoder->get_compute_params().replay.has_value() &&
                                            compact_replay_state_alias_supported(shared_model, ov_output_names));
             entry->ptr = ggml_decoder;
+            entry->fixed_tokens = ggml_decoder->has_fixed_split_input(key.split_tokens) ? key.split_tokens : 0;
             entry->shared_key = shared_key;
             if (!shared_key.empty() && shared_it == shared_cache->graphs.end()) {
                 ov_compiled_graph graph;
@@ -2675,7 +2699,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     bool all_graphs_hit;
     {
         std::lock_guard<std::mutex> map_lock(r_ctx->ctx_mutex);
-        r_ctx->hits_since_compile = cache_hit ? r_ctx->hits_since_compile + 1 : 0;
+        // the one-token parts compile after the prompt, so a prompt does not count
+        r_ctx->hits_since_compile = cache_hit && key.split_tokens == 0 ? r_ctx->hits_since_compile + 1 : 0;
         all_graphs_hit = r_ctx->hits_since_compile >= r_ctx->decoder_cache.size();
     }
     if (cache_hit && all_graphs_hit && ggml_openvino_release_weights_enabled()) {

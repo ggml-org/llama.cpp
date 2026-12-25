@@ -37,9 +37,7 @@
 #include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/tensor.hpp>
-#ifdef GGML_OPENVINO_HAS_EVICT_HINT
-#    include <set>
-#endif
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>

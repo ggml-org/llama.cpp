@@ -3430,6 +3430,23 @@ const std::string & GgmlOvDecoder::get_op_type() const {
     return unknown_op;
 }
 
+bool GgmlOvDecoder::is_split_activation_input(const ggml_tensor * tensor, const ggml_tensor * op) const {
+    return tensor->type == GGML_TYPE_F32 && !(tensor->flags & GGML_TENSOR_FLAG_INPUT) &&
+           ggml_are_same_shape(tensor, op) &&
+           !(tensor->buffer != nullptr && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) &&
+           std::find(m_cgraph->nodes, m_cgraph->nodes + m_cgraph->n_nodes, tensor) ==
+               m_cgraph->nodes + m_cgraph->n_nodes;
+}
+
+bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
+    return n_tokens > 0 && std::any_of(m_model_inputs.begin(), m_model_inputs.end(), [&](const auto & input) {
+               const ggml_tensor * tensor = m_inputs.at(input.first);
+               return (tensor->op != GGML_OP_NONE || strchr(tensor->name, '#') != nullptr) &&
+                      input.second.shape.is_static() &&
+                      std::find(tensor->ne + 1, tensor->ne + GGML_MAX_DIMS, n_tokens) != tensor->ne + GGML_MAX_DIMS;
+           });
+}
+
 void GgmlOvDecoder::compute_node_dynamic_dims() {
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
         if (!node) {
@@ -3471,6 +3488,17 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 continue;
             }
             self(self, src);
+        }
+        if (!m_is_static && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL)) {
+            // An activation computed by another backend (the experts of --n-cpu-moe) has no token dim recorded, take it from the other operand.
+            for (int i = 0; i < 2; i++) {
+                const int token_dim = m_node_dynamic_dims[node->src[1 - i]];
+                if (token_dim != -1 && m_node_dynamic_dims[node->src[i]] == -1 &&
+                    is_split_activation_input(node->src[i], node) &&
+                    node->src[i]->ne[token_dim] == node->src[1 - i]->ne[token_dim]) {
+                    m_node_dynamic_dims[node->src[i]] = token_dim;
+                }
+            }
         }
         switch (node->op) {
         case GGML_OP_NONE:

@@ -532,6 +532,9 @@ public:
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
+    // An activation from another backend holds n_tokens in a shape with no dynamic dim.
+    bool has_fixed_split_input(int64_t n_tokens) const;
+
     // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
     // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
     bool can_run_tokens(int n_tokens) const { return !m_token_dim_ambiguous || n_tokens == 1; }
@@ -870,6 +873,9 @@ private:
     // True if tensor is the inp->s_copy index leaf gathered by a recurrent state cache GET_ROWS
     // (possibly through a VIEW), so it gets a dynamic [1,1,1,-1] graph-input shape.
     bool is_s_copy_leaf(const ggml_tensor * tensor) const;
+
+    // An operand of an elementwise op that another backend computed for this split (not a weight, a graph input or a node of m_cgraph).
+    bool is_split_activation_input(const ggml_tensor * tensor, const ggml_tensor * op) const;
 
     // Infer and propagate dynamic-dimension indices for all tensors in the GGML graph.
     void compute_node_dynamic_dims();

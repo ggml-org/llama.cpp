@@ -45,6 +45,8 @@ struct graph_key {
     std::vector<size_t> weight_buffer_ids;
     // ggml names an unnamed node by its graph index (node_<n>), so these names can differ between graphs with the same ends.
     size_t names_hash = 0;
+    // Token count that the shapes of split inputs leave out, 0 if they hold no token count. Not part of the comparison, see decoder_runtime_ctx::fixed_tokens.
+    int64_t split_tokens = 0;
 
     graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
@@ -60,6 +62,7 @@ struct graph_key {
         std::unordered_set<const ggml_tensor *> recorded_inp_raw;
         std::unordered_set<const ggml_tensor *> dynamic_activation_inputs;
         std::vector<std::pair<size_t, const ggml_tensor *>> external_inputs;
+        int64_t n_tokens = 0;
         auto add_name = [this](const char * name) {
             names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
         };
@@ -69,6 +72,9 @@ struct graph_key {
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             add_name(node->name);
+            if (!is_static && node->op == GGML_OP_ROPE) {
+                n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
+            }
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
                 input_srcs.push_back("f32_matmul_" + std::to_string(i));
@@ -136,11 +142,16 @@ struct graph_key {
         }
 
         // The decoder marks the token axis of external embedding inputs dynamic for all their consumers.
+        // The other inputs leave out the token count too, so prompts of different lengths share a model. One token keeps its own key.
         for (const auto & [index, src] : external_inputs) {
             const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
             std::string shape = std::string("split_input_") + src->name;
             for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
-                shape += ":" + std::to_string(dim == 1 && dynamic_tokens ? -1 : src->ne[dim]);
+                const bool token_dim = dim > 0 && n_tokens > 1 && src->ne[dim] == n_tokens;
+                if (token_dim) {
+                    split_tokens = n_tokens;
+                }
+                shape += ":" + std::to_string(token_dim || (dim == 1 && dynamic_tokens) ? -1 : src->ne[dim]);
             }
             input_srcs[index] = std::move(shape);
         }
@@ -233,6 +244,8 @@ struct decoder_runtime_ctx {
 
     // Dynamic path: the request of ptr's compiled model and the names of its inputs and outputs.
     std::shared_ptr<ov::InferRequest> infer_request;
+    // The model runs only this token count, because a split input has a fixed shape. 0 for any count.
+    int64_t fixed_tokens = 0;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
 
