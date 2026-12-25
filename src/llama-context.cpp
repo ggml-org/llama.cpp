@@ -429,6 +429,15 @@ llama_context::llama_context(
     }
 
     {
+        const char * LLAMA_GRAPH_ARENAS_DISABLE = getenv("LLAMA_GRAPH_ARENAS_DISABLE");
+        graph_arenas_disable = LLAMA_GRAPH_ARENAS_DISABLE ? (atoi(LLAMA_GRAPH_ARENAS_DISABLE) != 0) : graph_arenas_disable;
+
+        if (graph_arenas_disable) {
+            LLAMA_LOG_WARN("%s: graph arenas disabled\n", __func__);
+        }
+    }
+
+    {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -436,9 +445,6 @@ llama_context::llama_context(
             LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
         }
     }
-
-    // several sequences give more ubatch shapes: with a hybrid memory each sequence gets its own ubatches
-    gf_res_max = std::clamp(8u*cparams.n_seq_max, 16u, 64u);
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
@@ -639,7 +645,7 @@ llama_context::llama_context(
         // the schedulers of the arenas do not pipeline, so with several devices the ubatches stay on the main one
         // with -sm tensor, every reset of the meta compute buffers frees the state of their tensors, so the graphs of
         // the arenas could not stay allocated
-        gf_res_scheds = !pipeline_parallel && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+        gf_res_scheds = !graph_arenas_disable && !pipeline_parallel && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
@@ -1981,10 +1987,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool on_main = !gf_res_scheds || !sampling.samplers.empty() || ubatch.n_tokens >= cparams.n_ubatch;
 
     if (!on_main && !arena.sched) {
+        // graph_max_nodes() is an upper bound that is much larger than most graphs, and each scheduler allocates host
+        // memory for its size. Start from the size of the reserved graph, the scheduler grows if a graph does not fit.
+        const size_t n_nodes = std::min<size_t>(graph_max_nodes(), std::max(1024, 2*ggml_graph_n_nodes(gf_res_reserve->get_gf())));
+
         // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
         // objects, as when one scheduler computes consecutive graphs
         arena.sched.reset(ggml_backend_sched_new_child(sched.get(),
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), n_nodes, false, cparams.op_offload));
         ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
     }
@@ -3159,6 +3169,16 @@ void llama_context::gf_res_invalidate() {
 }
 
 llama_context::gf_res_arena & llama_context::get_gf_res_prev(const llm_graph_params & params) {
+    if (graph_arenas_disable) {
+        // only two graphs, separate ones give batches with and without outputs distinct CUDA graph cache keys
+        while (gf_res_prev.size() < 2) {
+            gf_res_prev.push_back({});
+            gf_res_prev.back().res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+        }
+
+        return gf_res_prev[n_outputs > 0];
+    }
+
     gf_res_arena * unused = nullptr;
     gf_res_arena * lru    = nullptr;
     for (auto & arena : gf_res_prev) {

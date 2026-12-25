@@ -492,7 +492,10 @@ private:
     std::vector<gf_res_arena> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    uint32_t gf_res_max  = 16;
+    // each arena costs host memory and the creation of its scheduler, more of them do not give more reuse when the
+    // sequences of the ubatches keep changing
+    static constexpr size_t gf_res_max = 16;
+
     uint64_t gf_res_tick = 0;
 
     // the arenas get their own schedulers, false when the main scheduler pipelines consecutive ubatches over several
@@ -543,6 +546,11 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // keep only the last graph allocated, in the main scheduler: less host memory, but a rebuild at each change of the
+    // ubatch shape
+    // env: LLAMA_GRAPH_ARENAS_DISABLE
+    bool graph_arenas_disable = false;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
