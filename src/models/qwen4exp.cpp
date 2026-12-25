@@ -788,6 +788,10 @@ public:
             set_input_no_mem(ubatch);
             return;
         }
+        if (row_epoch) {
+            const uint64_t epoch = mctx->get_attn()->get_row_epoch();
+            ggml_backend_tensor_set(row_epoch, &epoch, 0, sizeof(epoch));
+        }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
@@ -891,6 +895,7 @@ public:
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
+    ggml_tensor * row_epoch     = nullptr; // I64 [1], shared by the cached gathers
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
@@ -1243,7 +1248,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             v_cur,
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
-        int64_t                   n_sel,
+        llm_graph_input_kpool *   inp_kpool,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1300,6 +1305,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
 
+        const auto * cache = n_tokens == 1 ? mctx_cur->get_row_cache(il) : nullptr;
+        if (cache && sel_rows->ne[0] < k->ne[2] && sel_rows->ne[0] <= 8192) {
+            if (!inp_kpool->row_epoch) {
+                inp_kpool->row_epoch = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, 1);
+                ggml_set_input(inp_kpool->row_epoch);
+            }
+            ggml_tensor * args[] = { k, v, sel_rows, cache->data, cache->tags, inp_kpool->row_epoch };
+            auto * kv = ggml_custom_4d(ctx0, k->type, k->ne[0], k->ne[1], sel_rows->ne[0], 2, args, 6,
+                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_gather"));
+            cb(kv, "qsa_kv_gather", il);
+            k = ggml_view_3d(ctx0, kv, kv->ne[0], kv->ne[1], kv->ne[2], kv->nb[1], kv->nb[2], 0);
+            v = ggml_view_3d(ctx0, kv, kv->ne[0], kv->ne[1], kv->ne[2], kv->nb[1], kv->nb[2], kv->nb[3]);
+            sel_rows = nullptr;
+        }
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
@@ -1309,7 +1328,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
     }
     cb(cur, "kqv_out", il);
 
@@ -1388,7 +1407,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
