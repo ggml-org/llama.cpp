@@ -135,6 +135,7 @@ static void common_debug_print_tensor(uint8_t * data, ggml_type type, const int6
  *
  * @param t current tensor
  * @param ask when ask is true, the scheduler wants to know if we are interested in data from this tensor
+ *            matching happens here so the scheduler can batch non-matching nodes together
  *            if we return true, a follow-up call will be made with ask=false in which we can do the actual collection.
  *            see ggml_backend_sched_eval_callback
  * @param user_data user data to pass at each call back
@@ -144,44 +145,41 @@ bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * cb_data = (common_debug_cb_user_data *) user_data;
     auto * pimpl = cb_data->pimpl.get();
 
-    const struct ggml_tensor * src0 = t->src[0];
-    const struct ggml_tensor * src1 = t->src[1];
-
     if (ask) {
-        return true;  // Always retrieve data
-    }
+        if (pimpl->tensor_filters.empty()) {
+            return true;
+        }
 
-    bool matches_filter = pimpl->tensor_filters.empty();
-
-    if (!matches_filter) {
         for (const auto & filter : pimpl->tensor_filters) {
             if (std::regex_search(t->name, filter)) {
-                matches_filter = true;
-                break;
+                return true;
             }
         }
+
+        return false;
     }
+
+    const struct ggml_tensor * src0 = t->src[0];
+    const struct ggml_tensor * src1 = t->src[1];
 
     char src1_str[128] = { 0 };
     if (src1) {
         snprintf(src1_str, sizeof(src1_str), "%s{%s}", src1->name, common_ggml_ne_string(src1).c_str());
     }
 
-    if (matches_filter) {
-        LOG("%s: %24s = (%s) %10s(%s{%s}, %s}) = {%s}\n", __func__, t->name, ggml_type_name(t->type),
-            ggml_op_desc(t), src0->name, common_ggml_ne_string(src0).c_str(), src1 ? src1_str : "",
-            common_ggml_ne_string(t).c_str());
-    }
+    LOG("%s: %24s = (%s) %10s(%s{%s}, %s}) = {%s}\n", __func__, t->name, ggml_type_name(t->type),
+        ggml_op_desc(t), src0->name, common_ggml_ne_string(src0).c_str(), src1 ? src1_str : "",
+        common_ggml_ne_string(t).c_str());
 
-    const bool is_host = ggml_backend_buffer_is_host(t->buffer);
+    if (!ggml_is_quantized(t->type)) {
+        const bool is_host = ggml_backend_buffer_is_host(t->buffer);
 
-    if (!is_host) {
-        auto n_bytes = ggml_nbytes(t);
-        pimpl->data.resize(n_bytes);
-        ggml_backend_tensor_get(t, pimpl->data.data(), 0, n_bytes);
-    }
+        if (!is_host) {
+            auto n_bytes = ggml_nbytes(t);
+            pimpl->data.resize(n_bytes);
+            ggml_backend_tensor_get(t, pimpl->data.data(), 0, n_bytes);
+        }
 
-    if (!ggml_is_quantized(t->type) && matches_filter) {
         uint8_t * data = is_host ? (uint8_t *) t->data : pimpl->data.data();
         common_debug_print_tensor(data, t->type, t->ne, t->nb, 3, pimpl->abort_on_nan);
     }
