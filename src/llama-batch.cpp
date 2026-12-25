@@ -429,12 +429,18 @@ bool llama_batch_allocr::init(
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: input batch info:\n", __func__);
 
+        uint32_t n_seq_tokens_total = 0;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            n_seq_tokens_total += batch.n_seq_id[i];
+        }
+
         llama_ubatch ubatch {
             /*.b_equal_seqs =*/ false,
             /*.n_tokens     =*/ (uint32_t) batch.n_tokens,
             /*.n_seq_tokens =*/ (uint32_t) 1,
             /*.n_seqs       =*/ (uint32_t) batch.n_tokens,
             /*.n_seqs_unq   =*/ (uint32_t) this->seq_id_unq.size(),
+            /*.n_seq_tokens_total =*/ n_seq_tokens_total,
             /*.n_pos        =*/ n_pos_per_embd,
             /*.token        =*/ batch.token,
             /*.embd         =*/ batch.embd,
@@ -662,6 +668,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.n_seq_tokens =*/ n_seq_tokens,
         /*.n_seqs       =*/ n_seqs,
         /*.n_seqs_unq   =*/ n_seqs,
+        /*.n_seq_tokens_total =*/ n_tokens,
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ udata->token.data(),
@@ -1064,6 +1071,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_data.reserve(n_tokens);
 
     seq_set_t seq_set_unq;
+    uint32_t n_seq_tokens_total = 0;
 
     for (size_t i = 0; i < idxs.size(); ++i) {
         if (use_token) {
@@ -1096,6 +1104,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
+
+        n_seq_tokens_total += udata->n_seq_id[i];
 
         if (!span.empty()) {
             udata->span[i]      = span[idxs[i]];
@@ -1136,6 +1146,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_seq_tokens =*/ n_tokens/n_seqs,
         /*.n_seqs       =*/ n_seqs,
         /*.n_seqs_unq   =*/ (uint32_t) udata->seq_id_unq.size(),
+        /*.n_seq_tokens_total =*/ n_seq_tokens_total,
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
