@@ -7,6 +7,13 @@ import pytest
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
 
 
+@pytest.mark.parametrize("max_tensors, max_size", [(1, 0), (0, 64)])
+def test_temp_file_rejects_split_limits(tmp_path, max_tensors, max_size):
+    with pytest.raises(ValueError, match="Cannot use temp file when splitting"):
+        GGUFWriter(tmp_path / "split.gguf", "llama", use_temp_file=True,
+                   split_max_tensors=max_tensors, split_max_size=max_size)
+
+
 @pytest.mark.parametrize("use_temp_file", [False, True])
 def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     path = tmp_path / "filtered.gguf"

@@ -90,6 +90,9 @@ class GGUFWriter:
         split_max_tensors: int = 0, split_max_size: int = 0, dry_run: bool = False, small_first_shard: bool = False,
         tensor_filter: Callable[[str], bool] | None = None,
     ):
+        if use_temp_file and (split_max_tensors != 0 or split_max_size != 0):
+            raise ValueError("Cannot use temp file when splitting")
+
         self.fout = None
         self.path = Path(path) if path else None
         self.arch = arch
