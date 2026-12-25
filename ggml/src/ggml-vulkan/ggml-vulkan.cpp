@@ -4190,11 +4190,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                const bool intel_xe2_mesa_multi_col = device->architecture == INTEL_XE2 &&
+                    device->driver_id == vk::DriverId::eIntelOpenSourceMESA && i >= 1;
                 for (const auto & shader : shaders) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    const bool use_two_rows_xe2 = intel_xe2_mesa_multi_col &&
+                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q4_K ||
+                         shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_Q6_K);
+                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u :
+                                          use_two_rows_xe2 ? 2u : shader.default_rows;
 
                     create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_q8_1[w][shader.type][i], shader.variants, mul_mat_vec_num_bindings,
                                              sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, true, use_subgroups, subgroup_size_int);
