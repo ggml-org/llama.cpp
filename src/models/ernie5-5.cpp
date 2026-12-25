@@ -27,16 +27,17 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
 
-    uint32_t n_embd_head_k_mla = 0;
-    ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   n_embd_head_k_mla);
-    ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.ernie_mla_v);
-    if (n_embd_head_k_mla <= hparams.n_rot()) {
-        throw std::runtime_error(format("ERNIE 5.5 MLA key length %u must exceed n_rot %u", n_embd_head_k_mla, hparams.n_rot()));
+    // the MLA geometry goes into the impl fields so the saver round-trips them, like the other MLA arches
+    ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl);
+    ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl);
+    hparams.ernie_mla_v = hparams.n_embd_head_v_mla_impl;
+    if (hparams.n_embd_head_k_mla_impl <= hparams.n_rot()) {
+        throw std::runtime_error(format("ERNIE 5.5 MLA key length %u must exceed n_rot %u", hparams.n_embd_head_k_mla_impl, hparams.n_rot()));
     }
     if (hparams.ernie_mla_v == 0) {
         throw std::runtime_error("ERNIE 5.5 MLA value length is zero");
     }
-    hparams.ernie_mla_qk_nope = n_embd_head_k_mla - hparams.n_rot();
+    hparams.ernie_mla_qk_nope = hparams.n_embd_head_k_mla_impl - hparams.n_rot();
 
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);

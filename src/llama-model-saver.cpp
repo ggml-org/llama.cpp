@@ -355,6 +355,10 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
 
+    if (model->arch == LLM_ARCH_ERNIE5_5) {
+        add_kv(LLM_KV_LOGIT_MULTIMAX,                    hparams.ernie_multimax);
+    }
+
     if (model->arch == LLM_ARCH_DEEPSEEK41) {
         std::vector<uint32_t> kv_src;
         std::vector<uint32_t> idx_src;
