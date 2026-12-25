@@ -32,6 +32,10 @@
 #define SMT_INSTR(instr) #instr
 #endif
 
+// vfwmadot vd, vs1, vs2 (fp16 x fp16 -> fp32) with register numbers as arguments.
+// Assemblers disagree on the operands of this instruction, so it is encoded directly.
+#define SMT_VFWMADOT(vd, vs1, vs2) ".insn 4, 0x9e00402b | (" #vd " << 7) | (" #vs1 " << 15) | (" #vs2 " << 20)"
+
 #if defined(__GNUC__)
 #    pragma GCC diagnostic ignored "-Woverlength-strings"
 #    pragma GCC diagnostic ignored "-Wcast-qual"
@@ -5855,7 +5859,7 @@ size_t moe_m2_gemm_kernel_i8i5(size_t           blk_len,
 namespace {
 
 // Flash attention tiles on vfwmadot (A100, VLEN=1024).
-// vfwmadot vd, vs1, vs2, fp16: vd (8x8 f32, row-major, register pair) += vs1 (8x8 f16, row-major) * vs2^T,
+// vfwmadot vd, vs1, vs2: vd (8x8 f32, row-major, register pair) += vs1 (8x8 f16, row-major) * vs2^T,
 // where vs2 holds one row of 8 reduction elements per output column. It requires vtype with LMUL=1.
 
 // kq[r][n] = sum_d q[r][d] * k[n][d] for 8 q rows and 64 keys; kq is row-major with leading dim ld_kq.
@@ -5893,10 +5897,10 @@ void flash_attn_qk_tile_f16(float *          kq,
         "addi           %[k], %[k], 128                 \n\t"
         "vle16.v        v5, (%[k])                      \n\t"
         "addi           %[k], %[k], 128                 \n\t"
-        "vfwmadot       v16, v1, v2, fp16               \n\t"
-        "vfwmadot       v18, v1, v3, fp16               \n\t"
-        "vfwmadot       v20, v1, v4, fp16               \n\t"
-        "vfwmadot       v22, v1, v5, fp16               \n\t"
+        SMT_VFWMADOT(16, 1, 2)"                         \n\t"
+        SMT_VFWMADOT(18, 1, 3)"                         \n\t"
+        SMT_VFWMADOT(20, 1, 4)"                         \n\t"
+        SMT_VFWMADOT(22, 1, 5)"                         \n\t"
         "vle16.v        v6, (%[k])                      \n\t"
         "addi           %[k], %[k], 128                 \n\t"
         "vle16.v        v7, (%[k])                      \n\t"
@@ -5905,10 +5909,10 @@ void flash_attn_qk_tile_f16(float *          kq,
         "addi           %[k], %[k], 128                 \n\t"
         "vle16.v        v9, (%[k])                      \n\t"
         "addi           %[k], %[k], 128                 \n\t"
-        "vfwmadot       v24, v1, v6, fp16               \n\t"
-        "vfwmadot       v26, v1, v7, fp16               \n\t"
-        "vfwmadot       v28, v1, v8, fp16               \n\t"
-        "vfwmadot       v30, v1, v9, fp16               \n\t"
+        SMT_VFWMADOT(24, 1, 6)"                         \n\t"
+        SMT_VFWMADOT(26, 1, 7)"                         \n\t"
+        SMT_VFWMADOT(28, 1, 8)"                         \n\t"
+        SMT_VFWMADOT(30, 1, 9)"                         \n\t"
         "add            %[q], %[q], %[qcs]              \n\t"
         "addi           %[n], %[n], -1                  \n\t"
         "bnez           %[n], 1b                        \n\t"
@@ -6016,14 +6020,14 @@ void flash_attn_pv_tile_f16(float *          vkq,
         "vle16.v        v30, (t0)                       \n\t"
         "add            t0, t0, %[kcs]                  \n\t"
         "vle16.v        v31, (t0)                       \n\t"
-        "vfwmadot       v16, v8, v24, fp16              \n\t"
-        "vfwmadot       v18, v12, v28, fp16             \n\t"
-        "vfwmadot       v16, v9, v25, fp16              \n\t"
-        "vfwmadot       v18, v13, v29, fp16             \n\t"
-        "vfwmadot       v16, v10, v26, fp16             \n\t"
-        "vfwmadot       v18, v14, v30, fp16             \n\t"
-        "vfwmadot       v16, v11, v27, fp16             \n\t"
-        "vfwmadot       v18, v15, v31, fp16             \n\t"
+        SMT_VFWMADOT(16, 8, 24)"                        \n\t"
+        SMT_VFWMADOT(18, 12, 28)"                       \n\t"
+        SMT_VFWMADOT(16, 9, 25)"                        \n\t"
+        SMT_VFWMADOT(18, 13, 29)"                       \n\t"
+        SMT_VFWMADOT(16, 10, 26)"                       \n\t"
+        SMT_VFWMADOT(18, 14, 30)"                       \n\t"
+        SMT_VFWMADOT(16, 11, 27)"                       \n\t"
+        SMT_VFWMADOT(18, 15, 31)"                       \n\t"
         "vsetvli        zero, %[vl], e32, m2, ta, ma    \n\t"
         "vfadd.vv       v16, v16, v18                   \n\t"
         "vse32.v        v16, (%[o])                     \n\t"
