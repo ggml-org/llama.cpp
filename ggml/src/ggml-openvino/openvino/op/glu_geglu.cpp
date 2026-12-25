@@ -16,7 +16,7 @@ namespace frontend {
 namespace ggml {
 namespace op {
 
-OutputVector translate_glu_geglu(const NodeContext & context) {
+static OutputVector translate_glu_geglu_impl(const NodeContext & context, ov::op::GeluApproximationMode mode) {
     num_inputs_check(context, 1, 2);
 
     ov::Output<ov::Node> src0;
@@ -63,11 +63,19 @@ OutputVector translate_glu_geglu(const NodeContext & context) {
         // In practice, FFN intermediates rarely exceed 10 after GEGLU gating.
         src0 = std::make_shared<ov::op::v0::Clamp>(src0, -10.0, 10.0);
     }
-    // ggml GEGLU uses the tanh approximation (GEGLU_ERF is the erf form)
-    auto gelu = std::make_shared<ov::op::v7::Gelu>(src0, ov::op::GeluApproximationMode::TANH);
+    auto gelu = std::make_shared<ov::op::v7::Gelu>(src0, mode);
     auto res = std::make_shared<ov::op::v1::Multiply>(gelu, src1);
 
     return rename_outputs_with_suffix({res}, context.get_name());
+}
+
+OutputVector translate_glu_geglu(const NodeContext & context) {
+    // ggml GEGLU uses the tanh approximation (GEGLU_ERF is the erf form)
+    return translate_glu_geglu_impl(context, ov::op::GeluApproximationMode::TANH);
+}
+
+OutputVector translate_glu_geglu_erf(const NodeContext & context) {
+    return translate_glu_geglu_impl(context, ov::op::GeluApproximationMode::ERF);
 }
 
 }  // namespace op
