@@ -135,6 +135,21 @@ struct task_params {
     json to_json(bool only_metrics = false) const;
 };
 
+enum anthropic_block_type {
+    ANTHROPIC_BLOCK_NONE = 0,
+    ANTHROPIC_BLOCK_THINKING,
+    ANTHROPIC_BLOCK_TEXT,
+    ANTHROPIC_BLOCK_TOOL_USE,
+};
+
+struct anthropic_stream_state {
+    bool                 message_started    = false;
+    anthropic_block_type active_block       = ANTHROPIC_BLOCK_NONE;
+    size_t               active_block_index = 0;
+    size_t               active_tool_index  = std::string::npos;
+    size_t               next_block_index   = 0;
+};
+
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
     // tracking diffs for partial tool calls
@@ -144,10 +159,12 @@ struct task_result_state {
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
-    // for OpenAI Responses and Anthropic streaming API:
-    // track output item / content block state across chunks
+    // for OpenAI Responses streaming API:
+    // track output item state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+
+    anthropic_stream_state anthropic_stream;
 
     // transcriptions API: true if a non-space char was sent
     bool asr_text_started = false;
@@ -461,20 +478,15 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
+    anthropic_stream_state anthropic_state;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
 
     virtual json to_json() override;
 
-    virtual void update(task_result_state & state) override {
-        is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
-
-        oai_resp_id = state.oai_resp_id;
-        oai_resp_reasoning_id = state.oai_resp_reasoning_id;
-        oai_resp_message_id = state.oai_resp_message_id;
-    }
+    virtual void update(task_result_state & state) override;
 
     json to_json_non_oaicompat();
 
@@ -536,6 +548,7 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     // for Anthropic API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
+    anthropic_stream_state anthropic_state;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop

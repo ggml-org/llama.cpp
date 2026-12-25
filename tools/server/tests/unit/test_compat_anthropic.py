@@ -48,6 +48,147 @@ def tool_server():
     return server
 
 
+def assert_anthropic_stream_valid(events: list[dict]) -> dict:
+    assert len(events) >= 3, f"Expected at least 3 SSE events, got {events}"
+    assert events[0].get("type") == "message_start", f"First event must be message_start, got {events[0]}"
+    assert events[-2].get("type") == "message_delta", f"Second-to-last event must be message_delta, got {events[-2]}"
+    assert events[-1].get("type") == "message_stop", f"Last event must be message_stop, got {events[-1]}"
+
+    message_start_count = 0
+    message_delta_count = 0
+    message_stop_count = 0
+
+    open_block: dict | None = None
+    expected_next_index = 0
+    reconstructed: list[dict] = []
+    block_types: list[str] = []
+    seen_tool_ids: set[str] = set()
+    stop_reason = None
+    prev_event: dict | None = None
+
+    for ev in events:
+        ev_type = ev.get("type")
+        if ev_type == "message_start":
+            message_start_count += 1
+        elif ev_type == "content_block_start":
+            assert message_start_count == 1
+            assert message_delta_count == 0
+            assert open_block is None, f"Previous block {open_block} was not closed before {ev}"
+            idx = ev["index"]
+            assert idx == expected_next_index, f"Expected block index {expected_next_index}, got {idx}"
+            expected_next_index += 1
+            cb = ev["content_block"]
+            cb_type = cb["type"]
+            assert cb_type in ("thinking", "text", "tool_use"), f"Unexpected block type: {cb_type}"
+            block_types.append(cb_type)
+            open_block = {
+                "type": cb_type,
+                "index": idx,
+                "text": "",
+                "signature": "",
+                "signed": False,
+                "id": cb.get("id", ""),
+                "name": cb.get("name", ""),
+                "partial_json": "",
+            }
+            if cb_type == "tool_use":
+                assert open_block["id"], f"Missing tool_use id in {ev}"
+                assert open_block["id"] not in seen_tool_ids, f"Duplicate tool_use id in {ev}"
+                seen_tool_ids.add(open_block["id"])
+                assert open_block["name"], f"Missing tool_use name in {ev}"
+        elif ev_type == "content_block_delta":
+            assert open_block is not None, f"Delta received with no open block: {ev}"
+            assert ev["index"] == open_block["index"], f"Delta index {ev['index']} != active block {open_block['index']}"
+            delta = ev["delta"]
+            delta_type = delta["type"]
+            if open_block["type"] == "thinking":
+                if delta_type == "thinking_delta":
+                    assert not open_block["signed"], f"thinking_delta after signature_delta: {ev}"
+                    open_block["text"] += delta["thinking"]
+                elif delta_type == "signature_delta":
+                    assert not open_block["signed"], f"Duplicate signature_delta: {ev}"
+                    open_block["signed"] = True
+                    open_block["signature"] += delta["signature"]
+                else:
+                    raise AssertionError(f"Unexpected delta type for thinking block: {ev}")
+            elif open_block["type"] == "text":
+                assert delta_type == "text_delta", f"Unexpected delta type for text block: {ev}"
+                open_block["text"] += delta["text"]
+            elif open_block["type"] == "tool_use":
+                assert delta_type == "input_json_delta", f"Unexpected delta type for tool_use block: {ev}"
+                open_block["partial_json"] += delta["partial_json"]
+        elif ev_type == "content_block_stop":
+            assert open_block is not None, f"content_block_stop with no open block: {ev}"
+            assert ev["index"] == open_block["index"], f"Stop index {ev['index']} != active block {open_block['index']}"
+            if open_block["type"] == "thinking":
+                assert open_block["signed"], f"Thinking block {open_block['index']} closed without signature_delta"
+                assert prev_event is not None and prev_event.get("type") == "content_block_delta"
+                assert prev_event["delta"].get("type") == "signature_delta"
+                assert prev_event["index"] == open_block["index"]
+                reconstructed.append({
+                    "type": "thinking",
+                    "thinking": open_block["text"],
+                    "signature": open_block["signature"],
+                })
+            elif open_block["type"] == "text":
+                reconstructed.append({
+                    "type": "text",
+                    "text": open_block["text"],
+                })
+            elif open_block["type"] == "tool_use":
+                parsed_input = json.loads(open_block["partial_json"]) if open_block["partial_json"] else {}
+                reconstructed.append({
+                    "type": "tool_use",
+                    "id": open_block["id"],
+                    "name": open_block["name"],
+                    "input": parsed_input,
+                })
+            open_block = None
+        elif ev_type == "message_delta":
+            assert open_block is None, f"Block still open at message_delta: {open_block}"
+            message_delta_count += 1
+            stop_reason = ev["delta"]["stop_reason"]
+        elif ev_type == "message_stop":
+            assert open_block is None, f"Block still open at message_stop: {open_block}"
+            message_stop_count += 1
+        else:
+            raise AssertionError(f"Unexpected Anthropic SSE event type: {ev}")
+        prev_event = ev
+
+    assert message_start_count == 1
+    assert message_delta_count == 1
+    assert message_stop_count == 1
+    assert open_block is None
+
+    return {
+        "content": reconstructed,
+        "stop_reason": stop_reason,
+        "block_types": block_types,
+    }
+
+
+def _normalize_anthropic_content(content: list[dict]) -> list[dict]:
+    normalized = []
+    seen_ids: set[str] = set()
+    tool_idx = 0
+    for block in content:
+        item = dict(block)
+        if item.get("type") == "tool_use":
+            tool_id = item.get("id")
+            assert tool_id, f"Expected non-empty tool_use id: {item}"
+            seen_ids.add(tool_id)
+            item["id"] = f"tool_{tool_idx}"
+            tool_idx += 1
+        normalized.append(item)
+    assert len(seen_ids) == tool_idx, f"Duplicate tool_use ids in {content}"
+    return normalized
+
+
+def assert_anthropic_stream_matches_response(streamed: dict, body: dict) -> None:
+    assert streamed["stop_reason"] == body["stop_reason"]
+    assert _normalize_anthropic_content(streamed["content"]) == _normalize_anthropic_content(body["content"])
+
+
 # Basic message tests
 
 def test_anthropic_messages_basic():
@@ -216,6 +357,9 @@ def test_anthropic_messages_streaming():
     message_stop = next(e for e in events if e["type"] == "message_stop")
     # message_stop should NOT have timings for Anthropic API
     assert "timings" not in message_stop, "Anthropic streaming should not include timings"
+
+    streamed = assert_anthropic_stream_valid(events)
+    assert streamed["block_types"] == ["text"]
 
 
 # Token counting tests
@@ -559,10 +703,12 @@ def test_anthropic_tool_streaming(tool_server):
     server = tool_server
     server.start()
 
-    res = server.make_stream_request("POST", "/v1/messages", data={
+    req = {
         "model": "test",
         "max_tokens": 200,
-        "stream": True,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
         "tools": [{
             "name": "calculator",
             "description": "Calculate math",
@@ -577,34 +723,20 @@ def test_anthropic_tool_streaming(tool_server):
         "messages": [
             {"role": "user", "content": "Calculate 2+2"}
         ]
-    })
+    }
 
-    events = []
-    for data in res:
-        events.append(data)
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200
 
-    event_types = [e["type"] for e in events]
+    events = list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True}))
+    streamed = assert_anthropic_stream_valid(events)
 
-    assert event_types[0] == "message_start"
-    assert event_types[-1] == "message_stop"
-
-    tool_starts = [e for e in events if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use"]
-    assert len(tool_starts) == 1, f"Expected one tool_use content_block_start, got {events}"
-    tool_start = tool_starts[0]
-    assert tool_start["content_block"]["name"] == "calculator"
-    assert tool_start["content_block"]["id"]
-
-    # The arguments stream as input_json_delta events on the index of the tool_use block
-    index = tool_start["index"]
-    partial_json = "".join(
-        e["delta"]["partial_json"] for e in events
-        if e["type"] == "content_block_delta" and e["index"] == index and e["delta"]["type"] == "input_json_delta"
-    )
-    assert match_regex("2 *\\+ *2", json.loads(partial_json)["expression"])
-
-    message_deltas = [e for e in events if e["type"] == "message_delta"]
-    assert len(message_deltas) == 1
-    assert message_deltas[0]["delta"]["stop_reason"] == "tool_use"
+    tool_blocks = [b for b in streamed["content"] if b["type"] == "tool_use"]
+    assert len(tool_blocks) == 1, f"Expected one tool_use block, got {streamed['content']}"
+    assert tool_blocks[0]["name"] == "calculator"
+    assert match_regex("2 *\\+ *2", tool_blocks[0]["input"]["expression"])
+    assert streamed["stop_reason"] == "tool_use"
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Vision/multimodal tests
@@ -834,6 +966,39 @@ def test_anthropic_streaming_content_block_indices():
     start_indices = set(e["index"] for e in block_starts)
     stop_indices = set(e["index"] for e in block_stops)
     assert start_indices == stop_indices, "content_block_stop indices should match content_block_start indices"
+    assert_anthropic_stream_valid(events)
+
+
+def test_anthropic_reasoning_and_text_streaming_parity():
+    """Test deterministic reasoning + text block lifecycle and streamed/non-streamed parity"""
+    global server
+    server.jinja = True
+    server.reasoning_format = "deepseek"
+    server.chat_template_file = "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    server.start()
+
+    req = {
+        "model": "test",
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+        "messages": [{"role": "user", "content": "Say hi"}],
+        "extra_params": {"grammar": 'root ::= "<think>plan</think>answer"'},
+    }
+
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200
+    assert non_stream.body["stop_reason"] == "end_turn"
+    assert non_stream.body["content"] == [
+        {"type": "thinking", "thinking": "plan", "signature": ""},
+        {"type": "text", "text": "answer"},
+    ]
+
+    events = list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True}))
+    streamed = assert_anthropic_stream_valid(events)
+    assert streamed["block_types"] == ["thinking", "text"]
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Extended features tests
