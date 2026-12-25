@@ -2024,6 +2024,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // mem_shared draft chaining: the draft context reads and writes its own h_nextn device buffer
+    // (llama_set_ctx_state_src(ctx_dft, ctx_dft)), so draft steps 2+ pass the previous step's h row
+    // by reference instead of a host round trip. step 1 uploads pending_h to a free row (n_batch_dft + seq_id)
+    bool     draft_rows  = false;
+    int32_t  n_batch_dft = 0;
+    std::vector<int32_t> draft_row;   // [n_seq] row of each seq's latest draft output
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2111,6 +2118,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        n_batch_dft = (int32_t) llama_n_batch(ctx_dft);
+        draft_row.assign(n_seq, -1);
+
+        // mem_shared: the target rows are masked, so they stay on the host. the draft chains through
+        // its own h_nextn device buffer instead: unmask it (the draft batch is all-output, so the
+        // masked and unmasked rows are the same) and point the state source at itself
+        if (is_mem_shared && !chain_heads) {
+            // set_embeddings_nextn_dev refuses masked contexts, so unmask first
+            llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ false);
+            draft_rows = llama_set_embeddings_nextn_dev(ctx_dft, true) &&
+                         llama_set_ctx_state_src(ctx_dft, ctx_dft);
+            if (!draft_rows) {
+                llama_set_ctx_state_src(ctx_dft, nullptr);
+                llama_set_embeddings_nextn_dev(ctx_dft, false);
+                llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+            }
+        }
+        SPC_TRC("- draft h rows chained on the device: %s\n", draft_rows ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2118,6 +2144,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
+        }
+        if (draft_rows) {
+            llama_set_ctx_state_src(ctx_dft, nullptr);
+            llama_set_embeddings_nextn_dev(ctx_dft, false);
+            llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
         }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -2333,9 +2364,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (draft_rows) {
+                // upload pending_h to a free row of the draft buffer and reference it from the batch
+                llama_set_embeddings_nextn_rows(ctx_dft, n_batch_dft + seq_id, 1, pending_h[seq_id].data());
+                batch.set_embd_state_row(idx, n_batch_dft + seq_id);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
+            draft_row[seq_id] = idx;
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
@@ -2380,7 +2418,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                // draft_rows passes h by device row reference, so no host row is fetched
+                const float * h_row = draft_rows ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2433,8 +2472,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
-                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    if (draft_rows) {
+                        // the previous step wrote this seq's h row to draft_row[seq_id]
+                        batch.set_embd_state_row(idx, draft_row[seq_id]);
+                    } else {
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    }
                     i_last[seq_id] = idx;
+                    draft_row[seq_id] = idx;
                 } else {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
