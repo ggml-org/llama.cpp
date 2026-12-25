@@ -135,11 +135,11 @@ static void common_debug_print_tensor(uint8_t * data, ggml_type type, const int6
  *
  * @param t current tensor
  * @param ask when ask is true, the scheduler wants to know if we are interested in data from this tensor
- *            matching happens here so the scheduler can batch non-matching nodes together
+ *            filter matching happens here so consecutive non-matching nodes can run in one graph view
  *            if we return true, a follow-up call will be made with ask=false in which we can do the actual collection.
  *            see ggml_backend_sched_eval_callback
  * @param user_data user data to pass at each call back
- * @return true to receive data or continue the graph, false otherwise
+ * @return when ask is true, true to observe this tensor; when ask is false, true to continue the graph
  */
 bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * cb_data = (common_debug_cb_user_data *) user_data;
@@ -159,8 +159,8 @@ bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
         return false;
     }
 
-    const struct ggml_tensor * src0 = t->src[0];
-    const struct ggml_tensor * src1 = t->src[1];
+    const ggml_tensor * src0 = t->src[0];
+    const ggml_tensor * src1 = t->src[1];
 
     char src1_str[128] = { 0 };
     if (src1) {
