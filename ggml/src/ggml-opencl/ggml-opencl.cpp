@@ -2273,6 +2273,17 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_COL2IM_1D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
                    op->src[0]->type == op->type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+        case GGML_OP_POOL_1D: {
+            const int32_t mode = ggml_get_op_params_i32(op, 0);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                   // CPU POOL_1D steps through flattened rows using nb[1]. A singleton
+                   // dimension can otherwise hide a different row stride from is_contiguous.
+                   (ggml_nrows(op->src[0]) == 1 ||
+                    op->src[0]->nb[1] == ggml_row_size(op->src[0]->type, op->src[0]->ne[0])) &&
+                   ggml_get_op_params_i32(op, 1) > 0 && ggml_get_op_params_i32(op, 2) > 0 &&
+                   (mode == GGML_OP_POOL_AVG || mode == GGML_OP_POOL_MAX);
+        }
         case GGML_OP_POOL_2D: {
             const int32_t mode = ggml_get_op_params_i32(op, 0);
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
@@ -3471,6 +3482,12 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                 return false;
             }
             func = ggml_cl_col2im_1d;
+            break;
+        case GGML_OP_POOL_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_pool_1d;
             break;
         case GGML_OP_POOL_2D:
             if (!any_on_device) {
