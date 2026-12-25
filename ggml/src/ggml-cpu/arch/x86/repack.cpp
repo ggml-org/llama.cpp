@@ -144,7 +144,6 @@ static inline __m512i mul_sum_i8_pairs_acc_int32x16(const __m512i acc, const __m
 
 // add int16_t pairwise and return as 256 bit int vector, then add the accumulator
 static inline __m256i sum_i16_pairs_acc_int32x8(const __m256i acc, const __m256i x) {
-    const __m256i ones = _mm256_set1_epi16(1);
     return _mm256_add_epi32(acc, _mm256_madd_epi16(ones, x));
 }
 
@@ -512,6 +511,48 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 }
 
 //
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+static void ggml_q3_Kx8_avx2_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+        const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const block_q3_Kx8 * packed = (const block_q3_Kx8 *) vx;
+    const block_q8_K * inputs = (const block_q8_K *) vy;
+    for (int y = 0; y < nr; ++y) {
+        for (int x = 0; x < nc / 8; ++x) {
+            float sums[8] = {};
+            for (int b = 0; b < nb; ++b) {
+                const block_q3_Kx8 & src = packed[x * nb + b];
+                for (int c = 0; c < 8; ++c) {
+                    block_q3_K w{};
+                    w.d = src.d[c];
+                    for (int i = 0; i < QK_K / 8; ++i) w.hmask[i] = src.hmask[i * 8 + c];
+                    for (int i = 0; i < QK_K / 4; ++i) w.qs[i] = src.qs[i * 8 + c];
+                    for (int i = 0; i < QK_K / 16; ++i) w.scales[i] = src.scales[i * 8 + c];
+                    sums[c] += dot_q3_K_q8_K_avx2(w, inputs[y * nb + b]);
+                }
+            }
+            for (int c = 0; c < 8; ++c) s[y * bs + x * 8 + c] = sums[c];
+        }
+    }
+}
+#endif
+
+void ggml_gemv_q3_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+    ggml_q3_Kx8_avx2_impl(n, s, bs, vx, vy, nr, nc);
+#else
+    ggml_gemv_q3_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q3_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+    ggml_q3_Kx8_avx2_impl(n, s, bs, vx, vy, nr, nc);
+#else
+    ggml_gemm_q3_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
 // GEMV/GEMM templates
 //
 
