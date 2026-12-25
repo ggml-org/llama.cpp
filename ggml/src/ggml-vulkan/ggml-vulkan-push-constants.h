@@ -12,6 +12,11 @@ struct vk_mat_mat_push_constants {
     uint32_t base_work_group_z; uint32_t num_batches;
     uint32_t k_split;
     uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
+    // Weight scale for the bf16-dst variants, folded into the bf16 store, before the
+    // single F32->BF16 rounding. scale_ne0 == 0: no scale, 1: scalar, else per-channel.
+    // Native FP8 uses these two slots for A strides.
+    union { uint32_t scale_per_expert; uint32_t stride_a_k; };
+    union { uint32_t scale_ne0; uint32_t stride_a_3; };
     uint32_t padded_N;
     uint32_t k_units_per_tile;
     uint32_t work_units_per_group;
@@ -24,8 +29,6 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
-    uint32_t stride_a_k = 0;
-    uint32_t stride_a_3 = 0;
     uint32_t stride_scale = 0;
     uint32_t a_index_size = 0;
 };
@@ -45,9 +48,23 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
     uint32_t large_group_work_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    // bf16-dst fixup only, see vk_mat_mat_push_constants
+    uint32_t scale_ne0;
 };
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
+
+struct vk_matmul_reduce_push_constants {
+    uint32_t ne;
+    uint32_t k_num;
+};
+
+struct vk_matmul_reduce_bf16_push_constants {
+    uint32_t ne;
+    uint32_t k_num;
+    // bf16-dst reduce only, see vk_mat_mat_push_constants
+    uint32_t scale_ne0;
+};
 
 struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
@@ -111,6 +128,9 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    // bf16-dst ID variants only, see vk_mat_mat_push_constants
+    uint32_t scale_per_expert;
+    uint32_t scale_ne0;
     uint32_t stride_a_k = 0;
     uint32_t stride_scale = 0;
     uint32_t stride_scale_expert = 0;
@@ -231,6 +251,16 @@ struct vk_op_push_constants {
 
 struct vk_op_sleep_push_constants {
     uint32_t ticks;
+};
+
+struct vk_op_mul_mat_small_k_push_constants {
+    uint32_t M, K, ne11, ne12, ne13;
+    uint32_t nb00, nb01, nb02, nb03;
+    uint32_t nb10, nb11, nb12, nb13;
+    uint32_t a_offset, b_offset, d_offset;
+    uint32_t M_mp, ne11_mp, ne12_mp, r2_mp, r3_mp;
+    uint32_t M_L, ne11_L, ne12_L, r2_L, r3_L;
+    uint32_t total;
 };
 
 struct vk_op_fwht_push_constants {
@@ -520,6 +550,15 @@ inline void init_pushconst_fastdiv(vk_mat_mat_push_constants &p, uint32_t blocks
     init_pushconst_fastdiv(p);
 }
 
+// r2 and r3 are the broadcast factors ne12/ne02 and ne13/ne03
+inline void init_pushconst_fastdiv(vk_op_mul_mat_small_k_push_constants &p, uint32_t r2, uint32_t r3) {
+    init_fastdiv_values(p.M,    p.M_mp,    p.M_L);
+    init_fastdiv_values(p.ne11, p.ne11_mp, p.ne11_L);
+    init_fastdiv_values(p.ne12, p.ne12_mp, p.ne12_L);
+    init_fastdiv_values(r2,     p.r2_mp,   p.r2_L);
+    init_fastdiv_values(r3,     p.r3_mp,   p.r3_L);
+}
+
 template <> inline void init_pushconst_fastdiv(vk_mat_mat_stream_k_fixup_push_constants &p) {
     uint32_t k_units_L, blocks_m_L, blocks_n_L, work_units_L, large_group_work_L;
     init_fastdiv_values(p.k_units_per_tile, p.k_units_mp, k_units_L);
@@ -724,6 +763,7 @@ struct vk_op_im2col_push_constants {
     int32_t p0; int32_t p1;
     int32_t d0; int32_t d1;
     uint32_t batch_IC;
+    uint32_t small_chw;
 };
 
 struct vk_op_im2col_3d_push_constants {
@@ -791,8 +831,10 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
-    uint32_t ne1;
+    uint32_t ne0_mp;
+    uint32_t ne0_L;
 };
 
 struct vk_op_pool1d_push_constants {
@@ -876,6 +918,28 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
 };
+
+// mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
+struct vk_op_moe_vec_push_constants {
+    uint32_t a_offset0;
+    uint32_t a_offset1;
+    uint32_t bias_offset0;  // the bias and scale offsets are UINT32_MAX if the tensor is absent
+    uint32_t bias_offset1;
+    uint32_t scale_offset0;
+    uint32_t scale_offset1;
+    uint32_t nb02;          // 0 for a dense MUL_MAT
+    uint32_t M;
+    uint32_t nei0;
+    uint32_t nb11;          // 0 if the expert slots share one input row
+    uint32_t nb12;
+    uint32_t nbi1;
+    uint32_t bias_stride;
+    uint32_t scale_stride;  // 0 if the experts share one weight scale
+    uint32_t scale_row;     // 1 if each row has its own weight scale
+    float alpha;
+    float limit;
+};
+static_assert(sizeof(vk_op_moe_vec_push_constants) <= 128, "sizeof(vk_op_moe_vec_push_constants) must be <= 128");
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;

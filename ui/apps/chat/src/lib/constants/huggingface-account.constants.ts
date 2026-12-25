@@ -36,7 +36,7 @@ export const HUGGING_FACE_MCP_URL = 'https://huggingface.co/mcp';
 /** Its entry among the recommended MCP servers, which has its icon and description. */
 export const HUGGING_FACE_RECOMMENDED_MCP_ID = 'huggingface';
 
-/** The Hub's MCP server as a card shows it: the add dialog's recommendation and the share dialog. */
+/** The Hub's MCP server as a card shows it: the add dialog's recommendation. */
 export const HUGGING_FACE_MCP_SERVER = {
 	description: 'Search and browse AI models, datasets, spaces, and docs on the Hugging Face Hub.',
 	iconUrl: '/recommended-mcp/huggingface.ico',
@@ -47,18 +47,8 @@ export const HUGGING_FACE_MCP_SERVER = {
 /** What the share dialog and the sign-in say for the app: they are about a conversation. */
 export const CONVERSATION_SHARE_TEXT = {
 	commitMessage: (name: string) => `Add trace: ${name}`,
-	CONNECT: 'Add Hugging Face MCP server',
-	/** What the Hugging Face MCP server adds to the sign-in, on its card in the share dialog. */
-	CONNECT_BENEFITS: [
-		'Search models, datasets, Spaces and docs from a chat',
-		'See model details and avatars, and discover models on the Hub'
-	],
-	CONNECT_HINT: 'Add it to use the same sign-in in your chats.',
 	CONVERSATION_NOT_FOUND: 'Conversation not found.',
 	LINK_COPIED: 'Link copied',
-	MANAGE: 'Open MCP servers',
-	MANAGE_HINT:
-		'Your Hugging Face MCP server uses the same sign-in. Sign in, or give the server an access token that can write.',
 	messageCount: (count: number) => (count === 1 ? '1 message' : `${count} messages`),
 	SCOPE_ALL: 'Whole conversation',
 	SCOPE_UP_TO_MESSAGE: 'Up to this message',

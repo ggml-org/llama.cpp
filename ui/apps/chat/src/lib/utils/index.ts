@@ -181,7 +181,6 @@ export { hapticTap } from './haptics';
 export { normalizeFloatingPoint } from './precision';
 
 // Syntax highlighting utilities
-export { loadHighlightTheme } from './highlight-theme';
 export { getLanguageFromFilename } from './syntax-highlight-language';
 
 // Text file utilities
@@ -291,7 +290,7 @@ export {
 	MENTION_BADGE_FILE_ICON_PATHS,
 	MENTION_BADGE_FOLDER_ICON_PATHS,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	splitMentionSegments,
 	stripMentionLinks,
 	buildMentionInsertion

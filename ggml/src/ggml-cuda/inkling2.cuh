@@ -5,6 +5,19 @@
 // fused op chains of the Inkling 2 graph
 int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
+struct ggml_cuda_depth_mix_match {
+    const ggml_tensor * stack    = nullptr;
+    const ggml_tensor * cur      = nullptr;
+    const ggml_tensor * query    = nullptr;
+    ggml_tensor *       dst      = nullptr;
+    bool                norm_cur = false;
+    float               eps      = 0.0f;
+    float               scale    = 0.0f;
+};
+
+// node count of the depth mix at node i that the fused kernel can run, or 0; the caller does the memory range check
+int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_match & match);
+
 // largest conv width and stack depth the fused kernels handle
 #define GGML_CUDA_SHORT_CONV_MAX_K   8
 #define GGML_CUDA_DEPTH_MIX_MAX_ROWS 16
@@ -49,7 +62,7 @@ struct ggml_cuda_short_conv_args {
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
-// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [Q, n, T]
+// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [n, Q, T]
 // norm_cur false: cur is already normalized
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);

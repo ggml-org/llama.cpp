@@ -6,11 +6,9 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
-import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SidebarAction, TitlebarLayout, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -57,6 +55,10 @@ export const SIDEBAR_ROW_HOVER_FORCED_CLASS = 'hover:bg-foreground/10! hover:sha
  */
 export const SIDEBAR_SECTION_TINT_CLASS = 'md:bg-foreground/3 md:[--sidebar-section-tint:3%]';
 
+/** A section's corners, which follow those of the rows inside its padding. */
+export const SIDEBAR_SECTION_RADIUS_CLASS =
+	'rounded-lg md:rounded-[calc(var(--radius-lg)+var(--sidebar-section-padding))]';
+
 /** The same tint while the pointer is on the section's heading. */
 export const SIDEBAR_SECTION_HOVER_CLASS =
 	'md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:bg-foreground/3 md:[@media(hover:hover)]:[&:has(>:first-child:hover)]:[--sidebar-section-tint:3%]';
@@ -64,8 +66,11 @@ export const SIDEBAR_SECTION_HOVER_CLASS =
 /** How long the chats a section's "Show more" reveals take to fade in. */
 export const SIDEBAR_ROW_FADE_MS = 200;
 
-/** Chats a sidebar section shows before its "Show more" row. */
+/** Chats a sidebar section shows before its "Show more" row. Recent shows more where the sidebar has room. */
 export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
+
+/** The element the sidebar's conversations scroll in. */
+export const SIDEBAR_LIST_SCROLLER_ATTRIBUTE = 'data-sidebar-list-scroller';
 
 /**
  * The "Show less" row of an opened section stays at the bottom of the sidebar
@@ -76,9 +81,12 @@ export const SIDEBAR_SECTION_PREVIEW_COUNT = 6;
  */
 /**
  * A sidebar list whose rows sit flush, each taller by the gap they had, so the hover fill passes straight to the next row.
- * The first and last rows give back their half, which keeps every row's text where it was.
+ * The first row gives back its half, which keeps its text where it was under the heading; the last one keeps its own, so the section's padding is the same under it as at its sides.
  */
-export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px md:[&>li:last-child]:-mb-px';
+export const SIDEBAR_FLUSH_ROWS_CLASS = 'md:[&>li:first-child]:-mt-px';
+
+/** Room between a sidebar section's heading and its first row, in the part that folds, so a folded section has none. */
+export const SIDEBAR_SECTION_LIST_CLASS = 'pt-4 md:pt-1';
 
 export const SIDEBAR_SHOW_MORE_ROW_CLASS =
 	'sidebar-show-more sticky bottom-0 z-10 pb-2 max-md:-bottom-6 max-md:pb-6';
@@ -96,7 +104,6 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
-	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
 	/** On every item of an attachments list. */
@@ -157,6 +164,8 @@ export const SETTINGS_DIALOG_MAX_WIDTH = {
 	WITH_MENU: 'md:max-w-236!',
 	WITHOUT_MENU: 'md:max-w-176!'
 } as const;
+/** The settings dialog's height cap: as tall as General alone, so the menu does not make it taller. */
+export const SETTINGS_DIALOG_MAX_HEIGHT = 'md:max-h-[min(calc(100vh-4rem),39.375rem)]!';
 /** Bounds the expanded desktop sidebar can be dragged between. */
 export const SIDEBAR_MIN_WIDTH = '20rem';
 export const SIDEBAR_MAX_WIDTH = '32rem';
@@ -212,8 +221,7 @@ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
- * own setting.
+ * the models, waiting behind their own setting, and the settings.
  */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
@@ -229,11 +237,6 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
-	},
-	{
-		action: SidebarAction.MCP_SERVERS,
-		icon: McpLogo,
-		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,

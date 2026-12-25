@@ -15,6 +15,10 @@ layout (push_constant) uniform parameter
     // push constant limit while still leaving room for four float parameters.
     uint ne0_012mp; uint ne0_01mp;  uint ne0_0mp;  uint ne0_Ls;
     uint ne1_012mp; uint ne1_01mp;  uint ne1_0mp;  uint ne1_Ls;
+#ifdef EPILOGUE
+    // element offsets into the tensors a generated epilogue reads and writes (see store_hook.glsl)
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};

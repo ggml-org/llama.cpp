@@ -163,6 +163,10 @@ FuseToConv::FuseToConv() {
             } else {
                 return false;
             }
+            // the weight is used as an [OC, IC, KH, KW] tensor, so its size must match (a 3-D weight has no KH)
+            if (ov::shape_size(ws) != OC * kernel_spatial_ic) {
+                return false;
+            }
 
             const ov::Shape conv_w_shape = {OC, IC, KH, KW};
 
@@ -202,7 +206,9 @@ FuseToConv::FuseToConv() {
                 return false;
             }
             for (size_t i = 0; i < 2; ++i) {
-                if (ov::is_type<ov::op::v0::Constant>(add->get_input_node_shared_ptr(i))) {
+                const auto & bias_shape = add->get_input_partial_shape(i);
+                if (ov::is_type<ov::op::v0::Constant>(add->get_input_node_shared_ptr(i)) && bias_shape.is_static() &&
+                    ov::shape_size(bias_shape.to_shape()) == OC) {
                     bias_input = add->input_value(i);
                     add_node = add;
                     return true;

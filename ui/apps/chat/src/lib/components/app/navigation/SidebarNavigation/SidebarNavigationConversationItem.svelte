@@ -208,7 +208,7 @@
 			style:--row-hold-ms="{ROW_LONG_PRESS_MS}ms"
 			class={[
 				// the highlight follows the pointer at once, however fast it moves: only a held row eases
-				'group flex min-h-9 w-full cursor-pointer items-center justify-between space-x-3 rounded-lg px-2 py-1.5 text-left select-none [-webkit-touch-callout:none] transition-[scale] hover:text-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:py-3 md:min-h-8.5 md:py-1.25',
+				'group flex min-h-9 w-full cursor-pointer items-center justify-between space-x-3 rounded-lg px-2 py-1.5 text-left select-none [-webkit-touch-callout:none] transition-[scale] hover:text-foreground max-md:min-h-12 max-md:rounded-2xl max-md:px-3.5 max-md:py-3 md:min-h-8 md:px-(--sidebar-row-padding)',
 				SIDEBAR_ROW_HOVER_CLASS,
 				isLanding && 'invisible',
 				isActive ? 'selected-row-surface text-accent-foreground' : 'text-foreground/75',
@@ -320,8 +320,8 @@
 			</div>
 
 			{#if !isSelectionMode && renderActionsDropdown}
-				<!-- a phone opens the menu by holding the row, so it shows no trigger -->
-				<div class="actions flex items-center" hidden={deviceStore.isMobile}>
+				<!-- a phone opens the menu by holding the row, so it shows no trigger. The trigger is taller than the row's line of text: the negative margin keeps the row's height when it mounts -->
+				<div class="actions -my-0.5 flex items-center" hidden={deviceStore.isMobile}>
 					<DropdownMenuActions
 						bind:open={dropdownOpen}
 						{actions}
